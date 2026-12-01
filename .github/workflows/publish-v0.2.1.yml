@@ -1,0 +1,51 @@
+name: Publish LEO Deck 0.2.1 preview
+run-name: Publish LEO Deck 0.2.1 preview
+
+on:
+  push:
+    branches: [codex/publish-v0.2.1]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-leodeck-v0.2.1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select and test the release source
+        env:
+          RELEASE_COMMIT: 8ad5b82f12e360a60aa38d8f62dec1d7b3292a18
+        run: |
+          set -euo pipefail
+          git show HEAD:.github/release-notes-v0.2.1.md > "$RUNNER_TEMP/leodeck-release-notes.md"
+          git checkout --detach "$RELEASE_COMMIT"
+          xcodebuild -version
+          ./scripts/test-maintenance.command
+      - name: Build and verify the Apple Silicon disk image
+        run: |
+          set -euo pipefail
+          ./scripts/package-arm64.command
+          asset="$RUNNER_TEMP/LEO-Deck-0.2.1-arm64.dmg"
+          cp '.build/Distribution/LEO Deck-0.2.1-arm64.dmg' "$asset"
+          digest=$(shasum -a 256 "$asset" | cut -d ' ' -f 1)
+          printf '\n**DMG SHA-256**\n\n`%s`\n' "$digest" >> "$RUNNER_TEMP/leodeck-release-notes.md"
+      - name: Upload and publish the GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v0.2.1 "$RUNNER_TEMP/LEO-Deck-0.2.1-arm64.dmg" \
+            --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+            --draft --prerelease --latest=false --title 'LEO Deck 0.2.1 · Public Preview / 公开测试版' \
+            --notes-file "$RUNNER_TEMP/leodeck-release-notes.md"
+          gh release edit v0.2.1 --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh release view v0.2.1 --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets
