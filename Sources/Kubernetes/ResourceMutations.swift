@@ -1,0 +1,431 @@
+import Foundation
+
+enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
+    case editYAML, delete, triggerCronJob, suspendCronJob, resumeCronJob
+
+    var scheduleSuspended: Bool? {
+        switch self {
+        case .suspendCronJob: true
+        case .resumeCronJob: false
+        default: nil
+        }
+    }
+
+    func applies(to row: DesktopResourceRow) -> Bool {
+        supports(row.reference.kind) && (scheduleSuspended.map { $0 != row.cronSuspended } ?? true)
+    }
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .editYAML: studioText("编辑 YAML")
+        case .delete: studioText("删除资源")
+        case .triggerCronJob: studioText("手动触发 CronJob")
+        case .suspendCronJob: studioText("暂停 CronJob")
+        case .resumeCronJob: studioText("恢复 CronJob")
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .editYAML: "pencil.and.list.clipboard"
+        case .delete: "trash"
+        case .triggerCronJob: "play.circle"
+        case .suspendCronJob: "pause.circle"
+        case .resumeCronJob: "play.circle"
+        }
+    }
+
+    func supports(_ kind: DesktopResourceKind) -> Bool {
+        switch self {
+        case .editYAML: kind.configurationKind == nil
+        case .delete: true
+        case .triggerCronJob, .suspendCronJob, .resumeCronJob: kind == .cronjobs
+        }
+    }
+}
+
+struct ResourceMutationRequest: Identifiable, Sendable {
+    let id = UUID()
+    let action: ResourceMutation
+    let target: MaintenanceTarget
+    let workspaceNamespace: DesktopNamespace
+}
+
+struct ResourceMutationPreview: Sendable {
+    let requestID: UUID
+    let identity: ResourceMutationIdentity
+    let yaml: String?
+    let original: Data?
+    let job: Data?
+    let jobName: String?
+    var schedule: String? = nil
+}
+
+struct ResourceMutationIdentity: Sendable, Equatable {
+    let apiVersion: String
+    let kind: String
+    let uid: String
+    let version: String
+}
+
+struct ResourceYAMLReview: Sendable {
+    let requestID: UUID
+    let identity: ResourceMutationIdentity
+    let patch: Data
+    let before: String
+    let after: String
+    let fields: [String]
+}
+
+enum ResourceMutationFailure: LocalizedError {
+    case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
+
+    var errorDescription: String? {
+        switch self {
+        case .targetChanged: studioText("资源身份与所选目标不一致，可能已被替换。")
+        case .conflict: studioText("资源在确认后已变更。请重新读取并核对目标。")
+        case .protectedFields: studioText("请保留资源身份和受保护字段。状态由集群维护。")
+        case .noChanges: studioText("没有需要保存的改动。")
+        case .invalidJob: studioText("CronJob 缺少有效的 Job 模板。")
+        case .changedScope: studioText("环境已切换，请重新选择资源。")
+        }
+    }
+}
+
+enum ResourceMutations {
+    private static let editableMetadata = ["annotations", "labels"]
+    private static let appliedConfiguration = "kubectl.kubernetes.io/last-applied-configuration"
+
+    static func prepare(_ request: ResourceMutationRequest) async throws -> ResourceMutationPreview {
+        let target = request.target
+        let resource = target.resource
+        guard request.action.supports(resource.kind), resource.uid?.isEmpty == false,
+              KubernetesResourceKind.validName(resource.name),
+              resource.kind.clusterScoped ? resource.namespace.isEmpty : KubernetesResourceKind.validNamespace(resource.namespace) else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        switch request.action {
+        case .editYAML:
+            try await WorkloadMaintenance.requireAccess("patch", resource: resource.authorizedName, target: target)
+            let object = try await readObject(target)
+            let identity = try matchingIdentity(object, resource: resource)
+            let original = try json(editableObject(object, resource: resource))
+            let yaml = try await ConfigurationYAMLParser.renderResource(original)
+            return .init(requestID: request.id, identity: identity, yaml: yaml, original: original, job: nil, jobName: nil)
+        case .delete:
+            try await WorkloadMaintenance.requireAccess("delete", resource: resource.authorizedName, target: target)
+            let identity = try await readIdentity(target)
+            return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: nil, jobName: nil)
+        case .triggerCronJob:
+            try await WorkloadMaintenance.requireAccess("create", resource: "jobs.batch", target: target)
+            let object = try await readObject(target)
+            let identity = try matchingIdentity(object, resource: resource)
+            let jobName = String(resource.name.replacingOccurrences(of: ".", with: "-").prefix(42))
+                + "-manual-" + request.id.uuidString.prefix(8).lowercased()
+            let job = try jobManifest(object, target: resource, identity: identity, name: jobName)
+            return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: job, jobName: jobName)
+        case .suspendCronJob, .resumeCronJob:
+            try await WorkloadMaintenance.requireAccess("patch", resource: resource.authorizedName, target: target)
+            let object = try await readObject(target)
+            let identity = try matchingIdentity(object, resource: resource)
+            let spec = fields(object["spec"])
+            guard (spec["suspend"] as? Bool ?? false) != request.action.scheduleSuspended else {
+                throw ResourceMutationFailure.noChanges
+            }
+            return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: nil, jobName: nil,
+                         schedule: spec["schedule"] as? String)
+        }
+    }
+
+    static func validateYAML(_ yaml: String, preview: ResourceMutationPreview) async throws {
+        _ = try await validatedObjects(yaml, preview: preview)
+    }
+
+    private static func validatedObjects(_ source: String, preview: ResourceMutationPreview) async throws
+        -> (before: [String: Any], after: [String: Any], metadata: [String: Any]) {
+        guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
+        let before = try object(original)
+        let yaml = try await ConfigurationYAMLParser.parseEditing(source, resource: true)
+        let after = try object(yaml.data)
+        let previousMetadata = fields(before["metadata"])
+        func protectedField(_ path: [String]) -> YAMLDiagnostic {
+            yaml.diagnostic(ResourceMutationFailure.protectedFields, at: path)
+        }
+        guard let metadata = after["metadata"] as? [String: Any] else { throw protectedField(["metadata"]) }
+        for key in ["apiVersion", "kind"] where !equal(before[key], after[key]) {
+            throw protectedField([key])
+        }
+        for key in ["name", "namespace"] where !equal(previousMetadata[key], metadata[key]) {
+            throw protectedField(["metadata", key])
+        }
+        if after.keys.contains("status") { throw protectedField(["status"]) }
+        if let key = metadata.keys.sorted().first(where: { !["name", "namespace"].contains($0) && !editableMetadata.contains($0) }) {
+            throw protectedField(["metadata", key])
+        }
+        if fields(metadata["annotations"])[appliedConfiguration] != nil {
+            throw protectedField(["metadata", "annotations", appliedConfiguration])
+        }
+        for section in editableMetadata {
+            guard let value = metadata[section], !(value is [String: String]) else { continue }
+            let path = ["metadata", section]
+            guard let map = value as? [String: Any] else {
+                throw yaml.diagnostic(studioText("字段需要键值映射。"), at: path)
+            }
+            let badKey = map.keys.sorted().first { !(map[$0] is String) }
+            throw yaml.diagnostic(studioText("字段需要字符串。请给数字或布尔值加引号。"),
+                                  at: path + (badKey.map { [$0] } ?? []))
+        }
+        return (before, after, metadata)
+    }
+
+    static func review(_ yaml: String, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
+        let (before, after, metadata) = try await validatedObjects(yaml, preview: preview)
+        let previousMetadata = fields(before["metadata"])
+        let identityKeys = Set(["apiVersion", "kind", "metadata"])
+        let keys = Set(before.keys).union(after.keys).subtracting(identityKeys)
+        var changes: [[String: Any]] = []
+        var changedFields: [String] = []
+        for key in keys.sorted() {
+            if let change = change(at: "/" + pointer(key), from: before[key], to: after[key]) {
+                changes.append(change)
+                changedFields.append(key)
+            }
+        }
+        for key in editableMetadata {
+            let old = fields(previousMetadata[key])
+            let new = fields(metadata[key])
+            let members = Set(old.keys).union(new.keys)
+            let memberChanges = members.sorted().compactMap { member in
+                change(at: "/metadata/" + key + "/" + pointer(member), from: old[member], to: new[member])
+            }
+            guard !memberChanges.isEmpty else { continue }
+            // A missing map must be created as a whole. Existing maps preserve hidden annotations.
+            if previousMetadata[key] == nil {
+                changes.append(["op": "add", "path": "/metadata/" + key, "value": new])
+            } else { changes += memberChanges }
+            changedFields.append("metadata." + key)
+        }
+        guard !changes.isEmpty else { throw ResourceMutationFailure.noChanges }
+        let identity = preview.identity
+        let patch = try json([
+            ["op": "test", "path": "/metadata/uid", "value": identity.uid],
+            ["op": "test", "path": "/metadata/resourceVersion", "value": identity.version]
+        ] + changes)
+        let canonical = try json(after)
+        return .init(requestID: preview.requestID, identity: identity, patch: patch, before: preview.yaml ?? "",
+                     after: try await ConfigurationYAMLParser.renderResource(canonical), fields: changedFields)
+    }
+
+    @MainActor
+    static func execute(_ request: ResourceMutationRequest, preview: ResourceMutationPreview,
+                        review: ResourceYAMLReview?, validate: () throws -> Void) async throws -> String {
+        guard request.id == preview.requestID, request.target.resource.uid == preview.identity.uid else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        try validate()
+        let target = request.target
+        switch request.action {
+        case .editYAML:
+            guard let review, review.requestID == request.id, review.identity == preview.identity else {
+                throw ResourceMutationFailure.targetChanged
+            }
+            let name = target.resource.versionedName(preview.identity.apiVersion)
+            try await WorkloadMaintenance.runWrite(target.command(["patch", name, "--type=json", "--patch-file=/dev/stdin"]),
+                                                   input: review.patch)
+            guard let updated = try? await readIdentity(target),
+                  updated.uid == preview.identity.uid, updated.version != preview.identity.version else {
+                throw DesktopReadError(studioText("已提交修改，暂未能核实新版本。请刷新资源。"))
+            }
+            return studioText("已保存并核对资源新版本")
+        case .delete:
+            let path = target.resource.apiPath(apiVersion: preview.identity.apiVersion)
+            let options = try json(["apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
+                                    "preconditions": ["uid": preview.identity.uid, "resourceVersion": preview.identity.version]])
+            try await WorkloadMaintenance.runWrite(target.command(["delete", "--raw", path, "-f", "-"]), input: options)
+            return studioText("已提交普通删除")
+        case .triggerCronJob:
+            guard let job = preview.job, let name = preview.jobName else { throw ResourceMutationFailure.invalidJob }
+            let current = try await readIdentity(target)
+            guard current == preview.identity else { throw ResourceMutationFailure.conflict }
+            try validate()
+            let path = "/apis/batch/v1/namespaces/" + target.resource.namespace + "/jobs"
+            let output = try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]), input: job)
+            let created = try? object(output)
+            let metadata = fields(created?["metadata"])
+            guard metadata["name"] as? String == name, metadata["namespace"] as? String == target.resource.namespace else {
+                throw DesktopReadError(studioText("已提交 Job，暂未能核实结果。请刷新资源。"))
+            }
+            return studioText("已创建 Job \(name)")
+        case .suspendCronJob, .resumeCronJob:
+            let suspended = request.action == .suspendCronJob
+            let patch = try json([
+                ["op": "test", "path": "/metadata/uid", "value": preview.identity.uid],
+                ["op": "test", "path": "/metadata/resourceVersion", "value": preview.identity.version],
+                ["op": "add", "path": "/spec/suspend", "value": suspended]
+            ])
+            let name = target.resource.versionedName(preview.identity.apiVersion)
+            try await WorkloadMaintenance.runWrite(target.command(["patch", name, "--type=json", "--patch-file=/dev/stdin"]), input: patch)
+            guard let updated = try? await readObject(target),
+                  let identity = try? matchingIdentity(updated, resource: target.resource),
+                  identity.uid == preview.identity.uid,
+                  fields(updated["spec"])["suspend"] as? Bool == suspended else {
+                throw DesktopReadError(studioText("已提交调度变更，暂未能核实状态。请刷新资源。"))
+            }
+            return studioText(suspended ? "已暂停 CronJob 调度" : "已恢复 CronJob 调度")
+        }
+    }
+
+    private static let identityJSONPath = #"jsonpath={.apiVersion}{"\n"}{.kind}{"\n"}{.metadata.name}{"\n"}{.metadata.namespace}{"\n"}{.metadata.uid}{"\n"}{.metadata.resourceVersion}"#
+
+    private static func readIdentity(_ target: MaintenanceTarget) async throws -> ResourceMutationIdentity {
+        let result = try await DesktopResourceReader.read(target.command(["get", target.resource.qualifiedName, "-o", identityJSONPath]))
+        let fields = String(decoding: result, as: UTF8.self).trimmingCharacters(in: .newlines)
+            .split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard fields.count == 6 else { throw ResourceMutationFailure.targetChanged }
+        return try matchingIdentity(["apiVersion": fields[0], "kind": fields[1],
+                                     "metadata": ["name": fields[2], "namespace": fields[3],
+                                                  "uid": fields[4], "resourceVersion": fields[5]]], resource: target.resource)
+    }
+
+    private static func readObject(_ target: MaintenanceTarget) async throws -> [String: Any] {
+        try await object(DesktopResourceReader.read(target.command(["get", target.resource.qualifiedName, "-o", "json"]),
+                                                    outputLimit: ConfigurationYAMLFile.maximumBytes))
+    }
+
+    private static func matchingIdentity(_ object: [String: Any], resource: DesktopResourceReference) throws -> ResourceMutationIdentity {
+        let metadata = fields(object["metadata"])
+        guard let apiVersion = object["apiVersion"] as? String, resource.kind.matchesAPIVersion(apiVersion),
+              let kind = object["kind"] as? String, kind == resource.kind.objectKind,
+              metadata["name"] as? String == resource.name,
+              (metadata["namespace"] as? String ?? "") == resource.namespace,
+              let uid = metadata["uid"] as? String, uid == resource.uid,
+              let version = metadata["resourceVersion"] as? String, !version.isEmpty else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        return .init(apiVersion: apiVersion, kind: kind, uid: uid, version: version)
+    }
+
+    private static func editableObject(_ original: [String: Any], resource: DesktopResourceReference) -> [String: Any] {
+        var editable = original
+        editable.removeValue(forKey: "status")
+        let previous = fields(original["metadata"])
+        var metadata: [String: Any] = ["name": resource.name]
+        if !resource.namespace.isEmpty { metadata["namespace"] = resource.namespace }
+        for key in editableMetadata where previous[key] != nil {
+            var values = fields(previous[key])
+            if key == "annotations" { values.removeValue(forKey: appliedConfiguration) }
+            metadata[key] = values
+        }
+        editable["metadata"] = metadata
+        return editable
+    }
+
+    private static func jobManifest(_ object: [String: Any], target: DesktopResourceReference,
+                                    identity: ResourceMutationIdentity, name: String) throws -> Data {
+        let template = fields(fields(object["spec"])["jobTemplate"])
+        guard let spec = template["spec"] as? [String: Any], spec["template"] != nil else { throw ResourceMutationFailure.invalidJob }
+        let metadata = fields(template["metadata"])
+        var annotations = fields(metadata["annotations"])
+        annotations["cronjob.kubernetes.io/instantiate"] = "manual"
+        return try json(["apiVersion": "batch/v1", "kind": "Job",
+            "metadata": ["name": name, "namespace": target.namespace, "annotations": annotations,
+                         "labels": fields(metadata["labels"]),
+                         "ownerReferences": [["apiVersion": identity.apiVersion, "kind": identity.kind,
+                                              "name": target.name, "uid": identity.uid, "controller": true]]],
+            "spec": spec])
+    }
+
+    private static func fields(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }
+
+    private static func object(_ data: Data) throws -> [String: Any] {
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ConfigurationFailure.invalidYAML
+        }
+        return result
+    }
+
+    private static func json(_ value: Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+    }
+
+    private static func equal(_ first: Any?, _ second: Any?) -> Bool {
+        if first == nil || second == nil { return first == nil && second == nil }
+        return first.flatMap { try? json($0) } == second.flatMap { try? json($0) }
+    }
+
+    private static func change(at path: String, from first: Any?, to second: Any?) -> [String: Any]? {
+        guard !equal(first, second) else { return nil }
+        guard let second else { return ["op": "remove", "path": path] }
+        return ["op": first == nil ? "add" : "replace", "path": path, "value": second]
+    }
+
+    private static func pointer(_ key: String) -> String {
+        key.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
+    }
+}
+
+private extension DesktopResourceKind {
+    var objectKind: String {
+        switch self {
+        case .pods: "Pod"
+        case .deployments: "Deployment"
+        case .replicasets: "ReplicaSet"
+        case .statefulsets: "StatefulSet"
+        case .daemonsets: "DaemonSet"
+        case .jobs: "Job"
+        case .cronjobs: "CronJob"
+        case .services: "Service"
+        case .ingresses: "Ingress"
+        case .persistentvolumeclaims: "PersistentVolumeClaim"
+        case .configmaps: "ConfigMap"
+        case .secrets: "Secret"
+        case .nodes: "Node"
+        case .namespaces: "Namespace"
+        case .events: "Event"
+        case .horizontalpodautoscalers: "HorizontalPodAutoscaler"
+        case .serviceaccounts: "ServiceAccount"
+        case .roles: "Role"
+        case .rolebindings: "RoleBinding"
+        case .clusterroles: "ClusterRole"
+        case .clusterrolebindings: "ClusterRoleBinding"
+        case .discovered(let api): api.kind
+        }
+    }
+
+    var apiResource: String {
+        if case .discovered(let api) = self { return api.name }
+        return rawValue
+    }
+
+    func matchesAPIVersion(_ apiVersion: String) -> Bool {
+        if case .discovered(let api) = self { return apiVersion == api.groupVersion }
+        let parts = apiVersion.split(separator: "/", omittingEmptySubsequences: false)
+        let version = String(parts.last ?? "")
+        guard KubernetesResourceKind.validName(version) else { return false }
+        return apiGroup.isEmpty ? parts.count == 1 : parts.count == 2 && parts[0] == apiGroup
+    }
+}
+
+private extension DesktopResourceReference {
+    var authorizedName: String {
+        (kind.apiGroup.isEmpty ? kind.apiResource : kind.apiResource + "." + kind.apiGroup) + "/" + name
+    }
+
+    func versionedName(_ apiVersion: String) -> String {
+        if kind.apiGroup.isEmpty { return kind.apiResource + "." + apiVersion + "./" + name }
+        let version = apiVersion.split(separator: "/").last ?? ""
+        return kind.apiResource + "." + version + "." + kind.apiGroup + "/" + name
+    }
+
+    func apiPath(apiVersion: String) -> String {
+        let base = kind.apiGroup.isEmpty ? "/api/" : "/apis/"
+        let scope = kind.clusterScoped ? "/" : "/namespaces/" + namespace + "/"
+        return base + apiVersion + scope + kind.apiResource + "/" + name
+    }
+}
+
+extension DesktopResourceReference {
+    var qualifiedName: String { kind.group == .discovered ? kind.rawValue + "/" + name : authorizedName }
+}

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""P4 fixture layered over the offline P3 fixture."""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+from urllib.parse import urlsplit
+
+root = Path(__file__).resolve().parent
+args = sys.argv[1:]
+
+
+def flag(key, default=""):
+    return args[args.index(key) + 1] if key in args else default
+
+
+context = flag("--context")
+namespace = flag("--namespace")
+dev = context == "dev-fixture"
+state_file = root / "p4-state.json"
+state = json.loads(state_file.read_text()) if state_file.exists() else {}
+
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+
+def record(operation, **extra):
+    with (root / "p4-audit.jsonl").open("a") as audit:
+        audit.write(json.dumps({"operation": operation, "context": context, "namespace": namespace, **extra}) + "\n")
+
+
+def fail(reason):
+    print(reason, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def cron(name):
+    saved = state.get(name, {}) if dev else {}
+    return {"kind": "CronJob", "apiVersion": "batch/v1", "metadata": {
+        "name": name, "namespace": "qa", "uid": f"{context}-qa-CronJob-{name}",
+        "resourceVersion": str(saved.get("version", 17)), "creationTimestamp": "2026-11-26T00:00:00Z",
+        "labels": {"app": "reporting", "tier.level": "batch"}},
+        "spec": {"schedule": "*/5 * * * *" if dev else "20 * * * *",
+                 "suspend": saved.get("suspend", False), "jobTemplate": {"spec": {"template": {"spec": {
+                     "restartPolicy": "Never", "containers": [{"name": "run", "image": "fixture/report"}]}}}}}}
+
+
+names = ("nightly", "report-a", "report-z") if dev else ("nightly", "prod-only")
+command = next((item for item in args if item in ("get", "patch", "auth", "port-forward")), "")
+target = args[args.index(command) + 1] if command and args.index(command) + 1 < len(args) else ""
+raw = urlsplit(flag("--raw"))
+if command == "get" and (target.startswith("cronjobs") or raw.path.endswith("/cronjobs")):
+    if context not in ("dev-fixture", "prod-fixture"):
+        fail("invalid fixture Context")
+    _, _, name = target.partition("/")
+    if name:
+        record("cron-get", resource=name)
+        if namespace != "qa" or name not in names:
+            fail("Error from server (NotFound): CronJob not found")
+        row = cron(name)
+        if ".metadata.resourceVersion" in flag("-o"):
+            metadata = row["metadata"]
+            print("\n".join((row["apiVersion"], row["kind"], name, namespace,
+                             metadata["uid"], metadata["resourceVersion"])))
+        else:
+            emit(row)
+    else:
+        if raw.query:
+            emit({"type": "BOOKMARK", "object": {"metadata": {"resourceVersion": "24"}}})
+            time.sleep(45)
+        else:
+            emit({"metadata": {"resourceVersion": "24"},
+                  "items": [cron(name) for name in names] if namespace != "ops" and "/namespaces/ops" not in raw.path else []})
+elif command == "auth" and any("cronjobs.batch/" in item or item == "pods/web" for item in args):
+    record("auth", args=args)
+    print("yes" if dev else "no", flush=True)
+    raise SystemExit(0 if dev else 1)
+elif command == "patch" and target.startswith("cronjobs."):
+    name = target.split("/")[-1]
+    patch = json.load(sys.stdin)
+    record("cron-patch", resource=name, patch=patch)
+    if not dev or namespace != "qa" or name not in names:
+        fail("Error from server (Forbidden): cannot patch cronjobs")
+    before = cron(name)["metadata"]
+    assert patch[:2] == [{"op": "test", "path": "/metadata/uid", "value": before["uid"]},
+                         {"op": "test", "path": "/metadata/resourceVersion", "value": before["resourceVersion"]}]
+    assert patch[2]["path"] == "/spec/suspend"
+    state[name] = {"suspend": patch[2]["value"], "version": int(before["resourceVersion"]) + 1}
+    tmp = state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(state_file)
+    emit(cron(name))
+elif command == "port-forward":
+    assert dev and namespace == "qa" and target == "pods/web" and "--address=127.0.0.1" in args
+    port = args[args.index(target) + 1]
+    def stop(*_):
+        record("forward-stop", port=port)
+        raise SystemExit()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    record("forward-start", port=port)
+    local, remote = port.split(":")
+    print("Forwarding from 127.0.0.1:" + (local or "53080") + " -> " + remote, flush=True)
+    while True:
+        time.sleep(1)
+else:
+    fixture = root / "kubectl-p3.py"
+    os.execv(sys.executable, [sys.executable, str(fixture)] + args)

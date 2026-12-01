@@ -1,0 +1,209 @@
+import AppKit
+import SwiftUI
+
+/// AppKit keeps large buffers selectable and avoids recreating SwiftUI text layout on each read.
+struct ConsoleTextView: NSViewRepresentable {
+    let text: String
+    let search: String
+    var wraps = false
+    var followsTail = false
+    var jump = 0
+    var nextMatch = 0
+    var colorMode = PodLogColorMode.plain
+    var scrollIdentifier: String? = nil
+    var selectionChanged: ((String) -> Void)? = nil
+    var scrolledAway: (() -> Void)?
+    @Environment(\.colorScheme) private var scheme
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.identifier = scrollIdentifier.map(NSUserInterfaceItemIdentifier.init(rawValue:))
+        let textView = NSTextView(frame: scroll.contentView.bounds)
+        textView.autoresizingMask = [.width]
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.textColor = .labelColor
+        textView.textContainerInset = NSSize(width: 6, height: 7)
+        textView.setAccessibilityLabel(studioText("命令输出"))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = textView
+
+        let coordinator = context.coordinator
+        textView.delegate = coordinator
+        coordinator.observer = NotificationCenter.default.addObserver(
+            forName: NSScrollView.didLiveScrollNotification, object: scroll, queue: .main
+        ) { [weak coordinator, weak scroll] _ in
+            guard let scroll, let document = scroll.documentView,
+                  scroll.documentVisibleRect.maxY < document.bounds.maxY - 20 else { return }
+            coordinator?.scrolledAway?()
+        }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let view = scroll.documentView as? NSTextView else { return }
+        let coordinator = context.coordinator
+        coordinator.scrolledAway = scrolledAway
+        coordinator.selectionChanged = selectionChanged
+        if coordinator.wraps != wraps {
+            coordinator.wraps = wraps
+            scroll.hasHorizontalScroller = !wraps
+            view.isHorizontallyResizable = !wraps
+            view.textContainer?.widthTracksTextView = wraps
+            view.textContainer?.containerSize = NSSize(width: wraps ? max(1, scroll.contentSize.width - 12) : CGFloat.greatestFiniteMagnitude,
+                                                       height: CGFloat.greatestFiniteMagnitude)
+            if wraps { view.setFrameSize(NSSize(width: scroll.contentSize.width, height: view.frame.height)) }
+        }
+
+        let changed = coordinator.text != text
+        let colorsChanged = coordinator.colorMode != colorMode || (colorMode != .plain && coordinator.scheme != scheme)
+        if changed || colorsChanged {
+            let previous = coordinator.text
+            let source = text as NSString
+            let oldLength = (previous as NSString).length
+            let appending = changed && !previous.isEmpty && text.hasPrefix(previous)
+            let origin = scroll.contentView.bounds.origin
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: NSColor.labelColor
+            ]
+            if let storage = view.textStorage {
+                storage.beginEditing()
+                if appending {
+                    storage.append(NSAttributedString(string: source.substring(from: oldLength), attributes: attributes))
+                } else if changed {
+                    storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
+                }
+                if colorsChanged || colorMode != .plain {
+                    let boundary = appending && !colorsChanged && oldLength < source.length
+                        ? source.lineRange(for: NSRange(location: oldLength, length: 0)).location : 0
+                    colorLogs(source, storage: storage, from: boundary)
+                }
+                storage.endEditing()
+            }
+            if changed && !appending && !followsTail && coordinator.jump == jump {
+                scroll.contentView.scroll(to: origin)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            coordinator.text = text
+            coordinator.colorMode = colorMode
+            coordinator.scheme = scheme
+        }
+        let searchChanged = coordinator.search != search
+        if changed || searchChanged {
+            coordinator.search = search
+            highlight(search, in: view)
+        }
+        if searchChanged || coordinator.nextMatch != nextMatch {
+            coordinator.nextMatch = nextMatch
+            coordinator.match = find(search, in: view, from: searchChanged ? 0 : NSMaxRange(coordinator.match))
+        } else if (changed && followsTail) || coordinator.jump != jump {
+            coordinator.jump = jump
+            view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
+        }
+    }
+
+    private func colorLogs(_ source: NSString, storage: NSTextStorage, from start: Int) {
+        let range = NSRange(location: start, length: source.length - start)
+        guard range.length > 0 else { return }
+        storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
+        guard colorMode != .plain else { return }
+        let colors: [PodLogLevel: NSColor] = Dictionary(uniqueKeysWithValues: PodLogLevel.allCases.compactMap { level in
+            level.textColor(in: scheme, mode: colorMode).map { (level, $0) }
+        })
+        var offset = start
+        while offset < source.length {
+            var end = offset
+            var contentsEnd = offset
+            source.getLineStart(nil, end: &end, contentsEnd: &contentsEnd,
+                                for: NSRange(location: offset, length: 0))
+            let line = source.substring(with: NSRange(location: offset, length: contentsEnd - offset))
+            if let style = PodLogStyle.parse(line as NSString, needsMarker: colorMode == .level),
+               let color = colors[style.level] {
+                let portion = colorMode == .level ? style.marker : style.message
+                if portion.length > 0 {
+                    storage.addAttribute(.foregroundColor, value: color,
+                                         range: NSRange(location: offset + portion.location, length: portion.length))
+                }
+            }
+            offset = end
+        }
+    }
+
+    private func find(_ search: String, in view: NSTextView, from start: Int) -> NSRange {
+        guard !search.isEmpty else { return NSRange(location: 0, length: 0) }
+        let source = view.string as NSString
+        let offset = min(start, source.length)
+        let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var match = source.range(of: search, options: options, range: NSRange(location: offset, length: source.length - offset))
+        if match.location == NSNotFound { match = source.range(of: search, options: options) }
+        guard match.location != NSNotFound else { return NSRange(location: 0, length: 0) }
+        view.scrollRangeToVisible(match)
+        return match
+    }
+
+    private func highlight(_ search: String, in view: NSTextView) {
+        guard let layout = view.layoutManager else { return }
+        let source = view.string as NSString
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: source.length))
+        guard !search.isEmpty else { return }
+        var offset = 0
+        while offset < source.length {
+            let match = source.range(of: search, options: [.caseInsensitive, .diacriticInsensitive],
+                                     range: NSRange(location: offset, length: source.length - offset))
+            guard match.location != NSNotFound else { break }
+            layout.addTemporaryAttribute(.backgroundColor, value: NSColor.selectedContentBackgroundColor.withAlphaComponent(0.32),
+                                         forCharacterRange: match)
+            offset = NSMaxRange(match)
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text = ""
+        var colorMode = PodLogColorMode.plain
+        var scheme: ColorScheme?
+        var search = ""
+        var wraps: Bool?
+        var jump = 0
+        var nextMatch = 0
+        var match = NSRange(location: 0, length: 0)
+        var scrolledAway: (() -> Void)?
+        var selectionChanged: ((String) -> Void)?
+        var observer: NSObjectProtocol?
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView, let selectionChanged else { return }
+            let range = view.selectedRange()
+            let text = view.string as NSString
+            let selected = range.length > 0 && NSMaxRange(range) <= text.length ? text.substring(with: range) : ""
+            DispatchQueue.main.async { selectionChanged(selected) }
+        }
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+    }
+}
+
+extension PodLogLevel {
+    func textColor(in scheme: ColorScheme, mode: PodLogColorMode) -> NSColor? {
+        guard mode != .plain else { return nil }
+        let palette = WorkbenchPalette(scheme: scheme)
+        switch self {
+        case .quiet: return NSColor(palette.muted)
+        case .normal: return mode == .level ? NSColor(palette.reference) : nil
+        case .warning: return NSColor(palette.warning)
+        case .error: return NSColor(palette.critical)
+        }
+    }
+}

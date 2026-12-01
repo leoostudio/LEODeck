@@ -1,0 +1,666 @@
+import Foundation
+
+enum DesktopResourceGroup: String, CaseIterable {
+    case workloads = "工作负载"
+    case network = "网络"
+    case storage = "存储"
+    case configuration = "配置"
+    case cluster = "集群"
+    case access = "RBAC"
+    case discovered = "更多资源"
+}
+
+enum DesktopResourceKind: Hashable, Identifiable, Sendable {
+    case pods, deployments, replicasets, statefulsets, daemonsets, jobs, cronjobs
+    case services, ingresses, persistentvolumeclaims, configmaps, secrets
+    case nodes, namespaces, events, horizontalpodautoscalers
+    case serviceaccounts, roles, rolebindings, clusterroles, clusterrolebindings
+    case discovered(DesktopAPIResource)
+
+    static let allCases: [Self] = [.pods, .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs,
+        .services, .ingresses, .persistentvolumeclaims, .configmaps, .secrets, .nodes, .namespaces, .events, .horizontalpodautoscalers,
+        .serviceaccounts, .roles, .rolebindings, .clusterroles, .clusterrolebindings]
+
+    var rawValue: String {
+        switch self {
+        case .pods: "pods"
+        case .deployments: "deployments"
+        case .replicasets: "replicasets"
+        case .statefulsets: "statefulsets"
+        case .daemonsets: "daemonsets"
+        case .jobs: "jobs"
+        case .cronjobs: "cronjobs"
+        case .services: "services"
+        case .ingresses: "ingresses"
+        case .persistentvolumeclaims: "persistentvolumeclaims"
+        case .configmaps: "configmaps"
+        case .secrets: "secrets"
+        case .nodes: "nodes"
+        case .namespaces: "namespaces"
+        case .events: "events"
+        case .horizontalpodautoscalers: "horizontalpodautoscalers"
+        case .serviceaccounts: "serviceaccounts"
+        case .roles: "roles"
+        case .rolebindings: "rolebindings"
+        case .clusterroles: "clusterroles"
+        case .clusterrolebindings: "clusterrolebindings"
+        case .discovered(let api): api.argument
+        }
+    }
+
+    init?(rawValue: String) {
+        guard let candidate = Self.allCases.first(where: { $0.rawValue == rawValue }) else { return nil }
+        self = candidate
+    }
+
+    var apiGroup: String {
+        switch self {
+        case .deployments, .replicasets, .statefulsets, .daemonsets: "apps"
+        case .jobs, .cronjobs: "batch"
+        case .ingresses: "networking.k8s.io"
+        case .horizontalpodautoscalers: "autoscaling"
+        case .roles, .rolebindings, .clusterroles, .clusterrolebindings: "rbac.authorization.k8s.io"
+        case .discovered(let api): api.group
+        default: ""
+        }
+    }
+
+    var resourcePlural: String {
+        if case .discovered(let api) = self { return api.name }
+        return rawValue
+    }
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .pods: "Pods"
+        case .deployments: "Deployments"
+        case .replicasets: "ReplicaSets"
+        case .statefulsets: "StatefulSets"
+        case .daemonsets: "DaemonSets"
+        case .jobs: "Jobs"
+        case .cronjobs: "CronJobs"
+        case .services: "Services"
+        case .ingresses: "Ingress"
+        case .persistentvolumeclaims: "PVCs"
+        case .configmaps: "ConfigMaps"
+        case .secrets: "Secrets"
+        case .nodes: "Nodes"
+        case .namespaces: "Namespaces"
+        case .events: "Events"
+        case .horizontalpodautoscalers: "HPA"
+        case .serviceaccounts: "ServiceAccounts"
+        case .roles: "Roles"
+        case .rolebindings: "RoleBindings"
+        case .clusterroles: "ClusterRoles"
+        case .clusterrolebindings: "ClusterRoleBindings"
+        case .discovered(let api): api.kind
+        }
+    }
+
+    var aliases: [String] {
+        switch self {
+        case .pods: ["po", "pod"]
+        case .deployments: ["dp", "deploy", "deployment"]
+        case .replicasets: ["rs", "replicaset"]
+        case .statefulsets: ["sts", "statefulset"]
+        case .daemonsets: ["ds", "daemonset"]
+        case .jobs: ["job"]
+        case .cronjobs: ["cj", "cronjob"]
+        case .services: ["svc", "service"]
+        case .ingresses: ["ing", "ingress"]
+        case .persistentvolumeclaims: ["pvc", "persistentvolumeclaim"]
+        case .configmaps: ["cm", "configmap"]
+        case .secrets: ["sec", "secret"]
+        case .nodes: ["no", "node"]
+        case .namespaces: ["ns", "namespace"]
+        case .events: ["ev", "event"]
+        case .horizontalpodautoscalers: ["hpa", "horizontalpodautoscaler"]
+        case .serviceaccounts: ["sa", "serviceaccount"]
+        case .roles: ["role"]
+        case .rolebindings: ["rb", "rolebinding"]
+        case .clusterroles: ["cr", "clusterrole"]
+        case .clusterrolebindings: ["crb", "clusterrolebinding"]
+        case .discovered(let api): [api.name, api.singularName, api.group, api.groupVersion] + api.shortNames
+        }
+    }
+
+    var group: DesktopResourceGroup {
+        switch self {
+        case .pods, .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs: .workloads
+        case .services, .ingresses: .network
+        case .persistentvolumeclaims: .storage
+        case .configmaps, .secrets: .configuration
+        case .nodes, .namespaces, .events, .horizontalpodautoscalers: .cluster
+        case .serviceaccounts, .roles, .rolebindings, .clusterroles, .clusterrolebindings: .access
+        case .discovered: .discovered
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .pods: "shippingbox"
+        case .deployments: "square.stack.3d.up"
+        case .replicasets: "square.on.square"
+        case .statefulsets: "square.stack"
+        case .daemonsets: "square.grid.2x2"
+        case .jobs: "checkmark.circle"
+        case .cronjobs: "clock"
+        case .services: "point.3.connected.trianglepath.dotted"
+        case .ingresses: "arrow.triangle.branch"
+        case .persistentvolumeclaims: "internaldrive"
+        case .configmaps: "list.bullet.rectangle"
+        case .secrets: "lock"
+        case .nodes: "server.rack"
+        case .namespaces: "folder"
+        case .events: "clock.arrow.circlepath"
+        case .horizontalpodautoscalers: "arrow.up.and.down"
+        case .serviceaccounts: "person.crop.circle"
+        case .roles, .clusterroles: "lock.shield"
+        case .rolebindings, .clusterrolebindings: "link"
+        case .discovered: "square.stack.3d.up"
+        }
+    }
+
+    var clusterScoped: Bool {
+        if case .discovered(let api) = self { return !api.namespaced }
+        return [.nodes, .namespaces, .clusterroles, .clusterrolebindings].contains(self)
+    }
+
+    var configurationKind: KubernetesResourceKind? {
+        switch self {
+        case .configmaps: .configMap
+        case .secrets: .secret
+        default: nil
+        }
+    }
+
+    init?(spelling: String) {
+        let normalized = spelling.lowercased()
+        guard let match = Self.allCases.first(where: { $0.rawValue == normalized || $0.aliases.contains(normalized) })
+        else { return nil }
+        self = match
+    }
+
+    var presetKind: KubernetesResourceKind? {
+        switch self {
+        case .pods: .pod
+        case .deployments: .deployment
+        case .replicasets: .replicaSet
+        case .statefulsets: .statefulSet
+        case .daemonsets: .daemonSet
+        case .services: .service
+        default: nil
+        }
+    }
+
+    var query: Query? {
+        switch self {
+        case .pods: .pods
+        case .deployments: .deployments
+        case .services: .services
+        case .ingresses: .ingress
+        case .persistentvolumeclaims: .claims
+        case .nodes: .nodes
+        case .events: .events
+        case .horizontalpodautoscalers: .autoscalers
+        default: nil
+        }
+    }
+}
+
+enum DesktopNamespace: Hashable, Sendable {
+    case named(String)
+    case all
+
+    var title: String {
+        switch self {
+        case .named(let name): name
+        case .all: studioText("全部命名空间")
+        }
+    }
+
+    var listArguments: [String] {
+        switch self {
+        case .named(let name): ["--namespace", name]
+        case .all: ["--all-namespaces"]
+        }
+    }
+}
+
+struct DesktopConnection: Equatable, Sendable {
+    let context: KubernetesContext
+    let executable: String
+    let environment: [String: String]
+    var pinnedProfile: String? = nil
+
+    var profile: String? { environment["AWS_PROFILE"] ?? environment["AWS_DEFAULT_PROFILE"] }
+
+    func command(_ arguments: [String], namespace: [String] = [], requestTimeout: String = "12s") -> Command {
+        Command(executable: executable,
+                arguments: ["--context", context.name, "--request-timeout=\(requestTimeout)"] + namespace + arguments,
+                environment: environment)
+    }
+
+    func terminalCommand(_ arguments: [String], namespace: String) -> String {
+        var parts = ["/usr/bin/env"]
+        if let profile = environment["AWS_PROFILE"] {
+            parts += ["-u", "AWS_DEFAULT_PROFILE", "AWS_PROFILE=" + Shell.quote(profile)]
+        } else if let profile = environment["AWS_DEFAULT_PROFILE"] {
+            parts += ["-u", "AWS_PROFILE", "AWS_DEFAULT_PROFILE=" + Shell.quote(profile)]
+        } else {
+            parts += ["-u", "AWS_PROFILE", "-u", "AWS_DEFAULT_PROFILE"]
+        }
+        parts += ["KUBECONFIG=" + Shell.quote(environment["KUBECONFIG"] ?? EnvironmentFiles.defaultKubeconfig)]
+        if let path = environment["PATH"] { parts += ["PATH=" + Shell.quote(path)] }
+        parts += ([executable, "--context", context.name, "--namespace", namespace] + arguments).map(Shell.quote)
+        return parts.joined(separator: " ")
+    }
+}
+
+struct DesktopListRequest: Equatable, Sendable {
+    let connection: DesktopConnection
+    let namespace: DesktopNamespace
+    let kind: DesktopResourceKind
+    let selector: String
+    let owner: DesktopResourceReference?
+}
+
+struct DesktopResourceReference: Hashable, Sendable {
+    let kind: DesktopResourceKind
+    let name: String
+    let namespace: String
+    let uid: String?
+}
+
+struct DesktopEventDetail: Sendable {
+    let target: DesktopResourceReference?
+    let targetName: String
+    let message: String
+    let lastObserved: Date?
+    let count: Int?
+    let source: String?
+
+    init(_ object: [String: Any], lastObserved: Date?) {
+        let reference = (object["involvedObject"] ?? object["regarding"]) as? [String: Any] ?? [:]
+        let kindName = reference["kind"] as? String ?? ""
+        let name = reference["name"] as? String ?? ""
+        let namespace = reference["namespace"] as? String ?? ""
+        targetName = [kindName, name].filter { !$0.isEmpty }.joined(separator: "/")
+        if let kind = DesktopResourceKind(spelling: kindName), KubernetesResourceKind.validName(name),
+           kind.clusterScoped || KubernetesResourceKind.validNamespace(namespace),
+           (reference["apiVersion"] as? String).map({
+               $0.contains("/") ? !$0.hasPrefix("/") && $0.hasPrefix(kind.apiGroup + "/") : kind.apiGroup.isEmpty
+           }) ?? true {
+            target = .init(kind: kind, name: name, namespace: kind.clusterScoped ? "" : namespace, uid: reference["uid"] as? String)
+        } else {
+            target = nil
+        }
+        message = object["message"] as? String ?? object["note"] as? String ?? ""
+        self.lastObserved = lastObserved
+        let series = object["series"] as? [String: Any]
+        let reportedCount = series?["count"] as? Int ?? object["count"] as? Int ?? object["deprecatedCount"] as? Int
+        count = reportedCount.flatMap { $0 > 0 ? $0 : nil }
+        let origin = (object["source"] ?? object["deprecatedSource"]) as? [String: Any]
+        source = [origin?["component"] as? String, object["reportingController"] as? String, object["reportingComponent"] as? String]
+            .compactMap { $0 }.first { !$0.isEmpty }
+    }
+}
+
+struct DesktopWorkloadProgress: Sendable {
+    let desired: Int?
+    let updated: Int?
+    let ready: Int?
+    let available: Int?
+    let currentGeneration: Bool?
+
+    init?(kind: DesktopResourceKind, metadata: [String: Any], spec: [String: Any], state: [String: Any]) {
+        switch kind {
+        case .deployments, .replicasets, .statefulsets:
+            desired = spec["replicas"] as? Int
+            updated = state["updatedReplicas"] as? Int
+            ready = state["readyReplicas"] as? Int
+            available = state["availableReplicas"] as? Int
+        case .daemonsets:
+            desired = state["desiredNumberScheduled"] as? Int
+            updated = state["updatedNumberScheduled"] as? Int
+            ready = state["numberReady"] as? Int
+            available = state["numberAvailable"] as? Int
+        default:
+            return nil
+        }
+        if let generation = metadata["generation"] as? Int, let observed = state["observedGeneration"] as? Int {
+            currentGeneration = observed >= generation
+        } else {
+            currentGeneration = nil
+        }
+    }
+}
+
+struct DesktopResourceRow: Identifiable, Sendable {
+    let reference: DesktopResourceReference
+    let name: String
+    let status: String
+    let summary: String
+    let created: String
+    let warning: Bool
+    let labels: [String: String]
+    let annotations: [String: String]
+    var pod: PodResult? = nil
+    var owner: DesktopResourceReference? = nil
+    var access: DesktopRBACDetails? = nil
+    var configurationReferences: Set<DesktopResourceReference> = []
+    var containerResources: [String: (requests: DesktopCompute, limits: DesktopCompute)] = [:]
+    var node: String? = nil
+    var ready = ""
+    var restarts = 0
+    var cronSuspended = false
+    var tableFields: [String: String] = [:]
+    var eventDetail: DesktopEventDetail?
+    var workloadProgress: DesktopWorkloadProgress?
+    private var reportedStatus: StudioStatus?
+
+    var id: String { reference.uid ?? "\(namespace)/\(reference.name)" }
+    var namespace: String { reference.namespace }
+    var presentationStatus: StudioStatus {
+        pod?.presentationStatus ?? reportedStatus ?? .resource(status, warning: warning)
+    }
+
+    static func decode(_ data: Data, kind: DesktopResourceKind) throws -> [Self] {
+        if kind == .secrets {
+            return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
+                let values = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                guard values.count >= 5, !values[2].isEmpty else { return nil }
+                let labels = values.dropFirst(5).reduce(into: [String: String]()) { result, label in
+                    let pair = label.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                    if pair.count == 2 { result[String(pair[0])] = String(pair[1]) }
+                }
+                return Self(reference: .init(kind: kind, name: values[2], namespace: values[1],
+                                             uid: values[0].isEmpty ? nil : values[0]),
+                            name: values[2], status: values[3], summary: "", created: values[4],
+                            warning: false, labels: labels, annotations: [:])
+            }
+        }
+        guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = document["items"] as? [[String: Any]] else {
+            throw DesktopReadError(studioText("集群返回了无法识别的资源列表。"))
+        }
+        return items.compactMap { Self(kind: kind, object: $0) }
+    }
+
+    init(reference: DesktopResourceReference, name: String, status: String, summary: String,
+         created: String, warning: Bool, labels: [String: String], annotations: [String: String]) {
+        self.reference = reference
+        self.name = name
+        self.status = status
+        self.summary = summary
+        self.created = created
+        self.warning = warning
+        self.labels = labels
+        self.annotations = annotations
+    }
+
+    init?(kind: DesktopResourceKind, object: [String: Any]) {
+        let metadata = object["metadata"] as? [String: Any] ?? [:]
+        let spec = object["spec"] as? [String: Any] ?? [:]
+        let state = object["status"] as? [String: Any] ?? [:]
+        guard let name = metadata["name"] as? String, !name.isEmpty else { return nil }
+        let namespace = metadata["namespace"] as? String ?? ""
+        let rendered = kind.query.flatMap { RenderedCommandResult.row(for: $0, object: object) }
+        let fallback = Self.status(kind, spec: spec, state: state)
+        self.init(reference: .init(kind: kind, name: name, namespace: namespace, uid: metadata["uid"] as? String),
+                  name: rendered?.name ?? name, status: rendered?.status ?? fallback.status,
+                  summary: rendered?.detail ?? fallback.summary,
+                  created: metadata["creationTimestamp"] as? String ?? "",
+                  warning: rendered?.warning ?? fallback.warning,
+                  labels: metadata["labels"] as? [String: String] ?? [:],
+                  annotations: (metadata["annotations"] as? [String: String] ?? [:])
+                      .filter { $0.key != "kubectl.kubernetes.io/last-applied-configuration" })
+        pod = rendered?.pod
+        reportedStatus = rendered?.presentationStatus
+        if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
+        workloadProgress = .init(kind: kind, metadata: metadata, spec: spec, state: state)
+        ready = pod?.ready ?? ""
+        restarts = pod?.restartCount ?? 0
+        node = kind == .pods ? spec["nodeName"] as? String : nil
+        cronSuspended = kind == .cronjobs && spec["suspend"] as? Bool == true
+        if kind != .secrets {
+            Self.collectTableFields(spec, path: "spec", depth: 0, into: &tableFields)
+            Self.collectTableFields(state, path: "status", depth: 0, into: &tableFields)
+        }
+        if kind.group == .access { access = DesktopRBACDetails(object, source: reference) }
+        if kind == .pods {
+            configurationReferences = Self.configurationReferences(in: spec, namespace: namespace)
+            for key in ["containers", "initContainers", "ephemeralContainers"] {
+                for container in spec[key] as? [[String: Any]] ?? [] {
+                    guard let name = container["name"] as? String else { continue }
+                    let values = container["resources"] as? [String: [String: String]] ?? [:]
+                    let requests = values["requests"]
+                    let limits = values["limits"]
+                    containerResources[name] = (.init(cpu: requests?["cpu"], memory: requests?["memory"]),
+                                                .init(cpu: limits?["cpu"], memory: limits?["memory"]))
+                }
+            }
+        }
+        if let template = spec["template"] as? [String: Any], let podSpec = template["spec"] as? [String: Any],
+           [.deployments, .replicasets, .statefulsets, .daemonsets, .jobs].contains(kind) {
+            configurationReferences = Self.configurationReferences(in: podSpec, namespace: namespace)
+        }
+        if kind == .cronjobs, let job = spec["jobTemplate"] as? [String: Any], let jobSpec = job["spec"] as? [String: Any],
+           let template = jobSpec["template"] as? [String: Any], let podSpec = template["spec"] as? [String: Any] {
+            configurationReferences = Self.configurationReferences(in: podSpec, namespace: namespace)
+        }
+        if let references = metadata["ownerReferences"] as? [[String: Any]],
+           let value = references.first(where: { $0["controller"] as? Bool == true }) ?? references.first,
+           let spelling = value["kind"] as? String, let kind = DesktopResourceKind(spelling: spelling),
+           (value["apiVersion"] as? String).map({ apiVersion in
+               apiVersion.split(separator: "/").count == 2 ? apiVersion.hasPrefix(kind.apiGroup + "/") : kind.apiGroup.isEmpty
+           }) ?? true,
+           let name = value["name"] as? String {
+            owner = DesktopResourceReference(kind: kind, name: name,
+                                            namespace: kind.clusterScoped ? "" : namespace, uid: value["uid"] as? String)
+        }
+    }
+
+    func tableField(_ path: String) -> String? {
+        if path.hasPrefix("metadata.labels.") { return labels[String(path.dropFirst("metadata.labels.".count))] }
+        if path.hasPrefix("metadata.annotations.") { return annotations[String(path.dropFirst("metadata.annotations.".count))] }
+        switch path {
+        case "metadata.name": return reference.name
+        case "metadata.namespace": return reference.namespace
+        case "metadata.uid": return reference.uid
+        case "metadata.creationTimestamp": return created
+        default: return tableFields[path]
+        }
+    }
+
+    private static func collectTableFields(_ object: [String: Any], path: String, depth: Int,
+                                           into fields: inout [String: String]) {
+        guard depth < 6, fields.count < 128 else { return }
+        for (key, value) in object {
+            if fields.count >= 128 { return }
+            let field = path + "." + key
+            if let text = value as? String { fields[field] = String(text.prefix(256)) }
+            else if let number = value as? NSNumber { fields[field] = number.description }
+            else if let nested = value as? [String: Any] {
+                collectTableFields(nested, path: field, depth: depth + 1, into: &fields)
+            }
+        }
+    }
+
+    private static func configurationReferences(in pod: [String: Any], namespace: String) -> Set<DesktopResourceReference> {
+        var references: Set<DesktopResourceReference> = []
+        func add(_ kind: DesktopResourceKind, _ name: Any?) {
+            guard let name = name as? String, KubernetesResourceKind.validName(name) else { return }
+            references.insert(.init(kind: kind, name: name, namespace: namespace, uid: nil))
+        }
+        add(.serviceaccounts, pod["serviceAccountName"] ?? pod["serviceAccount"] ?? "default")
+        for secret in pod["imagePullSecrets"] as? [[String: Any]] ?? [] { add(.secrets, secret["name"]) }
+        for volume in pod["volumes"] as? [[String: Any]] ?? [] {
+            add(.persistentvolumeclaims, (volume["persistentVolumeClaim"] as? [String: Any])?["claimName"])
+            add(.configmaps, (volume["configMap"] as? [String: Any])?["name"])
+            add(.secrets, (volume["secret"] as? [String: Any])?["secretName"])
+            let projected = volume["projected"] as? [String: Any]
+            for source in projected?["sources"] as? [[String: Any]] ?? [] {
+                add(.configmaps, (source["configMap"] as? [String: Any])?["name"])
+                add(.secrets, (source["secret"] as? [String: Any])?["name"])
+            }
+        }
+        for key in ["containers", "initContainers", "ephemeralContainers"] {
+            for container in pod[key] as? [[String: Any]] ?? [] {
+                for source in container["envFrom"] as? [[String: Any]] ?? [] {
+                    add(.configmaps, (source["configMapRef"] as? [String: Any])?["name"])
+                    add(.secrets, (source["secretRef"] as? [String: Any])?["name"])
+                }
+                for variable in container["env"] as? [[String: Any]] ?? [] {
+                    let source = variable["valueFrom"] as? [String: Any]
+                    add(.configmaps, (source?["configMapKeyRef"] as? [String: Any])?["name"])
+                    add(.secrets, (source?["secretKeyRef"] as? [String: Any])?["name"])
+                }
+            }
+        }
+        return references
+    }
+
+    private static func status(_ kind: DesktopResourceKind, spec: [String: Any], state: [String: Any])
+        -> (status: String, summary: String, warning: Bool) {
+        switch kind {
+        case .replicasets, .statefulsets, .daemonsets:
+            let desired = kind == .daemonsets ? state["desiredNumberScheduled"] as? Int ?? 0 : spec["replicas"] as? Int ?? 1
+            let ready = kind == .daemonsets ? state["numberReady"] as? Int ?? 0 : state["readyReplicas"] as? Int ?? 0
+            return (ready >= desired ? studioText("就绪") : studioText("未就绪"), studioText("就绪 \(ready)/\(desired)"), ready < desired)
+        case .jobs:
+            let conditions = state["conditions"] as? [[String: Any]] ?? []
+            let effective = conditions.filter { $0["status"] as? String == "True" }
+            let failed = effective.contains { $0["type"] as? String == "Failed" }
+            let complete = effective.contains { $0["type"] as? String == "Complete" }
+            let suspended = spec["suspend"] as? Bool == true
+            let summary = studioText("成功 \(state["succeeded"] as? Int ?? 0) · 失败 \(state["failed"] as? Int ?? 0)")
+            return (failed ? studioText("失败") : complete ? studioText("已完成") : suspended ? studioText("已挂起") : studioText("进行中"), summary, failed)
+        case .cronjobs:
+            let suspended = spec["suspend"] as? Bool == true
+            return (suspended ? studioText("已挂起") : studioText("已启用"), spec["schedule"] as? String ?? "", false)
+        default:
+            return (state["phase"] as? String ?? "", spec["type"] as? String ?? "", false)
+        }
+    }
+
+    var redactedSecretYAML: String {
+        func quoted(_ value: String) -> String {
+            let data = (try? JSONEncoder().encode(value)) ?? Data()
+            return String(decoding: data, as: UTF8.self)
+        }
+        let labelLines = labels.sorted { $0.key < $1.key }.map { "    \(quoted($0.key)): \(quoted($0.value))" }
+        return (["apiVersion: v1", "kind: Secret", "metadata:", "  name: \(quoted(reference.name))",
+                 "  namespace: \(quoted(namespace))"] + (labelLines.isEmpty ? [] : ["  labels:"] + labelLines)
+                + ["type: \(quoted(status))", studioText("# 敏感字段已隐藏。")]).joined(separator: "\n")
+    }
+}
+
+struct DesktopReadError: LocalizedError {
+    let errorDescription: String?
+
+    init(_ message: String) { errorDescription = message }
+
+    init(result: CommandResult) {
+        let detail = result.errorText
+        let lower = detail.lowercased()
+        let message: String
+        if result.timedOut || lower.contains("timeout") || lower.contains("deadline exceeded") {
+            message = studioText("连接超时")
+        } else if lower.contains("forbidden") || lower.contains("permission denied") {
+            message = studioText("权限不足")
+        } else if ["unauthorized", "credentials", "credential", "expired", "you must be logged"].contains(where: lower.contains) {
+            message = studioText("身份验证失败")
+        } else if lower.contains("notfound") || lower.contains("not found") {
+            message = studioText("资源不存在或已移除")
+        } else if result.truncated {
+            message = studioText("集群响应过大")
+        } else {
+            message = studioText("读取失败")
+        }
+        errorDescription = detail.isEmpty ? message : message + "\n" + String(detail.prefix(1_200))
+    }
+}
+
+enum DesktopResourceReader {
+    // Names, types and labels only. Secret values never enter the desktop inventory.
+    private static let secretTemplate = #"""
+    {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
+    """#
+
+    static func row(_ target: DesktopResourceReference, in connection: DesktopConnection) async throws -> DesktopResourceRow {
+        guard KubernetesResourceKind.validName(target.name),
+              target.kind.clusterScoped ? target.namespace.isEmpty : KubernetesResourceKind.validNamespace(target.namespace)
+        else { throw ResourceMutationFailure.targetChanged }
+        let scope = DesktopNamespace.named(target.namespace)
+        let row: DesktopResourceRow?
+        if target.kind == .secrets {
+            row = try await list(.secrets, in: connection, namespace: scope, fieldSelector: "metadata.name=" + target.name)
+                .first { $0.reference.name == target.name }
+        } else {
+            let data = try await read(connection.command(["get", target.qualifiedName, "-o", "json"],
+                namespace: target.kind.clusterScoped ? [] : scope.listArguments))
+            let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            row = object.flatMap { DesktopResourceRow(kind: target.kind, object: $0) }
+        }
+        guard let row, row.reference.name == target.name, row.namespace == target.namespace,
+              target.uid == nil || target.uid == row.reference.uid else { throw ResourceMutationFailure.targetChanged }
+        return row
+    }
+
+    static func list(_ kind: DesktopResourceKind, in connection: DesktopConnection,
+                     namespace: DesktopNamespace, selector: String = "", fieldSelector: String = "") async throws -> [DesktopResourceRow] {
+        let format = kind == .secrets ? "go-template=" + secretTemplate : "json"
+        let resource = kind.group == .access && !kind.apiGroup.isEmpty ? kind.rawValue + "." + kind.apiGroup : kind.rawValue
+        let arguments = ["get", resource, "-o", format] + (selector.isEmpty ? [] : ["--selector", selector])
+            + (fieldSelector.isEmpty ? [] : ["--field-selector", fieldSelector])
+        let command = connection.command(arguments, namespace: kind.clusterScoped ? [] : namespace.listArguments,
+                                         requestTimeout: "30s")
+        let data = try await read(command, timeout: 35, outputLimit: 64 * 1024 * 1024)
+        return try await Task.detached(priority: .userInitiated) {
+            let rows = try DesktopResourceRow.decode(data, kind: kind)
+            if !kind.clusterScoped, case .named(let expected) = namespace,
+               rows.contains(where: { $0.namespace != expected }) {
+                throw DesktopReadError(studioText("资源的命名空间与请求不一致。"))
+            }
+            return rows
+        }.value
+    }
+
+    static func text(_ arguments: [String], in connection: DesktopConnection,
+                     namespace: [String] = []) async throws -> String {
+        String(decoding: try await read(connection.command(arguments, namespace: namespace)), as: UTF8.self).trimmed
+    }
+
+    static func events(for resource: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> [DesktopResourceRow] {
+        try await eventOutput(for: resource, in: connection).rows
+    }
+
+    static func eventOutput(for resource: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> (rows: [DesktopResourceRow], raw: String) {
+        guard let uid = resource.uid, !uid.isEmpty else { return ([], "") }
+        let arguments = ["get", "events", "--field-selector", "involvedObject.uid=" + uid, "-o", "json"]
+        let namespace = resource.namespace.isEmpty ? DesktopNamespace.all : .named(resource.namespace)
+        let data = try await read(connection.command(arguments, namespace: namespace.listArguments))
+        return try await Task.detached {
+            let rows = try DesktopResourceRow.decode(data, kind: .events).sorted {
+                let left = $0.eventDetail?.lastObserved ?? .distantPast
+                let right = $1.eventDetail?.lastObserved ?? .distantPast
+                return left == right ? $0.created > $1.created : left > right
+            }
+            return (rows, String(decoding: data, as: UTF8.self))
+        }.value
+    }
+
+    static func read(_ command: Command, timeout: TimeInterval = 16, outputLimit: Int = 4 * 1024 * 1024)
+        async throws -> Data {
+        try Task.checkCancellation()
+        let result = try await CommandRunner.runInMemory(command, timeout: timeout, outputLimit: outputLimit)
+        try Task.checkCancellation()
+        guard result.succeeded, !result.truncated else { throw DesktopReadError(result: result) }
+        return result.stdout
+    }
+}

@@ -1,0 +1,244 @@
+import SwiftUI
+
+private enum PulseSection: String, CaseIterable, Identifiable {
+    case nodes, pods, deployments, statefulsets, daemonsets, jobs, events, metrics, podMetrics
+
+    var id: Self { self }
+    var resource: DesktopResourceKind? { self == .podMetrics ? .pods : DesktopResourceKind(rawValue: rawValue) }
+
+    var title: String {
+        if self == .metrics { return studioText("节点 CPU／内存") }
+        if self == .podMetrics { return studioText("Pod CPU／内存") }
+        if self == .events { return studioText("告警事件") }
+        return resource?.title ?? rawValue
+    }
+
+    func load(_ connection: DesktopConnection, namespace: DesktopNamespace) async -> PulseResult {
+        do {
+            if self == .metrics {
+                let text = try await DesktopResourceReader.text(["top", "nodes", "--no-headers"], in: connection)
+                let lines = text.split(whereSeparator: \.isNewline)
+                let readings = lines.compactMap { line -> PulseReading? in
+                    let values = line.split(whereSeparator: \.isWhitespace)
+                    guard values.count == 5, KubernetesResourceKind.validName(String(values[0])) else { return nil }
+                    let target = DesktopResourceReference(kind: .nodes, name: String(values[0]), namespace: "", uid: nil)
+                    let usage = DesktopCompute(cpu: "\(values[1]) (\(values[2]))", memory: "\(values[3]) (\(values[4]))")
+                    return .init(target: target, usage: usage)
+                }
+                return readings.count == lines.count ? .init(readings: Array(readings.prefix(4))) : .init(rawMetrics: text)
+            }
+            if self == .podMetrics {
+                let metrics = try await DesktopPodMetric.list(in: connection, namespace: namespace)
+                let readings = metrics.values.sorted { $0.key < $1.key }.prefix(4).map { metric in
+                    PulseReading(target: .init(kind: .pods, name: metric.metadata.name,
+                                               namespace: metric.metadata.namespace, uid: nil), usage: metric.total)
+                }
+                return .init(count: metrics.count, readings: readings)
+            }
+            guard let resource else { return .init() }
+            let rows = try await DesktopResourceReader.list(resource, in: connection, namespace: namespace)
+            let unhealthy = rows.filter { $0.presentationStatus.needsAttention }.sorted { lhs, rhs in
+                let left = lhs.presentationStatus.severity.rawValue
+                let right = rhs.presentationStatus.severity.rawValue
+                if left != right { return left > right }
+                if self == .events {
+                    let leftTime = lhs.eventDetail?.lastObserved ?? .distantPast
+                    let rightTime = rhs.eventDetail?.lastObserved ?? .distantPast
+                    if leftTime != rightTime { return leftTime > rightTime }
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            let recoveries = rows.filter { $0.presentationStatus.severity == .healthy && $0.restarts > 0 }.count
+            return .init(count: self == .events ? unhealthy.count : rows.count,
+                         unhealthy: self == .events ? nil : unhealthy.count,
+                         recoveries: recoveries, anomalies: Array(unhealthy.prefix(4)))
+        } catch {
+            return .init(error: error.localizedDescription)
+        }
+    }
+}
+
+private struct PulseResult {
+    var count: Int?
+    var unhealthy: Int?
+    var recoveries = 0
+    var anomalies: [DesktopResourceRow] = []
+    var readings: [PulseReading] = []
+    var rawMetrics: String?
+    var error: String?
+}
+
+private struct PulseReading: Identifiable {
+    let target: DesktopResourceReference
+    let usage: DesktopCompute
+    var id: DesktopResourceReference { target }
+}
+
+struct DesktopPulse: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @Environment(\.colorScheme) private var scheme
+    @State private var snapshot: Snapshot?
+
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+
+    private struct Scope: Equatable {
+        let connection: DesktopConnection
+        let namespace: DesktopNamespace
+        let revision: Int
+        let repeats: Bool
+    }
+
+    private struct Snapshot {
+        let scope: Scope
+        var values: [PulseSection: PulseResult] = [:]
+        var updatedAt: Date?
+    }
+
+    private var scope: Scope? {
+        guard let connection = workspace.connection, connection.context.name == workspace.contextName else { return nil }
+        return Scope(connection: connection, namespace: workspace.namespace, revision: workspace.revision,
+                     repeats: workspace.autoRefresh)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(studioText("Pulse 集群概览")).font(.title2.bold())
+                Spacer()
+                Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh).toggleStyle(.checkbox)
+                Button(studioText("刷新")) { workspace.refresh() }.disabled(scope == nil)
+                    .accessibilityIdentifier("desktopPulseRefresh")
+            }
+            if let scope {
+                Label(scope.connection.context.name + " / " + scope.namespace.title, systemImage: "server.rack")
+                    .font(.callout.monospaced()).foregroundStyle(palette.reference)
+                    .accessibilityIdentifier("desktopPulseScope")
+                if workspace.readOnly {
+                    Label(studioText("只读模式"), systemImage: "lock").foregroundStyle(.secondary)
+                }
+                Text(studioText("节点与节点指标按集群统计，其余资源按所选命名空间统计。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190))], spacing: 10) {
+                        ForEach(PulseSection.allCases) { section in card(section, scope: scope) }
+                    }
+                }
+                if let snapshot, snapshot.scope == scope, let date = snapshot.updatedAt {
+                    Text(studioText("更新于 ") + date.formatted(date: .omitted, time: .standard))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                ContentUnavailableView(studioText("未连接集群"), systemImage: "server.rack")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopPulse")
+        .task(id: scope) { if let scope { await load(scope) } }
+    }
+
+    private func card(_ section: PulseSection, scope: Scope) -> some View {
+        let value = snapshot.flatMap { $0.scope == scope ? $0.values[section] : nil }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(section.title, systemImage: section.resource?.symbol ?? "chart.bar.xaxis").font(.headline)
+                Spacer()
+                if let kind = section.resource {
+                    Button { workspace.setKind(kind) } label: { Image(systemName: "arrow.right") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(studioText("打开 \(section.title)"))
+                }
+            }
+            if let value {
+                if let error = value.error {
+                    StudioStatusLabel(.init(title: section == .metrics || section == .podMetrics
+                                             ? studioText("指标不可用") : studioText("读取失败"), severity: .attention))
+                        .font(.caption.weight(.medium))
+                    Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(error)
+                } else {
+                    if let count = value.count {
+                        Text(count.formatted()).font(.title.monospacedDigit())
+                        if let issues = value.unhealthy {
+                            StudioStatusLabel(.init(title: studioText("\(issues) 个资源异常"),
+                                                    severity: issues > 0 ? .attention : .neutral)).font(.caption)
+                        }
+                    }
+                    if value.recoveries > 0 {
+                        Text(studioText("\(value.recoveries) 个正常 Pod 有历史重启"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(value.anomalies) { row in
+                        Divider()
+                        anomaly(row)
+                    }
+                    ForEach(value.readings) { reading in
+                        Divider()
+                        VStack(alignment: .leading, spacing: 3) {
+                            targetLink(reading.target.name, target: reading.target)
+                            if !reading.target.namespace.isEmpty { scopeText(reading.target.namespace) }
+                            if !reading.usage.title.isEmpty {
+                                Text(reading.usage.title).font(.caption.monospaced())
+                                    .foregroundStyle(palette.network)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    if let rawMetrics = value.rawMetrics {
+                        Text(rawMetrics).font(.caption.monospaced()).lineLimit(5).textSelection(.enabled)
+                    }
+                }
+            } else { ProgressView().controlSize(.small) }
+        }
+        .padding(12).frame(maxWidth: .infinity, minHeight: 95, alignment: .topLeading)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pulseCard." + section.rawValue)
+    }
+
+    private func anomaly(_ row: DesktopResourceRow) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            targetLink(row.name, target: row.eventDetail?.target ?? row.reference)
+            StudioStatusLabel(row.presentationStatus).font(.caption)
+            if let detail = row.eventDetail, !detail.targetName.isEmpty {
+                scopeText(detail.targetName)
+            } else if !row.namespace.isEmpty {
+                scopeText(row.namespace)
+            }
+        }
+    }
+
+    private func targetLink(_ title: String, target: DesktopResourceReference) -> some View {
+        Button { workspace.navigate(to: target) } label: {
+            Text(title).lineLimit(2).truncationMode(.middle)
+                .multilineTextAlignment(.leading)
+        }
+        .buttonStyle(.link)
+        .help(title)
+    }
+
+    private func scopeText(_ title: String) -> some View {
+        Text(title).font(.caption.monospaced()).foregroundStyle(palette.reference)
+            .lineLimit(2).truncationMode(.middle).help(title)
+    }
+
+    private func load(_ scope: Scope) async {
+        snapshot = .init(scope: scope)
+        repeat {
+            await withTaskGroup(of: (PulseSection, PulseResult).self) { group in
+                for section in PulseSection.allCases {
+                    group.addTask { (section, await section.load(scope.connection, namespace: scope.namespace)) }
+                }
+                for await (key, result) in group {
+                    if !Task.isCancelled, self.scope == scope {
+                        snapshot?.values[key] = result
+                    }
+                }
+            }
+            guard !Task.isCancelled, self.scope == scope else { return }
+            snapshot?.updatedAt = Date()
+            guard scope.repeats else { return }
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+        } while !Task.isCancelled && self.scope == scope
+    }
+}

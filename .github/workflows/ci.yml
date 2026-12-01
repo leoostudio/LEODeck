@@ -1,0 +1,31 @@
+name: macOS build and smoke tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          python3 --version
+      - name: Build the shared scheme
+        run: |
+          xcodebuild -project LEOStudio.xcodeproj -scheme LEOStudio \
+            -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath .build/Debug build
+      - name: Run smoke tests
+        run: ./scripts/test-maintenance.command

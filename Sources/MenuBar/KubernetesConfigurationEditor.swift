@@ -1,0 +1,588 @@
+import AppKit
+import SwiftUI
+
+struct KubernetesConfigurationEditor: View {
+    @ObservedObject var model: WorkbenchModel
+    let resource: KubernetesResource
+    let scope: KubernetesLookupScope
+    var operation: ConfigurationOperation = .edit
+    var imported: ConfigurationYAMLImport?
+    var expectedUID: String?
+    var validateScope: (() -> Bool)?
+    let back: () -> Void
+    let onCompleted: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var document: KubernetesConfiguration?
+    @State private var entries: [ConfigurationEntry] = []
+    @State private var review: ConfigurationReview?
+    @State private var deletion: ConfigurationDeletion?
+    @State private var secretType = "Opaque"
+    @State private var revealed: Set<UUID> = []
+    @State private var loading = true
+    @State private var saving = false
+    @State private var failure: String?
+    @State private var mode = Mode.form
+    @State private var yaml = ""
+    @State private var yamlFromForm: String?
+    @State private var yamlIssue: YAMLDiagnostic?
+    @State private var yamlVisible = false
+    @State private var parsingYAML = false
+
+    private enum Mode: CaseIterable, Identifiable {
+        case form, yaml
+
+        var id: Self { self }
+        var title: String { self == .form ? studioText("键值") : "YAML" }
+    }
+
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+    private var isSecret: Bool { resource.kind == .secret }
+    private var readOnly: Bool { model.isReadOnly(scope.context.name) }
+    private var canWrite: Bool { !readOnly && (validateScope?() ?? true) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+            Divider().overlay(palette.border)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 11) {
+                        if loading {
+                            ProgressView(studioText("正在读取…")).controlSize(.small)
+                        }
+                        if readOnly {
+                            Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock")
+                                .foregroundStyle(.secondary)
+                        }
+                        if let failure {
+                            Label(failure, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 11))
+                                .foregroundStyle(palette.warning)
+                                .accessibilityAddTraits(.updatesFrequently)
+                        }
+
+                        if operation == .delete {
+                            deletionContent
+                        } else if let document, let review {
+                            reviewContent(review, document: document)
+                        } else if let document {
+                            editContent(document)
+                        } else if !loading {
+                            primaryAction(studioText("重新读取")) { Task { await load() } }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .id("configuration-content")
+                }
+                .onChange(of: review != nil) { scroll.scrollTo("configuration-content", anchor: .top) }
+                .onChange(of: failure) { _, issue in
+                    if issue != nil { scroll.scrollTo("configuration-content", anchor: .top) }
+                }
+            }
+        }
+        .task {
+            if let imported {
+                document = imported.document
+                entries = imported.draft.entries
+                secretType = imported.draft.secretType
+                review = imported.review
+                loading = false
+            } else {
+                await load()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            hideValues()
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: navigateBack) {
+                Label(review == nil ? (validateScope == nil ? studioText("配置管理") : studioText("取消")) : studioText("返回编辑"), systemImage: "chevron.left")
+            }
+            .buttonStyle(.plain)
+            .disabled(saving || parsingYAML)
+
+            Text(headerTitle)
+                .font(.system(size: 17, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            targetLabel(studioText("资源名称"), resource.name)
+            targetLabel("Context", scope.context.name)
+            targetLabel("Namespace", scope.namespace)
+            if let profile = scope.pinnedProfile ?? scope.profile {
+                Text("AWS Profile · \(profile)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var headerTitle: String {
+        switch operation {
+        case .create: (review == nil ? studioText("新建 ") : studioText("确认新建 ")) + resource.kind.title
+        case .edit: review == nil ? studioText("编辑 ") + resource.kind.title : studioText("确认改动")
+        case .delete: studioText("确认删除 ") + resource.kind.title
+        }
+    }
+
+    private func targetLabel(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text(label).font(.system(size: 11)).foregroundStyle(palette.muted)
+            Text(verbatim: value)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var deletionContent: some View {
+        if let deletion {
+            PanelCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(studioText("删除会移除此资源及其所有键值。"), systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 12, weight: .medium))
+                    if isSecret {
+                        Text(studioText("删除确认只显示资源身份。"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(palette.muted)
+                    }
+                }
+                .padding(11)
+            }
+            HStack {
+                if saving { ProgressView().controlSize(.small) }
+                if failure != nil {
+                    Button(studioText("重新核对资源")) { Task { await load() } }
+                        .buttonStyle(.plain)
+                        .disabled(saving)
+                }
+                Spacer()
+                primaryAction(studioText("确认删除"), destructive: true) { Task { await delete(deletion) } }
+                    .disabled(saving || failure != nil || !canWrite)
+            }
+        } else if !loading {
+            primaryAction(studioText("重新读取")) { Task { await load() } }
+        }
+    }
+
+    @ViewBuilder
+    private func editContent(_ document: KubernetesConfiguration) -> some View {
+        let locked = operation != .create && document.immutable == true
+        if locked {
+            Label(studioText("此资源设为 immutable，键值为只读。"), systemImage: "lock")
+                .font(.system(size: 11))
+                .foregroundStyle(palette.muted)
+        }
+        PanelTabs(items: Mode.allCases, active: mode, title: \.title, icon: nil, prominent: false) { selection in
+            Task { await switchMode(to: selection, document: document) }
+        }
+        .disabled(parsingYAML)
+
+        HStack {
+            if mode == .form {
+                addMenu.disabled(locked || parsingYAML)
+            } else if isSecret {
+                Button {
+                    yamlVisible.toggle()
+                } label: {
+                    Label(yamlVisible ? studioText("隐藏 YAML") : studioText("显示 YAML"), systemImage: yamlVisible ? "eye.slash" : "eye")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.borderless)
+                .disabled(parsingYAML)
+            }
+            Spacer()
+            if parsingYAML { ProgressView().controlSize(.small) }
+            primaryAction(studioText("预览改动")) { Task { await prepareReview(document) } }
+                .disabled(locked || parsingYAML)
+        }
+
+        if mode == .form {
+            keyValueFields(locked: locked)
+        } else {
+            yamlFields(document, locked: locked)
+        }
+        if failure != nil {
+            Button(studioText("放弃草稿并重新读取")) { Task { await load() } }
+                .buttonStyle(.borderless)
+                .disabled(parsingYAML)
+        }
+    }
+
+    @ViewBuilder
+    private func keyValueFields(locked: Bool) -> some View {
+        if operation == .create, isSecret {
+            HStack(spacing: 8) {
+                Text(studioText("Secret 类型")).font(.system(size: 12))
+                TextField(studioText("Secret 类型"), text: $secretType, prompt: Text("Opaque"))
+                    .font(.system(size: 11, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+        if entries.isEmpty {
+            Text(studioText("没有数据键。")).font(.system(size: 12)).foregroundStyle(palette.muted)
+        }
+        ForEach($entries) { $entry in
+            entryCard($entry, locked: locked)
+        }
+    }
+
+    @ViewBuilder
+    private func yamlFields(_ document: KubernetesConfiguration, locked: Bool) -> some View {
+        if isSecret && !yamlVisible {
+            PanelCard {
+                Label(studioText("Secret YAML 已隐藏"), systemImage: "lock")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.muted)
+                    .padding(12)
+            }
+            if yamlIssue != nil {
+                Label(studioText("显示 YAML 以查看校验错误。"), systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(palette.warning)
+            }
+        } else {
+            YAMLCodeEditor(text: Binding(get: { yaml }, set: { source in
+                yaml = source
+                yamlIssue = nil
+            }), editable: canWrite && !locked && !parsingYAML, label: resource.kind.title + " YAML",
+            submittedIssue: yamlIssue, validate: canWrite && !locked ? { source in
+                _ = try await document.parseYAML(source, operation: operation)
+            } : nil)
+                .padding(6)
+                .frame(height: 190)
+                .background(palette.well, in: RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(isSecret ? studioText("data 使用 Base64，也可在 stringData 中填写文本。") : studioText("支持 data 和 binaryData，资源身份保持与当前编辑目标一致。"))
+                .font(.system(size: 11))
+                .foregroundStyle(palette.muted)
+        }
+    }
+
+    private var addMenu: some View {
+        Menu {
+            Button(studioText("文本值")) { addEntry(section: .data, format: .text) }
+            Button(isSecret ? studioText("Base64 值") : studioText("二进制值（Base64）")) {
+                addEntry(section: isSecret ? .data : .binaryData, format: .base64)
+            }
+        } label: {
+            Text(studioText("添加键"))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func entryCard(_ entry: Binding<ConfigurationEntry>, locked: Bool) -> some View {
+        let item = entry.wrappedValue
+        let visible = !isSecret || revealed.contains(item.id)
+        return PanelCard {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    TextField(studioText("键名"), text: entry.key)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .disabled(locked)
+                    Text(StudioTranslations.lookup(item.format.rawValue))
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.muted)
+                    if isSecret {
+                        configurationRevealButton(visible, key: item.key) { toggle(item.id, in: &revealed) }
+                    }
+                    if !locked {
+                        Button {
+                            entries.removeAll { $0.id == item.id }
+                            revealed.remove(item.id)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(studioText("移除键 ") + item.key)
+                        .help(studioText("把此键标为删除"))
+                    }
+                }
+                if visible {
+                    TextEditor(text: entry.value)
+                        .font(.system(size: 11, design: .monospaced))
+                        .scrollContentBackground(.hidden)
+                        .autocorrectionDisabled()
+                        .padding(4)
+                        .frame(height: 62)
+                        .background(palette.well, in: RoundedRectangle(cornerRadius: 7))
+                        .accessibilityLabel(item.key + studioText(" 的值"))
+                        .disabled(locked)
+                } else {
+                    configurationMask(palette.muted)
+                }
+            }
+            .padding(9)
+        }
+    }
+
+    private func reviewContent(_ review: ConfigurationReview, document: KubernetesConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ConfigurationDiffView(document: document, review: review, submitting: saving)
+            HStack {
+                Button(studioText("继续编辑"), action: navigateBack)
+                    .disabled(saving)
+                Spacer()
+                if saving { ProgressView().controlSize(.small) }
+                primaryAction(operation == .create ? studioText("确认新建") : studioText("确认保存")) { Task { await save(review) } }
+                    .disabled(saving || failure != nil || !canWrite)
+            }
+        }
+    }
+
+    private func primaryAction(_ title: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.filledText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(destructive ? palette.warning : palette.ink, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PanelPressStyle())
+    }
+
+    private func toggle<Value: Hashable>(_ key: Value, in set: inout Set<Value>) {
+        if set.remove(key) == nil { set.insert(key) }
+    }
+
+    private func hideValues() {
+        revealed.removeAll()
+        yamlVisible = false
+    }
+
+    private func navigateBack() {
+        hideValues()
+        if review != nil {
+            review = nil
+        } else {
+            back()
+        }
+    }
+
+    private func addEntry(section: ConfigurationSection, format: ConfigurationFormat) {
+        entries.insert(ConfigurationEntry(section: section, format: format, key: "", value: ""), at: 0)
+    }
+
+    @MainActor private func switchMode(to selection: Mode, document: KubernetesConfiguration) async {
+        guard mode != selection, !parsingYAML else { return }
+        let source = yaml
+        parsingYAML = true
+        defer { parsingYAML = false }
+        do {
+            if selection == .yaml {
+                let formatted = try document.yaml(entries, operation: operation, secretType: secretType)
+                if !formatted.utf8.elementsEqual(yamlFromForm?.utf8 ?? "".utf8) {
+                    yaml = formatted
+                    yamlFromForm = formatted
+                }
+            } else {
+                try await synchronizeYAML(document)
+            }
+            hideValues()
+            failure = nil
+            yamlIssue = nil
+            mode = selection
+        } catch let diagnostic as YAMLDiagnostic {
+            if yaml.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
+        } catch is CancellationError {
+            return
+        } catch {
+            failure = (error as? LocalizedError)?.errorDescription ?? ConfigurationFailure.invalidYAML.errorDescription
+        }
+    }
+
+    @MainActor private func synchronizeYAML(_ document: KubernetesConfiguration) async throws {
+        let source = yaml
+        let draft = try await document.parseYAML(source, operation: operation)
+        guard yaml.utf8.elementsEqual(source.utf8) else { throw CancellationError() }
+        yamlFromForm = try document.yaml(draft.entries, operation: operation, secretType: draft.secretType)
+        entries = draft.entries
+        secretType = draft.secretType
+    }
+
+    @MainActor private func prepareReview(_ document: KubernetesConfiguration) async {
+        guard !parsingYAML, canWrite else { return }
+        let source = yaml
+        parsingYAML = mode == .yaml
+        yamlIssue = nil
+        defer { parsingYAML = false }
+        do {
+            if mode == .yaml { try await synchronizeYAML(document) }
+            let changes = try document.review(entries, operation: operation, secretType: secretType)
+            hideValues()
+            failure = nil
+            review = changes
+        } catch let diagnostic as YAMLDiagnostic {
+            if yaml.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
+        } catch is CancellationError {
+            return
+        } catch {
+            failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.write.errorDescription
+        }
+    }
+
+    @MainActor private func load() async {
+        loading = true
+        failure = nil
+        document = nil
+        deletion = nil
+        entries = []
+        review = nil
+        mode = .form
+        yaml = ""
+        yamlFromForm = nil
+        yamlIssue = nil
+        secretType = "Opaque"
+        hideValues()
+        defer { loading = false }
+        do {
+            switch operation {
+            case .create:
+                document = .newDraft(for: resource, in: scope)
+            case .edit:
+                if validateScope != nil {
+                    try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: validateScope)
+                }
+                let fresh = try await model.loadConfiguration(resource, in: scope, validate: validateScope)
+                if let expectedUID, fresh.metadata.uid != expectedUID { throw ConfigurationFailure.conflict }
+                document = fresh
+                entries = fresh.entries
+            case .delete:
+                deletion = try await model.prepareConfigurationDeletion(resource, in: scope)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.read.errorDescription
+        }
+    }
+
+    @MainActor private func save(_ review: ConfigurationReview) async {
+        guard !saving, failure == nil, canWrite else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            _ = try await model.saveConfiguration(review, resource: resource, in: scope, validate: validateScope)
+            hideValues()
+            onCompleted()
+        } catch {
+            failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.uncertainWrite.errorDescription
+            hideValues()
+        }
+    }
+
+    @MainActor private func delete(_ deletion: ConfigurationDeletion) async {
+        guard !saving, failure == nil, canWrite else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            try await model.deleteConfiguration(deletion)
+            onCompleted()
+        } catch {
+            failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.uncertainWrite.errorDescription
+        }
+    }
+}
+
+struct ConfigurationDiffView: View {
+    let document: KubernetesConfiguration
+    let review: ConfigurationReview
+    let submitting: Bool
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var revealedChanges: Set<String> = []
+
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let type = review.secretType {
+                Text(studioText("Secret 类型 · ") + type)
+                    .font(.system(size: 11))
+                    .foregroundStyle(palette.muted)
+            }
+            Text(review.changes.isEmpty ? studioText("将创建一个空资源。") : studioText("\(review.changes.count) 项改动"))
+                .font(.system(size: 11))
+                .foregroundStyle(palette.muted)
+            ForEach(review.changes) { change in
+                PanelCard {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text(change.key)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            Spacer()
+                            Text(StudioTranslations.lookup(change.operation.rawValue))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(change.operation == .remove ? palette.warning : palette.positive)
+                            if document.isSecret {
+                                configurationRevealButton(revealedChanges.contains(change.id), key: change.key) {
+                                    if revealedChanges.remove(change.id) == nil { revealedChanges.insert(change.id) }
+                                }
+                            }
+                        }
+                        if let old = change.old { diffValue(studioText("原值"), value: old, change: change, document: document) }
+                        if let new = change.new { diffValue(studioText("新值"), value: new, change: change, document: document) }
+                    }
+                    .padding(9)
+                }
+            }
+        }
+        .onChange(of: submitting) { revealedChanges.removeAll() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            revealedChanges.removeAll()
+        }
+        .disabled(submitting)
+    }
+
+    private func diffValue(_ label: String, value: String, change: ConfigurationChange,
+                           document: KubernetesConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label).font(.system(size: 10)).foregroundStyle(palette.muted)
+            if !document.isSecret || revealedChanges.contains(change.id) {
+                let display = document.display(value, section: change.section)
+                Text(display.value.isEmpty ? studioText("（空值）") : display.value)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.well, in: RoundedRectangle(cornerRadius: 6))
+                if display.format == .base64 {
+                    Text("Base64").font(.system(size: 10)).foregroundStyle(palette.muted)
+                }
+            } else {
+                configurationMask(palette.muted)
+            }
+        }
+    }
+
+}
+
+private func configurationMask(_ color: Color) -> some View {
+    Text("••••••••")
+        .font(.system(size: 12, design: .monospaced))
+        .foregroundStyle(color)
+        .accessibilityLabel(studioText("值已隐藏"))
+        .padding(.vertical, 3)
+}
+
+private func configurationRevealButton(_ visible: Bool, key: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: visible ? "eye.slash" : "eye")
+    }
+    .buttonStyle(.borderless)
+    .accessibilityLabel((visible ? studioText("隐藏 ") : studioText("显示 ")) + key + studioText(" 的值"))
+    .help(visible ? studioText("隐藏值") : studioText("显示值"))
+}

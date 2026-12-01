@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.dmg
+.env
+.env.*
+!.env.example
+.kube/
+.aws/
+kubeconfig
+kubeconfig.local.*

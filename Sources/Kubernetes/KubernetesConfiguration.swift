@@ -1,0 +1,430 @@
+import Foundation
+
+enum ConfigurationOperation {
+    case create, edit, delete
+}
+
+struct ConfigurationInventory {
+    static let kinds: [KubernetesResourceKind] = [.configMap, .secret]
+
+    let names: [KubernetesResourceKind: [String]]
+
+    func matching(_ search: String, kind: KubernetesResourceKind) -> [KubernetesResource] {
+        let query = search.trimmed
+        return (names[kind] ?? [])
+            .filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
+            .map { KubernetesResource(kind: kind, name: $0) }
+    }
+}
+
+enum ConfigurationSection: String, CaseIterable, Hashable {
+    case data, binaryData
+}
+
+enum ConfigurationFormat: String, Hashable {
+    case text = "文本"
+    case base64 = "Base64"
+}
+
+struct ConfigurationEntry: Identifiable {
+    let id = UUID()
+    let section: ConfigurationSection
+    let format: ConfigurationFormat
+    var key: String
+    var value: String
+}
+
+struct ConfigurationChange: Identifiable {
+    enum Operation: String {
+        case add = "新增"
+        case update = "修改"
+        case remove = "删除"
+    }
+
+    var id: String { section.rawValue + "/" + key }
+    let section: ConfigurationSection
+    let key: String
+    let old: String?
+    let new: String?
+    var operation: Operation { old == nil ? .add : new == nil ? .remove : .update }
+}
+
+struct KubernetesConfiguration: Decodable {
+    struct Metadata: Decodable {
+        let name: String
+        let namespace: String
+        let uid: String
+        let resourceVersion: String
+    }
+
+    let kind: String
+    let metadata: Metadata
+    let type: String?
+    let data: [String: String]?
+    let binaryData: [String: String]?
+    let immutable: Bool?
+
+    static func newDraft(for resource: KubernetesResource, in scope: KubernetesLookupScope, immutable: Bool? = nil) -> Self {
+        Self(kind: resource.kind.title, metadata: Metadata(name: resource.name, namespace: scope.namespace,
+              uid: "", resourceVersion: ""), type: nil, data: nil, binaryData: nil, immutable: immutable)
+    }
+
+    static func validObjectName(_ name: String) -> Bool {
+        name.count <= 253 && name.range(
+            of: #"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\z"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    var isSecret: Bool { kind == "Secret" }
+
+    func matches(_ resource: KubernetesResource, scope: KubernetesLookupScope) -> Bool {
+        resource.kind.title == kind && metadata.name == resource.name && metadata.namespace == scope.namespace
+            && !metadata.uid.isEmpty && !metadata.resourceVersion.isEmpty
+    }
+
+    var entries: [ConfigurationEntry] {
+        ConfigurationSection.allCases.flatMap { section in
+            values(in: section).sorted { $0.key < $1.key }.map { key, value in
+                let shown = display(value, section: section)
+                return ConfigurationEntry(section: section, format: shown.format, key: key, value: shown.value)
+            }
+        }
+    }
+
+    func display(_ value: String, section: ConfigurationSection) -> (value: String, format: ConfigurationFormat) {
+        if !isSecret && section == .data { return (value, .text) }
+        if isSecret, let display = Data(base64Encoded: value).flatMap({ String(data: $0, encoding: .utf8) }),
+           display.unicodeScalars.allSatisfy({ $0.value >= 32 || [9, 10, 13].contains($0.value) }) {
+            return (display, .text)
+        }
+        return (value, .base64)
+    }
+
+    func review(_ entries: [ConfigurationEntry], operation: ConfigurationOperation = .edit,
+                secretType: String = "Opaque") throws -> ConfigurationReview {
+        guard operation == .create || operation == .edit else { throw ConfigurationFailure.write }
+        guard operation == .create ? Self.validObjectName(metadata.name) : !metadata.uid.isEmpty && !metadata.resourceVersion.isEmpty
+        else { throw ConfigurationFailure.invalidName }
+        let maps = try encodedData(entries)
+
+        var changes: [ConfigurationChange] = []
+        var operations = [
+            PatchOperation(op: "test", path: "/metadata/uid", value: .string(metadata.uid)),
+            PatchOperation(op: "test", path: "/metadata/resourceVersion", value: .string(metadata.resourceVersion))
+        ]
+        for section in ConfigurationSection.allCases {
+            let old = values(in: section)
+            let new = maps[section] ?? [:]
+            let edits = Set(old.keys).union(new.keys).sorted().compactMap { key -> ConfigurationChange? in
+                if let before = old[key], let after = new[key], before.utf8.elementsEqual(after.utf8) { return nil }
+                return ConfigurationChange(section: section, key: key, old: old[key], new: new[key])
+            }
+            if !edits.isEmpty {
+                changes.append(contentsOf: edits)
+                operations.append(PatchOperation(op: "add", path: "/" + section.rawValue, value: .map(new)))
+            }
+        }
+        let input: Data
+        let type: String?
+        if operation == .create {
+            type = isSecret ? (secretType.trimmed.isEmpty ? "Opaque" : secretType.trimmed) : nil
+            let manifest = ConfigurationManifest(kind: kind, metadata: .init(name: metadata.name, namespace: metadata.namespace),
+                                                  type: type, immutable: immutable, data: maps[.data], binaryData: maps[.binaryData])
+            input = try JSONEncoder().encode(manifest)
+        } else {
+            guard !changes.isEmpty else { throw ConfigurationFailure.unchanged }
+            guard immutable != true else { throw ConfigurationFailure.immutable }
+            type = nil
+            input = try JSONEncoder().encode(operations)
+        }
+        return ConfigurationReview(changes: changes, operation: operation, secretType: type,
+                                   kind: kind, name: metadata.name, namespace: metadata.namespace, input: input)
+    }
+
+    func encodedData(_ entries: [ConfigurationEntry],
+                     invalidEntry: ((ConfigurationFailure, ConfigurationEntry) -> any Error)? = nil) throws -> [ConfigurationSection: [String: String]] {
+        var maps: [ConfigurationSection: [String: String]] = [:]
+        var keys: Set<String> = []
+        for entry in entries {
+            guard entry.key.count <= 253, entry.key != ".", !entry.key.hasPrefix(".."),
+                  entry.key.range(of: #"\A[a-zA-Z0-9._-]+\z"#, options: .regularExpression) != nil else {
+                throw invalidEntry?(.invalidKey, entry) ?? ConfigurationFailure.invalidKey
+            }
+            guard keys.insert(entry.key).inserted else {
+                throw invalidEntry?(.duplicateKey, entry) ?? ConfigurationFailure.duplicateKey
+            }
+            let value: String
+            if entry.format == .base64 {
+                guard let bytes = Data(base64Encoded: entry.value) else {
+                    throw invalidEntry?(.invalidBase64, entry) ?? ConfigurationFailure.invalidBase64
+                }
+                value = bytes.base64EncodedString()
+            } else {
+                value = isSecret ? Data(entry.value.utf8).base64EncodedString() : entry.value
+            }
+            maps[entry.section, default: [:]][entry.key] = value
+        }
+        return maps
+    }
+
+    private func values(in section: ConfigurationSection) -> [String: String] {
+        (section == .data ? data : binaryData) ?? [:]
+    }
+}
+
+struct ConfigurationReview {
+    let changes: [ConfigurationChange]
+    let operation: ConfigurationOperation
+    let secretType: String?
+    fileprivate let kind: String
+    fileprivate let name: String
+    fileprivate let namespace: String
+    fileprivate let input: Data
+}
+
+private struct ConfigurationManifest: Encodable {
+    struct Metadata: Encodable {
+        let name: String
+        let namespace: String
+    }
+
+    let apiVersion = "v1"
+    let kind: String
+    let metadata: Metadata
+    let type: String?
+    let immutable: Bool?
+    let data: [String: String]?
+    let binaryData: [String: String]?
+}
+
+struct ConfigurationDeletion {
+    fileprivate let resource: KubernetesResource
+    fileprivate let scope: KubernetesLookupScope
+    fileprivate let uid: String
+    fileprivate let resourceVersion: String
+}
+
+private struct ConfigurationDeleteOptions: Encodable {
+    struct Preconditions: Encodable {
+        let uid: String
+        let resourceVersion: String
+    }
+
+    let apiVersion = "v1"
+    let kind = "DeleteOptions"
+    let preconditions: Preconditions
+}
+
+private struct PatchOperation: Encodable {
+    enum Value: Encodable {
+        case string(String)
+        case map([String: String])
+
+        func encode(to encoder: Encoder) throws {
+            var field = encoder.singleValueContainer()
+            switch self {
+            case .string(let value): try field.encode(value)
+            case .map(let value): try field.encode(value)
+            }
+        }
+    }
+
+    let op: String
+    let path: String
+    let value: Value
+}
+
+enum ConfigurationFailure: LocalizedError {
+    case environmentChanged, immutable, invalidName, invalidKey, duplicateKey, invalidBase64, unchanged
+    case read, conflict, alreadyExists, permission, readOnly, write, uncertainWrite
+    case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
+    case yamlImportKind, yamlImportNamespace, yamlDuplicateResource, yamlTooLarge
+
+    var errorDescription: String? {
+        switch self {
+        case .environmentChanged: studioText("环境已切换，请重新选择资源。")
+        case .immutable: studioText("此资源设为 immutable，无法修改键值。")
+        case .invalidName: studioText("资源名称必须使用小写字母、数字、点或连字符，并以字母或数字开头和结尾。")
+        case .invalidKey: studioText("请输入有效的键名，只能使用字母、数字、点、下划线或连字符。")
+        case .duplicateKey: studioText("键名重复，请给每个条目使用不同的键名。")
+        case .invalidBase64: studioText("有字段包含无效的 Base64 值。")
+        case .unchanged: studioText("没有需要保存的改动。")
+        case .read: studioText("读取资源失败。请检查资源名称、连接和权限。")
+        case .conflict: studioText("资源已被修改、替换或删除。请重新加载并核对后再提交。")
+        case .alreadyExists: studioText("此命名空间已有同名资源。请返回修改名称，或选择编辑已有资源。")
+        case .permission: studioText("当前身份缺少所需的 Kubernetes 权限。")
+        case .readOnly: studioText("此 Context 已启用只读模式。")
+        case .write: studioText("集群拒绝了本次修改。请检查字段格式或集群策略。")
+        case .uncertainWrite: studioText("未能确认操作结果。请先重新读取资源并核对。")
+        case .invalidYAML: studioText("YAML 无法读取。请检查缩进、重复字段，并将数值或布尔值加引号作为字符串。")
+        case .yamlFields: studioText("此编辑器支持 data、binaryData、Secret 的 stringData，以及新建时的 Secret 类型。")
+        case .yamlTargetChanged: studioText("请保留原来的 apiVersion、kind、资源名称和 Namespace。")
+        case .yamlIdentityReadOnly: studioText("已有资源的 Secret 类型和 immutable 属性为只读。")
+        case .yamlParserUnavailable: studioText("无法启动系统 YAML 解析器。请使用键值表单。")
+        case .yamlImportKind: studioText("清单只支持 v1 ConfigMap 和 Secret。")
+        case .yamlImportNamespace: studioText("YAML 中的 Namespace 与当前 Namespace 不一致。")
+        case .yamlDuplicateResource: studioText("清单中同一个资源出现多次。请合并后重新导入。")
+        case .yamlTooLarge: studioText("YAML 超过 16 MB。请分批导入或导出。")
+        }
+    }
+}
+
+@MainActor
+extension WorkbenchModel {
+    func configurationInventory(in scope: KubernetesLookupScope) async -> ConfigurationInventory {
+        async let configMaps = try? resourceNames(.configMap, in: scope)
+        async let secrets = try? resourceNames(.secret, in: scope)
+        let (configMapNames, secretNames) = await (configMaps, secrets)
+        let results: [KubernetesResourceKind: [String]?] = [.configMap: configMapNames, .secret: secretNames]
+        return ConfigurationInventory(names: results.compactMapValues { $0 })
+    }
+
+    func loadConfiguration(_ resource: KubernetesResource, in scope: KubernetesLookupScope,
+                           validate: (() -> Bool)? = nil) async throws -> KubernetesConfiguration {
+        guard let document = try await readConfiguration(resource, in: scope, allowMissing: false, validate: validate) else {
+            throw ConfigurationFailure.read
+        }
+        return document
+    }
+
+    func readConfiguration(_ resource: KubernetesResource, in scope: KubernetesLookupScope, allowMissing: Bool,
+                           validate: (() -> Bool)? = nil) async throws
+        -> KubernetesConfiguration? {
+        try Task.checkCancellation()
+        let arguments = ["get", resource.argument, "-o", "json"] + (allowMissing ? ["--ignore-not-found=true"] : [])
+        guard resource.kind == .configMap || resource.kind == .secret,
+              let command = configurationCommand(arguments, scope: scope, validate: validate) else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        let result = try await CommandRunner.runInMemory(command)
+        try Task.checkCancellation()
+        guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
+        if configurationPermissionDenied(result.errorText) { throw ConfigurationFailure.permission }
+        guard result.succeeded, !result.truncated else { throw ConfigurationFailure.read }
+        if allowMissing && result.stdout.isEmpty { return nil }
+        guard let document = try? JSONDecoder().decode(KubernetesConfiguration.self, from: result.stdout),
+              document.matches(resource, scope: scope) else { throw ConfigurationFailure.read }
+        return document
+    }
+
+    func saveConfiguration(_ review: ConfigurationReview, resource: KubernetesResource, in scope: KubernetesLookupScope,
+                           validate: (() -> Bool)? = nil) async throws -> KubernetesConfiguration {
+        guard resource.kind == .configMap || resource.kind == .secret, configurationScopeIsCurrent(scope, validate: validate),
+              review.name == resource.name, review.kind == resource.kind.title, review.namespace == scope.namespace else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        let arguments: [String]
+        switch review.operation {
+        case .create:
+            let path = try configurationCollectionPath(resource.kind, in: scope)
+            arguments = ["create", "--raw", path, "-f", "-"]
+        case .edit: arguments = ["patch", resource.argument, "--type=json", "--patch-file=/dev/stdin", "-o", "json"]
+        case .delete: throw ConfigurationFailure.write
+        }
+        let output = try await configurationWrite(arguments, input: review.input, in: scope, validate: validate)
+        guard let document = try? JSONDecoder().decode(KubernetesConfiguration.self, from: output),
+              document.matches(resource, scope: scope) else { throw ConfigurationFailure.uncertainWrite }
+        return document
+    }
+
+    func prepareConfigurationDeletion(_ resource: KubernetesResource, in scope: KubernetesLookupScope)
+        async throws -> ConfigurationDeletion {
+        try Task.checkCancellation()
+        let fields = [".metadata.name", ".metadata.namespace", ".metadata.uid", ".metadata.resourceVersion"]
+        let expression = fields.map { "{\($0)}" }.joined(separator: #"{"\n"}"#)
+        guard resource.kind == .configMap || resource.kind == .secret, scope == kubernetesLookupScope,
+              KubernetesConfiguration.validObjectName(resource.name),
+              let command = kubectlCommand(["get", resource.argument, "-o", "jsonpath=" + expression]) else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        let result = try await CommandRunner.runInMemory(command)
+        try Task.checkCancellation()
+        guard scope == kubernetesLookupScope else { throw ConfigurationFailure.environmentChanged }
+        if configurationPermissionDenied(result.errorText) { throw ConfigurationFailure.permission }
+        let parts = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+        guard result.succeeded, !result.truncated, parts.count == 4,
+              parts[0] == resource.name, parts[1] == scope.namespace,
+              !parts[2].isEmpty, !parts[3].isEmpty else { throw ConfigurationFailure.read }
+        return ConfigurationDeletion(resource: resource, scope: scope, uid: String(parts[2]), resourceVersion: String(parts[3]))
+    }
+
+    func deleteConfiguration(_ deletion: ConfigurationDeletion) async throws {
+        let resource = deletion.resource
+        let scope = deletion.scope
+        guard scope == kubernetesLookupScope,
+              KubernetesConfiguration.validObjectName(resource.name) else { throw ConfigurationFailure.environmentChanged }
+        let options = ConfigurationDeleteOptions(preconditions: .init(uid: deletion.uid, resourceVersion: deletion.resourceVersion))
+        let path = try configurationCollectionPath(resource.kind, in: scope) + "/" + resource.name
+        _ = try await configurationWrite(["delete", "--raw", path, "-f", "-"],
+                                         input: JSONEncoder().encode(options), in: scope)
+    }
+
+    private func configurationCollectionPath(_ kind: KubernetesResourceKind, in scope: KubernetesLookupScope) throws -> String {
+        guard KubernetesConfiguration.validObjectName(scope.namespace) else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        return "/api/v1/namespaces/\(scope.namespace)/\(kind.rawValue)s"
+    }
+
+    func verifyConfigurationPatchPermission(_ resource: KubernetesResource, in scope: KubernetesLookupScope,
+                                            validate: (() -> Bool)?) async throws {
+        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        let args = ["auth", "can-i", "patch", resource.argument, "--quiet"]
+        guard let command = configurationCommand(args, scope: scope, validate: validate) else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        let result = try await CommandRunner.runInMemory(command)
+        try Task.checkCancellation()
+        guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
+        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        guard result.succeeded, !result.truncated else { throw ConfigurationFailure.permission }
+    }
+
+    private func configurationScopeIsCurrent(_ scope: KubernetesLookupScope, validate: (() -> Bool)?) -> Bool {
+        if let validate { return validate() && scope == lookupScope(for: scope.context, namespace: scope.namespace) }
+        return scope == kubernetesLookupScope
+    }
+
+    private func configurationCommand(_ arguments: [String], scope: KubernetesLookupScope,
+                                      validate: (() -> Bool)?) -> Command? {
+        guard configurationScopeIsCurrent(scope, validate: validate), let executable = scope.executable else { return nil }
+        return DesktopConnection(context: scope.context, executable: executable,
+                                 environment: tools.environment(preferences: preferences), pinnedProfile: scope.pinnedProfile)
+            .command(arguments, namespace: DesktopNamespace.named(scope.namespace).listArguments)
+    }
+
+    private func configurationWrite(_ arguments: [String], input: Data, in scope: KubernetesLookupScope,
+                                    validate: (() -> Bool)? = nil) async throws -> Data {
+        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        guard let command = configurationCommand(arguments, scope: scope, validate: validate) else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        let result: CommandResult
+        do {
+            result = try await CommandRunner.runInMemory(command, input: input)
+        } catch {
+            throw ConfigurationFailure.uncertainWrite
+        }
+        if result.timedOut || result.truncated { throw ConfigurationFailure.uncertainWrite }
+        if !result.succeeded {
+            let message = result.errorText.lowercased()
+            if message.contains("alreadyexists") || message.contains("already exists") { throw ConfigurationFailure.alreadyExists }
+            if message.contains("test failed") || message.contains("test operation") || message.contains("conflict")
+                || message.contains("precondition") || message.contains("object has been modified") || message.contains("notfound") {
+                throw ConfigurationFailure.conflict
+            }
+            if configurationPermissionDenied(message) { throw ConfigurationFailure.permission }
+            if message.contains("immutable") { throw ConfigurationFailure.immutable }
+            if message.contains("timeout") || message.contains("timed out") || message.contains("connection reset") {
+                throw ConfigurationFailure.uncertainWrite
+            }
+            throw ConfigurationFailure.write
+        }
+        return result.stdout
+    }
+
+    private func configurationPermissionDenied(_ message: String) -> Bool {
+        message.localizedCaseInsensitiveContains("forbidden") || message.localizedCaseInsensitiveContains("unauthorized")
+    }
+}
