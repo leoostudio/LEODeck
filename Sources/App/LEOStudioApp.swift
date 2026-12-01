@@ -30,6 +30,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var sizeUpdates: AnyCancellable?
     private var languageUpdates: AnyCancellable?
     private var displayedLanguage = StudioLanguage.preference.resolved()
+    private var aboutWindow: StudioAboutWindowController?
     private var settingsWindow: StudioSettingsWindowController?
     private var quickActionWindow: StudioQuickActionWindowController?
     private var desktopWindows: [DesktopWindowController] = []
@@ -401,6 +402,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         installMainMenu()
         updateStatusItem(model.menuBarPresentation)
         desktopWindows.forEach { $0.updateLocalizedLabels() }
+        aboutWindow?.updateLocalizedLabels()
         settingsWindow?.updateLocalizedLabels()
         quickActionWindow?.updateLocalizedLabels()
     }
@@ -467,32 +469,10 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showAbout() {
-        let repository = "leoostudio/LEODeck"
-        let contactEmail = "leoroam@icloud.com"
-        let motto = "Not everything needs to be perfect. Sometimes, it just needs to exist first."
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .center
-        let creditText = [
-            DeckBrand.credit,
-            motto,
-            "\(studioText("GitHub 仓库"))\n\(repository)",
-            "\(studioText("联系邮箱"))\n\(contactEmail)"
-        ].joined(separator: "\n\n")
-        let credits = NSMutableAttributedString(
-            string: creditText,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                .paragraphStyle: paragraphStyle
-            ]
-        )
-        credits.addAttribute(.link, value: "https://github.com/\(repository)",
-                             range: (creditText as NSString).range(of: repository))
-        credits.addAttribute(.link, value: "mailto:\(contactEmail)",
-                             range: (creditText as NSString).range(of: contactEmail))
-        NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: DeckBrand.name,
-            .credits: credits
-        ])
+        let controller = aboutWindow ?? StudioAboutWindowController()
+        aboutWindow = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
     }
 
     private func menuItem(_ title: String, _ action: Selector, _ key: String) -> NSMenuItem {

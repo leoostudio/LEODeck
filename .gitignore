@@ -5,10 +5,34 @@ xcuserdata/
 *.xcuserstate
 *.xcresult/
 *.dmg
+
+# Local environments and cluster configuration
 .env
 .env.*
 !.env.example
 .kube/
 .aws/
 kubeconfig
+kubeconfig.yaml
+kubeconfig.yml
 kubeconfig.local.*
+*.kubeconfig
+
+# Certificates, private keys, and key stores
+*.pem
+*.key
+*.crt
+*.cer
+*.cert
+*.der
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+id_rsa
+id_dsa
+id_ecdsa
+id_ecdsa_sk
+id_ed25519
+id_ed25519_sk

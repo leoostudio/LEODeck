@@ -1,8 +1,15 @@
-# LEO Deck
+# LEO Deck · macOS Kubernetes 图形客户端
 
 [English](README.md)
 
-LEO Deck 是原生 macOS Kubernetes 桌面和菜单栏工具。可以在同一工作台中切换上下文和命名空间，浏览资源与事件，查看 Pod 日志，以及管理端口转发。应用也支持交互式 Pod 终端、工作负载维护和只读 Helm Release 浏览。
+LEO Deck 是面向 macOS 的开源 Kubernetes 桌面客户端和菜单栏应用。它通过 `kubectl` 和已有的 kubeconfig 连接集群，让你在原生 Mac 界面中浏览资源、切换上下文和命名空间，并排查工作负载问题。
+
+## Kubernetes 功能
+
+- **浏览集群和资源。** 切换 Kubernetes 上下文和命名空间，查看资源和事件，并可为指定上下文开启只读模式。
+- **排查 Pod 问题。** 实时查看 Pod 日志，检查上次容器实例的日志和 Pod 详情，打开交互式终端，以及管理本地端口转发。
+- **维护工作负载和编辑 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚，并在当前凭据权限内查看或编辑 Kubernetes 资源 YAML。
+- **查看 Helm 和集群信息。** 以只读方式查看 Helm Release、修订历史、清单和 values，并查看可用的 Kubernetes RBAC 绑定、Pod 或节点指标。
 
 ## 环境要求
 
@@ -33,7 +40,11 @@ xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
-应用使用继承的 `KUBECONFIG` 或默认的 `~/.kube/config`，也可以在设置中指定路径。请使用可信的 kubeconfig，其中的凭据插件可能执行本地命令。在工作台选择上下文和命名空间，操作权限取决于所用的 Kubernetes 凭据。如果仅需查看资源，可先使用只读上下文。
+## 连接 Kubernetes 集群
+
+1. 使用现有的 `KUBECONFIG` 或 `~/.kube/config`，也可以在设置中指定 kubeconfig。请使用可信的配置，其中的凭据插件可能执行本地命令。
+2. 在工作台选择 Kubernetes 上下文和命名空间。操作权限取决于所用的 Kubernetes 凭据。
+3. 如果只需查看资源，可在配置管理中为该上下文启用只读模式。
 
 终端集成需手动启用。在设置中复制并运行所提供的命令，会在 `.zshrc` 加入加载应用管理的 `environment.zsh` 的语句。现有设置和集成文件位于 `~/Library/Application Support/Superloo Workbench/`。
 

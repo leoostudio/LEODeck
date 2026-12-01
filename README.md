@@ -1,8 +1,15 @@
-# LEO Deck
+# LEO Deck — Kubernetes GUI for macOS
 
 [简体中文](README.zh-CN.md)
 
-LEO Deck is a native macOS desktop and menu bar app for working with Kubernetes. Switch contexts and namespaces, browse resources and events, inspect Pod logs, and manage port forwards from the same workspace. It also provides an interactive Pod terminal, workload maintenance actions, and a read-only Helm release browser.
+LEO Deck is an open-source Kubernetes desktop client and menu bar app for macOS. It uses `kubectl` and your existing kubeconfig to browse clusters, switch contexts and namespaces, and troubleshoot workloads from a native Mac interface.
+
+## Kubernetes features
+
+- **Cluster and resource browsing.** Switch Kubernetes contexts and namespaces, explore resources and events, and set a context to read-only mode.
+- **Pod troubleshooting.** Follow live Pod logs, inspect previous container logs and Pod details, open an interactive shell, and manage local port forwarding.
+- **Workload operations and YAML.** Check rollout status, restart, scale, or roll back supported workloads, and review or edit Kubernetes resource YAML with the permissions of your selected credentials.
+- **Helm and cluster visibility.** Browse Helm releases, revision history, manifests, and values in read-only mode. Inspect Kubernetes RBAC bindings and Pod or node metrics where available.
 
 ## Requirements
 
@@ -33,7 +40,11 @@ xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
-In Settings, choose a kubeconfig if you need to override the inherited `KUBECONFIG` or the default `~/.kube/config`. Use a trusted configuration, since Kubernetes credential plugins can run local commands. Select a context and namespace in the workspace. Operations use the permissions of the selected Kubernetes credentials. Start with a read-only context if you only need to inspect resources.
+## Connect to a Kubernetes cluster
+
+1. Use your existing `KUBECONFIG` or `~/.kube/config`, or choose a kubeconfig in Settings. Use a trusted configuration, since Kubernetes credential plugins can run local commands.
+2. Select a Kubernetes context and namespace in the workspace. LEO Deck uses the permissions of the selected Kubernetes credentials.
+3. If you only need to inspect resources, enable read-only mode for that context in the configuration manager.
 
 Terminal integration is opt-in. Settings provides a command you can run to add a source line to `.zshrc` for the app-managed `environment.zsh`. The existing settings and integration files live under `~/Library/Application Support/Superloo Workbench/`.
 

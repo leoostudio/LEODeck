@@ -7,6 +7,7 @@
 
 /* Begin PBXBuildFile section */
         000000000000000000000011 /* LEOStudioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000021; };
+        000000000000000000000169 /* StudioAboutWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000168; };
         000000000000000000000012 /* WorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000022; };
         000000000000000000000013 /* WorkbenchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000023; };
         000000000000000000000014 /* Environment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000024; };
@@ -77,6 +78,7 @@
 /* Begin PBXFileReference section */
         000000000000000000000020 /* LEO Deck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "LEO Deck.app"; sourceTree = BUILT_PRODUCTS_DIR; };
         000000000000000000000021 /* LEOStudioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LEOStudioApp.swift; sourceTree = "<group>"; };
+        000000000000000000000168 /* StudioAboutWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAboutWindow.swift; sourceTree = "<group>"; };
         000000000000000000000022 /* WorkbenchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchView.swift; sourceTree = "<group>"; };
         000000000000000000000023 /* WorkbenchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchModel.swift; sourceTree = "<group>"; };
         000000000000000000000024 /* Environment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Environment.swift; sourceTree = "<group>"; };
@@ -169,6 +171,7 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000021 /* LEOStudioApp.swift */,
+                000000000000000000000168 /* StudioAboutWindow.swift */,
             );
             path = App;
             sourceTree = "<group>";
@@ -334,6 +337,7 @@
             buildActionMask = 2147483647;
             files = (
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
+                000000000000000000000169 /* StudioAboutWindow.swift in Sources */,
                 000000000000000000000014, 000000000000000000000015, 000000000000000000000016,
                 000000000000000000000105,
                 000000000000000000000017, 000000000000000000000018, 000000000000000000000019,
