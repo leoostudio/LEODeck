@@ -452,9 +452,12 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private func containerBudget(_ label: String, budget: DesktopCompute, usage: DesktopCompute?) -> some View {
-        if !budget.title.isEmpty {
+        let budgetTitle = budget.title
+        if !budgetTitle.isEmpty {
             let ratio = usage?.percentages(of: budget) ?? ""
-            Text(label + " · " + budget.title + (ratio.isEmpty ? "" : " (" + ratio + ")"))
+            let summary = "\(label) · \(budgetTitle)"
+            let text = ratio.isEmpty ? summary : "\(summary) (\(ratio))"
+            Text(verbatim: text)
                 .foregroundStyle(.secondary).monospacedDigit()
         }
     }
