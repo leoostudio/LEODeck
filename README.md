@@ -24,10 +24,10 @@ Install the tools you need separately. LEO Deck finds them on its process `PATH`
 
 ## Build and launch
 
-From the repository root, open `LEOStudio.xcodeproj` in Xcode, select the shared `LEOStudio` scheme, and run it. The command-line equivalent is:
+From the repository root, open `LEODeck.xcodeproj` in Xcode, select the shared `LEODeck` scheme, and run it. The command-line equivalent is:
 
 ```sh
-xcodebuild -project LEOStudio.xcodeproj -scheme LEOStudio \
+xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
   -configuration Debug -destination 'platform=macOS' \
   -derivedDataPath .build/Debug build
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'

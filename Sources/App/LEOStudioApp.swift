@@ -467,11 +467,31 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func showAbout() {
+        let repository = "leoostudio/LEODeck"
+        let contactEmail = "leoroam@icloud.com"
+        let motto = "Not everything needs to be perfect. Sometimes, it just needs to exist first."
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .center
+        let creditText = [
+            DeckBrand.credit,
+            motto,
+            "\(studioText("GitHub 仓库"))\n\(repository)",
+            "\(studioText("联系邮箱"))\n\(contactEmail)"
+        ].joined(separator: "\n\n")
+        let credits = NSMutableAttributedString(
+            string: creditText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                .paragraphStyle: paragraphStyle
+            ]
+        )
+        credits.addAttribute(.link, value: "https://github.com/\(repository)",
+                             range: (creditText as NSString).range(of: repository))
+        credits.addAttribute(.link, value: "mailto:\(contactEmail)",
+                             range: (creditText as NSString).range(of: contactEmail))
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: DeckBrand.name,
-            .credits: NSAttributedString(string: DeckBrand.credit, attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-            ])
+            .credits: credits
         ])
     }
 

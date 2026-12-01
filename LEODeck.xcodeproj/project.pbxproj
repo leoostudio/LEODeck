@@ -284,13 +284,13 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-        000000000000000000000040 /* LEOStudio */ = {
+        000000000000000000000040 /* LEODeck */ = {
             isa = PBXNativeTarget;
             buildConfigurationList = 000000000000000000000071;
             buildPhases = (000000000000000000000060, 000000000000000000000061);
             buildRules = ();
             dependencies = ();
-            name = LEOStudio;
+            name = LEODeck;
             productName = "LEO Deck";
             productReference = 000000000000000000000020;
             productType = "com.apple.product-type.application";
@@ -430,7 +430,7 @@
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 MARKETING_VERSION = 0.2.0;
-                PRODUCT_BUNDLE_IDENTIFIER = studio.superloo.workbench;
+                PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
             };
@@ -446,7 +446,7 @@
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 MARKETING_VERSION = 0.2.0;
-                PRODUCT_BUNDLE_IDENTIFIER = studio.superloo.workbench;
+                PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
             };

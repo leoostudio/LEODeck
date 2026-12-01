@@ -12,8 +12,8 @@ trap 'exit 143' TERM
 
 printf '正在构建 %s（Release，arm64）…\n' "$app_name"
 /usr/bin/xcodebuild \
-    -project "$project_root/LEOStudio.xcodeproj" \
-    -scheme LEOStudio \
+    -project "$project_root/LEODeck.xcodeproj" \
+    -scheme LEODeck \
     -configuration Release \
     -destination 'generic/platform=macOS' \
     -derivedDataPath "$work_dir/DerivedData" \

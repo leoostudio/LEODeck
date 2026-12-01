@@ -24,10 +24,10 @@ LEO Deck 是原生 macOS Kubernetes 桌面和菜单栏工具。可以在同一�
 
 ## 构建和运行
 
-用 Xcode 打开 `LEOStudio.xcodeproj`，选择共享 scheme `LEOStudio` 后运行。也可以在仓库根目录执行：
+用 Xcode 打开 `LEODeck.xcodeproj`，选择共享 scheme `LEODeck` 后运行。也可以在仓库根目录执行：
 
 ```sh
-xcodebuild -project LEOStudio.xcodeproj -scheme LEOStudio \
+xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
   -configuration Debug -destination 'platform=macOS' \
   -derivedDataPath .build/Debug build
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'

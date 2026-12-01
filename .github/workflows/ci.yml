@@ -24,7 +24,7 @@ jobs:
           python3 --version
       - name: Build the shared scheme
         run: |
-          xcodebuild -project LEOStudio.xcodeproj -scheme LEOStudio \
+          xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
             -configuration Debug -destination 'platform=macOS' \
             -derivedDataPath .build/Debug build
       - name: Run smoke tests
