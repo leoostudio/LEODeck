@@ -11,6 +11,8 @@ LEO Deck 是面向 macOS 的开源 Kubernetes 桌面客户端和菜单栏应用�
 - **维护工作负载和编辑 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚，并在当前凭据权限内查看或编辑 Kubernetes 资源 YAML。
 - **查看 Helm 和集群信息。** 以只读方式查看 Helm Release、修订历史、清单和 values，并查看可用的 Kubernetes RBAC 绑定、Pod 或节点指标。
 
+桌面工作台的集群、RBAC、更多资源和工具默认隐藏，可在**设置 → 通用 → Beta 功能**中分别开启。
+
 ## 环境要求
 
 - 运行应用需要 macOS 26 或更新版本。

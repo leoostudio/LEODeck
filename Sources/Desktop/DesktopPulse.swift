@@ -144,7 +144,7 @@ struct DesktopPulse: View {
             HStack {
                 Label(section.title, systemImage: section.resource?.symbol ?? "chart.bar.xaxis").font(.headline)
                 Spacer()
-                if let kind = section.resource {
+                if let kind = section.resource, workspace.showsResource(kind) {
                     Button { workspace.setKind(kind) } label: { Image(systemName: "arrow.right") }
                         .buttonStyle(.plain)
                         .accessibilityLabel(studioText("打开 \(section.title)"))
@@ -208,13 +208,15 @@ struct DesktopPulse: View {
         }
     }
 
-    private func targetLink(_ title: String, target: DesktopResourceReference) -> some View {
-        Button { workspace.navigate(to: target) } label: {
-            Text(title).lineLimit(2).truncationMode(.middle)
-                .multilineTextAlignment(.leading)
+    @ViewBuilder private func targetLink(_ title: String, target: DesktopResourceReference) -> some View {
+        let name = Text(title).lineLimit(2).truncationMode(.middle)
+            .multilineTextAlignment(.leading).help(title)
+        if workspace.showsResource(target.kind) {
+            Button { workspace.navigate(to: target) } label: { name }
+                .buttonStyle(.link)
+        } else {
+            name.textSelection(.enabled)
         }
-        .buttonStyle(.link)
-        .help(title)
     }
 
     private func scopeText(_ title: String) -> some View {

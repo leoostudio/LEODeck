@@ -62,8 +62,10 @@ struct DesktopSnapshotSheet: View {
                 workspace.maintenance.record(studioText("保存资源快照"),
                     target: .init(connection: request.connection, resource: request.resource),
                     detail: studioText("已保存快照"), failed: false)
-                workspace.openAuxiliary(.snapshots)
-                dismiss()
+                if current {
+                    workspace.openAuxiliary(.snapshots)
+                    dismiss()
+                }
             } catch { fail(error) }
         }
     }

@@ -72,12 +72,15 @@ private struct XRayBranch: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(studioText(expanded ? "折叠分支" : "展开分支") + " " + target.name)
                 }
-                Button { workspace.inspectXRay(target, request: request) } label: {
-                    Label(target.name, systemImage: target.kind.symbol)
-                        .fontWeight(.medium)
-                        .fixedSize(horizontal: false, vertical: true)
+                let name = Label(target.name, systemImage: target.kind.symbol)
+                    .fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
+                if workspace.showsResource(target.kind) {
+                    Button { workspace.inspectXRay(target, request: request) } label: { name }
+                        .buttonStyle(.link)
+                } else {
+                    name.textSelection(.enabled)
                 }
-                .buttonStyle(.link)
                 VStack(alignment: .leading, spacing: 2) {
                     if let label {
                         let category = DesktopRelationCategory(label: label)

@@ -16,13 +16,13 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var lastResourceClick: DesktopResourceRow.ID?
     private var inspectorClick: Task<Void, Never>?
 
-    init(workbench: WorkbenchModel, maintenance: MaintenanceSessions,
+    init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
          openSettings: @escaping () -> Void, configureKubectl: @escaping () -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
         self.didClose = didClose
-        let workspace = DesktopWorkspace(maintenance: maintenance)
+        let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences)
         self.workspace = workspace
         let visibleFrame = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
         let size = NSSize(width: min(1210, visibleFrame.width - 44), height: min(785, visibleFrame.height - 46))
@@ -1193,7 +1193,7 @@ struct DesktopCommandPalette: View {
             entries.append(Entry("xray", studioText("展开依赖树"), studioText("操作"), "point.3.connected.trianglepath.dotted", ["xray", "usedby"]) {
                 workspace.openXRay(row)
             })
-            if row.reference.uid != nil {
+            if workspace.shows(.tools), row.reference.uid != nil {
                 entries.append(Entry("capture-snapshot", studioText("保存资源快照…"), studioText("操作"), "archivebox",
                                      ["save snapshot", "dump"]) { workspace.presentSnapshot(row) })
             }
@@ -1216,20 +1216,18 @@ struct DesktopCommandPalette: View {
                 })
             }
         }
-        entries.append(Entry("pulse", studioText("Pulse 集群概览"), studioText("工具"), "waveform.path.ecg",
-                             ["pulse", "health"]) {
-            workspace.closeXRay()
-            workspace.closeRBACSubjects()
-            workspace.closeAuxiliary()
-            workspace.showingPulse = true
-        })
-        entries.append(Entry("snapshots", studioText("资源快照"), studioText("工具"), "archivebox", ["snapshots", "screendump", "sd"]) {
-            workspace.openAuxiliary(.snapshots)
-        })
-        entries.append(Entry("helm", "Helm", studioText("工具"), "shippingbox", ["helm", "releases"]) {
-            workspace.openAuxiliary(.helm)
-        })
-        if workspace.connection != nil {
+        if workspace.shows(.tools) {
+            entries.append(Entry("pulse", studioText("Pulse 集群概览"), studioText("工具"), "waveform.path.ecg",
+                                 ["pulse", "health"], action: workspace.openPulse))
+            entries.append(Entry("snapshots", studioText("资源快照"), studioText("工具"), "archivebox", ["snapshots", "screendump", "sd"]) {
+                workspace.openAuxiliary(.snapshots)
+            })
+            entries.append(Entry("helm", "Helm", studioText("工具"), "shippingbox", ["helm", "releases"]) {
+                workspace.openAuxiliary(.helm)
+            })
+            entries.append(Entry("quick", studioText("打开快操作"), studioText("工具"), "bolt.circle", ["tools", "commands"], action: openQuickCommands))
+        }
+        if workspace.shows(.rbac), workspace.connection != nil {
             entries.append(Entry("rbac-subjects", studioText("RBAC 主体"), "RBAC", "person.2", ["subjects", "can-i"]) {
                 workspace.openRBACSubjects()
             })
@@ -1246,16 +1244,17 @@ struct DesktopCommandPalette: View {
             entries.append(Entry("session-" + tab.rawValue, StudioTranslations.lookup(tab.rawValue), studioText("会话"), "rectangle.bottomthird.inset.filled",
                                  aliases) { workspace.showSessions(tab) })
         }
-        entries.append(Entry("quick", studioText("打开快操作"), studioText("工具"), "bolt.circle", ["tools", "commands"], action: openQuickCommands))
-        entries.append(Entry("settings", studioText("打开设置"), studioText("工具"), "gearshape", ["settings"], action: openSettings))
-        entries += DesktopResourceKind.allCases.map { kind in
+        entries.append(Entry("settings", studioText("打开设置"), studioText("设置"), "gearshape", ["settings"], action: openSettings))
+        entries += DesktopResourceKind.allCases.filter { workspace.showsResource($0) }.map { kind in
             Entry("kind-" + kind.rawValue, kind.title, StudioTranslations.lookup(kind.group.rawValue), kind.symbol,
                   [kind.rawValue] + kind.aliases) { workspace.setKind(kind) }
         }
-        entries += workspace.discovered.map { api in
-            let kind = DesktopResourceKind.discovered(api)
-            return Entry("api-" + api.argument, api.kind, api.groupVersion, kind.symbol,
-                         [api.name, api.singularName, api.argument, api.group] + api.shortNames) { workspace.setKind(kind) }
+        if workspace.shows(.moreResources) {
+            entries += workspace.discovered.map { api in
+                let kind = DesktopResourceKind.discovered(api)
+                return Entry("api-" + api.argument, api.kind, api.groupVersion, kind.symbol,
+                             [api.name, api.singularName, api.argument, api.group] + api.shortNames) { workspace.setKind(kind) }
+            }
         }
         entries += workbench.contexts.map { context in
             Entry("ctx-" + context.name, context.name, "Context", "server.rack",

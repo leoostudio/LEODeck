@@ -37,7 +37,8 @@ final class StudioSettingsNavigation: ObservableObject {
 final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate {
     let navigation = StudioSettingsNavigation()
 
-    init(model: WorkbenchModel, chooseFile: @escaping (@escaping (URL) -> Void) -> Void,
+    init(model: WorkbenchModel, betaPreferences: DesktopBetaPreferences,
+         chooseFile: @escaping (@escaping (URL) -> Void) -> Void,
          editQuickActions: @escaping () -> Void) {
         let size = NSSize(width: 748, height: 550)
         let minimum = NSSize(width: 640, height: 460)
@@ -51,7 +52,8 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
         window.isExcludedFromWindowsMenu = true
         window.titlebarAppearsTransparent = true
         let host = NSHostingController(rootView: StudioSettingsView(
-            model: model, navigation: navigation, chooseFile: chooseFile, editQuickActions: editQuickActions
+            model: model, navigation: navigation, betaPreferences: betaPreferences,
+            chooseFile: chooseFile, editQuickActions: editQuickActions
         ).frame(minWidth: minimum.width, minHeight: minimum.height).studioLocalized())
         host.sizingOptions = [.minSize]
         window.contentViewController = host
@@ -74,6 +76,7 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
 struct StudioSettingsView: View {
     @ObservedObject var model: WorkbenchModel
     @ObservedObject var navigation: StudioSettingsNavigation
+    @ObservedObject var betaPreferences: DesktopBetaPreferences
     let chooseFile: (@escaping (URL) -> Void) -> Void
     let editQuickActions: () -> Void
 
@@ -172,6 +175,15 @@ struct StudioSettingsView: View {
                 ForEach(StudioLanguage.allCases) { Text($0.label).tag($0) }
             }
             .accessibilityIdentifier("studioLanguagePicker")
+            Section(studioText("Beta 功能")) {
+                ForEach(DesktopBetaFeature.allCases) { feature in
+                    Toggle(feature.title, isOn: Binding(
+                        get: { betaPreferences.enabled.contains(feature) },
+                        set: { betaPreferences.setEnabled($0, for: feature) }
+                    ))
+                    .accessibilityIdentifier("betaFeature." + feature.rawValue)
+                }
+            }
             Section(studioText("日志")) {
                 Picker(studioText("Pod 日志级别颜色"), selection: Binding(get: { model.podLogColor }, set: model.setPodLogColor)) {
                     ForEach(PodLogColorMode.allCases) { Text($0.title).tag($0) }

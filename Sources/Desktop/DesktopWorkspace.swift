@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -47,6 +48,7 @@ enum DesktopSessionTab: String, CaseIterable, Identifiable {
 @MainActor
 final class DesktopWorkspace: ObservableObject {
     let maintenance: MaintenanceSessions
+    @Published private(set) var betaFeatures: Set<DesktopBetaFeature>
     @Published private(set) var connection: DesktopConnection?
     @Published private(set) var contextName: String?
     @Published private(set) var namespace: DesktopNamespace = .named("default")
@@ -70,7 +72,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var discovering = false
     @Published private(set) var navigationIssue: String?
     @Published private(set) var canNavigateBack = false
-    @Published var showingPulse = false
+    @Published private(set) var showingPulse = false
     @Published private(set) var auxiliaryPage: DesktopAuxiliaryPage?
     @Published private(set) var auxiliaryRevision = UUID()
     @Published var snapshotRequest: DesktopSnapshotRequest?
@@ -135,6 +137,8 @@ final class DesktopWorkspace: ObservableObject {
     private var closed = false
     private var discoveryGeneration = UUID()
     private var watchSubscription: DesktopWatchSubscription?
+    private var betaUpdates: AnyCancellable?
+    private var previousKinds: [DesktopResourceKind] = []
     private var history: [NavigationStep] = []
     private var restoringTab: DesktopInspectorTab?
 
@@ -149,9 +153,53 @@ final class DesktopWorkspace: ObservableObject {
         let tab: DesktopInspectorTab
     }
 
-    init(maintenance: MaintenanceSessions) { self.maintenance = maintenance }
+    init(maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences) {
+        self.maintenance = maintenance
+        betaFeatures = betaPreferences.enabled
+        betaUpdates = betaPreferences.$enabled.sink { [weak self] in self?.updateBetaFeatures($0) }
+    }
 
-    convenience init() { self.init(maintenance: MaintenanceSessions()) }
+    func shows(_ feature: DesktopBetaFeature) -> Bool { betaFeatures.contains(feature) }
+
+    func showsResourceGroup(_ group: DesktopResourceGroup) -> Bool {
+        group.betaFeature.map { shows($0) } ?? true
+    }
+
+    func showsResource(_ kind: DesktopResourceKind) -> Bool { showsResourceGroup(kind.group) }
+
+    private func updateBetaFeatures(_ enabled: Set<DesktopBetaFeature>) {
+        guard enabled != betaFeatures else { return }
+        let disabled = betaFeatures.subtracting(enabled)
+        betaFeatures = enabled
+
+        if disabled.contains(.tools) {
+            showingPulse = false
+            closeAuxiliary()
+        }
+        if disabled.contains(.rbac) { closeRBACSubjects() }
+        if disabled.contains(.moreResources) {
+            showingResourceCatalog = false
+            clearDiscovery()
+        }
+        if let snapshotRequest, !shows(.tools) || !showsResource(snapshotRequest.resource.kind) {
+            self.snapshotRequest = nil
+        }
+        if !disabled.isEmpty {
+            history.removeAll { !showsResource($0.request.kind) }
+            canNavigateBack = !history.isEmpty
+        }
+        if !showsResource(kind) {
+            nodeMaintenance = nil
+            resourceMutation = nil
+            batchRequest = nil
+            changeKind(previousKinds.last(where: { showsResource($0) }) ?? .pods, preservingPage: true)
+        } else if let xraySelection, !showsResource(xraySelection.kind) {
+            self.xraySelection = nil
+            xrayRow = nil
+            xrayIssue = nil
+            compactInspectorOpen = false
+        }
+    }
 
     var request: DesktopListRequest? {
         connection.map {
@@ -278,11 +326,20 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func setKind(_ value: DesktopResourceKind) {
+        guard showsResource(value) else { return }
         if showingPulse { showingPulse = false }
         closeAuxiliary()
         closeXRay()
         closeRBACSubjects()
+        changeKind(value)
+    }
+
+    private func changeKind(_ value: DesktopResourceKind, preservingPage: Bool = false) {
         guard value != kind || relatedOwner != nil else { return }
+        if value != kind, showsResource(kind) {
+            previousKinds.removeAll { $0 == kind }
+            previousKinds.append(kind)
+        }
         setBatchMode(false)
         kind = value
         navigationIssue = nil
@@ -295,7 +352,7 @@ final class DesktopWorkspace: ObservableObject {
         invertSearch = false
         warningsOnly = false
         sortOrder = [.init()]
-        clearResult()
+        clearResult(preservingPage: preservingPage)
     }
 
     func applyLabels(_ value: String) {
@@ -515,6 +572,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func navigate(to resource: DesktopResourceReference, remember: Bool = false) {
+        guard showsResource(resource.kind) else { return }
         if remember, let request, let selected = selectedRow?.reference {
             history.append(.init(request: request, resource: selected, search: search, searchMode: searchMode, invertSearch: invertSearch,
                                  warningsOnly: warningsOnly, sortOrder: sortOrder, tab: inspectorTab))
@@ -555,7 +613,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func discover(for requested: DesktopConnection?) async {
-        guard let requested, requested == connection, !closed else { return }
+        guard shows(.moreResources), let requested, requested == connection, !closed, !Task.isCancelled else { return }
         let generation = UUID()
         discoveryGeneration = generation
         discovering = true
@@ -573,16 +631,25 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    private func resetDiscovery() {
+    func openResourceCatalog() {
+        if shows(.moreResources) { showingResourceCatalog = true }
+    }
+
+    private func clearDiscovery() {
         discoveryGeneration = UUID()
         discovered = []
         discoveryIssue = nil
         discovering = false
+    }
+
+    private func resetDiscovery() {
+        clearDiscovery()
         navigationIssue = nil
         history = []
         canNavigateBack = false
         restoringTab = nil
         if case .discovered = kind { setKind(.pods) }
+        previousKinds = []
     }
 
     func showPods(for owner: DesktopResourceReference) {
@@ -606,7 +673,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func inspectXRay(_ resource: DesktopResourceReference, request: DesktopXRayRequest) {
-        guard xrayRequest == request, connection == request.connection else { return }
+        guard showsResource(resource.kind), xrayRequest == request, connection == request.connection else { return }
         if compactResourceLayout { inspectSelection() }
         guard xraySelection != resource else { return }
         xraySelection = resource
@@ -637,7 +704,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func openRBACSubjects(_ subject: DesktopRBACSubject? = nil, checkResource: DesktopResourceReference? = nil) {
-        guard let connection else { return }
+        guard shows(.rbac), let connection else { return }
         closeXRay()
         closeAuxiliary()
         showingPulse = false
@@ -648,7 +715,16 @@ final class DesktopWorkspace: ObservableObject {
         if rbacSubjectRequest != nil { rbacSubjectRequest = nil }
     }
 
+    func openPulse() {
+        guard shows(.tools) else { return }
+        closeXRay()
+        closeRBACSubjects()
+        closeAuxiliary()
+        showingPulse = true
+    }
+
     func openAuxiliary(_ page: DesktopAuxiliaryPage) {
+        guard shows(.tools) else { return }
         closeXRay()
         closeRBACSubjects()
         showingPulse = false
@@ -661,7 +737,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentSnapshot(_ row: DesktopResourceRow) {
-        guard let connection, row.reference.uid != nil, filledRequest == request,
+        guard shows(.tools), showsResource(row.reference.kind), let connection, row.reference.uid != nil, filledRequest == request,
               rows.contains(where: { $0.reference == row.reference }) else { return }
         snapshotRequest = .init(connection: connection, namespace: namespace, resource: row.reference)
     }
@@ -815,17 +891,20 @@ final class DesktopWorkspace: ObservableObject {
 
     func close() {
         closed = true
+        betaUpdates?.cancel()
         stopWatch()
         connection = nil
         logs.forEach { $0.stop() }
         containerSessions.forEach { $0.stop() }
     }
 
-    private func clearResult() {
+    private func clearResult(preservingPage: Bool = false) {
         stopWatch()
-        if auxiliaryPage != nil { auxiliaryRevision = UUID() }
+        if !preservingPage {
+            if auxiliaryPage != nil { auxiliaryRevision = UUID() }
+            closeRBACSubjects()
+        }
         closeXRay()
-        closeRBACSubjects()
         updateLogScopes()
         clearBatchMarks()
         rows = []

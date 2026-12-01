@@ -21,6 +21,7 @@ enum LEOStudioApp {
 final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model: WorkbenchModel
     private let maintenance = MaintenanceSessions()
+    private let betaPreferences = DesktopBetaPreferences()
     private let panel = WorkbenchPanel()
     private var outsideClickMonitor: Any?
     private var filePicker: NSSavePanel?
@@ -135,7 +136,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
-                model: model, chooseFile: { [weak self] selection in self?.chooseFile(selection) },
+                model: model, betaPreferences: betaPreferences,
+                chooseFile: { [weak self] selection in self?.chooseFile(selection) },
                 editQuickActions: { [weak self] in self?.presentQuickActionEditor() }
             )
         }
@@ -176,7 +178,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         closePanel()
         let lastWindow = NSApp.mainWindow
         let controller = DesktopWindowController(
-            workbench: model, maintenance: maintenance,
+            workbench: model, maintenance: maintenance, betaPreferences: betaPreferences,
             openQuickCommands: { [weak self] workspace in
                 self?.showQuickCommands(from: workspace)
             },
@@ -235,6 +237,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func showQuickCommands(from workspace: DesktopWorkspace) {
+        guard workspace.shows(.tools) else { return }
         guard let name = workspace.contextName, let context = model.contexts.first(where: { $0.name == name }) else {
             model.navigate(to: .quick)
             showPanel()
@@ -259,7 +262,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 alert.addButton(withTitle: studioText("继续"))
                 alert.addButton(withTitle: studioText("取消"))
                 alert.beginSheetModal(for: window) { [weak self] response in
-                    guard response == .alertFirstButtonReturn else { return }
+                    guard response == .alertFirstButtonReturn, workspace.shows(.tools) else { return }
                     let namespace = choices.stringValue.trimmed
                     guard DesktopWorkspace.validNamespace(namespace) else {
                         let issue = NSAlert()

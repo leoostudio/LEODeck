@@ -9,6 +9,7 @@ struct MaintenanceSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try verifyPreferences(in: root)
+        verifyDesktopBetaPreferences()
         verifyLogLevels()
         verifyPodDescribe()
         try verifyResourceDiscovery()
@@ -603,6 +604,22 @@ struct MaintenanceSmoke {
         for line in ["handled ERROR", "WARD test", #"{"message":"WARN","nested":{"severity":"ERROR"}}"#] {
             check(PodLogStyle.parse(line as NSString) == nil, "leave unclassified messages neutral: \(line)")
         }
+    }
+
+    static func verifyDesktopBetaPreferences() {
+        let suite = "LEODeck.BetaFeatures." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = DesktopBetaPreferences(defaults: defaults)
+        check(preferences.enabled.isEmpty, "all four desktop Beta features are hidden by default")
+        for feature in DesktopBetaFeature.allCases {
+            preferences.setEnabled(true, for: feature)
+            check(preferences.enabled == [feature], "enabling \(feature) does not enable other groups")
+            check(DesktopBetaPreferences(defaults: defaults).enabled == [feature], "enabled feature survives reloading")
+            preferences.setEnabled(false, for: feature)
+            check(DesktopBetaPreferences(defaults: defaults).enabled.isEmpty, "disabling a feature survives reloading")
+        }
+        print("PASS desktop Beta feature defaults, independence and persistence")
     }
 
     static func verifyResourceDiscovery() throws {

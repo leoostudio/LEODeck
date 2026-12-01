@@ -11,6 +11,8 @@ LEO Deck is an open-source Kubernetes desktop client and menu bar app for macOS.
 - **Workload operations and YAML.** Check rollout status, restart, scale, or roll back supported workloads, and review or edit Kubernetes resource YAML with the permissions of your selected credentials.
 - **Helm and cluster visibility.** Browse Helm releases, revision history, manifests, and values in read-only mode. Inspect Kubernetes RBAC bindings and Pod or node metrics where available.
 
+**Settings → General → Beta Features** lets you show Cluster, RBAC, More Resources, and Tools independently in the desktop workspace. All four are hidden by default.
+
 ## Requirements
 
 - macOS 26 or later to run the app.

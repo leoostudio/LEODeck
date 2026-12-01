@@ -133,8 +133,12 @@ struct DesktopInspector: View {
     private var resourceActions: some View {
         Menu {
             Button(studioText("复制资源名称")) { copy(row.reference.name) }
-            Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }.disabled(row.reference.uid == nil)
-            Button(studioText("检查权限")) { workspace.openRBACSubjects(checkResource: row.reference) }
+            if workspace.shows(.tools) {
+                Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }.disabled(row.reference.uid == nil)
+            }
+            if workspace.shows(.rbac) {
+                Button(studioText("检查权限")) { workspace.openRBACSubjects(checkResource: row.reference) }
+            }
             if !row.namespace.isEmpty { Button(studioText("复制命名空间")) { copy(row.namespace) } }
             if row.pod != nil {
                 Button(studioText("查看日志")) { workspace.openLog(row) }
@@ -380,14 +384,17 @@ struct DesktopInspector: View {
     private func resourceLink(_ title: String, target: DesktopResourceReference) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Button { workspace.navigate(to: target, remember: true) } label: {
-                Text(target.name).lineLimit(2).truncationMode(.middle)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+            let name = Text(target.name).lineLimit(2).truncationMode(.middle)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(target.name)
+            if workspace.showsResource(target.kind) {
+                Button { workspace.navigate(to: target, remember: true) } label: { name }
+                    .buttonStyle(.link)
+                    .tint(target.kind.group == .network ? palette.network : palette.reference)
+            } else {
+                name.textSelection(.enabled)
             }
-            .buttonStyle(.link)
-            .tint(target.kind.group == .network ? palette.network : palette.reference)
-            .help(target.name)
         }
     }
 
@@ -489,20 +496,24 @@ struct DesktopInspector: View {
                                 .foregroundStyle(category.color(in: palette))
                                 .accessibilityAddTraits(.isHeader)
                             ForEach(groups[label] ?? []) { link in
-                                Button { workspace.navigate(to: link.target, remember: true) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(link.target.name).font(.callout.weight(.medium))
-                                            .lineLimit(2).truncationMode(.middle).help(link.target.name)
-                                        Text([link.target.kind.title, link.target.namespace]
-                                            .filter { !$0.isEmpty }.joined(separator: " · "))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                            .lineLimit(2).truncationMode(.middle)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                let details = VStack(alignment: .leading, spacing: 2) {
+                                    Text(link.target.name).font(.callout.weight(.medium))
+                                        .lineLimit(2).truncationMode(.middle).help(link.target.name)
+                                    Text([link.target.kind.title, link.target.namespace]
+                                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(2).truncationMode(.middle)
                                 }
-                                .buttonStyle(.link)
-                                .tint(category.color(in: palette))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                if workspace.showsResource(link.target.kind) {
+                                    Button { workspace.navigate(to: link.target, remember: true) } label: {
+                                        details.contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.link)
+                                    .tint(category.color(in: palette))
+                                } else {
+                                    details.textSelection(.enabled)
+                                }
                             }
                         }
                     }
@@ -773,7 +784,7 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private func subjectLinks(_ subjects: [DesktopRBACSubject]) -> some View {
-        if !subjects.isEmpty {
+        if workspace.shows(.rbac), !subjects.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 Text(studioText("授权主体")).font(.subheadline.bold())
                 ForEach(Array(Set(subjects)).sorted { $0.title < $1.title }) { subject in

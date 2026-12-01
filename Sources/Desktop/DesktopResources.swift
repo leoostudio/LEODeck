@@ -1,4 +1,38 @@
+import Combine
 import Foundation
+
+enum DesktopBetaFeature: String, CaseIterable, Identifiable {
+    case cluster, rbac, moreResources, tools
+
+    var id: Self { self }
+    var defaultsKey: String { "desktop.betaFeatures." + rawValue }
+
+    var title: String {
+        switch self {
+        case .cluster: studioText("集群")
+        case .rbac: "RBAC"
+        case .moreResources: studioText("更多资源")
+        case .tools: studioText("工具")
+        }
+    }
+}
+
+@MainActor
+final class DesktopBetaPreferences: ObservableObject {
+    @Published private(set) var enabled: Set<DesktopBetaFeature>
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        enabled = Set(DesktopBetaFeature.allCases.filter { defaults.bool(forKey: $0.defaultsKey) })
+    }
+
+    func setEnabled(_ isEnabled: Bool, for feature: DesktopBetaFeature) {
+        guard enabled.contains(feature) != isEnabled else { return }
+        defaults.set(isEnabled, forKey: feature.defaultsKey)
+        if isEnabled { enabled.insert(feature) } else { enabled.remove(feature) }
+    }
+}
 
 enum DesktopResourceGroup: String, CaseIterable {
     case workloads = "工作负载"
@@ -8,6 +42,15 @@ enum DesktopResourceGroup: String, CaseIterable {
     case cluster = "集群"
     case access = "RBAC"
     case discovered = "更多资源"
+
+    var betaFeature: DesktopBetaFeature? {
+        switch self {
+        case .cluster: .cluster
+        case .access: .rbac
+        case .discovered: .moreResources
+        case .workloads, .network, .storage, .configuration: nil
+        }
+    }
 }
 
 enum DesktopResourceKind: Hashable, Identifiable, Sendable {

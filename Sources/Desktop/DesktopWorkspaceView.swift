@@ -80,10 +80,10 @@ struct DesktopWorkspaceView: View {
         .onChange(of: workspace.findRequest) { resourceSearchFocused = true }
         .onChange(of: resourceSearchFocused) { workspace.resourceSearchActive = resourceSearchFocused }
         .task(id: workspace.connection) {
-            let connection = workspace.connection
-            async let namespaces: Void = workspace.loadNamespaces(for: connection)
-            async let discovery: Void = workspace.discover(for: connection)
-            _ = await (namespaces, discovery)
+            await workspace.loadNamespaces(for: workspace.connection)
+        }
+        .task(id: workspace.shows(.moreResources) ? workspace.connection : nil) { [connection = workspace.connection] in
+            await workspace.discover(for: connection)
         }
         .task(id: refreshPlan) { await refresh(refreshPlan) }
         .task(id: refreshPlan) {
@@ -469,7 +469,9 @@ struct DesktopWorkspaceView: View {
                         workspace.inspectorTab = .describe
                     }
                 }
-                Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }.disabled(row.reference.uid == nil)
+                if workspace.shows(.tools) {
+                    Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }.disabled(row.reference.uid == nil)
+                }
                 Button(studioText("展开依赖树")) { workspace.openXRay(row) }
                 if row.pod != nil {
                     Button(studioText("查看日志")) { workspace.openLog(row) }
@@ -656,10 +658,14 @@ struct DesktopResourceSidebar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("desktop.favoriteResourceTypes") private var storedFavorites = ""
     private var favorites: DesktopResourceFavorites { .init(storedFavorites) }
+    private var visibleFavorites: [DesktopResourceKind] { favorites.kinds.filter { workspace.showsResource($0) } }
+    private var visibleGroups: [DesktopResourceGroup] {
+        DesktopResourceGroup.allCases.filter { workspace.showsResourceGroup($0) }
+    }
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var compact: Bool { workspace.sidebarMode == .icons }
     private var shortcuts: [DesktopResourceKind] {
-        [.pods, .deployments, .services, .nodes, .events].filter { !favorites.contains($0) }
+        [.pods, .deployments, .services, .nodes, .events].filter { workspace.showsResource($0) && !favorites.contains($0) }
     }
     private var selectedKind: DesktopResourceKind? {
         workspace.showingPulse || workspace.rbacSubjectRequest != nil || workspace.auxiliaryPage != nil ? nil : workspace.kind
@@ -701,10 +707,10 @@ struct DesktopResourceSidebar: View {
         List(selection: Binding<DesktopResourceKind?>(get: { selectedKind }, set: {
             if let kind = $0 { workspace.setKind(kind) }
         })) {
-            if !favorites.kinds.isEmpty {
-                Section(studioText("收藏")) { ForEach(favorites.kinds) { sidebarRow($0) } }
+            if !visibleFavorites.isEmpty {
+                Section(studioText("收藏")) { ForEach(visibleFavorites) { sidebarRow($0) } }
             }
-            ForEach(DesktopResourceGroup.allCases, id: \.self) { group in
+            ForEach(visibleGroups, id: \.self) { group in
                 let kinds = DesktopResourceKind.allCases.filter { $0.group == group && !favorites.contains($0) }
                 if !kinds.isEmpty || group == .access {
                     Section(StudioTranslations.lookup(group.rawValue)) {
@@ -715,11 +721,16 @@ struct DesktopResourceSidebar: View {
                     }
                 }
             }
-            Section(studioText("更多资源")) {
-                resourceCatalog.buttonStyle(.plain)
-                if case .discovered = workspace.kind { sidebarRow(workspace.kind) }
+            if workspace.shows(.moreResources) {
+                Section(studioText("更多资源")) {
+                    resourceCatalog.buttonStyle(.plain)
+                    if case .discovered = workspace.kind { sidebarRow(workspace.kind) }
+                }
             }
-            Section(studioText("工具")) { toolActions.buttonStyle(.plain) }
+            if workspace.shows(.tools) {
+                Section(studioText("工具")) { toolActions.buttonStyle(.plain) }
+            }
+            Section { settingsAction.buttonStyle(.plain) }
         }
         .listStyle(.sidebar)
     }
@@ -727,11 +738,11 @@ struct DesktopResourceSidebar: View {
     private var iconSidebar: some View {
         ScrollView {
             VStack(spacing: 3) {
-                ForEach(favorites.kinds) { compactRow($0) }
-                if !favorites.kinds.isEmpty && !shortcuts.isEmpty { Divider().padding(.vertical, 3) }
+                ForEach(visibleFavorites) { compactRow($0) }
+                if !visibleFavorites.isEmpty && !shortcuts.isEmpty { Divider().padding(.vertical, 3) }
                 ForEach(shortcuts) { compactRow($0) }
                 Divider().padding(.vertical, 3)
-                moreResources
+                moreNavigation
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 8)
@@ -739,11 +750,11 @@ struct DesktopResourceSidebar: View {
         .scrollIndicators(.hidden)
     }
 
-    private var moreResources: some View {
-        let directlyAvailable = shortcuts + favorites.kinds
+    private var moreNavigation: some View {
+        let directlyAvailable = shortcuts + visibleFavorites
         let active = selectedKind.map { !directlyAvailable.contains($0) } ?? true
         return Menu {
-            ForEach(DesktopResourceGroup.allCases, id: \.self) { group in
+            ForEach(visibleGroups, id: \.self) { group in
                 let kinds = DesktopResourceKind.allCases.filter { $0.group == group && !directlyAvailable.contains($0) }
                 if !kinds.isEmpty || group == .access {
                     Section(StudioTranslations.lookup(group.rawValue)) {
@@ -756,13 +767,18 @@ struct DesktopResourceSidebar: View {
                     }
                 }
             }
-            Section(studioText("更多资源")) {
-                resourceCatalog
-                if case .discovered = workspace.kind {
-                    Button(workspace.kind.title) { workspace.setKind(workspace.kind) }
+            if workspace.shows(.moreResources) {
+                Section(studioText("更多资源")) {
+                    resourceCatalog
+                    if case .discovered = workspace.kind {
+                        Button(workspace.kind.title) { workspace.setKind(workspace.kind) }
+                    }
                 }
             }
-            Section(studioText("工具")) { toolActions }
+            if workspace.shows(.tools) {
+                Section(studioText("工具")) { toolActions }
+            }
+            Section { settingsAction }
         } label: {
             DesktopSidebarIcon(symbol: "ellipsis", selected: active)
                 .frame(width: 34, height: 30)
@@ -771,13 +787,13 @@ struct DesktopResourceSidebar: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .accessibilityLabel(studioText("更多资源"))
+        .accessibilityLabel(studioText("更多导航"))
         .accessibilityIdentifier("desktopSidebarMore")
-        .help(studioText("更多资源"))
+        .help(studioText("更多导航"))
     }
 
     private var resourceCatalog: some View {
-        Button { workspace.showingResourceCatalog = true } label: {
+        Button(action: workspace.openResourceCatalog) {
             navigationLabel(studioText("浏览 API 资源…"), symbol: "square.stack.3d.up")
         }
         .accessibilityIdentifier("desktopResourceCatalog")
@@ -792,12 +808,7 @@ struct DesktopResourceSidebar: View {
     }
 
     @ViewBuilder private var toolActions: some View {
-        Button {
-            workspace.closeXRay()
-            workspace.closeRBACSubjects()
-            workspace.closeAuxiliary()
-            workspace.showingPulse = true
-        } label: {
+        Button(action: workspace.openPulse) {
             navigationLabel(studioText("Pulse 集群概览"), symbol: "waveform.path.ecg", selected: workspace.showingPulse)
         }
         .accessibilityIdentifier("desktopOpenPulse")
@@ -810,7 +821,11 @@ struct DesktopResourceSidebar: View {
         }
         .accessibilityIdentifier("desktopOpenHelm")
         Button(action: openQuickCommands) { navigationLabel(studioText("快操作"), symbol: "bolt.circle") }
+    }
+
+    private var settingsAction: some View {
         Button(action: openSettings) { navigationLabel(studioText("设置"), symbol: "gearshape") }
+            .accessibilityIdentifier("desktopOpenSettings")
     }
 
     @ViewBuilder private func navigationLabel(_ title: String, symbol: String, selected: Bool = false) -> some View {
