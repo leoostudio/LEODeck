@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 @main
 @MainActor
@@ -9,6 +10,7 @@ struct MaintenanceSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try verifyPreferences(in: root)
+        try await verifyUpdateChecks()
         verifyLogLevels()
         verifyPodDescribe()
         try verifyResourceDiscovery()
@@ -362,6 +364,53 @@ struct MaintenanceSmoke {
 
     static func check(_ condition: @autoclosure () -> Bool, _ label: String) {
         if !condition() { fatalError(label) }
+    }
+
+    static func verifyUpdateChecks() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ReleaseFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        func query(tag: String, draft: Bool = false, prerelease: Bool = false, status: Int = 200) async throws -> StudioReleaseCheck {
+            ReleaseFixture.response.withLock {
+                $0 = (status, Data("""
+                    {"tag_name":"\(tag)","draft":\(draft),"prerelease":\(prerelease),"html_url":"https://example.invalid"}
+                    """.utf8))
+            }
+            return try await StudioReleaseCheck.check(currentVersion: "0.2.0", session: session)
+        }
+
+        let newer = try await query(tag: "v0.10.0")
+        let releasePage = URL(string: "https://github.com/leoostudio/LEODeck/releases/tag/v0.10.0")!
+        check(newer == .update(version: "0.10.0", page: releasePage), "checks numeric versions and opens the official release page")
+        let same = try await query(tag: "v0.2")
+        let older = try await query(tag: "0.1.9")
+        check(same == .upToDate && older == .upToDate, "equal and older releases do not offer updates")
+        let draft = try await query(tag: "v9.0.0", draft: true)
+        let preview = try await query(tag: "v9.0.0-rc.1", prerelease: true)
+        let missing = try await query(tag: "", status: 404)
+        check(draft == .noPublishedRelease && preview == .noPublishedRelease && missing == .noPublishedRelease,
+              "drafts, prereleases, and missing releases do not offer updates")
+        ReleaseFixture.response.withLock {
+            $0 = (200, Data("""
+                [{"tag_name":"v0.3.0","draft":false,"prerelease":false},
+                 {"tag_name":"v0.10.0","draft":false,"prerelease":true},
+                 {"tag_name":"v9.0.0","draft":true,"prerelease":true}]
+                """.utf8))
+        }
+        let optedIn = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true, session: session)
+        check(optedIn == .update(version: "0.10.0", page: releasePage, prerelease: true),
+              "the prerelease channel selects the newest eligible release")
+        let alreadyInstalled = try await StudioReleaseCheck.check(currentVersion: "0.10.0", includesPrereleases: true, session: session)
+        check(alreadyInstalled == .upToDate, "an installed prerelease does not report itself as an update")
+        for (tag, status) in [("v0..3", 200), ("v9.0.0", 429)] {
+            do {
+                _ = try await query(tag: tag, status: status)
+                fatalError("Invalid release data and rate limits should report errors")
+            } catch { continue }
+        }
+        print("PASS GitHub release checks and version ordering")
     }
 
     static func verifyPreferences(in root: URL) throws {
@@ -980,4 +1029,28 @@ struct MaintenanceSmoke {
         }
         throw DesktopReadError("Fixture timed out")
     }
+}
+
+private final class ReleaseFixture: URLProtocol, @unchecked Sendable {
+    static let response = Mutex((status: 404, body: Data()))
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let releasesURL = "https://api.github.com/repos/leoostudio/LEODeck/releases"
+        guard let url = request.url, [releasesURL + "/latest", releasesURL + "?per_page=30"].contains(url.absoluteString),
+              request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let (status, body) = Self.response.withLock { $0 }
+        let reply = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

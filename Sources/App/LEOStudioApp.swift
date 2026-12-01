@@ -21,6 +21,7 @@ enum LEOStudioApp {
 final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model: WorkbenchModel
     private let maintenance = MaintenanceSessions()
+    private let updates = StudioUpdateController()
     private let panel = WorkbenchPanel()
     private var outsideClickMonitor: Any?
     private var filePicker: NSSavePanel?
@@ -108,7 +109,12 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .sink { [weak self] _ in self?.updateLanguage() }
 
         openDesktop()
+        updates.applicationDidBecomeActive()
         Task { await model.refresh() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        updates.applicationDidBecomeActive()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -135,7 +141,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
-                model: model, chooseFile: { [weak self] selection in self?.chooseFile(selection) },
+                model: model, updates: updates, chooseFile: { [weak self] selection in self?.chooseFile(selection) },
                 editQuickActions: { [weak self] in self?.presentQuickActionEditor() }
             )
         }
@@ -413,6 +419,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: DeckBrand.name)
         appMenu.addItem(menuItem(studioText("关于 \(DeckBrand.name)"), #selector(showAbout), ""))
+        appMenu.addItem(menuItem(studioText("检查更新…"), #selector(checkForUpdates), ""))
         appMenu.addItem(.separator())
         let settings = NSMenuItem(title: studioText("设置…"), action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
@@ -468,6 +475,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.mainMenu = mainMenu
     }
 
+    @objc private func checkForUpdates() { updates.checkManually() }
+
     @objc private func showAbout() {
         let controller = aboutWindow ?? StudioAboutWindowController()
         aboutWindow = controller
@@ -488,6 +497,7 @@ extension LEOStudioDelegate: NSMenuItemValidation {
         case #selector(desktopCommands), #selector(desktopRefresh), #selector(desktopFind),
              #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector), #selector(desktopSessions): activeDesktop != nil
         case #selector(closeActiveWindow): NSApp.keyWindow != nil
+        case #selector(checkForUpdates): updates.canCheckManually
         default: true
         }
     }

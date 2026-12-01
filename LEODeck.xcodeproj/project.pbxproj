@@ -8,6 +8,7 @@
 /* Begin PBXBuildFile section */
         000000000000000000000011 /* LEOStudioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000021; };
         000000000000000000000169 /* StudioAboutWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000168; };
+        000000000000000000000171 /* StudioUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000170; };
         000000000000000000000012 /* WorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000022; };
         000000000000000000000013 /* WorkbenchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000023; };
         000000000000000000000014 /* Environment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000024; };
@@ -79,6 +80,7 @@
         000000000000000000000020 /* LEO Deck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "LEO Deck.app"; sourceTree = BUILT_PRODUCTS_DIR; };
         000000000000000000000021 /* LEOStudioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LEOStudioApp.swift; sourceTree = "<group>"; };
         000000000000000000000168 /* StudioAboutWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAboutWindow.swift; sourceTree = "<group>"; };
+        000000000000000000000170 /* StudioUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioUpdates.swift; sourceTree = "<group>"; };
         000000000000000000000022 /* WorkbenchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchView.swift; sourceTree = "<group>"; };
         000000000000000000000023 /* WorkbenchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchModel.swift; sourceTree = "<group>"; };
         000000000000000000000024 /* Environment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Environment.swift; sourceTree = "<group>"; };
@@ -172,6 +174,7 @@
             children = (
                 000000000000000000000021 /* LEOStudioApp.swift */,
                 000000000000000000000168 /* StudioAboutWindow.swift */,
+                000000000000000000000170 /* StudioUpdates.swift */,
             );
             path = App;
             sourceTree = "<group>";
@@ -338,6 +341,7 @@
             files = (
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
                 000000000000000000000169 /* StudioAboutWindow.swift in Sources */,
+                000000000000000000000171 /* StudioUpdates.swift in Sources */,
                 000000000000000000000014, 000000000000000000000015, 000000000000000000000016,
                 000000000000000000000105,
                 000000000000000000000017, 000000000000000000000018, 000000000000000000000019,
@@ -429,11 +433,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 2;
+                CURRENT_PROJECT_VERSION = 3;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.0;
+                MARKETING_VERSION = 0.2.1;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -445,11 +449,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 2;
+                CURRENT_PROJECT_VERSION = 3;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.0;
+                MARKETING_VERSION = 0.2.1;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
