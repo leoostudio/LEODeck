@@ -231,13 +231,19 @@ final class DesktopWorkspace: ObservableObject {
 
     var resourceSearch: DesktopResourceSearch { .init(search, mode: searchMode, inverted: invertSearch) }
 
-    var visibleRows: [DesktopResourceRow] {
+    private var filteredRows: [DesktopResourceRow] {
         let search = resourceSearch
         return rows.filter { row in
             let abnormal = row.presentationStatus.needsAttention || row.warning || row.restarts > 0
             return (!warningsOnly || abnormal)
                 && search.matches(kind == .events ? [row.name, row.summary] : [row.name])
-        }.sorted { lhs, rhs in
+        }
+    }
+
+    var visibleResourceCount: Int { filteredRows.count }
+
+    var visibleRows: [DesktopResourceRow] {
+        filteredRows.sorted { lhs, rhs in
             for comparator in sortOrder {
                 let isMetric = comparator.column?.kind == .cpu || comparator.column?.kind == .memory
                 let result = comparator.compare(lhs, rhs,
@@ -370,8 +376,16 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func toggleSessions() {
-        sessionsVisible.toggle()
-        if !sessionsVisible { sessionPaneExpanded = false }
+        if sessionsVisible {
+            hideSessions()
+        } else {
+            sessionsVisible = true
+        }
+    }
+
+    func hideSessions() {
+        sessionsVisible = false
+        sessionPaneExpanded = false
     }
 
     func sessionLaunchIssue(for target: MaintenanceTarget? = nil) -> String? {

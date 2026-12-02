@@ -6,7 +6,6 @@ struct DesktopHelmBrowser: View {
     @State private var loaded: Result<[DesktopHelmRelease], Error>?
     @State private var selection: DesktopHelmRelease.ID?
     @State private var search = ""
-    @State private var revision = 0
     @Environment(\.colorScheme) private var scheme
 
     private var reader: DesktopHelmReader? {
@@ -21,8 +20,6 @@ struct DesktopHelmBrowser: View {
                     Label(studioText("返回资源列表"), systemImage: "chevron.left")
                 }
                 Text("Helm").font(.title2.bold())
-                Spacer()
-                Button(studioText("刷新")) { revision += 1 }.disabled(reader == nil)
             }
             if let reader {
                 Label(reader.connection.context.name + " / " + reader.namespace.title, systemImage: "server.rack")
@@ -47,7 +44,7 @@ struct DesktopHelmBrowser: View {
             }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: revision) {
+        .task(id: workspace.revision) {
             guard let reader else { return }
             loaded = nil; selection = nil
             do {

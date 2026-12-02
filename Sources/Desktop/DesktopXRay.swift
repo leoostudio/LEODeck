@@ -51,11 +51,17 @@ private struct XRayBranch: View {
     let ancestors: [DesktopResourceReference]
     @State var expanded = false
     @State private var loaded: DesktopResourceRelations?
+    @State private var loadedRevision: Int?
     @State private var failure: String?
     @State private var loading = false
     @Environment(\.colorScheme) private var scheme
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+
+    private struct Load: Equatable {
+        let expanded: Bool
+        let revision: Int
+    }
 
     private var repeated: Bool {
         ancestors.contains { $0.kind == target.kind && $0.namespace == target.namespace && $0.name == target.name }
@@ -118,16 +124,17 @@ private struct XRayBranch: View {
                 }
             }
         }
-        .task(id: expanded) {
-            guard expanded, !repeated, loaded == nil else { return }
+        .task(id: Load(expanded: expanded, revision: workspace.revision)) { [expanded, revision = workspace.revision] in
+            guard expanded, !repeated, loadedRevision != revision else { return }
             failure = nil
             loading = true
-            defer { loading = false }
+            defer { if !Task.isCancelled { loading = false } }
             do {
                 let row = try await DesktopResourceReader.row(target, in: request.connection)
                 let result = try await DesktopResourceRelations.load(for: row, in: request.connection, tree: true)
                 guard !Task.isCancelled, workspace.xrayRequest == request else { return }
                 loaded = result
+                loadedRevision = revision
             } catch {
                 guard !Task.isCancelled, workspace.xrayRequest == request else { return }
                 failure = error.localizedDescription

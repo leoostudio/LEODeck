@@ -147,13 +147,13 @@ struct Toolchain: Sendable {
         let searchPath = (overrides + inheritedDirectories + directories)
             .filter { $0.hasPrefix("/") && seen.insert($0).inserted }
         path = searchPath.joined(separator: ":")
-        let configured = preferences.kubeconfig.trimmed
+        let configured = Self.kubeconfigPaths(preferences.kubeconfig)
         if configured.isEmpty {
             let originalPaths = inherited["KUBECONFIG"]?.split(separator: ":").map(String.init)
                 .filter { !$0.hasPrefix(files.kubeDirectory.path + "/") } ?? []
             kubeconfig = originalPaths.isEmpty ? nil : originalPaths.joined(separator: ":")
         } else {
-            kubeconfig = Self.expandPaths(configured)
+            kubeconfig = configured.map(Self.expand).joined(separator: ":")
         }
         aws = Self.find("aws", override: preferences.awsExecutable, in: searchPath)
         kubectl = Self.find("kubectl", override: preferences.kubectlExecutable, in: searchPath)
@@ -179,8 +179,10 @@ struct Toolchain: Sendable {
         (path.trimmed as NSString).expandingTildeInPath
     }
 
-    private static func expandPaths(_ paths: String) -> String {
-        paths.split(separator: ":").map { expand(String($0)) }.joined(separator: ":")
+    static func kubeconfigPaths(_ text: String) -> [String] {
+        text.split { $0 == ":" || $0.isNewline }
+            .map { String($0).trimmed }
+            .filter { !$0.isEmpty }
     }
 
     private static func find(_ executable: String, override: String = "", in directories: [String]) -> String? {

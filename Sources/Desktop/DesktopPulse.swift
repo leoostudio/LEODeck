@@ -106,8 +106,6 @@ struct DesktopPulse: View {
                 Text(studioText("Pulse 集群概览")).font(.title2.bold())
                 Spacer()
                 Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh).toggleStyle(.checkbox)
-                Button(studioText("刷新")) { workspace.refresh() }.disabled(scope == nil)
-                    .accessibilityIdentifier("desktopPulseRefresh")
             }
             if let scope {
                 Label(scope.connection.context.name + " / " + scope.namespace.title, systemImage: "server.rack")

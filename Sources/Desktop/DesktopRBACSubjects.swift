@@ -85,10 +85,13 @@ struct DesktopRBACSubjects: View {
         .padding(16)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopRBACSubjects")
-        .task(id: request) {
+        .onAppear {
             subject = request.selected
             if request.checkResource != nil { showCheck = true }
-            defer { loading = false }
+        }
+        .task(id: workspace.revision) {
+            loading = true
+            defer { if !Task.isCancelled { loading = false } }
             do {
                 let result = try await DesktopRBACDetails.grants(in: request.connection, namespace: request.namespace)
                 guard !Task.isCancelled, workspace.rbacSubjectRequest == request else { return }

@@ -17,6 +17,7 @@ cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Reso
 xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \
+    "$project_root/Sources/App/StudioUpdates.swift" \
     "$project_root/Sources/Shared/"{CommandRunner,DeckBrand,Environment,StudioLanguage,StudioStatus,WorkbenchModel,PodLogPresentation,QuickActions,DesktopSearchShortcut,YAMLSyntax}.swift \
     "$project_root/Sources/MenuBar/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/"{CommandResultPresentation,PodDescribe,WorkloadMaintenance,MaintenanceSessions,KubernetesConfiguration,KubernetesConfigurationYAML,ResourceMutations,NodeMaintenance,BatchResourceOperations}.swift \

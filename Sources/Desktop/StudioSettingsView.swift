@@ -2,17 +2,18 @@ import AppKit
 import SwiftUI
 
 enum StudioSettingsSection: String, CaseIterable, Identifiable {
-    case general, menuBar, tools, shortcuts, terminal
+    case general, menuBar, quickActions, tools, shortcuts, terminal
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .general: studioText("通用")
-        case .menuBar: studioText("菜单栏与快操作")
+        case .menuBar: studioText("菜单栏")
+        case .quickActions: studioText("快操作")
         case .shortcuts: studioText("快捷键")
-        case .tools: studioText("工具与配置")
-        case .terminal: studioText("终端集成")
+        case .tools: studioText("工具")
+        case .terminal: studioText("终端")
         }
     }
 
@@ -20,6 +21,7 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
         switch self {
         case .general: "gearshape"
         case .menuBar: "menubar.rectangle"
+        case .quickActions: "bolt.circle"
         case .shortcuts: "keyboard"
         case .tools: "wrench.and.screwdriver"
         case .terminal: "terminal"
@@ -37,8 +39,9 @@ final class StudioSettingsNavigation: ObservableObject {
 final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate {
     let navigation = StudioSettingsNavigation()
 
-    init(model: WorkbenchModel, betaPreferences: DesktopBetaPreferences,
+    init(model: WorkbenchModel, updates: StudioUpdateController, betaPreferences: DesktopBetaPreferences,
          chooseFile: @escaping (@escaping (URL) -> Void) -> Void,
+         chooseKubeconfigFiles: @escaping (@escaping ([URL]) -> Void) -> Void,
          editQuickActions: @escaping () -> Void) {
         let size = NSSize(width: 748, height: 550)
         let minimum = NSSize(width: 640, height: 460)
@@ -52,8 +55,8 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
         window.isExcludedFromWindowsMenu = true
         window.titlebarAppearsTransparent = true
         let host = NSHostingController(rootView: StudioSettingsView(
-            model: model, navigation: navigation, betaPreferences: betaPreferences,
-            chooseFile: chooseFile, editQuickActions: editQuickActions
+            model: model, navigation: navigation, updates: updates, betaPreferences: betaPreferences,
+            chooseFile: chooseFile, chooseKubeconfigFiles: chooseKubeconfigFiles, editQuickActions: editQuickActions
         ).frame(minWidth: minimum.width, minHeight: minimum.height).studioLocalized())
         host.sizingOptions = [.minSize]
         window.contentViewController = host
@@ -76,17 +79,22 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
 struct StudioSettingsView: View {
     @ObservedObject var model: WorkbenchModel
     @ObservedObject var navigation: StudioSettingsNavigation
+    @ObservedObject var updates: StudioUpdateController
     @ObservedObject var betaPreferences: DesktopBetaPreferences
     let chooseFile: (@escaping (URL) -> Void) -> Void
+    let chooseKubeconfigFiles: (@escaping ([URL]) -> Void) -> Void
     let editQuickActions: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(StudioLanguage.defaultsKey) private var language = StudioLanguage.system
     @FocusState private var focusedToolPath: ToolPath?
+    @FocusState private var focusedKubeconfigEntry: UUID?
     @State private var awsPath = ""
     @State private var kubectlPath = ""
-    @State private var kubeconfigPath = ""
+    @State private var kubeconfigEntries: [KubeconfigEntry] = []
+    @State private var kubeconfigRowFrames: [UUID: CGRect] = [:]
+    @GestureState private var kubeconfigInsertionIndex: Int? = nil
     @State private var pathsSaved = false
     @State private var copied = false
     @State private var shortcutRecorder: Any?
@@ -95,8 +103,14 @@ struct StudioSettingsView: View {
     private enum ToolPath: String {
         case aws = "AWS CLI"
         case kubectl = "kubectl"
-        case kubeconfig = "Kubeconfig"
     }
+
+    private struct KubeconfigEntry: Identifiable {
+        let id = UUID()
+        var path: String
+    }
+
+    private static let kubeconfigDragSpace = "settingsKubeconfigList"
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
@@ -143,27 +157,32 @@ struct StudioSettingsView: View {
         .onAppear {
             awsPath = model.preferences.awsExecutable
             kubectlPath = model.preferences.kubectlExecutable
-            kubeconfigPath = model.preferences.kubeconfig
+            kubeconfigEntries = savedKubeconfigPaths.map { KubeconfigEntry(path: $0) }
         }
         .onChange(of: awsPath) { pathsSaved = false }
         .onChange(of: kubectlPath) { pathsSaved = false }
-        .onChange(of: kubeconfigPath) { pathsSaved = false }
+        .onChange(of: kubeconfigPathsChanged) { _, changed in if changed { pathsSaved = false } }
     }
 
     @ViewBuilder private func sectionContent(scroll: ScrollViewProxy) -> some View {
         switch navigation.section {
         case .general: generalSection
         case .menuBar: menuBarSection
+        case .quickActions: quickActionsSection
         case .tools:
             let request = navigation.kubectlPathFocusRequest
-            toolsSection.task(id: request) {
-                guard let request else { return }
-                await Task.yield()
-                guard !Task.isCancelled, navigation.kubectlPathFocusRequest == request else { return }
-                scroll.scrollTo(ToolPath.kubectl)
-                focusedToolPath = .kubectl
-                navigation.kubectlPathFocusRequest = nil
-            }
+            toolsSection
+                .task(id: request) {
+                    guard let request else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, navigation.kubectlPathFocusRequest == request else { return }
+                    scroll.scrollTo(ToolPath.kubectl)
+                    focusedToolPath = .kubectl
+                    navigation.kubectlPathFocusRequest = nil
+                }
+                .onChange(of: focusedKubeconfigEntry) { _, entry in
+                    if let entry { scroll.scrollTo(entry) }
+                }
         case .terminal: terminalSection
         case .shortcuts: shortcutsSection
         }
@@ -183,6 +202,12 @@ struct StudioSettingsView: View {
                     ))
                     .accessibilityIdentifier("betaFeature." + feature.rawValue)
                 }
+            }
+            Section(studioText("更新")) {
+                Toggle(studioText("每天自动检查更新"), isOn: $updates.automaticallyChecks)
+                    .accessibilityIdentifier("automaticUpdateChecks")
+                Toggle(studioText("检查更新时包含测试版"), isOn: $updates.includesPrereleases)
+                    .accessibilityIdentifier("includePrereleaseUpdates")
             }
             Section(studioText("日志")) {
                 Picker(studioText("Pod 日志级别颜色"), selection: Binding(get: { model.podLogColor }, set: model.setPodLogColor)) {
@@ -294,7 +319,6 @@ struct StudioSettingsView: View {
 
     private var menuBarSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            heading(studioText("菜单栏"))
             PanelCard {
                 HStack(spacing: 9) {
                     Text(studioText("菜单栏预览"))
@@ -347,30 +371,60 @@ struct StudioSettingsView: View {
                 }
             }
 
-            heading(studioText("快操作"))
             PanelCard {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker(studioText("快操作外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
-                        Text(studioText("浅色")).tag(WorkbenchTheme.light)
-                        Text(studioText("深色")).tag(WorkbenchTheme.dark)
-                    }
-                    Divider()
-                    HStack {
-                        Text(studioText("快操作布局"))
-                        Spacer()
-                        Button(studioText("编辑完整布局…"), action: editQuickActions)
-                            .accessibilityIdentifier("settingsEditQuickLayout")
-                    }
+                Picker(studioText("弹出面板外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
+                    Text(studioText("浅色")).tag(WorkbenchTheme.light)
+                    Text(studioText("深色")).tag(WorkbenchTheme.dark)
                 }
                 .padding(11)
             }
         }
     }
 
+    private var quickActionsSection: some View {
+        let layout = model.quickActions
+        let groupCount = layout.groups.count
+        let actionCount = layout.groups.reduce(0) { $0 + $1.items.count }
+        let groups = groupCount == 1 ? studioText("1 个分组") : studioText("\(groupCount) 个分组")
+        let actions = actionCount == 1 ? studioText("1 个操作") : studioText("\(actionCount) 个操作")
+        let columns = layout.columns == 1 ? studioText("单列") : studioText("双列")
+
+        return PanelCard {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(studioText("当前布局"))
+                        .font(.system(size: 12, weight: .medium))
+                    Text(studioText("\(groups) · \(actions) · \(columns)"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settingsQuickLayoutSummary")
+                }
+                Spacer(minLength: 0)
+                Button(studioText("编辑布局…"), action: editQuickActions)
+                    .fixedSize()
+                    .accessibilityIdentifier("settingsEditQuickLayout")
+            }
+            .padding(11)
+        }
+    }
+
     private var toolPathsChanged: Bool {
         awsPath.trimmed != model.preferences.awsExecutable
             || kubectlPath.trimmed != model.preferences.kubectlExecutable
-            || kubeconfigPath.trimmed != model.preferences.kubeconfig
+            || kubeconfigPathsChanged
+    }
+
+    private var savedKubeconfigPaths: [String] {
+        Toolchain.kubeconfigPaths(model.preferences.kubeconfig)
+    }
+
+    private var draftKubeconfigPaths: [String] {
+        kubeconfigEntries.flatMap { Toolchain.kubeconfigPaths($0.path) }
+    }
+
+    private var kubeconfigPathsChanged: Bool {
+        draftKubeconfigPaths != savedKubeconfigPaths
     }
 
     private var toolsSection: some View {
@@ -383,13 +437,7 @@ struct StudioSettingsView: View {
                     pathRow(.kubectl, value: $kubectlPath, saved: model.preferences.kubectlExecutable,
                             placeholder: model.tools.kubectl ?? studioText("自动检测"), status: executableStatus(model.tools.kubectl))
                     Divider()
-                    pathRow(.kubeconfig, value: $kubeconfigPath, saved: model.preferences.kubeconfig,
-                            placeholder: model.tools.kubeconfig ?? "~/.kube/config", status: kubeconfigStatus)
-                    if !model.refreshing, kubeconfigPath.trimmed == model.preferences.kubeconfig,
-                       model.tools.kubectl != nil, let issue = model.kubeconfigIssue {
-                        note(String(issue.prefix(350))).textSelection(.enabled)
-                    }
-                    note(studioText("多个 kubeconfig 路径以冒号分隔。更换配置会跟随新 context，并清除已记住的 namespace。"))
+                    kubeconfigEditor
                 }
                 .padding(11)
             }
@@ -405,7 +453,9 @@ struct StudioSettingsView: View {
                 Spacer()
                 if toolPathsChanged {
                     Button(studioText("保存并重新检测")) {
-                        pathsSaved = model.saveToolPaths(aws: awsPath, kubectl: kubectlPath, kubeconfig: kubeconfigPath)
+                        pathsSaved = model.saveToolPaths(aws: awsPath, kubectl: kubectlPath,
+                                                         kubeconfig: draftKubeconfigPaths.joined(separator: ":"))
+                        if pathsSaved { kubeconfigEntries = savedKubeconfigPaths.map { KubeconfigEntry(path: $0) } }
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("settingsSaveToolPaths")
@@ -422,6 +472,166 @@ struct StudioSettingsView: View {
             .animation(PanelMotion.feedback(reduceMotion), value: pathsSaved)
             .animation(PanelMotion.feedback(reduceMotion), value: model.refreshing)
         }
+    }
+
+    private var kubeconfigEditor: some View {
+        let label = "Kubeconfig"
+        let status = toolPathStatus(kubeconfigStatus, changed: kubeconfigPathsChanged)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(label).font(.system(size: 12, weight: .semibold))
+                    .accessibilityHidden(true)
+                Spacer(minLength: 0)
+                StudioStatusLabel(status)
+                    .font(.system(size: 11))
+                    .accessibilityLabel(label + ", " + status.title)
+                    .accessibilityIdentifier("settingsToolStatus.kubeconfig")
+                Button {
+                    chooseKubeconfigFiles { urls in
+                        appendKubeconfigPaths(urls.map(\.path))
+                    }
+                } label: {
+                    Label(studioText("添加文件…"), systemImage: "folder.badge.plus")
+                }
+                .controlSize(.small)
+                .accessibilityIdentifier("settingsAddKubeconfigFiles")
+            }
+
+            VStack(spacing: 8) {
+                ForEach($kubeconfigEntries) { entry in
+                    kubeconfigRow(entry)
+                }
+            }
+            .coordinateSpace(name: Self.kubeconfigDragSpace)
+
+            HStack(spacing: 12) {
+                Button {
+                    let entry = KubeconfigEntry(path: "")
+                    kubeconfigEntries.append(entry)
+                    focusedKubeconfigEntry = entry.id
+                } label: {
+                    Label(studioText("添加路径"), systemImage: "plus")
+                }
+                .accessibilityIdentifier("settingsAddKubeconfigPath")
+                Button {
+                    if let text = NSPasteboard.general.string(forType: .string) {
+                        appendKubeconfigPaths(Toolchain.kubeconfigPaths(text))
+                    }
+                } label: {
+                    Label(studioText("粘贴路径"), systemImage: "clipboard")
+                }
+                .accessibilityIdentifier("settingsPasteKubeconfigPaths")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+
+            if !model.refreshing, !kubeconfigPathsChanged, model.tools.kubectl != nil, let issue = model.kubeconfigIssue {
+                note(String(issue.prefix(350))).textSelection(.enabled)
+            }
+            note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 namespace。"))
+        }
+    }
+
+    private func kubeconfigRow(_ entry: Binding<KubeconfigEntry>) -> some View {
+        let id = entry.wrappedValue.id
+        let path = entry.wrappedValue.path
+        let label = path.trimmed.isEmpty ? studioText("Kubeconfig 路径") : path
+        let insertingAtEnd = kubeconfigInsertionIndex == kubeconfigEntries.count
+
+        return HStack(spacing: 3) {
+            kubeconfigDragHandle(id, label: label)
+            TextField(studioText("Kubeconfig 路径"), text: entry.path, prompt: Text("~/.kube/config"))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .focused($focusedKubeconfigEntry, equals: id)
+                .help(label)
+                .accessibilityIdentifier("settingsToolPath.kubeconfig")
+                .padding(.trailing, 4)
+            Button {
+                kubeconfigEntries.removeAll { $0.id == id }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help(studioText("移除"))
+            .accessibilityLabel(studioText("移除 \(label)"))
+            .accessibilityIdentifier("settingsKubeconfigRemove")
+        }
+        .overlay(alignment: insertingAtEnd ? .bottom : .top) {
+            if let index = kubeconfigInsertionIndex, (0...kubeconfigEntries.count).contains(index),
+               id == (insertingAtEnd ? kubeconfigEntries.last?.id : kubeconfigEntries[index].id) {
+                Capsule().fill(Color.accentColor).frame(height: 2)
+                    .offset(y: insertingAtEnd ? 4 : -4)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.kubeconfigDragSpace)) } action: {
+            kubeconfigRowFrames[id] = $0
+        }
+        .onDisappear { kubeconfigRowFrames[id] = nil }
+        .id(id)
+    }
+
+    private func kubeconfigDragHandle(_ id: UUID, label: String) -> some View {
+        let title = studioText("拖动以排序")
+        let canReorder = kubeconfigEntries.count > 1
+        return Image(systemName: "line.3.horizontal")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(palette.muted)
+            .opacity(canReorder ? 1 : 0.4)
+            .frame(width: 21, height: 24)
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.kubeconfigDragSpace))
+                .updating($kubeconfigInsertionIndex) { drag, index, _ in
+                    index = kubeconfigInsertionIndex(for: id, at: drag.location)
+                }
+                .onEnded { drag in
+                    if let destination = kubeconfigInsertionIndex(for: id, at: drag.location),
+                       let source = kubeconfigEntries.firstIndex(where: { $0.id == id }) {
+                        withAnimation(PanelMotion.feedback(reduceMotion)) {
+                            kubeconfigEntries.move(fromOffsets: IndexSet(integer: source), toOffset: destination)
+                        }
+                    }
+                }, including: canReorder ? .all : .none)
+            .contextMenu {
+                Button(studioText("上移")) { moveKubeconfigEntry(id, by: -1) }
+                    .disabled(id == kubeconfigEntries.first?.id)
+                Button(studioText("下移")) { moveKubeconfigEntry(id, by: 1) }
+                    .disabled(id == kubeconfigEntries.last?.id)
+            }
+            .accessibilityLabel(studioText("拖动 \(label) 以排序"))
+            .accessibilityAction(named: Text(studioText("上移"))) { moveKubeconfigEntry(id, by: -1) }
+            .accessibilityAction(named: Text(studioText("下移"))) { moveKubeconfigEntry(id, by: 1) }
+            .accessibilityIdentifier("settingsKubeconfigDragHandle")
+            .help(title)
+    }
+
+    private func kubeconfigInsertionIndex(for id: UUID, at point: CGPoint) -> Int? {
+        guard let source = kubeconfigEntries.firstIndex(where: { $0.id == id }),
+              let first = kubeconfigEntries.first.flatMap({ kubeconfigRowFrames[$0.id] }),
+              let last = kubeconfigEntries.last.flatMap({ kubeconfigRowFrames[$0.id] }),
+              first.union(last).insetBy(dx: -4, dy: -4).contains(point) else { return nil }
+
+        let insertion = kubeconfigEntries.firstIndex {
+            kubeconfigRowFrames[$0.id].map { point.y < $0.midY } ?? false
+        } ?? kubeconfigEntries.count
+        return insertion == source || insertion == source + 1 ? nil : insertion
+    }
+
+    private func appendKubeconfigPaths(_ paths: [String]) {
+        var seen = Set(draftKubeconfigPaths.map(Toolchain.expand))
+        let added = paths.filter { seen.insert(Toolchain.expand($0)).inserted }
+        kubeconfigEntries.append(contentsOf: added.map { KubeconfigEntry(path: $0) })
+    }
+
+    private func moveKubeconfigEntry(_ id: UUID, by offset: Int) {
+        guard let index = kubeconfigEntries.firstIndex(where: { $0.id == id }),
+              kubeconfigEntries.indices.contains(index + offset) else { return }
+        kubeconfigEntries.swapAt(index, index + offset)
     }
 
     private func executableStatus(_ path: String?) -> StudioStatus {
@@ -503,14 +713,7 @@ struct StudioSettingsView: View {
     private func pathRow(_ tool: ToolPath, value: Binding<String>, saved: String, placeholder: String,
                          status: StudioStatus) -> some View {
         let label = tool.rawValue
-        let rowStatus: StudioStatus
-        if value.wrappedValue.trimmed != saved {
-            rowStatus = StudioStatus(title: studioText("待保存"), severity: .neutral)
-        } else if model.refreshing {
-            rowStatus = StudioStatus(title: studioText("正在重新检测"), severity: .neutral)
-        } else {
-            rowStatus = status
-        }
+        let rowStatus = toolPathStatus(status, changed: value.wrappedValue.trimmed != saved)
         return HStack(spacing: 8) {
             Text(label).font(.system(size: 12, weight: .semibold))
                 .frame(width: 72, alignment: .leading)
@@ -540,6 +743,12 @@ struct StudioSettingsView: View {
                 .accessibilityIdentifier("settingsToolStatus.\(tool)")
         }
         .id(tool)
+    }
+
+    private func toolPathStatus(_ status: StudioStatus, changed: Bool) -> StudioStatus {
+        if changed { return .init(title: studioText("待保存"), severity: .neutral) }
+        if model.refreshing { return .init(title: studioText("正在重新检测"), severity: .neutral) }
+        return status
     }
 
 }

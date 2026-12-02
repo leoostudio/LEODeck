@@ -7,6 +7,7 @@ struct DesktopWorkspaceView: View {
     let openQuickCommands: () -> Void
     let openSettings: () -> Void
     let configureKubectl: () -> Void
+    let refreshResources: () -> Void
     @Environment(\.colorScheme) private var scheme
     @AppStorage("desktop.favoriteResourceTypes") private var storedFavorites = ""
     @AppStorage("desktop.showResourceStatus") private var showStatus = true
@@ -137,7 +138,6 @@ struct DesktopWorkspaceView: View {
     }
 
     @ViewBuilder private var resourceArea: some View {
-        let visibleRows = workspace.visibleRows
         if workspace.showingPulse {
             DesktopPulse(workspace: workspace)
         } else if let page = workspace.auxiliaryPage {
@@ -154,6 +154,7 @@ struct DesktopWorkspaceView: View {
         } else if let request = workspace.rbacSubjectRequest {
             DesktopRBACSubjects(workspace: workspace, request: request).id(request.id)
         } else {
+            let visibleRows = workspace.visibleRows
             GeometryReader { geometry in
                 let width = geometry.size.width
                 VStack(spacing: 0) {
@@ -165,8 +166,6 @@ struct DesktopWorkspaceView: View {
                     }
                     Divider()
                     resourceList(visibleRows, width: width)
-                    Divider()
-                    statusBar(visibleRows.count, width: width)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -311,7 +310,6 @@ struct DesktopWorkspaceView: View {
                         columnEdit = .init(connection: connection, kind: workspace.kind, columns: columns)
                     }
                 }.disabled(workspace.connection == nil)
-                Button(studioText("手动刷新")) { refreshCurrent() }
             } label: {
                 Label(studioText("列表选项"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
             }
@@ -391,7 +389,6 @@ struct DesktopWorkspaceView: View {
                     } else {
                         Button(studioText("打开设置…"), action: openSettings)
                     }
-                    Button(studioText("重新检测")) { Task { await workbench.refresh() } }
                 }
             }
         } else {
@@ -531,38 +528,10 @@ struct DesktopWorkspaceView: View {
         return Text(text).lineLimit(1).help(text)
     }
 
-    private func statusBar(_ visibleCount: Int, width: CGFloat) -> some View {
-        HStack(spacing: 8) {
-            if workspace.loading { ProgressView().controlSize(.mini) }
-            Text(studioText("\(visibleCount) / \(workspace.rows.count) 个资源")).monospacedDigit()
-            if workspace.autoRefresh {
-                Text(studioText(workspace.watching ? "实时更新" : "定时刷新"))
-                    .help(workspace.watchIssue ?? "")
-                    .accessibilityIdentifier("desktopWatchMode")
-            }
-            if workspace.kind == .pods, let issue = workspace.metricsIssue {
-                Label(studioText("指标不可用"), systemImage: "chart.bar.xaxis")
-                    .help(issue).foregroundStyle(palette.warning)
-            }
-            if let updatedAt = workspace.updatedAt, width >= 500 {
-                Text(studioText("更新于 ") + updatedAt.formatted(date: .omitted, time: .standard)).lineLimit(1)
-            }
-            if let error = workspace.listError, workspace.updatedAt != nil {
-                Label(studioText("刷新失败 · 显示上次结果"), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(palette.warning).lineLimit(1).help(error)
-            }
-            Spacer()
-            Button(workspace.sessionsVisible ? studioText("收起会话") : studioText("日志与会话"), action: workspace.toggleSessions)
-            .buttonStyle(.link)
-        }
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        .padding(.horizontal, 13).padding(.vertical, 7)
-    }
-
     private var commandPalette: some View {
         DesktopCommandPalette(
             workspace: workspace, workbench: workbench,
-            openQuickCommands: openQuickCommands, openSettings: openSettings, refresh: refreshCurrent
+            openQuickCommands: openQuickCommands, openSettings: openSettings, refresh: refreshResources
         )
     }
 
@@ -625,11 +594,6 @@ struct DesktopWorkspaceView: View {
         editingLabels = false
     }
 
-    private func refreshCurrent() {
-        if workspace.connection == nil { Task { await workbench.refresh() } }
-        else { workspace.refresh() }
-    }
-
     private func refresh(_ plan: RefreshPlan) async {
         guard let request = plan.request else { return }
         repeat {
@@ -650,13 +614,28 @@ struct DesktopWorkspaceView: View {
 
 struct DesktopResourceSidebar: View {
     @ObservedObject var workspace: DesktopWorkspace
-    @ObservedObject var workbench: WorkbenchModel
     let openQuickCommands: () -> Void
-    let openSettings: () -> Void
-    let refreshResources: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("desktop.favoriteResourceTypes") private var storedFavorites = ""
+
+    private struct NavigationItem: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        var resource: DesktopResourceKind? = nil
+        var isSelected: Bool? = nil
+        var isEnabled = true
+        let activate: () -> Void
+    }
+
+    private struct NavigationSection: Identifiable {
+        let id: String
+        let items: [NavigationItem]
+
+        var title: String { StudioTranslations.lookup(id) }
+    }
+
     private var favorites: DesktopResourceFavorites { .init(storedFavorites) }
     private var visibleFavorites: [DesktopResourceKind] { favorites.kinds.filter { workspace.showsResource($0) } }
     private var visibleGroups: [DesktopResourceGroup] {
@@ -669,6 +648,51 @@ struct DesktopResourceSidebar: View {
     }
     private var selectedKind: DesktopResourceKind? {
         workspace.showingPulse || workspace.rbacSubjectRequest != nil || workspace.auxiliaryPage != nil ? nil : workspace.kind
+    }
+
+    private var navigationSections: [NavigationSection] {
+        let favorites = self.favorites
+        let visibleFavorites = self.visibleFavorites
+        var sections: [NavigationSection] = []
+        if !visibleFavorites.isEmpty {
+            sections.append(NavigationSection(id: "收藏", items: visibleFavorites.map(resourceItem)))
+        }
+        for group in visibleGroups {
+            var items = DesktopResourceKind.allCases.filter { $0.group == group && !favorites.contains($0) }
+                .map(resourceItem)
+            switch group {
+            case .access:
+                items.append(NavigationItem(id: "desktopOpenRBACSubjects", title: studioText("RBAC 主体"), symbol: "person.2",
+                                            isSelected: workspace.rbacSubjectRequest != nil, isEnabled: workspace.connection != nil) {
+                    workspace.openRBACSubjects()
+                })
+            case .discovered:
+                items.append(NavigationItem(id: "desktopResourceCatalog", title: studioText("浏览 API 资源…"),
+                                            symbol: "square.stack.3d.up", activate: workspace.openResourceCatalog))
+                if case .discovered = workspace.kind { items.append(resourceItem(workspace.kind)) }
+            default:
+                break
+            }
+            if !items.isEmpty { sections.append(NavigationSection(id: group.rawValue, items: items)) }
+        }
+        if workspace.shows(.tools) {
+            sections.append(NavigationSection(id: "工具", items: [
+                NavigationItem(id: "desktopOpenPulse", title: studioText("Pulse 集群概览"), symbol: "waveform.path.ecg",
+                               isSelected: workspace.showingPulse, activate: workspace.openPulse),
+                NavigationItem(id: "desktopOpenSnapshots", title: studioText("资源快照"), symbol: "archivebox",
+                               isSelected: workspace.auxiliaryPage == .snapshots) { workspace.openAuxiliary(.snapshots) },
+                NavigationItem(id: "desktopOpenHelm", title: "Helm", symbol: "shippingbox",
+                               isSelected: workspace.auxiliaryPage == .helm) { workspace.openAuxiliary(.helm) },
+                NavigationItem(id: "desktopOpenQuickCommands", title: studioText("快操作"), symbol: "bolt.circle",
+                               activate: openQuickCommands)
+            ]))
+        }
+        return sections
+    }
+
+    private func resourceItem(_ kind: DesktopResourceKind) -> NavigationItem {
+        NavigationItem(id: "desktopResource-" + kind.rawValue, title: kind.title, symbol: kind.symbol,
+                       resource: kind, isSelected: selectedKind == kind) { workspace.setKind(kind) }
     }
 
     var body: some View {
@@ -685,62 +709,29 @@ struct DesktopResourceSidebar: View {
             .animation(PanelMotion.feedback(reduceMotion), value: compact)
         }
         .accessibilityIdentifier("desktopResourceSidebar")
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                DesktopSidebarConnectionStatus(
-                    busy: workspace.loading || (workspace.connection == nil && workbench.refreshing),
-                    hasResult: workspace.updatedAt != nil,
-                    failure: workspace.listError,
-                    compact: compact,
-                    refresh: refreshResources
-                )
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, compact ? 7 : 12)
-                .padding(.vertical, 5)
-            }
-            .background(.bar)
-        }
     }
 
     private var expandedSidebar: some View {
         List(selection: Binding<DesktopResourceKind?>(get: { selectedKind }, set: {
-            if let kind = $0 { workspace.setKind(kind) }
+            if let kind = $0, kind != selectedKind { workspace.setKind(kind) }
         })) {
-            if !visibleFavorites.isEmpty {
-                Section(studioText("收藏")) { ForEach(visibleFavorites) { sidebarRow($0) } }
+            ForEach(navigationSections) { section in
+                Section(section.title) { ForEach(section.items) { sidebarRow($0) } }
             }
-            ForEach(visibleGroups, id: \.self) { group in
-                let kinds = DesktopResourceKind.allCases.filter { $0.group == group && !favorites.contains($0) }
-                if !kinds.isEmpty || group == .access {
-                    Section(StudioTranslations.lookup(group.rawValue)) {
-                        ForEach(kinds) { sidebarRow($0) }
-                        if group == .access {
-                            rbacSubjects.buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            if workspace.shows(.moreResources) {
-                Section(studioText("更多资源")) {
-                    resourceCatalog.buttonStyle(.plain)
-                    if case .discovered = workspace.kind { sidebarRow(workspace.kind) }
-                }
-            }
-            if workspace.shows(.tools) {
-                Section(studioText("工具")) { toolActions.buttonStyle(.plain) }
-            }
-            Section { settingsAction.buttonStyle(.plain) }
         }
         .listStyle(.sidebar)
     }
 
     private var iconSidebar: some View {
-        ScrollView {
+        let visibleFavorites = self.visibleFavorites
+        let shortcuts = self.shortcuts
+        let firstThreeKinds = (visibleFavorites + shortcuts).prefix(3)
+
+        return ScrollView {
             VStack(spacing: 3) {
-                ForEach(visibleFavorites) { compactRow($0) }
+                ForEach(visibleFavorites) { compactRow($0, usesLargerIcon: firstThreeKinds.contains($0)) }
                 if !visibleFavorites.isEmpty && !shortcuts.isEmpty { Divider().padding(.vertical, 3) }
-                ForEach(shortcuts) { compactRow($0) }
+                ForEach(shortcuts) { compactRow($0, usesLargerIcon: firstThreeKinds.contains($0)) }
                 Divider().padding(.vertical, 3)
                 moreNavigation
             }
@@ -754,31 +745,9 @@ struct DesktopResourceSidebar: View {
         let directlyAvailable = shortcuts + visibleFavorites
         let active = selectedKind.map { !directlyAvailable.contains($0) } ?? true
         return Menu {
-            ForEach(visibleGroups, id: \.self) { group in
-                let kinds = DesktopResourceKind.allCases.filter { $0.group == group && !directlyAvailable.contains($0) }
-                if !kinds.isEmpty || group == .access {
-                    Section(StudioTranslations.lookup(group.rawValue)) {
-                        ForEach(kinds) { kind in
-                            Button { workspace.setKind(kind) } label: {
-                                Label(kind.title, systemImage: selectedKind == kind ? "checkmark" : kind.symbol)
-                            }
-                        }
-                        if group == .access { rbacSubjects }
-                    }
-                }
+            ForEach(navigationSections) { section in
+                Section(section.title) { ForEach(section.items) { navigationMenuItem($0) } }
             }
-            if workspace.shows(.moreResources) {
-                Section(studioText("更多资源")) {
-                    resourceCatalog
-                    if case .discovered = workspace.kind {
-                        Button(workspace.kind.title) { workspace.setKind(workspace.kind) }
-                    }
-                }
-            }
-            if workspace.shows(.tools) {
-                Section(studioText("工具")) { toolActions }
-            }
-            Section { settingsAction }
         } label: {
             DesktopSidebarIcon(symbol: "ellipsis", selected: active)
                 .frame(width: 34, height: 30)
@@ -786,73 +755,53 @@ struct DesktopResourceSidebar: View {
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .menuOrder(.fixed)
         .fixedSize()
-        .accessibilityLabel(studioText("更多导航"))
+        .accessibilityLabel(studioText("全部导航"))
         .accessibilityIdentifier("desktopSidebarMore")
-        .help(studioText("更多导航"))
+        .help(studioText("全部导航"))
     }
 
-    private var resourceCatalog: some View {
-        Button(action: workspace.openResourceCatalog) {
-            navigationLabel(studioText("浏览 API 资源…"), symbol: "square.stack.3d.up")
-        }
-        .accessibilityIdentifier("desktopResourceCatalog")
-    }
-
-    private var rbacSubjects: some View {
-        Button { workspace.openRBACSubjects() } label: {
-            navigationLabel(studioText("RBAC 主体"), symbol: "person.2", selected: workspace.rbacSubjectRequest != nil)
-        }
-        .disabled(workspace.connection == nil)
-        .accessibilityIdentifier("desktopOpenRBACSubjects")
-    }
-
-    @ViewBuilder private var toolActions: some View {
-        Button(action: workspace.openPulse) {
-            navigationLabel(studioText("Pulse 集群概览"), symbol: "waveform.path.ecg", selected: workspace.showingPulse)
-        }
-        .accessibilityIdentifier("desktopOpenPulse")
-        Button { workspace.openAuxiliary(.snapshots) } label: {
-            navigationLabel(studioText("资源快照"), symbol: "archivebox", selected: workspace.auxiliaryPage == .snapshots)
-        }
-        .accessibilityIdentifier("desktopOpenSnapshots")
-        Button { workspace.openAuxiliary(.helm) } label: {
-            navigationLabel("Helm", symbol: "shippingbox", selected: workspace.auxiliaryPage == .helm)
-        }
-        .accessibilityIdentifier("desktopOpenHelm")
-        Button(action: openQuickCommands) { navigationLabel(studioText("快操作"), symbol: "bolt.circle") }
-    }
-
-    private var settingsAction: some View {
-        Button(action: openSettings) { navigationLabel(studioText("设置"), symbol: "gearshape") }
-            .accessibilityIdentifier("desktopOpenSettings")
-    }
-
-    @ViewBuilder private func navigationLabel(_ title: String, symbol: String, selected: Bool = false) -> some View {
-        if compact {
-            Label(title, systemImage: symbol)
-        } else {
-            Label {
-                Text(title).lineLimit(1)
-            } icon: {
-                DesktopSidebarIcon(symbol: symbol, selected: selected)
+    private func navigationMenuItem(_ item: NavigationItem) -> some View {
+        Group {
+            if let isSelected = item.isSelected {
+                Toggle(isOn: Binding(get: { isSelected }, set: { _ in item.activate() })) {
+                    Label(item.title, systemImage: item.symbol)
+                }
+            } else {
+                Button(action: item.activate) { Label(item.title, systemImage: item.symbol) }
             }
-            .accessibilityAddTraits(selected ? .isSelected : [])
         }
+        .disabled(!item.isEnabled)
+        .accessibilityIdentifier(item.id)
     }
 
-    private func sidebarRow(_ kind: DesktopResourceKind) -> some View {
-        navigationLabel(kind.title, symbol: kind.symbol, selected: selectedKind == kind)
-            .tag(kind)
-            .contextMenu { favoriteAction(kind) }
-            .accessibilityIdentifier("desktopResource-" + kind.rawValue)
+    private func sidebarRow(_ item: NavigationItem) -> some View {
+        let selected = item.isSelected == true
+        let label = Label {
+            Text(item.title).lineLimit(1)
+        } icon: {
+            DesktopSidebarIcon(symbol: item.symbol, selected: selected)
+        }
+        return Group {
+            if let resource = item.resource {
+                label.tag(resource).contextMenu { favoriteAction(resource) }
+            } else {
+                Button(action: item.activate) { label }
+                    .buttonStyle(.plain)
+            }
+        }
+        .disabled(!item.isEnabled)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(item.id)
     }
 
-    private func compactRow(_ kind: DesktopResourceKind) -> some View {
+    private func compactRow(_ kind: DesktopResourceKind, usesLargerIcon: Bool) -> some View {
         let active = selectedKind == kind
+        let unselectedTint = usesLargerIcon ? Color(white: scheme == .dark ? 0.74 : 0.40) : nil
         return Button { workspace.setKind(kind) } label: {
-            DesktopSidebarIcon(symbol: kind.symbol, selected: active)
-                .font(.system(size: 15, weight: active ? .semibold : .regular))
+            DesktopSidebarIcon(symbol: kind.symbol, selected: active, unselectedTint: unselectedTint)
+                .font(.system(size: usesLargerIcon ? 18 : 15, weight: active ? .semibold : .regular))
                 .frame(width: 34, height: 30)
                 .background(active ? palette.reference.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
                 .contentShape(.rect(cornerRadius: 6))
@@ -875,85 +824,226 @@ struct DesktopResourceSidebar: View {
 
 }
 
-private struct DesktopSidebarConnectionStatus: View {
-    let busy: Bool
-    let hasResult: Bool
-    let failure: String?
-    let compact: Bool
+struct DesktopWindowStatusBar: View {
+    static let height: CGFloat = 30
+
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
     let refresh: () -> Void
+
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveringStatus = false
+    @State private var showsIssue = false
+
+    private struct Status {
+        let title: String
+        let icon: String
+        let tint: Color
+        var issue: String? = nil
+    }
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
-    private var status: (title: String, icon: String, badge: String, color: Color) {
-        if busy {
-            let title = hasResult ? studioText("正在刷新…") : studioText("正在连接")
-            return (title, "circle.dotted", "ellipsis", palette.reference)
+    private var showingResourceList: Bool {
+        !workspace.showingPulse && workspace.auxiliaryPage == nil && workspace.xrayRequest == nil &&
+            workspace.rbacSubjectRequest == nil && !workspace.sessionPaneExpanded &&
+            !(workspace.compactResourceLayout && workspace.isInspectorVisible)
+    }
+
+    private var busy: Bool {
+        workspace.connection == nil ? workbench.refreshing : showingResourceList && workspace.loading
+    }
+
+    private var status: Status {
+        guard workspace.connection != nil else {
+            if busy {
+                return .init(title: studioText("正在检测配置…"), icon: "circle.dotted", tint: palette.muted)
+            }
+            if let issue = workbench.kubeconfigIssue {
+                let title = workbench.tools.kubectl == nil ? studioText("未找到 kubectl") : studioText("未连接集群")
+                return .init(title: title, icon: "exclamationmark.triangle", tint: palette.warning, issue: issue)
+            }
+            let title = workspace.contextName == nil ? studioText("未选择 Context") : studioText("未连接集群")
+            return .init(title: title, icon: "circle", tint: palette.muted)
         }
-        if failure != nil { return (studioText("读取失败"), "exclamationmark.circle", "exclamationmark", palette.warning) }
-        if hasResult { return (studioText("已连接"), "checkmark.circle", "checkmark", palette.positive) }
-        return (studioText("未连接"), "circle", "circle", palette.muted)
+        if showingResourceList {
+            if busy {
+                let title = workspace.updatedAt == nil ? studioText("正在读取资源…") : studioText("正在刷新…")
+                return .init(title: title, icon: "circle.dotted", tint: palette.muted)
+            }
+            if let issue = workspace.listError {
+                let title = workspace.updatedAt == nil ? studioText("读取失败") : studioText("刷新失败 · 显示上次结果")
+                return .init(title: title, icon: "exclamationmark.triangle", tint: palette.warning, issue: issue)
+            }
+            if workspace.updatedAt != nil {
+                return .init(title: studioText("读取正常"), icon: "circle.fill", tint: palette.positive)
+            }
+        }
+        return .init(title: studioText("已选择 Context"), icon: "circle", tint: palette.muted)
     }
 
     var body: some View {
         let status = status
-        let details = [status.title, busy ? nil : failure].compactMap { $0 }.joined(separator: "\n")
-        let showsProgress = busy && !reduceMotion
-        HStack(spacing: 0) {
-            if !compact {
-                Label(status.title, systemImage: status.icon)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(status.color)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 7)
-                    .help(details)
-                    .contentTransition(reduceMotion ? .identity : .opacity)
-                    .transition(.opacity)
+        HStack(spacing: 10) {
+            statusButton(status).fixedSize()
+
+            if showingResourceList, let updatedAt = workspace.updatedAt {
+                Divider().frame(height: 12).accessibilityHidden(true)
+                resourceStats(updatedAt)
+                    .frame(maxWidth: .infinity)
+            } else {
+                Spacer(minLength: 0)
             }
-            DesktopSidebarRefreshButton(status: status.title, help: details + "\n" + studioText("刷新资源（⌘R）"),
-                                        busy: busy, refresh: refresh)
-                .frame(width: compact ? 38 : 28, height: compact ? 30 : 24)
-                .overlay {
-                    Group {
-                        if showsProgress {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(palette.muted.opacity(busy ? 0.55 : 1))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.trailing, compact ? 7 : 0)
-                    .animation(nil, value: showsProgress)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-                }
-                .overlay(alignment: .topTrailing) {
-                    if compact {
-                        Image(systemName: status.badge)
-                            .font(.system(size: 7, weight: .bold))
-                            .foregroundStyle(status.color)
-                            .frame(width: 10, height: 10)
-                            .padding(3)
-                            .allowsHitTesting(false).accessibilityHidden(true)
-                            .contentTransition(reduceMotion ? .identity : .opacity)
-                    }
-                }
+
+            sessionsButton.fixedSize()
         }
-        .padding(.horizontal, compact ? 0 : 2)
-        .frame(height: 30)
-        .background(palette.well, in: .capsule)
-        .overlay { Capsule().strokeBorder(palette.border).allowsHitTesting(false) }
-        .animation(PanelMotion.feedback(reduceMotion), value: compact)
-        .animation(PanelMotion.feedback(reduceMotion), value: status.title)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) { Divider().accessibilityHidden(true) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopWindowStatusBar")
+        .onChange(of: status.issue) { showsIssue = false }
+    }
+
+    private func statusButton(_ status: Status) -> some View {
+        let hovered = hoveringStatus && !busy
+        let showsRefresh = hovered && status.issue == nil
+        let icon = showsRefresh ? "arrow.clockwise" : status.icon
+        let actionHint = studioText(status.issue == nil ? "刷新资源（⌘R）" : "查看错误详情")
+
+        return Button {
+            if status.issue == nil { refresh() }
+            else { showsIssue.toggle() }
+        } label: {
+            Label {
+                Text(status.title)
+                    .foregroundStyle(status.issue == nil ? palette.muted : status.tint)
+            } icon: {
+                Group {
+                    if busy && !reduceMotion {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: icon)
+                            .font(.system(size: icon == "circle.fill" ? 7 : 11))
+                            .foregroundStyle(status.tint)
+                    }
+                }
+                .frame(width: 15)
+                .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 5)
+            .frame(height: 24)
+            .background(hovered ? palette.well : .clear, in: .rect(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(busy)
+        .onHover { hoveringStatus = $0 }
+        .help(busy ? status.title : actionHint)
+        .accessibilityIdentifier("desktopConnectionStatus")
+        .popover(isPresented: $showsIssue, arrowEdge: .top) {
+            if let issue = status.issue { issueDetails(issue) }
+        }
+    }
+
+    private func issueDetails(_ issue: String) -> some View {
+        VStack(alignment: .trailing, spacing: 10) {
+            ViewThatFits(in: .vertical) {
+                Text(issue).fixedSize(horizontal: false, vertical: true)
+                ScrollView { Text(issue).frame(maxWidth: .infinity, alignment: .leading) }
+            }
+            .font(.callout)
+            .lineLimit(nil)
+            .textSelection(.enabled)
+            .frame(width: 350, alignment: .leading)
+            .frame(maxHeight: 190)
+
+            Button(studioText("重试")) {
+                showsIssue = false
+                refresh()
+            }
+            .accessibilityIdentifier("desktopStatusRetry")
+        }
+        .padding(14)
+    }
+
+    private func resourceStats(_ updatedAt: Date) -> some View {
+        let visible = workspace.visibleResourceCount
+        let total = workspace.rows.count
+        let count = studioText("\(visible) / \(total) 个资源")
+        let time = updatedAt.formatted(.dateTime.hour().minute().second().locale(locale))
+        let lastUpdate = Text(studioText("更新于 ") + time)
+            .monospacedDigit()
+            .accessibilityIdentifier("desktopStatusUpdatedAt")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                resourceCount(count)
+                Text("·").accessibilityHidden(true)
+                if workspace.autoRefresh {
+                    Text(studioText(workspace.watching ? "实时更新" : "定时刷新"))
+                        .help(workspace.watchIssue ?? "")
+                        .accessibilityIdentifier("desktopWatchMode")
+                } else {
+                    Text(studioText("手动更新"))
+                }
+                Text("·").accessibilityHidden(true)
+                lastUpdate
+            }
+            .fixedSize()
+            HStack(spacing: 8) {
+                resourceCount(count)
+                Text("·").accessibilityHidden(true)
+                lastUpdate
+            }
+            .fixedSize()
+            resourceCount(count).fixedSize()
+            Text("\(visible) / \(total)").monospacedDigit().fixedSize()
+                .accessibilityLabel(count)
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
+        }
+    }
+
+    private func resourceCount(_ count: String) -> some View {
+        HStack(spacing: 6) {
+            Text(workspace.kind.title).fontWeight(.medium)
+            Text(count).monospacedDigit()
+            if workspace.kind == .pods, let issue = workspace.metricsIssue {
+                Image(systemName: "chart.bar.xaxis")
+                    .foregroundStyle(palette.warning)
+                    .help(studioText("指标不可用") + "\n" + issue)
+                    .accessibilityLabel(studioText("指标不可用"))
+            }
+        }
+        .accessibilityIdentifier("desktopStatusResourceCount")
+    }
+
+    private var sessionsButton: some View {
+        let selected = workspace.sessionsVisible
+        return Button(action: workspace.toggleSessions) {
+            Label(studioText("日志与会话"), systemImage: "terminal")
+                .foregroundStyle(selected ? palette.reference : palette.muted)
+                .padding(.horizontal, 7)
+                .frame(height: 23)
+                .background(selected ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(studioText(selected ? "收起会话区" : "显示底部会话区"))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("desktopSessionsToggle")
     }
 }
 
 private struct DesktopSidebarIcon: View {
     let symbol: String
     let selected: Bool
+    var unselectedTint: Color? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.backgroundProminence) private var prominence
 
@@ -961,7 +1051,7 @@ private struct DesktopSidebarIcon: View {
         let palette = WorkbenchPalette(scheme: scheme)
         // The focused macOS list selection has a stronger background than an icon-only selection.
         let selectedTint = prominence == .increased ? Color(red: 0.90, green: 0.95, blue: 1) : palette.reference
-        Image(systemName: symbol).foregroundStyle(selected ? selectedTint : palette.muted)
+        Image(systemName: symbol).foregroundStyle(selected ? selectedTint : (unselectedTint ?? palette.muted))
     }
 }
 

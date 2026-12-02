@@ -517,7 +517,7 @@ final class WorkbenchModel: ObservableObject {
         var next = preferences
         next.awsExecutable = aws.trimmed
         next.kubectlExecutable = kubectl.trimmed
-        next.kubeconfig = kubeconfig.trimmed
+        next.kubeconfig = Toolchain.kubeconfigPaths(kubeconfig).joined(separator: ":")
         let newTools = Toolchain(preferences: next, files: files)
         let sourceChanged = newTools.kubeconfig != tools.kubeconfig
         if sourceChanged {

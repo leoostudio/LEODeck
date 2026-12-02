@@ -21,6 +21,7 @@ enum LEOStudioApp {
 final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model: WorkbenchModel
     private let maintenance = MaintenanceSessions()
+    private let updates = StudioUpdateController()
     private let betaPreferences = DesktopBetaPreferences()
     private let panel = WorkbenchPanel()
     private var outsideClickMonitor: Any?
@@ -109,7 +110,12 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .sink { [weak self] _ in self?.updateLanguage() }
 
         openDesktop()
+        updates.applicationDidBecomeActive()
         Task { await model.refresh() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        updates.applicationDidBecomeActive()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -136,8 +142,9 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
-                model: model, betaPreferences: betaPreferences,
+                model: model, updates: updates, betaPreferences: betaPreferences,
                 chooseFile: { [weak self] selection in self?.chooseFile(selection) },
+                chooseKubeconfigFiles: { [weak self] selection in self?.chooseFiles(allowsMultipleSelection: true, selection) },
                 editQuickActions: { [weak self] in self?.presentQuickActionEditor() }
             )
         }
@@ -303,7 +310,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func desktopSidebar() { activeDesktop?.toggleSidebar() }
     @objc private func desktopSidebarMode() { activeDesktop?.toggleSidebarMode() }
     @objc private func desktopInspector() { activeDesktop?.toggleInspector() }
-    @objc private func desktopSessions() { activeDesktop?.toggleSessions() }
 
     @objc func togglePanel() {
         if panel.isVisible {
@@ -349,11 +355,17 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func chooseFile(_ selection: @escaping (URL) -> Void) {
+        chooseFiles(allowsMultipleSelection: false) { urls in
+            if let url = urls.first { selection(url) }
+        }
+    }
+
+    private func chooseFiles(allowsMultipleSelection: Bool, _ selection: @escaping ([URL]) -> Void) {
         let picker = NSOpenPanel()
         picker.canChooseDirectories = false
-        picker.allowsMultipleSelection = false
-        presentPicker(picker) { url in
-            if let url { selection(url) }
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        presentPicker(picker) { response in
+            if response == .OK { selection(picker.urls) }
         }
     }
 
@@ -362,26 +374,28 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         picker.nameFieldStringValue = name
         picker.allowedContentTypes = [UTType(filenameExtension: "yaml") ?? .plainText]
         picker.canCreateDirectories = true
-        presentPicker(picker, selection)
+        presentPicker(picker) { response in
+            selection(response == .OK ? picker.url : nil)
+        }
     }
 
-    private func presentPicker(_ picker: NSSavePanel, _ selection: @escaping (URL?) -> Void) {
-        guard filePicker == nil else { selection(nil); return }
+    private func presentPicker(_ picker: NSSavePanel, _ completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        guard filePicker == nil else { completion(.cancel); return }
         filePicker = picker
         if let window = settingsWindow?.window, window.isKeyWindow {
             picker.beginSheetModal(for: window) { [weak self] response in
                 self?.filePicker = nil
-                selection(response == .OK ? picker.url : nil)
+                completion(response)
             }
             return
         }
         picker.appearance = panel.appearance
         NSApp.activate()
         picker.begin { [weak self] response in
-            guard let self else { selection(nil); return }
+            guard let self else { completion(.cancel); return }
             if self.panel.isVisible { self.panel.makeKeyAndOrderFront(nil) }
             self.filePicker = nil
-            selection(response == .OK ? picker.url : nil)
+            completion(response)
         }
     }
 
@@ -416,6 +430,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: DeckBrand.name)
         appMenu.addItem(menuItem(studioText("关于 \(DeckBrand.name)"), #selector(showAbout), ""))
+        appMenu.addItem(menuItem(studioText("检查更新…"), #selector(checkForUpdates), ""))
         appMenu.addItem(.separator())
         let settings = NSMenuItem(title: studioText("设置…"), action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
@@ -453,7 +468,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(menuItem(studioText("切换侧边栏"), #selector(desktopSidebar), ""))
         viewMenu.addItem(menuItem(studioText("切换侧边栏显示模式"), #selector(desktopSidebarMode), ""))
         viewMenu.addItem(menuItem(studioText("切换检查器"), #selector(desktopInspector), ""))
-        viewMenu.addItem(menuItem(studioText("日志与会话"), #selector(desktopSessions), ""))
         let fullscreen = NSMenuItem(title: studioText("切换全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullscreen.keyEquivalentModifierMask = [.command, .control]
         viewMenu.addItem(fullscreen)
@@ -470,6 +484,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         NSApp.mainMenu = mainMenu
     }
+
+    @objc private func checkForUpdates() { updates.checkManually() }
 
     @objc private func showAbout() {
         let controller = aboutWindow ?? StudioAboutWindowController()
@@ -489,8 +505,9 @@ extension LEOStudioDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(desktopCommands), #selector(desktopRefresh), #selector(desktopFind),
-             #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector), #selector(desktopSessions): activeDesktop != nil
+             #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector): activeDesktop != nil
         case #selector(closeActiveWindow): NSApp.keyWindow != nil
+        case #selector(checkForUpdates): updates.canCheckManually
         default: true
         }
     }

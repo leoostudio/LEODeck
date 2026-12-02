@@ -1,39 +1,60 @@
-# LEO Deck · macOS Kubernetes 图形客户端
+# LEO Deck
 
-[English](README.md)
+[English](README.md) · [版本下载](https://github.com/leoostudio/LEODeck/releases) · [问题反馈](https://github.com/leoostudio/LEODeck/issues)
 
-LEO Deck 是面向 macOS 的开源 Kubernetes 桌面客户端和菜单栏应用。它通过 `kubectl` 和已有的 kubeconfig 连接集群，让你在原生 Mac 界面中浏览资源、切换上下文和命名空间，并排查工作负载问题。
+LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通过原生桌面工作台和菜单栏，你可以使用本机的 `kubectl` 与现有 kubeconfig 连接集群、浏览资源和排查问题。
 
-## Kubernetes 功能
+## 功能
 
-- **浏览集群和资源。** 切换 Kubernetes 上下文和命名空间，查看资源和事件，并可为指定上下文开启只读模式。
-- **排查 Pod 问题。** 实时查看 Pod 日志，检查上次容器实例的日志和 Pod 详情，打开交互式终端，以及管理本地端口转发。
-- **维护工作负载和编辑 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚，并在当前凭据权限内查看或编辑 Kubernetes 资源 YAML。
-- **查看 Helm 和集群信息。** 以只读方式查看 Helm Release、修订历史、清单和 values，并查看可用的 Kubernetes RBAC 绑定、Pod 或节点指标。
+- **浏览集群资源。** 切换上下文和命名空间，浏览内置资源及集群 API 发现的资源，查看事件和关联对象。按 `⌘N` 可打开新的工作台窗口。
+- **排查 Pod 问题。** 实时查看容器日志、上一次容器实例的日志和 Pod 详情，打开交互式容器终端，并为支持的 Pod 和 Service 管理本地端口转发。
+- **维护工作负载和 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚。可查看或编辑支持的资源 YAML，并在本地保存和对比快照。
+- **查看 Helm、权限和指标。** 以只读方式浏览 Helm Release、修订历史、清单和 values。可查看 RBAC 绑定、检查权限，并在集群提供指标 API 时查看 Pod 和节点指标。
+- **菜单栏快操作。** 从菜单栏访问常用操作。在**设置 → 通用**中可选择简体中文、英文或跟随系统。
 
 桌面工作台的集群、RBAC、更多资源和工具默认隐藏，可在**设置 → 通用 → Beta 功能**中分别开启。
 
-## 环境要求
+## 安装
 
-- 运行应用需要 macOS 26 或更新版本。
-- 从源码构建需要包含 macOS 26 或更新 SDK 的完整 Xcode。应用使用 SwiftUI、AppKit 等 Apple 框架，无第三方 Swift 包依赖。
-- 本地冒烟测试需要 Python 3。测试夹具使用标准库模拟 Kubernetes 和 Helm 命令。
+DMG 安装包适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。如果 [GitHub Releases](https://github.com/leoostudio/LEODeck/releases) 提供 DMG，打开后将 **LEO Deck.app** 拖到**应用程序**。你也可以[从源码构建](#构建和运行)。
 
-首版源码已在 Xcode 27.2 和 macOS 27.2 SDK 上通过构建与冒烟测试。
+Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
-| 工具 | 用途 |
+| 可选工具 | 用途 |
 | --- | --- |
-| [`kubectl`](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) | Kubernetes 功能必需，客户端版本需符合[集群版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)。 |
-| [Helm](https://helm.sh/docs/intro/install/) | 选装，用于浏览 Release、修订历史、清单和 values。 |
-| [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | AWS 配置档发现、SSO 等功能需要它，调用 `aws` 的 EKS kubeconfig 也需要它。 |
-| [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | 选装，用于查看正在运行的 Docker 引擎中的本地容器。 |
-| [k9s](https://k9scli.io/topics/install/) | 选装，用于在终端打开所选上下文和命名空间。 |
+| [Helm](https://helm.sh/docs/intro/install/) | 浏览 Release、修订历史、清单和 values。 |
+| [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | 发现 AWS Profile 和使用 AWS SSO 登录。如果 EKS kubeconfig 调用 `aws` 进行认证，也需要安装它。 |
+| [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | 在 Docker 引擎运行时查看本地容器。 |
+| [k9s](https://k9scli.io/topics/install/) | 在终端打开所选的上下文和命名空间。 |
 
-按需单独安装这些工具。应用从进程的 `PATH` 及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见路径查找。可以在设置中指定 `kubectl` 和 `aws` 的可执行文件路径。缺失工具只影响依赖它的功能。
+应用会从进程的 `PATH` 以及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见位置查找工具。可在**设置 → 工具**中指定 `kubectl` 和 `aws` 的可执行文件路径。
+
+## 连接 Kubernetes 集群
+
+1. 按 `⌘,` 打开设置，进入**工具**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。请使用可信的 kubeconfig，其中的凭据插件可以执行本地命令。
+2. 在工作台工具栏选择 **Context** 和 **Namespace**，然后打开 **Pods** 等资源列表。
+3. 如果只需查看资源，可在 **Context** 菜单选择**管理 Context…**，开启**此 Context 只读**并保存。此设置限制 LEO Deck 内的操作，集群仍根据当前凭据执行 Kubernetes 权限检查。
+
+### 常见问题
+
+- **找不到上下文。** 使用相同的 kubeconfig 运行 `kubectl config get-contexts`。如果 `KUBECONFIG` 仅在终端里设置，请在应用设置中直接填写文件路径。
+- **资源加载失败。** 替换占位符后，在终端运行 `kubectl --context '<context>' --namespace '<namespace>' get pods`，验证相同的上下文和命名空间。如果 kubeconfig 使用 AWS SSO 认证，请检查对应 Profile 的登录会话是否有效。
+
+## 终端集成
+
+如果希望新开的 zsh 会话加载所选的 Kubernetes 环境和 AWS Profile，请在**设置 → 终端**中复制设置命令并运行一次。命令会在 `.zshrc` 中加入一行，用于加载应用管理的 `environment.zsh`。删除这一行即可停用集成。
+
+应用偏好设置、终端集成文件和保存的资源快照位于 `~/Library/Application Support/Superloo Workbench/`。
+
+## 应用更新
+
+从 **LEO Deck → 检查更新…** 可手动检查。应用运行期间默认每天通过 GitHub 检查一次，可在**设置 → 通用 → 更新**中更改自动检查设置，或选择接收测试版提醒。发现更新后，可打开对应发布页面自行下载和安装。
 
 ## 构建和运行
 
-用 Xcode 打开 `LEODeck.xcodeproj`，选择共享 scheme `LEODeck` 后运行。也可以在仓库根目录执行：
+请使用包含 macOS 26 或更新 SDK 的完整 Xcode。应用采用 SwiftUI 和 AppKit，无第三方 Swift 包依赖。
+
+在 Xcode 中打开 `LEODeck.xcodeproj` 并运行共享 scheme `LEODeck`，也可以在仓库根目录执行以下命令。
 
 ```sh
 xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
@@ -42,23 +63,34 @@ xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
-## 连接 Kubernetes 集群
-
-1. 使用现有的 `KUBECONFIG` 或 `~/.kube/config`，也可以在设置中指定 kubeconfig。请使用可信的配置，其中的凭据插件可能执行本地命令。
-2. 在工作台选择 Kubernetes 上下文和命名空间。操作权限取决于所用的 Kubernetes 凭据。
-3. 如果只需查看资源，可在配置管理中为该上下文启用只读模式。
-
-终端集成需手动启用。在设置中复制并运行所提供的命令，会在 `.zshrc` 加入加载应用管理的 `environment.zsh` 的语句。现有设置和集成文件位于 `~/Library/Application Support/Superloo Workbench/`。
-
 ## 测试和打包
+
+### 冒烟测试
 
 ```sh
 ./scripts/test-maintenance.command
+```
+
+测试需要 Xcode 和可从 `PATH` 找到的 Python 3。测试夹具模拟 `kubectl` 和 Helm，覆盖资源操作、故障排查等应用逻辑，无需真实集群或凭据。推送到 `main` 或发起以 `main` 为目标的拉取请求时，[GitHub Actions](.github/workflows/ci.yml) 会执行 Debug 构建和冒烟测试。
+
+### Apple 芯片 DMG
+
+```sh
 ./scripts/package-arm64.command
 ```
 
-冒烟测试使用本地夹具，无需真实集群、凭据、`kubectl` 或 Helm。第二条命令用本地临时签名生成适用于 Apple Silicon（`arm64`）的 DMG，输出到 `.build/Distribution/`。公开分发安装包需要单独进行 Developer ID 签名和 Apple 公证。
+脚本会构建 `arm64` Release 应用、校验架构和临时签名，并生成 `.build/Distribution/LEO Deck-<version>-arm64.dmg`。面向公众分发的安装包应进行 Developer ID 签名和 Apple 公证。
+
+## 项目结构
+
+| 路径 | 内容 |
+| --- | --- |
+| [`Sources/App`](Sources/App) | 应用生命周期、菜单和更新检查 |
+| [`Sources/Desktop`](Sources/Desktop) · [`Sources/MenuBar`](Sources/MenuBar) | 桌面工作台、设置和菜单栏界面 |
+| [`Sources/Kubernetes`](Sources/Kubernetes) · [`Sources/Shared`](Sources/Shared) | Kubernetes 操作、命令执行和共享模型 |
+| [`Sources/Resources`](Sources/Resources) | 应用资源和英文翻译 |
+| [`Tests`](Tests) · [`scripts`](scripts) | 冒烟测试、测试夹具和打包脚本 |
 
 ## 社区与许可
 
-项目由 [LEOStudio](https://github.com/leoostudio) 维护，采用 [Apache-2.0](LICENSE) 许可。参阅[贡献指南](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)和[安全报告流程](SECURITY.md)。
+LEO Deck 由 LEOStudio 维护，采用 Apache-2.0 许可。[LEOStudio](https://github.com/leoostudio) · [许可证](LICENSE) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全报告流程](SECURITY.md)

@@ -152,13 +152,13 @@ struct DesktopSnapshotHistory: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task {
+        .task(id: workspace.revision) {
             guard let connection = workspace.connection else { return }
             do {
                 let rows = try await store.list(scope: DesktopContextKey(connection), namespace: workspace.namespace)
                 try Task.checkCancellation()
                 loaded = .success(rows)
-                selection = rows.first?.id
+                if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             } catch {
                 if !Task.isCancelled { loaded = .failure(error) }
             }

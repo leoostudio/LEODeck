@@ -659,10 +659,7 @@ struct DesktopSessionPane: View {
                     Image(systemName: workspace.sessionPaneExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 }
                 .accessibilityLabel(workspace.sessionPaneExpanded ? studioText("还原会话区") : studioText("展开会话区"))
-                Button {
-                    workspace.sessionsVisible = false
-                    workspace.sessionPaneExpanded = false
-                } label: {
+                Button(action: workspace.hideSessions) {
                     Image(systemName: "xmark")
                 }
                 .accessibilityLabel(studioText("收起会话区"))
