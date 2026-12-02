@@ -14,6 +14,7 @@ struct DesktopConfigurationEdit: Identifiable {
     let reference: DesktopResourceReference
     let workspaceNamespace: DesktopNamespace
     let resource: KubernetesResource
+    let startsInYAML: Bool
 }
 
 struct DesktopTerminalAction: Identifiable {
@@ -41,6 +42,7 @@ enum DesktopSessionTab: String, CaseIterable, Identifiable {
     case forwards = "端口转发"
     case activity = "操作记录"
     case terminal = "终端会话"
+    case localTerminal = "本地终端"
 
     var id: Self { self }
 }
@@ -52,6 +54,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var connection: DesktopConnection?
     @Published private(set) var contextName: String?
     @Published private(set) var namespace: DesktopNamespace = .named("default")
+    @Published private(set) var namespaceSource: NamespaceSource?
     @Published private(set) var kind: DesktopResourceKind = .pods
     @Published private(set) var namespaces: [String] = []
     @Published private(set) var namespaceError: String?
@@ -81,6 +84,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var xrayRow: DesktopResourceRow?
     @Published private(set) var xrayIssue: String?
     @Published private(set) var rbacSubjectRequest: DesktopRBACSubjectRequest?
+    @Published private(set) var foundResource: DesktopResourceRow?
     @Published var showingResourceCatalog = false
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
@@ -91,8 +95,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
-            if oldValue != selection { inspectorTab = .overview }
-            if selection == nil { compactInspectorOpen = false }
+            if oldValue != selection, foundResource == nil { inspectorTab = .overview }
+            if selection == nil, foundResource == nil { compactInspectorOpen = false }
         }
     }
     @Published var inspectorTab = DesktopInspectorTab.overview
@@ -107,7 +111,7 @@ final class DesktopWorkspace: ObservableObject {
         didSet { UserDefaults.standard.set(sidebarMode.rawValue, forKey: DesktopSidebarMode.defaultsKey) }
     }
     private(set) var automaticallyOpensInspector = true
-    @Published var showingCommands = false
+    @Published var resourceFinder: DesktopResourceFinderRequest?
     @Published var showingNamespaceEntry = false
     @Published var findRequest = 0
     @Published var logFindRequest = 0
@@ -121,6 +125,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var resourceMutation: ResourceMutationRequest?
     @Published var configurationEdit: DesktopConfigurationEdit?
     @Published var terminalAction: DesktopTerminalAction?
+    @Published private(set) var localTerminal: DesktopLocalTerminalSession?
     @Published var containerRequest: DesktopContainerRequest?
     @Published private(set) var containerSessions: [DesktopContainerSession] = []
     @Published var activeContainerSession: UUID?
@@ -130,7 +135,8 @@ final class DesktopWorkspace: ObservableObject {
     var activitySearchFocused = false
     var resourceSearchActive = false
 
-    private var namespacesByContext: [String: DesktopNamespace] = [:]
+    private var namespaceScope: DesktopContextKey?
+    private var namespacesByContext: [DesktopContextKey: DesktopNamespace] = [:]
     private var filledRequest: DesktopListRequest?
     private var pendingSelection: DesktopResourceReference?
     private var pendingMenuLog: (item: MenuDesktopLogSelection, connection: DesktopConnection)?
@@ -210,7 +216,7 @@ final class DesktopWorkspace: ObservableObject {
     var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
 
     var hasInspectorContent: Bool {
-        xrayRequest != nil || (!showingPulse && auxiliaryPage == nil && rbacSubjectRequest == nil
+        foundResource != nil || xrayRequest != nil || (!showingPulse && auxiliaryPage == nil && rbacSubjectRequest == nil
             && selectedRow != nil && connection != nil)
     }
 
@@ -218,15 +224,38 @@ final class DesktopWorkspace: ObservableObject {
         showingInspector && !sessionPaneExpanded && (!compactResourceLayout || (compactInspectorOpen && hasInspectorContent))
     }
 
-    func inspectSelection() {
+    func inspectSelection(tab: DesktopInspectorTab? = nil) {
+        dismissFoundResource()
+        if let tab { inspectorTab = tab }
         showingInspector = true
         compactInspectorOpen = compactResourceLayout
     }
 
     func hideInspector() {
+        dismissFoundResource()
         automaticallyOpensInspector = false
         showingInspector = false
         compactInspectorOpen = false
+    }
+
+    @discardableResult
+    func inspectFoundResource(_ row: DesktopResourceRow, in connection: DesktopConnection,
+                              workspaceNamespace: DesktopNamespace) -> Bool {
+        guard !closed, self.connection == connection, namespace == workspaceNamespace,
+              DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
+              Self.validNamespace(row.namespace) else { return false }
+        if sessionPaneExpanded { sessionPaneExpanded = false }
+        foundResource = row
+        inspectorTab = .overview
+        showingInspector = true
+        compactInspectorOpen = compactResourceLayout
+        return true
+    }
+
+    func dismissFoundResource() {
+        guard foundResource != nil else { return }
+        foundResource = nil
+        inspectorTab = .overview
     }
 
     var resourceSearch: DesktopResourceSearch { .init(search, mode: searchMode, inverted: invertSearch) }
@@ -257,6 +286,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func synchronize(with workbench: WorkbenchModel) {
         guard !closed else { return }
+        defer { synchronizeLocalTerminal() }
         let policy = workbench.isReadOnly(contextName)
         if readOnly != policy {
             readOnly = policy
@@ -270,7 +300,11 @@ final class DesktopWorkspace: ObservableObject {
         if contextName == nil, let initial = workbench.activeContext {
             setContext(initial, workbench: workbench)
         } else if let context = workbench.contexts.first(where: { $0.name == contextName }) {
-            let updated = Self.makeConnection(context, workbench: workbench)
+            if workbench.contextScope(for: context) != namespaceScope {
+                setContext(context, workbench: workbench)
+                return
+            }
+            let updated = workbench.connection(for: context)
             if updated != connection {
                 connection = updated
                 resetDiscovery()
@@ -290,36 +324,58 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func setContext(_ context: KubernetesContext, workbench: WorkbenchModel) {
-        guard !closed, contextName != context.name else { return }
-        let configured = workbench.preferences.namespace(for: context)
+        let scope = workbench.contextScope(for: context)
+        guard !closed, namespaceScope != scope else { return }
+        let configured = workbench.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig)
+        namespaceScope = scope
         contextName = context.name
         readOnly = workbench.isReadOnly(context.name)
         setBatchMode(false)
         resetDiscovery()
-        namespace = namespacesByContext[context.name] ?? .named(configured)
-        connection = Self.makeConnection(context, workbench: workbench)
+        if let remembered = namespacesByContext[scope] {
+            namespace = remembered
+            namespaceSource = .windowHistory
+        } else {
+            namespace = .named(configured.name)
+            namespaceSource = configured.source
+        }
+        connection = workbench.connection(for: context)
         namespaces = []
         namespaceError = nil
         clearResult()
         pendingSelection = nil
         pendingMenuLog = nil
         relatedOwner = nil
+        synchronizeLocalTerminal()
     }
 
     @discardableResult
-    func setNamespace(_ value: DesktopNamespace) -> Bool {
+    func setNamespace(_ value: DesktopNamespace, source: NamespaceSource = .manual) -> Bool {
         if case .named(let name) = value, !Self.validNamespace(name) { return false }
-        guard value != namespace else { return true }
+        if let namespaceScope { namespacesByContext[namespaceScope] = value }
+        applyNamespace(value, source: source)
+        return true
+    }
+
+    func useEnvironmentDefaultNamespace(workbench: WorkbenchModel) {
+        guard let connection, let namespaceScope, workbench.contextScope(for: connection.context) == namespaceScope else { return }
+        let configured = workbench.preferences.workspaceNamespace(for: connection.context, kubeconfig: namespaceScope.kubeconfig)
+        namespacesByContext.removeValue(forKey: namespaceScope)
+        applyNamespace(.named(configured.name), source: configured.source)
+    }
+
+    private func applyNamespace(_ value: DesktopNamespace, source: NamespaceSource) {
+        if namespaceSource != source { namespaceSource = source }
+        guard value != namespace else { return }
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
         namespace = value
         navigationIssue = nil
-        if let contextName { namespacesByContext[contextName] = value }
         relatedOwner = nil
         pendingSelection = nil
         pendingMenuLog = nil
         clearResult()
-        return true
+        synchronizeLocalTerminal()
     }
 
     static func validNamespace(_ name: String) -> Bool { KubernetesResourceKind.validNamespace(name) }
@@ -333,6 +389,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func setKind(_ value: DesktopResourceKind) {
         guard showsResource(value) else { return }
+        dismissFoundResource()
         if showingPulse { showingPulse = false }
         closeAuxiliary()
         closeXRay()
@@ -464,13 +521,13 @@ final class DesktopWorkspace: ObservableObject {
         if activeContainerSession == session.id { activeContainerSession = containerSessions.last?.id }
     }
 
-    func presentConfiguration(_ row: DesktopResourceRow) {
+    func presentConfiguration(_ row: DesktopResourceRow, startsInYAML: Bool = false) {
         guard !readOnly, let connection, filledRequest == request, row.reference.uid != nil,
               let kind = row.reference.kind.configurationKind, Self.validNamespace(row.namespace),
               namespace == .all || namespace == .named(row.namespace),
               rows.contains(where: { $0.id == row.id }) else { return }
         configurationEdit = .init(connection: connection, reference: row.reference, workspaceNamespace: namespace,
-                                  resource: .init(kind: kind, name: row.reference.name))
+                                  resource: .init(kind: kind, name: row.reference.name), startsInYAML: startsInYAML)
     }
 
     func configurationIsCurrent(_ edit: DesktopConfigurationEdit) -> Bool {
@@ -480,7 +537,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func matches(_ target: DesktopConnection, workbench: WorkbenchModel) -> Bool {
         !closed && connection == target && workbench.contexts.contains(target.context)
-            && Self.makeConnection(target.context, workbench: workbench) == target
+            && workbench.connection(for: target.context) == target
     }
 
     func setBatchMode(_ enabled: Bool) {
@@ -553,7 +610,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func presentForwardPreset(_ preset: DesktopForwardPreset, workbench: WorkbenchModel) async throws {
         guard let connection, preset.scope == DesktopContextKey(connection),
-              !workbench.isReadOnly(connection.context.name), matches(connection, workbench: workbench),
+              !workbench.isReadOnly(connection), matches(connection, workbench: workbench),
               namespace == .all || namespace == .named(preset.namespace),
               let kind = DesktopResourceKind(rawValue: preset.kind), MaintenanceAction.forward.supports(kind) else {
             throw ResourceMutationFailure.changedScope
@@ -563,7 +620,7 @@ final class DesktopWorkspace: ObservableObject {
         do {
             let row = try await DesktopResourceReader.row(reference, in: connection)
             guard !Task.isCancelled, matches(connection, workbench: workbench), namespace == originalNamespace,
-                  !workbench.isReadOnly(connection.context.name), row.reference.uid != nil else {
+                  !workbench.isReadOnly(connection), row.reference.uid != nil else {
                 throw ResourceMutationFailure.changedScope
             }
             maintenanceRequest = .init(action: .forward, target: .init(connection: connection, resource: row.reference),
@@ -585,6 +642,22 @@ final class DesktopWorkspace: ObservableObject {
                                                containers: row.pod?.containers.map(\.name) ?? [])
     }
 
+    func openLocalTerminal() {
+        guard !closed else { return }
+        showSessions(.localTerminal)
+        startLocalTerminal()
+    }
+
+    func startLocalTerminal() {
+        guard !closed else { return }
+        if localTerminal == nil { localTerminal = DesktopLocalTerminalSession() }
+        localTerminal?.start(connection: connection, namespace: namespace, readOnly: readOnly)
+    }
+
+    private func synchronizeLocalTerminal() {
+        localTerminal?.synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
+    }
+
     func navigate(to resource: DesktopResourceReference, remember: Bool = false) {
         guard showsResource(resource.kind) else { return }
         if remember, let request, let selected = selectedRow?.reference {
@@ -595,7 +668,9 @@ final class DesktopWorkspace: ObservableObject {
         restoringTab = nil
         navigationIssue = nil
         setKind(resource.kind)
-        if !resource.namespace.isEmpty { setNamespace(.named(resource.namespace)) }
+        if !resource.namespace.isEmpty, namespace != .named(resource.namespace) {
+            setNamespace(.named(resource.namespace), source: .resourceNavigation)
+        }
         search = ""
         warningsOnly = false
         applyLabels("")
@@ -608,7 +683,7 @@ final class DesktopWorkspace: ObservableObject {
         guard let step = history.popLast(), connection == step.request.connection else { return }
         canNavigateBack = !history.isEmpty
         setKind(step.request.kind)
-        setNamespace(step.request.namespace)
+        if namespace != step.request.namespace { setNamespace(step.request.namespace, source: .resourceNavigation) }
         applyLabels(step.request.selector)
         if relatedOwner != step.request.owner {
             relatedOwner = step.request.owner
@@ -668,13 +743,14 @@ final class DesktopWorkspace: ObservableObject {
 
     func showPods(for owner: DesktopResourceReference) {
         setKind(.pods)
-        setNamespace(.named(owner.namespace))
+        if namespace != .named(owner.namespace) { setNamespace(.named(owner.namespace), source: .resourceNavigation) }
         relatedOwner = owner
         clearResult()
     }
 
     func openXRay(_ row: DesktopResourceRow) {
         guard let connection, filledRequest == request, rows.contains(where: { $0.reference == row.reference }) else { return }
+        dismissFoundResource()
         closeAuxiliary()
         let request = DesktopXRayRequest(connection: connection, namespace: namespace, root: row.reference)
         xrayRequest = request
@@ -688,6 +764,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func inspectXRay(_ resource: DesktopResourceReference, request: DesktopXRayRequest) {
         guard showsResource(resource.kind), xrayRequest == request, connection == request.connection else { return }
+        dismissFoundResource()
         if compactResourceLayout { inspectSelection() }
         guard xraySelection != resource else { return }
         xraySelection = resource
@@ -719,6 +796,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openRBACSubjects(_ subject: DesktopRBACSubject? = nil, checkResource: DesktopResourceReference? = nil) {
         guard shows(.rbac), let connection else { return }
+        dismissFoundResource()
         closeXRay()
         closeAuxiliary()
         showingPulse = false
@@ -731,6 +809,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openPulse() {
         guard shows(.tools) else { return }
+        dismissFoundResource()
         closeXRay()
         closeRBACSubjects()
         closeAuxiliary()
@@ -739,6 +818,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openAuxiliary(_ page: DesktopAuxiliaryPage) {
         guard shows(.tools) else { return }
+        dismissFoundResource()
         closeXRay()
         closeRBACSubjects()
         showingPulse = false
@@ -764,12 +844,9 @@ final class DesktopWorkspace: ObservableObject {
     func loadNamespaces(for requested: DesktopConnection?) async {
         guard let requested, requested == connection, !closed else { return }
         do {
-            let values = try await DesktopResourceReader.text(
-                ["get", "namespaces", "-o", #"jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}"#],
-                in: requested
-            )
+            let values = try await DesktopResourceReader.namespaces(in: requested)
             guard requested == connection, !Task.isCancelled, !closed else { return }
-            namespaces = values.split(whereSeparator: \.isNewline).map(String.init).filter(Self.validNamespace)
+            namespaces = values
             namespaceError = nil
         } catch {
             guard requested == connection, !Task.isCancelled, !closed else { return }
@@ -889,8 +966,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func openMenuLog(_ item: MenuDesktopLogSelection) {
-        guard let connection, item.target.kind == .pod, connection.context == item.scope.context,
-              connection.executable == item.scope.executable, connection.environment["KUBECONFIG"] == item.scope.kubeconfig,
+        guard let connection, item.target.kind == .pod, connection == item.scope.connection,
               namespace == .named(item.scope.namespace) else { return }
         navigate(to: .init(kind: .pods, name: item.target.name, namespace: item.scope.namespace, uid: nil))
         pendingMenuLog = (item, connection)
@@ -905,6 +981,8 @@ final class DesktopWorkspace: ObservableObject {
 
     func close() {
         closed = true
+        localTerminal?.stop()
+        localTerminal = nil
         betaUpdates?.cancel()
         stopWatch()
         connection = nil
@@ -913,6 +991,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func clearResult(preservingPage: Bool = false) {
+        dismissFoundResource()
         stopWatch()
         if !preservingPage {
             if auxiliaryPage != nil { auxiliaryRevision = UUID() }
@@ -976,14 +1055,6 @@ final class DesktopWorkspace: ObservableObject {
         pendingMenuLog = nil
         let container = item.container.isEmpty ? row.pod?.defaultContainer : item.container
         openLog(row, container: container, previous: item.previous, range: item.range)
-    }
-
-    private static func makeConnection(_ context: KubernetesContext, workbench: WorkbenchModel) -> DesktopConnection? {
-        workbench.tools.kubectl.map {
-            DesktopConnection(context: context, executable: $0,
-                              environment: workbench.tools.environment(preferences: workbench.preferences),
-                              pinnedProfile: workbench.config.authenticationProfile(for: context))
-        }
     }
 
     private nonisolated static func fetch(_ request: DesktopListRequest) async throws -> [DesktopResourceRow] {

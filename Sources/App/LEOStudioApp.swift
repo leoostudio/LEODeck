@@ -95,9 +95,10 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.positionPanel(expanded: expanded, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
             }
         }
-        statusUpdates = Publishers.CombineLatest(model.$preferences, model.$config)
-            .map { preferences, config in
-                MenuBarPresentation(preferences: preferences, config: config)
+        statusUpdates = Publishers.CombineLatest4(model.$preferences, model.$config, model.$tools.map(\.kubeconfig).removeDuplicates(),
+                                                   model.$menuBarNamespaceSelection)
+            .map { preferences, config, kubeconfig, selection in
+                MenuBarPresentation(preferences: preferences, config: config, kubeconfig: kubeconfig, selection: selection)
             }
             .removeDuplicates()
             .sink { [weak self] presentation in
@@ -138,7 +139,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc func showSettings() { presentSettings() }
 
-    private func presentSettings(_ section: StudioSettingsSection? = nil, focusKubectlPath: Bool = false) {
+    private func presentSettings(_ section: StudioSettingsSection? = nil, focusKubectlPath: Bool = false,
+                                 environment: DesktopContextKey? = nil) {
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
@@ -149,6 +151,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             )
         }
         guard let settingsWindow else { return }
+        if section == .environment { settingsWindow.navigation.environmentSelection = environment }
         if let section { settingsWindow.navigation.section = section }
         settingsWindow.updateLocalizedLabels()
         NSApp.activate()
@@ -191,6 +194,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             },
             openSettings: { [weak self] in self?.showSettings() },
             configureKubectl: { [weak self] in self?.presentSettings(.tools, focusKubectlPath: true) },
+            openEnvironmentSettings: { [weak self] scope in self?.presentSettings(.environment, environment: scope) },
             didClose: { [weak self] closed in self?.desktopWindows.removeAll { $0 === closed } }
         )
         if desktopWindows.isEmpty {
@@ -223,19 +227,17 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let controller = desktopWindows.first { $0.workspace.contextName == context.name && $0.workspace.namespace == desired }
             ?? createDesktop()
         controller.workspace.setContext(context, workbench: model)
-        controller.workspace.setNamespace(desired)
+        controller.workspace.setNamespace(desired, source: .fromMenuBar)
         showDesktop(controller)
         return controller
     }
 
     private func openMaintenanceFromMenu(_ preset: CommandPreset, resource: KubernetesResource, input: MaintenanceInput,
                                          scope: KubernetesLookupScope) {
-        guard scope == model.kubernetesLookupScope, !model.isReadOnly(scope.context.name), let executable = scope.executable,
+        guard scope == model.kubernetesLookupScope, !model.isReadOnly(scope.connection),
               let action = MaintenanceAction(preset),
               let kind = DesktopResourceKind.allCases.first(where: { $0.presetKind == resource.kind }) else { return }
-        let connection = DesktopConnection(context: scope.context, executable: executable,
-                                           environment: model.tools.environment(preferences: model.preferences),
-                                           pinnedProfile: scope.pinnedProfile)
+        let connection = scope.connection
         let reference = DesktopResourceReference(kind: kind, name: resource.name, namespace: scope.namespace, uid: nil)
         let workspace = openDesktopFromMenu().workspace
         workspace.maintenanceRequest = MaintenanceRequest(action: action, target: .init(connection: connection, resource: reference),
@@ -304,12 +306,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         else { NSApp.keyWindow?.performClose(nil) }
     }
 
-    @objc private func desktopCommands() { activeDesktop?.showCommands() }
+    @objc private func desktopFindResources() { activeDesktop?.showResourceFinder() }
     @objc private func desktopRefresh() { activeDesktop?.refreshResources() }
     @objc private func desktopFind() { activeDesktop?.findInWorkspace() }
     @objc private func desktopSidebar() { activeDesktop?.toggleSidebar() }
     @objc private func desktopSidebarMode() { activeDesktop?.toggleSidebarMode() }
     @objc private func desktopInspector() { activeDesktop?.toggleInspector() }
+    @objc private func desktopOpenLocalTerminal() { activeDesktop?.workspace.openLocalTerminal() }
 
     @objc func togglePanel() {
         if panel.isVisible {
@@ -462,12 +465,15 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: studioText("显示"))
-        viewMenu.addItem(menuItem(studioText("搜索…"), #selector(desktopCommands), "k"))
+        viewMenu.addItem(menuItem(studioText("查找资源…"), #selector(desktopFindResources), "k"))
         viewMenu.addItem(menuItem(studioText("刷新资源"), #selector(desktopRefresh), "r"))
         viewMenu.addItem(.separator())
         viewMenu.addItem(menuItem(studioText("切换侧边栏"), #selector(desktopSidebar), ""))
         viewMenu.addItem(menuItem(studioText("切换侧边栏显示模式"), #selector(desktopSidebarMode), ""))
         viewMenu.addItem(menuItem(studioText("切换检查器"), #selector(desktopInspector), ""))
+        let localTerminal = menuItem(studioText("打开本地终端"), #selector(desktopOpenLocalTerminal), "T")
+        localTerminal.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(localTerminal)
         let fullscreen = NSMenuItem(title: studioText("切换全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullscreen.keyEquivalentModifierMask = [.command, .control]
         viewMenu.addItem(fullscreen)
@@ -504,8 +510,10 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 extension LEOStudioDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(desktopCommands), #selector(desktopRefresh), #selector(desktopFind),
-             #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector): activeDesktop != nil
+        case #selector(desktopFindResources): activeDesktop?.workspace.connection != nil
+        case #selector(desktopRefresh), #selector(desktopFind),
+             #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector),
+             #selector(desktopOpenLocalTerminal): activeDesktop != nil
         case #selector(closeActiveWindow): NSApp.keyWindow != nil
         case #selector(checkForUpdates): updates.canCheckManually
         default: true

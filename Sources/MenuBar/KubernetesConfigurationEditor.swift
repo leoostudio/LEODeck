@@ -8,6 +8,7 @@ struct KubernetesConfigurationEditor: View {
     var operation: ConfigurationOperation = .edit
     var imported: ConfigurationYAMLImport?
     var expectedUID: String?
+    var startsInYAML = false
     var validateScope: (() -> Bool)?
     let back: () -> Void
     let onCompleted: () -> Void
@@ -38,7 +39,7 @@ struct KubernetesConfigurationEditor: View {
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     private var isSecret: Bool { resource.kind == .secret }
-    private var readOnly: Bool { model.isReadOnly(scope.context.name) }
+    private var readOnly: Bool { model.isReadOnly(scope.connection) }
     private var canWrite: Bool { !readOnly && (validateScope?() ?? true) }
 
     var body: some View {
@@ -116,8 +117,8 @@ struct KubernetesConfigurationEditor: View {
             targetLabel(studioText("资源名称"), resource.name)
             targetLabel("Context", scope.context.name)
             targetLabel("Namespace", scope.namespace)
-            if let profile = scope.pinnedProfile ?? scope.profile {
-                Text("AWS Profile · \(profile)")
+            if scope.connection == model.connection(for: scope.context), let authentication = model.awsAuthentication(for: scope.context) {
+                Text("AWS Profile · " + authentication.label)
                     .font(.system(size: 11))
                     .foregroundStyle(palette.muted)
             }
@@ -460,6 +461,7 @@ struct KubernetesConfigurationEditor: View {
                 if let expectedUID, fresh.metadata.uid != expectedUID { throw ConfigurationFailure.conflict }
                 document = fresh
                 entries = fresh.entries
+                if startsInYAML { await switchMode(to: .yaml, document: fresh) }
             case .delete:
                 deletion = try await model.prepareConfigurationDeletion(resource, in: scope)
             }

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum StudioSettingsSection: String, CaseIterable, Identifiable {
-    case general, menuBar, quickActions, tools, shortcuts, terminal
+    case general, menuBar, quickActions, tools, environment, aws, shortcuts, terminal
 
     var id: Self { self }
 
@@ -13,6 +13,8 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
         case .quickActions: studioText("快操作")
         case .shortcuts: studioText("快捷键")
         case .tools: studioText("工具")
+        case .environment: studioText("环境")
+        case .aws: studioText("AWS / EKS 集成")
         case .terminal: studioText("终端")
         }
     }
@@ -24,6 +26,8 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
         case .quickActions: "bolt.circle"
         case .shortcuts: "keyboard"
         case .tools: "wrench.and.screwdriver"
+        case .environment: "square.stack.3d.up"
+        case .aws: "cloud"
         case .terminal: "terminal"
         }
     }
@@ -33,6 +37,8 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
 final class StudioSettingsNavigation: ObservableObject {
     @Published var section: StudioSettingsSection = .general
     @Published var kubectlPathFocusRequest: UUID?
+    @Published var environmentSelection: DesktopContextKey?
+    @Published var awsContextName: String?
 }
 
 @MainActor
@@ -76,6 +82,45 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
     func windowWillClose(_ notification: Notification) { navigation.kubectlPathFocusRequest = nil }
 }
 
+struct AWSContextProfileOptions: View {
+    @ObservedObject var model: WorkbenchModel
+    let context: KubernetesContext
+    let authentication: AWSContextAuthentication
+
+    var body: some View {
+        if let pinned = authentication.pinnedProfile {
+            Label(pinned, systemImage: "lock")
+        } else {
+            ForEach(authentication.profileOptions(discovered: model.profiles)) { choice in
+                option(choice.title, selection: choice.id)
+            }
+        }
+    }
+
+    private func option(_ title: String, selection: AWSPreferences.ProfileSelection) -> some View {
+        Button { model.selectAWSProfile(selection, for: context) } label: {
+            if selection == authentication.selection { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+    }
+}
+
+extension AWSContextAuthentication {
+    struct ProfileOption: Identifiable {
+        let id: AWSPreferences.ProfileSelection
+        let title: String
+    }
+
+    func profileOptions(discovered: [String]) -> [ProfileOption] {
+        var profiles = discovered
+        if case .named(let profile) = selection, !profiles.contains(profile) { profiles.append(profile) }
+        return [
+            ProfileOption(id: .integrationDefault, title: studioText("继承 AWS 集成默认值")),
+            ProfileOption(id: .credentialChain, title: studioText("本机凭据链")),
+        ] + profiles.map { ProfileOption(id: .named($0), title: $0) }
+    }
+}
+
 struct StudioSettingsView: View {
     @ObservedObject var model: WorkbenchModel
     @ObservedObject var navigation: StudioSettingsNavigation
@@ -91,6 +136,9 @@ struct StudioSettingsView: View {
     @FocusState private var focusedToolPath: ToolPath?
     @FocusState private var focusedKubeconfigEntry: UUID?
     @State private var awsPath = ""
+    @State private var awsDefaultProfile = ""
+    @State private var awsContextProfile = ""
+    @State private var editingAWSContextProfile = false
     @State private var kubectlPath = ""
     @State private var kubeconfigEntries: [KubeconfigEntry] = []
     @State private var kubeconfigRowFrames: [UUID: CGRect] = [:]
@@ -155,11 +203,11 @@ struct StudioSettingsView: View {
             .safeAreaPadding(.top, 18)
         }
         .onAppear {
-            awsPath = model.preferences.awsExecutable
+            awsPath = model.preferences.awsSettings.executable
+            awsDefaultProfile = model.preferences.awsSettings.defaultProfile ?? ""
             kubectlPath = model.preferences.kubectlExecutable
             kubeconfigEntries = savedKubeconfigPaths.map { KubeconfigEntry(path: $0) }
         }
-        .onChange(of: awsPath) { pathsSaved = false }
         .onChange(of: kubectlPath) { pathsSaved = false }
         .onChange(of: kubeconfigPathsChanged) { _, changed in if changed { pathsSaved = false } }
     }
@@ -185,6 +233,14 @@ struct StudioSettingsView: View {
                 }
         case .terminal: terminalSection
         case .shortcuts: shortcutsSection
+        case .environment:
+            StudioEnvironmentSettings(model: model, navigation: navigation)
+                .id("settingsEnvironmentTop")
+                .onChange(of: navigation.environmentSelection) { _, _ in
+                    scroll.scrollTo("settingsEnvironmentTop", anchor: .top)
+                }
+        case .aws:
+            awsSection.task(id: model.preferences.awsSettings.executable) { await model.refreshAWSProfiles() }
         }
     }
 
@@ -238,7 +294,7 @@ struct StudioSettingsView: View {
     private var shortcutsSection: some View {
         Form {
             Section {
-                LabeledContent(studioText("打开搜索")) {
+                LabeledContent(studioText("查找资源")) {
                     Text(shortcutRecorder == nil ? model.desktopSearchShortcut.title : studioText("请按下组合键…"))
                         .monospaced()
                         .accessibilityIdentifier("desktopSearchShortcut")
@@ -257,7 +313,7 @@ struct StudioSettingsView: View {
                     StudioStatusLabel(StudioStatus(title: shortcutIssue, severity: .attention))
                 }
             } footer: {
-                Text(studioText("快捷键在工作台窗口内生效。可录制包含 ⌘ 或 ⌃ 的组合键。⌘K 始终可打开搜索。"))
+                Text(studioText("在工作台中，⌘K 打开「查找资源」。可录制包含 ⌘ 或 ⌃ 的其他组合键。"))
             }
         }
         .formStyle(.grouped)
@@ -410,9 +466,7 @@ struct StudioSettingsView: View {
     }
 
     private var toolPathsChanged: Bool {
-        awsPath.trimmed != model.preferences.awsExecutable
-            || kubectlPath.trimmed != model.preferences.kubectlExecutable
-            || kubeconfigPathsChanged
+        kubectlPath.trimmed != model.preferences.kubectlExecutable || kubeconfigPathsChanged
     }
 
     private var savedKubeconfigPaths: [String] {
@@ -431,9 +485,6 @@ struct StudioSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             PanelCard {
                 VStack(alignment: .leading, spacing: 9) {
-                    pathRow(.aws, value: $awsPath, saved: model.preferences.awsExecutable,
-                            placeholder: model.tools.aws ?? studioText("自动检测"), status: executableStatus(model.tools.aws))
-                    Divider()
                     pathRow(.kubectl, value: $kubectlPath, saved: model.preferences.kubectlExecutable,
                             placeholder: model.tools.kubectl ?? studioText("自动检测"), status: executableStatus(model.tools.kubectl))
                     Divider()
@@ -453,8 +504,7 @@ struct StudioSettingsView: View {
                 Spacer()
                 if toolPathsChanged {
                     Button(studioText("保存并重新检测")) {
-                        pathsSaved = model.saveToolPaths(aws: awsPath, kubectl: kubectlPath,
-                                                         kubeconfig: draftKubeconfigPaths.joined(separator: ":"))
+                        pathsSaved = model.saveToolPaths(kubectl: kubectlPath, kubeconfig: draftKubeconfigPaths.joined(separator: ":"))
                         if pathsSaved { kubeconfigEntries = savedKubeconfigPaths.map { KubeconfigEntry(path: $0) } }
                     }
                     .buttonStyle(.borderedProminent)
@@ -471,6 +521,132 @@ struct StudioSettingsView: View {
             .disabled(model.refreshing)
             .animation(PanelMotion.feedback(reduceMotion), value: pathsSaved)
             .animation(PanelMotion.feedback(reduceMotion), value: model.refreshing)
+        }
+    }
+
+    private var awsSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            awsToolsCard
+            awsContextCard
+        }
+    }
+
+    private var awsToolsCard: some View {
+        let settings = model.preferences.awsSettings
+        let changed = awsPath.trimmed != settings.executable || awsDefaultProfile.trimmed != (settings.defaultProfile ?? "")
+        return PanelCard {
+            VStack(alignment: .leading, spacing: 10) {
+                pathRow(.aws, value: $awsPath, saved: settings.executable,
+                        placeholder: model.awsExecutable ?? studioText("自动检测"), status: executableStatus(model.awsExecutable))
+                Divider()
+                heading(studioText("AWS 默认 Profile"))
+                HStack {
+                    TextField(studioText("AWS 默认 Profile"), text: $awsDefaultProfile,
+                              prompt: Text(studioText("本机凭据链")))
+                        .accessibilityIdentifier("settingsAWSDefaultProfile")
+                    Menu(studioText("已发现的 Profile")) {
+                        Button(studioText("本机凭据链")) { awsDefaultProfile = "" }
+                        ForEach(model.profiles, id: \.self) { profile in
+                            Button(profile) { awsDefaultProfile = profile }
+                        }
+                    }
+                }
+                note(studioText("此默认值仅用于选择继承的 AWS context。留空时使用本机凭据链。"))
+                if let issue = model.awsProfilesIssue { note(issue) }
+                HStack {
+                    Button(studioText("刷新 AWS Profile")) { Task { await model.refreshAWSProfiles() } }
+                        .disabled(model.loadingAWSProfiles || model.awsExecutable == nil)
+                    if model.loadingAWSProfiles { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button(studioText("保存")) {
+                        if model.saveAWSIntegration(executable: awsPath, defaultProfile: awsDefaultProfile) {
+                            awsPath = model.preferences.awsSettings.executable
+                            awsDefaultProfile = model.preferences.awsSettings.defaultProfile ?? ""
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!changed)
+                    .accessibilityIdentifier("settingsSaveAWSIntegration")
+                }
+                .controlSize(.small)
+            }
+            .padding(11)
+        }
+    }
+
+    private var selectedAWSContext: KubernetesContext? {
+        model.contexts.first { $0.name == navigation.awsContextName }
+            ?? model.activeContext.flatMap { model.awsAuthentication(for: $0) == nil ? nil : $0 }
+            ?? model.contexts.first { model.awsAuthentication(for: $0) != nil }
+            ?? model.activeContext ?? model.contexts.first
+    }
+
+    private var awsContextCard: some View {
+        PanelCard {
+            VStack(alignment: .leading, spacing: 10) {
+                heading(studioText("Context 认证"))
+                if let context = selectedAWSContext {
+                    Picker("Context", selection: Binding(get: { context.name }, set: { navigation.awsContextName = $0 })) {
+                        ForEach(model.contexts) { value in Text(value.name).tag(value.name) }
+                    }
+                    .accessibilityIdentifier("settingsAWSContext")
+                    awsContextDetails(context)
+                        .id(context.name)
+                        .onAppear { editingAWSContextProfile = false }
+                } else {
+                    note(studioText("先在工具设置中加载 kubeconfig。"))
+                }
+            }
+            .padding(11)
+        }
+    }
+
+    @ViewBuilder private func awsContextDetails(_ context: KubernetesContext) -> some View {
+        let settings = model.awsContextSettings(for: context)
+        let plugin = model.config.credentialPlugin(for: context)
+        if AWSIntegration.automaticallyDetected(plugin) {
+            LabeledContent(studioText("凭据插件"), value: "aws eks get-token")
+        } else {
+            Toggle(studioText("对此 context 启用 AWS 认证集成"), isOn: Binding(get: { settings.explicitlyEnabled }, set: { enabled in
+                var next = settings
+                next.explicitlyEnabled = enabled
+                model.saveAWSContextSettings(next, for: context)
+            }))
+            .accessibilityIdentifier("settingsAWSContextOverride")
+            note(studioText("适用于 kubeconfig 通过自定义凭据脚本使用 AWS 的 context。"))
+        }
+        if let authentication = model.awsAuthentication(for: context) {
+            LabeledContent("AWS Profile", value: authentication.label)
+            note(authentication.profileSource)
+            if authentication.pinnedProfile == nil {
+                HStack {
+                    Menu(studioText("更改 Profile")) {
+                        AWSContextProfileOptions(model: model, context: context, authentication: authentication)
+                        Divider()
+                        Button(studioText("手动输入 Profile…")) {
+                            awsContextProfile = authentication.selectedProfile ?? ""
+                            editingAWSContextProfile = true
+                        }
+                    }
+                    .accessibilityIdentifier("settingsAWSContextProfile")
+                    if editingAWSContextProfile {
+                        TextField("AWS Profile", text: $awsContextProfile)
+                        Button(studioText("应用")) {
+                            model.selectAWSProfile(.named(awsContextProfile.trimmed), for: context)
+                            editingAWSContextProfile = false
+                        }
+                        .disabled(awsContextProfile.trimmed.isEmpty)
+                    }
+                }
+            }
+            Button {
+                model.copy(model.awsLoginCommand(for: context))
+                model.openTerminal()
+            } label: {
+                Label(studioText("复制 SSO 登录命令并打开终端"), systemImage: "terminal")
+            }
+            .accessibilityIdentifier("settingsAWSLogin")
+            if let issue = model.terminalIssue { note(issue) }
         }
     }
 
@@ -529,6 +705,12 @@ struct StudioSettingsView: View {
                 note(String(issue.prefix(350))).textSelection(.enabled)
             }
             note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 namespace。"))
+            Button(studioText("管理环境…")) {
+                navigation.environmentSelection = nil
+                navigation.section = .environment
+            }
+            .controlSize(.small)
+            .accessibilityIdentifier("settingsManageEnvironments")
         }
     }
 
@@ -675,7 +857,7 @@ struct StudioSettingsView: View {
         PanelCard {
             VStack(alignment: .leading, spacing: 9) {
                 heading(studioText("zsh 自动加载"))
-                note(studioText("在 zsh 中执行一次设置命令。之后新开的终端会加载所选的 AWS Profile 和 Kubernetes 环境。"))
+                note(studioText("在 zsh 中执行一次设置命令。之后新开的终端会加载所选 Kubernetes 环境及该 context 的认证设置。"))
                 Button {
                     model.copy(model.files.installCommand)
                     copied = true

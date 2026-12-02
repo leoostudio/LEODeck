@@ -17,13 +17,9 @@ struct DesktopResourceMutationSheet: View {
 
     private var target: MaintenanceTarget { request.target }
     private var action: ResourceMutation { request.action }
-    private var readOnly: Bool { workbench.isReadOnly(target.connection.context.name) }
+    private var readOnly: Bool { workbench.isReadOnly(target.connection) }
     private var current: Bool {
-        workspace.isCurrent(request)
-            && workbench.tools.kubectl == target.connection.executable
-            && workbench.tools.environment(preferences: workbench.preferences) == target.connection.environment
-            && workbench.contexts.contains(target.connection.context)
-            && workbench.config.authenticationProfile(for: target.connection.context) == target.connection.pinnedProfile
+        workspace.isCurrent(request) && workbench.connection(for: target.connection.context) == target.connection
     }
 
     var body: some View {
@@ -32,8 +28,8 @@ struct DesktopResourceMutationSheet: View {
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
             LabeledContent(studioText("资源"), value: target.argument)
-            if let profile = target.connection.pinnedProfile ?? target.connection.profile {
-                LabeledContent("AWS Profile", value: profile)
+            if current, let authentication = workbench.awsAuthentication(for: target.connection.context) {
+                LabeledContent("AWS Profile", value: authentication.label)
             }
             if let preview {
                 LabeledContent(studioText("资源版本"), value: preview.identity.version)

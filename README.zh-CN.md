@@ -7,8 +7,9 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 ## 功能
 
 - **浏览集群资源。** 切换上下文和命名空间，浏览内置资源及集群 API 发现的资源，查看事件和关联对象。按 `⌘N` 可打开新的工作台窗口。
+- **跨命名空间查找资源。** 从侧栏打开**查找资源**，或按 `⌘K`。按名称和标签筛选支持的资源类型，恢复当前 Context 的最近搜索，并在检查器中打开结果。
 - **排查 Pod 问题。** 实时查看容器日志、上一次容器实例的日志和 Pod 详情，打开交互式容器终端，并为支持的 Pod 和 Service 管理本地端口转发。
-- **维护工作负载和 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚。可查看或编辑支持的资源 YAML，并在本地保存和对比快照。
+- **维护工作负载和 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚。查看 CronJob 执行记录和下次预计调度时间，并在权限允许时手动触发 Job。可查看或编辑支持的资源 YAML，并在本地保存和对比快照。
 - **查看 Helm、权限和指标。** 以只读方式浏览 Helm Release、修订历史、清单和 values。可查看 RBAC 绑定、检查权限，并在集群提供指标 API 时查看 Pod 和节点指标。
 - **菜单栏快操作。** 从菜单栏访问常用操作。在**设置 → 通用**中可选择简体中文、英文或跟随系统。
 
@@ -16,7 +17,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-DMG 安装包适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。如果 [GitHub Releases](https://github.com/leoostudio/LEODeck/releases) 提供 DMG，打开后将 **LEO Deck.app** 拖到**应用程序**。你也可以[从源码构建](#构建和运行)。
+LEO Deck 0.2.3 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.3/LEO-Deck-0.2.3-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.3) · [从源码构建](#构建和运行)
 
 Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -27,13 +28,19 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 | [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | 在 Docker 引擎运行时查看本地容器。 |
 | [k9s](https://k9scli.io/topics/install/) | 在终端打开所选的上下文和命名空间。 |
 
-应用会从进程的 `PATH` 以及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见位置查找工具。可在**设置 → 工具**中指定 `kubectl` 和 `aws` 的可执行文件路径。
+应用会从进程的 `PATH` 以及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见位置查找工具。可在**设置 → 工具**中指定 `kubectl` 路径和管理 kubeconfig 文件。
 
 ## 连接 Kubernetes 集群
 
 1. 按 `⌘,` 打开设置，进入**工具**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。请使用可信的 kubeconfig，其中的凭据插件可以执行本地命令。
 2. 在工作台工具栏选择 **Context** 和 **Namespace**，然后打开 **Pods** 等资源列表。
-3. 如果只需查看资源，可在 **Context** 菜单选择**管理 Context…**，开启**此 Context 只读**并保存。此设置限制 LEO Deck 内的操作，集群仍根据当前凭据执行 Kubernetes 权限检查。
+3. 在**设置 → 环境**中选择 Context，可设置其显示名称、命名空间别名，以及新工作台的默认命名空间。开启**此 Context 只读**可限制 LEO Deck 内的操作，集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
+
+### AWS / EKS 集成
+
+打开**设置 → AWS / EKS 集成**配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
+
+kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile、继承集成默认值，或使用本机凭据链。SSO 按钮会复制对应 Profile 的登录命令并打开首选终端，粘贴即可登录。升级时，原有的默认 Profile 和 AWS CLI 路径会迁移至此设置页。
 
 ### 常见问题
 
@@ -42,7 +49,9 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 
 ## 终端集成
 
-如果希望新开的 zsh 会话加载所选的 Kubernetes 环境和 AWS Profile，请在**设置 → 终端**中复制设置命令并运行一次。命令会在 `.zshrc` 中加入一行，用于加载应用管理的 `environment.zsh`。删除这一行即可停用集成。
+按 `⌘⇧T`，或从**显示 → 打开本地终端**启动工作台内的 zsh 会话。会话会跟随当前 Context 和选定的具体命名空间。Context 处于只读模式或工作台正在浏览所有命名空间时，会话会暂停 Kubernetes 连接。
+
+如果希望新开的 zsh 会话加载所选 Kubernetes 环境，请在**设置 → 终端**中复制设置命令并运行一次。选中 AWS context 时，新终端也会加载该 context 的认证设置。命令会在 `.zshrc` 中加入一行，用于加载应用管理的 `environment.zsh`。删除这一行即可停用集成。
 
 应用偏好设置、终端集成文件和保存的资源快照位于 `~/Library/Application Support/Superloo Workbench/`。
 
@@ -72,6 +81,8 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
 测试需要 Xcode 和可从 `PATH` 找到的 Python 3。测试夹具模拟 `kubectl` 和 Helm，覆盖资源操作、故障排查等应用逻辑，无需真实集群或凭据。推送到 `main` 或发起以 `main` 为目标的拉取请求时，[GitHub Actions](.github/workflows/ci.yml) 会执行 Debug 构建和冒烟测试。
+
+如需在没有 AWS CLI 的环境中验证真实集群，用已就绪的临时 kind 集群运行 `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`。测试会检查 context 发现、资源列表、日志、端口转发和内置终端。
 
 ### Apple 芯片 DMG
 

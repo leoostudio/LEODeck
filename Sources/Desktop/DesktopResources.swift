@@ -253,7 +253,7 @@ enum DesktopResourceKind: Hashable, Identifiable, Sendable {
     }
 }
 
-enum DesktopNamespace: Hashable, Sendable {
+enum DesktopNamespace: Codable, Hashable, Sendable {
     case named(String)
     case all
 
@@ -269,36 +269,6 @@ enum DesktopNamespace: Hashable, Sendable {
         case .named(let name): ["--namespace", name]
         case .all: ["--all-namespaces"]
         }
-    }
-}
-
-struct DesktopConnection: Equatable, Sendable {
-    let context: KubernetesContext
-    let executable: String
-    let environment: [String: String]
-    var pinnedProfile: String? = nil
-
-    var profile: String? { environment["AWS_PROFILE"] ?? environment["AWS_DEFAULT_PROFILE"] }
-
-    func command(_ arguments: [String], namespace: [String] = [], requestTimeout: String = "12s") -> Command {
-        Command(executable: executable,
-                arguments: ["--context", context.name, "--request-timeout=\(requestTimeout)"] + namespace + arguments,
-                environment: environment)
-    }
-
-    func terminalCommand(_ arguments: [String], namespace: String) -> String {
-        var parts = ["/usr/bin/env"]
-        if let profile = environment["AWS_PROFILE"] {
-            parts += ["-u", "AWS_DEFAULT_PROFILE", "AWS_PROFILE=" + Shell.quote(profile)]
-        } else if let profile = environment["AWS_DEFAULT_PROFILE"] {
-            parts += ["-u", "AWS_PROFILE", "AWS_DEFAULT_PROFILE=" + Shell.quote(profile)]
-        } else {
-            parts += ["-u", "AWS_PROFILE", "-u", "AWS_DEFAULT_PROFILE"]
-        }
-        parts += ["KUBECONFIG=" + Shell.quote(environment["KUBECONFIG"] ?? EnvironmentFiles.defaultKubeconfig)]
-        if let path = environment["PATH"] { parts += ["PATH=" + Shell.quote(path)] }
-        parts += ([executable, "--context", context.name, "--namespace", namespace] + arguments).map(Shell.quote)
-        return parts.joined(separator: " ")
     }
 }
 
@@ -398,7 +368,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var node: String? = nil
     var ready = ""
     var restarts = 0
-    var cronSuspended = false
+    var cronTiming: DesktopCronJobTiming?
     var tableFields: [String: String] = [:]
     var eventDetail: DesktopEventDetail?
     var workloadProgress: DesktopWorkloadProgress?
@@ -406,6 +376,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
 
     var id: String { reference.uid ?? "\(namespace)/\(reference.name)" }
     var namespace: String { reference.namespace }
+    var cronSuspended: Bool { cronTiming?.suspended == true }
     var presentationStatus: StudioStatus {
         pod?.presentationStatus ?? reportedStatus ?? .resource(status, warning: warning)
     }
@@ -467,10 +438,14 @@ struct DesktopResourceRow: Identifiable, Sendable {
         ready = pod?.ready ?? ""
         restarts = pod?.restartCount ?? 0
         node = kind == .pods ? spec["nodeName"] as? String : nil
-        cronSuspended = kind == .cronjobs && spec["suspend"] as? Bool == true
+        if kind == .cronjobs { cronTiming = .init(spec: spec, status: state, created: created) }
         if kind != .secrets {
             Self.collectTableFields(spec, path: "spec", depth: 0, into: &tableFields)
             Self.collectTableFields(state, path: "status", depth: 0, into: &tableFields)
+            // Retain Job start time even when a large template fills the table field budget.
+            if kind == .jobs, let startTime = state["startTime"] as? String {
+                tableFields["status.startTime"] = String(startTime.prefix(256))
+            }
         }
         if kind.group == .access { access = DesktopRBACDetails(object, source: reference) }
         if kind == .pods {
@@ -675,6 +650,13 @@ enum DesktopResourceReader {
     static func text(_ arguments: [String], in connection: DesktopConnection,
                      namespace: [String] = []) async throws -> String {
         String(decoding: try await read(connection.command(arguments, namespace: namespace)), as: UTF8.self).trimmed
+    }
+
+    static func namespaces(in connection: DesktopConnection) async throws -> [String] {
+        let values = try await text(
+            ["get", "namespaces", "-o", #"jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}"#], in: connection
+        )
+        return values.split(whereSeparator: \.isNewline).map(String.init).filter(KubernetesResourceKind.validNamespace)
     }
 
     static func events(for resource: DesktopResourceReference, in connection: DesktopConnection)

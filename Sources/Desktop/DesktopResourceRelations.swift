@@ -25,6 +25,11 @@ struct DesktopResourceRelations: Sendable {
     static let endpointSlice = DesktopResourceKind.discovered(.init(name: "endpointslices",
         kind: "EndpointSlice", group: "discovery.k8s.io", version: "v1", namespaced: true))
 
+    struct CronJobRunHistory: Sendable {
+        let lastStarted: Date?
+        let lastManuallyTriggered: Date?
+    }
+
     struct EndpointReadiness: Equatable, Sendable {
         let ready: Int
         let total: Int
@@ -128,8 +133,7 @@ struct DesktopResourceRelations: Sendable {
         guard let uid = owner.uid, !owner.namespace.isEmpty else { return [] }
         let namespace = DesktopNamespace.named(owner.namespace)
         if owner.kind == .cronjobs {
-            let jobs = try await DesktopResourceReader.list(.jobs, in: connection, namespace: namespace)
-            return jobs.filter { $0.owner?.uid == uid && $0.owner?.kind == owner.kind }.map(\.reference)
+            return try await jobsOwned(by: owner, in: connection).map(\.reference)
         }
         async let pods = DesktopResourceReader.list(.pods, in: connection, namespace: namespace)
         if owner.kind == .deployments {
@@ -142,6 +146,21 @@ struct DesktopResourceRelations: Sendable {
             return replicas.map(\.reference) + matching.map(\.reference)
         }
         return try await pods.filter { $0.owner?.uid == uid && $0.owner?.kind == owner.kind }.map(\.reference)
+    }
+
+    static func cronJobRunHistory(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> CronJobRunHistory {
+        let jobs = try await jobsOwned(by: owner, in: connection).lazy
+        let lastStarted = jobs.compactMap { DesktopCronJobTiming.timestamp($0.tableField("status.startTime")) }.max()
+        let lastManuallyTriggered = jobs
+            .filter { $0.annotations["cronjob.kubernetes.io/instantiate"] == "manual" }
+            .compactMap { DesktopCronJobTiming.timestamp($0.created) }.max()
+        return .init(lastStarted: lastStarted, lastManuallyTriggered: lastManuallyTriggered)
+    }
+
+    private static func jobsOwned(by owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
+        guard owner.kind == .cronjobs, let uid = owner.uid, !owner.namespace.isEmpty else { return [] }
+        return try await DesktopResourceReader.list(.jobs, in: connection, namespace: .named(owner.namespace))
+            .filter { $0.owner?.uid == uid && $0.owner?.kind == .cronjobs }
     }
 
     private struct EndpointSlice: Decodable {

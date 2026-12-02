@@ -4,10 +4,8 @@ import SwiftUI
 struct DesktopWorkspaceView: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
-    let openQuickCommands: () -> Void
     let openSettings: () -> Void
     let configureKubectl: () -> Void
-    let refreshResources: () -> Void
     @Environment(\.colorScheme) private var scheme
     @AppStorage("desktop.favoriteResourceTypes") private var storedFavorites = ""
     @AppStorage("desktop.showResourceStatus") private var showStatus = true
@@ -99,7 +97,6 @@ struct DesktopWorkspaceView: View {
         .task(id: workspace.xraySelection) {
             await workspace.loadXRaySelection(workspace.xraySelection, request: workspace.xrayRequest)
         }
-        .sheet(isPresented: $workspace.showingCommands) { commandPalette }
         .sheet(isPresented: $workspace.showingResourceCatalog) { DesktopResourceCatalog(workspace: workspace) }
         .sheet(item: $columnEdit) { edit in
             DesktopColumnEditor(kind: edit.kind, namespaceAvailable: !edit.kind.clusterScoped,
@@ -125,8 +122,8 @@ struct DesktopWorkspaceView: View {
         .sheet(isPresented: $workspace.showingNamespaceEntry) { namespaceDialog }
         .modifier(DesktopSessionSheets(workspace: workspace, workbench: workbench))
         .sheet(item: $workspace.terminalAction) { action in
-            DesktopTerminalSheet(action: action, readOnly: workbench.isReadOnly(action.connection.context.name)) { command in
-                guard !workbench.isReadOnly(action.connection.context.name), workspace.connection == action.connection else { return }
+            DesktopTerminalSheet(action: action, readOnly: workbench.isReadOnly(action.connection)) { command in
+                guard !workbench.isReadOnly(action.connection), workspace.connection == action.connection else { return }
                 workbench.copy(command)
                 workbench.openTerminal()
                 workspace.terminalAction = nil
@@ -423,7 +420,11 @@ struct DesktopWorkspaceView: View {
         let available = columns.filter { $0.visible && ($0.kind != .namespace || showNamespace) }
         let layout = DesktopColumnLayout.fitting(available, width: width, batchMode: workspace.batchMode)
         let fallbackStatus = available.contains { $0.kind == .status } && !layout.columns.contains { $0.kind == .status }
-        return Table(rows, selection: $workspace.selection, sortOrder: $workspace.sortOrder) {
+        return Table(rows, selection: Binding(get: { workspace.selection }, set: { selection in
+            guard workspace.selection != selection else { return }
+            workspace.dismissFoundResource()
+            workspace.selection = selection
+        }), sortOrder: $workspace.sortOrder) {
             if workspace.batchMode {
                 TableColumn(studioText("标记")) { row in
                     Toggle(studioText("标记") + " " + row.name, isOn: Binding(
@@ -452,6 +453,13 @@ struct DesktopWorkspaceView: View {
         .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in
             if let row = rows.first(where: { ids.contains($0.id) }) {
                 Button(studioText("检查资源")) { workspace.selection = row.id; workspace.inspectSelection() }
+                if row.reference.kind.configurationKind != nil {
+                    Button(studioText("查看 YAML")) {
+                        workspace.selection = row.id
+                        workspace.inspectSelection(tab: .yaml)
+                    }
+                    .accessibilityIdentifier("desktopViewConfigurationYAML")
+                }
                 if row.reference.kind != .events {
                     Button(studioText("查看事件")) {
                         workspace.selection = row.id
@@ -483,8 +491,8 @@ struct DesktopWorkspaceView: View {
             }
         }
         .onKeyPress(.return) {
-            guard workspace.selectedRow != nil else { return .ignored }
-            workspace.inspectSelection()
+            guard let row = workspace.selectedRow else { return .ignored }
+            workspace.inspectSelection(tab: row.reference.kind.configurationKind == nil ? nil : .yaml)
             return .handled
         }
         .focused($resourceTableFocused)
@@ -528,21 +536,11 @@ struct DesktopWorkspaceView: View {
         return Text(text).lineLimit(1).help(text)
     }
 
-    private var commandPalette: some View {
-        DesktopCommandPalette(
-            workspace: workspace, workbench: workbench,
-            openQuickCommands: openQuickCommands, openSettings: openSettings, refresh: refreshResources
-        )
-    }
-
     @ViewBuilder private func configurationEditor(_ edit: DesktopConfigurationEdit) -> some View {
         if let scope = workbench.lookupScope(for: edit.connection.context, namespace: edit.reference.namespace) {
             KubernetesConfigurationEditor(model: workbench, resource: edit.resource, scope: scope,
-                expectedUID: edit.reference.uid, validateScope: {
-                    workspace.configurationIsCurrent(edit)
-                        && scope.executable == edit.connection.executable
-                        && scope.pinnedProfile == edit.connection.pinnedProfile
-                        && workbench.tools.environment(preferences: workbench.preferences) == edit.connection.environment
+                expectedUID: edit.reference.uid, startsInYAML: edit.startsInYAML, validateScope: {
+                    workspace.configurationIsCurrent(edit) && scope.connection == edit.connection
                 },
                 back: { workspace.configurationEdit = nil },
                 onCompleted: {
@@ -615,9 +613,12 @@ struct DesktopWorkspaceView: View {
 struct DesktopResourceSidebar: View {
     @ObservedObject var workspace: DesktopWorkspace
     let openQuickCommands: () -> Void
+    let openResourceFinder: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("desktop.favoriteResourceTypes") private var storedFavorites = ""
+    @AppStorage(DesktopResourceSearchHistory.storageKey) private var resourceSearchHistory = Data()
+    @State private var pendingSearch: DesktopResourceSearchHistory.Entry?
 
     private struct NavigationItem: Identifiable {
         let id: String
@@ -697,18 +698,64 @@ struct DesktopResourceSidebar: View {
 
     var body: some View {
         GeometryReader { viewport in
-            ZStack(alignment: .topLeading) {
-                if compact {
-                    iconSidebar.frame(width: 52).transition(.opacity)
-                } else {
-                    expandedSidebar.frame(minWidth: 165).transition(.opacity)
+            VStack(spacing: 0) {
+                ZStack(alignment: .topLeading) {
+                    if compact {
+                        iconSidebar.frame(width: 52).transition(.opacity)
+                    } else {
+                        expandedSidebar.frame(minWidth: 165).transition(.opacity)
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                resourceFinderButton
             }
             .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
             .clipped()
             .animation(PanelMotion.feedback(reduceMotion), value: compact)
         }
         .accessibilityIdentifier("desktopResourceSidebar")
+        .onChange(of: workspace.connection) { workspace.resourceFinder = nil }
+        .onChange(of: workspace.namespace) { workspace.resourceFinder = nil }
+        .onChange(of: workspace.resourceFinder?.id) { previous, _ in
+            guard previous != nil, let pendingSearch else { return }
+            if let data = DesktopResourceSearchHistory.dataByRecording(pendingSearch.query, in: pendingSearch.context,
+                                                                       from: resourceSearchHistory) {
+                resourceSearchHistory = data
+            }
+            self.pendingSearch = nil
+        }
+    }
+
+    private var resourceFinderButton: some View {
+        Button(action: openResourceFinder) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(palette.muted)
+                if !compact { Text(studioText("查找资源…")) }
+            }
+            .font(.callout.weight(.medium))
+            .foregroundStyle(palette.ink)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: 28, alignment: compact ? .center : .leading)
+            .padding(.horizontal, compact ? 0 : 8)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .disabled(workspace.connection == nil)
+        .accessibilityLabel(studioText("查找资源"))
+        .accessibilityIdentifier("desktopResourceFinderButton")
+        .help(studioText("查找资源"))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .popover(item: $workspace.resourceFinder, arrowEdge: .trailing) { scope in
+            DesktopResourceFinder(connection: scope.connection, workspaceNamespace: scope.namespace,
+                                  namespaces: workspace.connection == scope.connection ? workspace.namespaces : [],
+                                  historyData: $resourceSearchHistory, updateSearch: { query in
+                pendingSearch = .init(context: DesktopContextKey(scope.connection), query: query)
+            }) { row in
+                workspace.inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.namespace)
+            }
+        }
     }
 
     private var expandedSidebar: some View {
@@ -892,12 +939,10 @@ struct DesktopWindowStatusBar: View {
             if showingResourceList, let updatedAt = workspace.updatedAt {
                 Divider().frame(height: 12).accessibilityHidden(true)
                 resourceStats(updatedAt)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Spacer(minLength: 0)
             }
-
-            sessionsButton.fixedSize()
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -1022,22 +1067,6 @@ struct DesktopWindowStatusBar: View {
         }
         .accessibilityIdentifier("desktopStatusResourceCount")
     }
-
-    private var sessionsButton: some View {
-        let selected = workspace.sessionsVisible
-        return Button(action: workspace.toggleSessions) {
-            Label(studioText("日志与会话"), systemImage: "terminal")
-                .foregroundStyle(selected ? palette.reference : palette.muted)
-                .padding(.horizontal, 7)
-                .frame(height: 23)
-                .background(selected ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 5))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .help(studioText(selected ? "收起会话区" : "显示底部会话区"))
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("desktopSessionsToggle")
-    }
 }
 
 private struct DesktopSidebarIcon: View {
@@ -1100,9 +1129,12 @@ struct DesktopInspectorPane: View {
 
     @ViewBuilder private func content(width: CGFloat) -> some View {
         if backToResources != nil || !workspace.compactResourceLayout {
-            if let request = workspace.xrayRequest {
+            if let row = workspace.foundResource, let connection = workspace.connection {
+                DesktopInspector(workspace: workspace, row: row, connection: connection, width: width, isListSelection: false)
+                    .id("found:" + row.id)
+            } else if let request = workspace.xrayRequest {
                 if let row = workspace.xrayRow {
-                    DesktopInspector(workspace: workspace, row: row, connection: request.connection, width: width, fromTree: true)
+                    DesktopInspector(workspace: workspace, row: row, connection: request.connection, width: width, isListSelection: false)
                         .id(row.id)
                 } else if let issue = workspace.xrayIssue {
                     Text(issue).textSelection(.enabled).padding(12)

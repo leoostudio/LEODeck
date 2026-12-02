@@ -186,7 +186,7 @@ struct ConfigurationYAMLBatchReviewView: View {
                     if submitting { ProgressView(studioText("正在逐项提交…")).controlSize(.small) }
                     Button(studioText("确认提交 \(batch.changedCount) 个资源")) { Task { await submit() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(submitting || batch.scope != model.kubernetesLookupScope || model.isReadOnly(batch.scope.context.name))
+                        .disabled(submitting || batch.scope != model.kubernetesLookupScope || model.isReadOnly(batch.scope.connection))
                 }
             }
         }

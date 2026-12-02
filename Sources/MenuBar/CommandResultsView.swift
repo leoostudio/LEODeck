@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct CommandResultsView: View {
@@ -84,34 +85,9 @@ struct CommandResultsView: View {
                 .accessibilityLabel(model.resultsExpanded ? studioText("收起面板") : studioText("展开面板"))
             }
             if output.environment != nil && !stale {
-                Menu {
-                    Menu("Context") {
-                        ForEach(model.contexts, id: \.name) { context in
-                            scopeChoice(context.name, active: context == model.activeContext) { model.selectContext(context) }
-                        }
-                    }
-                    if output.query?.clusterScoped != true {
-                        Menu("Namespace") {
-                            ForEach(model.namespaceChoices, id: \.self) { namespace in
-                                scopeChoice(namespace, active: namespace == model.activeNamespace) { model.selectNamespace(namespace) }
-                            }
-                            Divider()
-                            Button(studioText("从集群读取 Namespaces")) { Task { await model.refreshNamespaces() } }
-                                .disabled(model.loadingNamespaces)
-                            if let issue = model.namespaceIssue { Text(issue) }
-                        }
-                    }
-                    Menu("AWS Profile") {
-                        scopeChoice(studioText("默认凭证链"), active: model.preferences.awsProfile == nil) { model.selectProfile(nil) }
-                        ForEach(model.profiles, id: \.self) { profile in
-                            scopeChoice(profile, active: profile == model.preferences.awsProfile) { model.selectProfile(profile) }
-                        }
-                    }
-                } label: {
+                NativeMenuButton(makeMenu: makeScopeMenu, accessibilityLabel: studioText("切换环境，\(output.scope)"), help: output.scope) {
                     scopeLabel
                 }
-                .menuStyle(.borderlessButton)
-                .accessibilityLabel(studioText("切换环境，\(output.scope)"))
             } else {
                 scopeLabel.textSelection(.enabled)
             }
@@ -127,10 +103,50 @@ struct CommandResultsView: View {
             .help(output.scope)
     }
 
-    private func scopeChoice(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            if active { Label(title, systemImage: "checkmark") } else { Text(title) }
+    private func makeScopeMenu() -> NSMenu {
+        let menu = NSMenu()
+        let contexts = NSMenu()
+        for context in model.contexts {
+            contexts.addItem(NativeMenuActionItem(context.name, checked: context == model.activeContext) {
+                model.selectContext(context)
+            })
         }
+        menu.addItem(withTitle: "Context", action: nil, keyEquivalent: "").submenu = contexts
+
+        if output.query?.clusterScoped != true {
+            let namespaces = model.makeMenuBarNamespaceMenu()
+            namespaces.addItem(.separator())
+            namespaces.addItem(NativeMenuActionItem(studioText("从集群读取 Namespaces"), enabled: !model.loadingNamespaces) {
+                Task { await model.refreshNamespaces() }
+            })
+            if let issue = model.namespaceIssue {
+                namespaces.addItem(NSMenuItem(title: issue, action: nil, keyEquivalent: ""))
+            }
+            menu.addItem(withTitle: "Namespace", action: nil, keyEquivalent: "").submenu = namespaces
+        }
+
+        if let context = model.activeContext, let authentication = model.activeAWSAuthentication {
+            let profiles = NSMenu()
+            profiles.autoenablesItems = false
+            if let pinned = authentication.pinnedProfile {
+                let item = NSMenuItem(title: pinned, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                item.image = NSImage(systemSymbolName: "lock", accessibilityDescription: nil)
+                profiles.addItem(item)
+            } else {
+                for option in authentication.profileOptions(discovered: model.profiles) {
+                    profiles.addItem(NativeMenuActionItem(option.title, checked: authentication.selection == option.id) {
+                        model.selectAWSProfile(option.id, for: context)
+                    })
+                }
+            }
+            profiles.addItem(.separator())
+            profiles.addItem(NativeMenuActionItem(studioText("刷新 AWS Profile"), enabled: !model.loadingAWSProfiles) {
+                Task { await model.refreshAWSProfiles() }
+            })
+            menu.addItem(withTitle: "AWS Profile", action: nil, keyEquivalent: "").submenu = profiles
+        }
+        return menu
     }
 
     private var statusLabel: String {
@@ -145,7 +161,8 @@ struct CommandResultsView: View {
 
     @ViewBuilder private var resultBody: some View {
         if let result = output.result, !result.succeeded {
-            Label(diagnosis(result), systemImage: "exclamationmark.triangle")
+            let usesAWS = output.query == .identity || output.environment.map { model.awsAuthentication(for: $0.context) != nil } == true
+            Label(usesAWS ? AWSIntegration.diagnosis(result) : commandDiagnosis(result), systemImage: "exclamationmark.triangle")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.warning)
         }
@@ -413,15 +430,4 @@ struct RawCommandOutput: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         }
     }
-}
-
-func diagnosis(_ result: CommandResult) -> String {
-    if result.timedOut { return studioText("命令超时，请检查连接后重试") }
-    let stderr = result.errorText.lowercased()
-    if stderr.contains("forbidden") { return studioText("当前身份没有读取权限") }
-    if stderr.contains("expiredtoken") || stderr.contains("token has expired") || stderr.contains("sso session") || stderr.contains("unauthorized") {
-        return studioText("认证失败，请检查 AWS Profile 或重新登录")
-    }
-    if stderr.contains("notfound") || stderr.contains("not found") { return studioText("找不到目标资源或依赖，请查看诊断信息") }
-    return studioText("命令执行失败，请查看诊断信息")
 }

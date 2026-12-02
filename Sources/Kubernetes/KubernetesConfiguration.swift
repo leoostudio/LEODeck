@@ -369,7 +369,7 @@ extension WorkbenchModel {
 
     func verifyConfigurationPatchPermission(_ resource: KubernetesResource, in scope: KubernetesLookupScope,
                                             validate: (() -> Bool)?) async throws {
-        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !isReadOnly(scope.connection) else { throw ConfigurationFailure.readOnly }
         let args = ["auth", "can-i", "patch", resource.argument, "--quiet"]
         guard let command = configurationCommand(args, scope: scope, validate: validate) else {
             throw ConfigurationFailure.environmentChanged
@@ -377,7 +377,7 @@ extension WorkbenchModel {
         let result = try await CommandRunner.runInMemory(command)
         try Task.checkCancellation()
         guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
-        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !isReadOnly(scope.connection) else { throw ConfigurationFailure.readOnly }
         guard result.succeeded, !result.truncated else { throw ConfigurationFailure.permission }
     }
 
@@ -388,15 +388,13 @@ extension WorkbenchModel {
 
     private func configurationCommand(_ arguments: [String], scope: KubernetesLookupScope,
                                       validate: (() -> Bool)?) -> Command? {
-        guard configurationScopeIsCurrent(scope, validate: validate), let executable = scope.executable else { return nil }
-        return DesktopConnection(context: scope.context, executable: executable,
-                                 environment: tools.environment(preferences: preferences), pinnedProfile: scope.pinnedProfile)
-            .command(arguments, namespace: DesktopNamespace.named(scope.namespace).listArguments)
+        guard configurationScopeIsCurrent(scope, validate: validate) else { return nil }
+        return scope.connection.command(arguments, namespace: DesktopNamespace.named(scope.namespace).listArguments)
     }
 
     private func configurationWrite(_ arguments: [String], input: Data, in scope: KubernetesLookupScope,
                                     validate: (() -> Bool)? = nil) async throws -> Data {
-        guard !isReadOnly(scope.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !isReadOnly(scope.connection) else { throw ConfigurationFailure.readOnly }
         guard let command = configurationCommand(arguments, scope: scope, validate: validate) else {
             throw ConfigurationFailure.environmentChanged
         }

@@ -135,7 +135,8 @@ struct PodInspectionView: View {
             }
         } else if let result {
             if !result.succeeded {
-                Label(diagnosis(result), systemImage: "exclamationmark.triangle")
+                let message = model.awsAuthentication(for: scope.context) == nil ? commandDiagnosis(result) : AWSIntegration.diagnosis(result)
+                Label(message, systemImage: "exclamationmark.triangle")
                     .font(.system(size: 11)).foregroundStyle(palette.warning)
             }
             RawCommandOutput(result: result, copy: model.copy)

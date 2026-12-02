@@ -114,12 +114,10 @@ struct KubernetesResource: Hashable {
 }
 
 struct KubernetesLookupScope: Hashable {
-    let context: KubernetesContext
+    let connection: KubernetesConnection
     let namespace: String
-    let profile: String?
-    let pinnedProfile: String?
-    let executable: String?
-    let kubeconfig: String?
+
+    var context: KubernetesContext { connection.context }
 }
 
 struct MenuDesktopLogSelection {
@@ -295,8 +293,11 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
 @MainActor
 final class WorkbenchModel: ObservableObject {
     @Published private(set) var preferences = Preferences()
+    @Published private(set) var menuBarNamespaceSelection: MenuBarNamespaceSelection?
     @Published private(set) var tools = Toolchain(preferences: Preferences())
     @Published private(set) var profiles: [String] = []
+    @Published private(set) var loadingAWSProfiles = false
+    @Published private(set) var awsProfilesIssue: String?
     @Published private(set) var config = KubernetesConfig.empty
     @Published private(set) var namespaces: [String] = []
     @Published private(set) var refreshing = false
@@ -313,6 +314,7 @@ final class WorkbenchModel: ObservableObject {
     let files: EnvironmentFiles
     private var discoveryID = UUID()
     private var namespaceRequestID = UUID()
+    private var awsProfilesRequestID = UUID()
     private var settingsReadable = true
     private var outputTask: Task<Void, Never>?
 
@@ -320,7 +322,13 @@ final class WorkbenchModel: ObservableObject {
         self.files = files
         do {
             preferences = try files.load()
+            if preferences.awsIntegration == nil, preferences.awsProfile != nil || !preferences.awsExecutable.isEmpty {
+                preferences.awsSettings = preferences.awsSettings
+            }
             tools = Toolchain(preferences: preferences, files: files)
+            if preferences.legacyContextAliasKubeconfig == nil, preferences.menuBar?.environmentNames.isEmpty == false {
+                preferences.legacyContextAliasKubeconfig = tools.kubeconfig ?? EnvironmentFiles.defaultKubeconfig
+            }
             try files.save(preferences)
         } catch {
             storageIssue = error.localizedDescription
@@ -336,8 +344,20 @@ final class WorkbenchModel: ObservableObject {
         config.selectedContext(named: preferences.contextName)
     }
 
-    var activeNamespace: String? {
-        activeContext.map { preferences.namespace(for: $0) }
+    var activeNamespace: String? { activeMenuBarNamespace?.name }
+
+    var activeMenuBarNamespace: NamespaceDefault? {
+        activeContext.map { preferences.menuBarNamespace(for: $0, kubeconfig: tools.kubeconfig, selection: menuBarNamespaceSelection) }
+    }
+
+    var menuBarDefaultNamespace: String? {
+        activeContext.map { preferences.menuBarDefaultNamespace(for: $0, kubeconfig: tools.kubeconfig).name }
+    }
+
+    var menuBarNamespacePresentation: NamespacePresentation? {
+        guard let context = activeContext, let current = activeMenuBarNamespace else { return nil }
+        return NamespacePresentation(name: current.name, alias: preferences.namespaceAlias(for: current.name, in: contextScope(for: context)),
+                                     source: current.source)
     }
 
     var menuBarSettings: MenuBarSettings { preferences.menuBar ?? MenuBarSettings() }
@@ -376,15 +396,30 @@ final class WorkbenchModel: ObservableObject {
     var iTermURL: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") }
 
     var menuBarPresentation: MenuBarPresentation {
-        MenuBarPresentation(preferences: preferences, config: config)
+        MenuBarPresentation(preferences: preferences, config: config, kubeconfig: tools.kubeconfig,
+                            selection: menuBarNamespaceSelection)
     }
 
-    var pinnedProfile: String? {
-        activeContext.flatMap { config.authenticationProfile(for: $0) }
+    private var awsIntegration: AWSIntegration { AWSIntegration(preferences: preferences.awsSettings, tools: tools) }
+    var awsExecutable: String? { awsIntegration.executable }
+    var activeAWSAuthentication: AWSContextAuthentication? { activeContext.flatMap(awsAuthentication) }
+
+    func awsAuthentication(for context: KubernetesContext) -> AWSContextAuthentication? {
+        AWSIntegration.authentication(for: context, config: config, kubeconfig: tools.kubeconfig,
+                                      preferences: preferences.awsSettings, inherited: tools.environment)
+    }
+
+    func awsContextSettings(for context: KubernetesContext) -> AWSPreferences.ContextSettings {
+        preferences.awsSettings.contexts[.init(context, kubeconfig: tools.kubeconfig)] ?? .init()
+    }
+
+    func awsLoginCommand(for context: KubernetesContext?) -> String {
+        awsIntegration.loginShellCommand(for: context.flatMap(awsAuthentication))
     }
 
     var namespaceChoices: [String] {
-        Set(namespaces + [activeNamespace, activeContext?.context.namespace, "default"].compactMap { $0 })
+        let configured = activeContext.flatMap { preferences.contextSettings?[contextScope(for: $0)]?.defaultNamespace }
+        return Set(namespaces + [activeNamespace, configured, activeContext?.context.namespace, "default"].compactMap { $0 })
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
@@ -417,29 +452,22 @@ final class WorkbenchModel: ObservableObject {
         let request = UUID()
         discoveryID = request
         refreshing = true
+        let previousConnection = activeContext.flatMap(connection)
+        let previousScope = activeContext.map(contextScope(for:))
         let toolchain = Toolchain(preferences: preferences, files: files)
         tools = toolchain
-        let environment = toolchain.environment(preferences: preferences)
-        async let aws = discover(toolchain.aws, ["configure", "list-profiles"], environment: environment)
-        async let kube = discover(toolchain.kubectl, ["config", "view", "-o", "json"], environment: environment)
-        let (awsResult, kubeResult) = await (aws, kube)
+        let kubeResult = await discover(toolchain.kubectl, ["config", "view", "-o", "json"], environment: toolchain.environment)
         guard discoveryID == request else { return }
         refreshing = false
 
-        let profileNames = awsResult.map { String(decoding: $0.stdout, as: UTF8.self) } ?? ""
-        profiles = Array(Set(profileNames.split(whereSeparator: \.isNewline).map(String.init))).sorted()
-
-        let oldContext = activeContext
         if let kubeResult, kubeResult.succeeded,
            let discovered = try? JSONDecoder().decode(KubernetesConfig.self, from: kubeResult.stdout) {
             config = discovered
             kubeconfigIssue = nil
-            if activeContext != oldContext { resetNamespaces() }
-            if settingsReadable, preferences.contextName == nil || activeContext != nil,
-               let next = try? withTerminalSelection(preferences, tools: tools, config: config),
-               next.terminalKubeconfig != preferences.terminalKubeconfig {
-                persist(next)
+            if activeContext.map(contextScope(for:)) != previousScope {
+                menuBarNamespaceSelection = nil
             }
+            if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
         } else {
             config = .empty
             resetNamespaces()
@@ -450,26 +478,95 @@ final class WorkbenchModel: ObservableObject {
                 kubeconfigIssue = details.isEmpty ? studioText("无法读取 kubeconfig。") : details
             }
         }
+        if settingsReadable, let next = try? withTerminalSelection(preferences, tools: tools, config: config),
+           next.terminalKubeconfig != preferences.terminalKubeconfig || next.terminalEnvironment != preferences.terminalEnvironment {
+            persist(next)
+        }
     }
 
+    func refreshAWSProfiles() async {
+        let request = UUID()
+        awsProfilesRequestID = request
+        awsProfilesIssue = nil
+        guard let command = awsIntegration.profilesCommand else {
+            profiles = []
+            loadingAWSProfiles = false
+            return
+        }
+        loadingAWSProfiles = true
+        let result = try? await CommandRunner.runInMemory(command)
+        guard awsProfilesRequestID == request else { return }
+        loadingAWSProfiles = false
+        guard !Task.isCancelled else { return }
+        guard let result, result.succeeded, !result.truncated else {
+            profiles = []
+            awsProfilesIssue = studioText("无法读取 AWS Profile。请检查 AWS CLI 和本机配置。")
+            return
+        }
+        let names = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).map(String.init)
+        profiles = Array(Set(names)).sorted()
+    }
 
-    func selectProfile(_ profile: String?) {
+    @discardableResult
+    func saveAWSIntegration(executable: String, defaultProfile: String) -> Bool {
+        var settings = preferences.awsSettings
+        let previousExecutable = settings.executable
+        settings.executable = executable.trimmed
+        settings.defaultProfile = defaultProfile.trimmed.isEmpty ? nil : defaultProfile.trimmed
+        guard persistAWSSettings(settings) else { return false }
+        if previousExecutable != settings.executable {
+            awsProfilesRequestID = UUID()
+            loadingAWSProfiles = false
+            profiles = []
+            awsProfilesIssue = nil
+        }
+        return true
+    }
+
+    @discardableResult
+    func saveAWSContextSettings(_ settings: AWSPreferences.ContextSettings, for context: KubernetesContext) -> Bool {
+        guard contexts.contains(context) else { return false }
+        var aws = preferences.awsSettings
+        let key = AWSPreferences.ContextKey(context, kubeconfig: tools.kubeconfig)
+        aws.contexts[key] = settings == .init() ? nil : settings
+        return persistAWSSettings(aws)
+    }
+
+    func selectAWSProfile(_ selection: AWSPreferences.ProfileSelection, for context: KubernetesContext) {
+        guard let authentication = awsAuthentication(for: context), authentication.pinnedProfile == nil else { return }
+        var settings = awsContextSettings(for: context)
+        settings.profile = selection
+        saveAWSContextSettings(settings, for: context)
+    }
+
+    private func persistAWSSettings(_ settings: AWSPreferences) -> Bool {
+        let previousConnection = activeContext.flatMap(connection)
         var next = preferences
-        next.awsProfile = profile
-        if persist(next) { resetNamespaces() }
+        next.awsSettings = settings
+        guard persistWithTerminalSelection(next) else { return false }
+        if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
+        return true
     }
 
     func selectContext(_ context: KubernetesContext?) {
+        let previousContext = activeContext
         var next = preferences
         next.contextName = context?.name
-        if persistWithTerminalSelection(next) { resetNamespaces() }
+        if persistWithTerminalSelection(next) {
+            if previousContext?.name != activeContext?.name { menuBarNamespaceSelection = nil }
+            resetNamespaces()
+        }
     }
 
     func selectNamespace(_ namespace: String?) {
         guard let context = activeContext else { return }
         var next = preferences
         next.namespaces[context.name] = namespace
-        persistWithTerminalSelection(next)
+        if persistWithTerminalSelection(next) {
+            menuBarNamespaceSelection = namespace.map {
+                MenuBarNamespaceSelection(scope: contextScope(for: context), namespace: $0, source: .manual)
+            }
+        }
     }
 
     @discardableResult
@@ -477,9 +574,15 @@ final class WorkbenchModel: ObservableObject {
         var next = preferences
         next.contextName = context.name
         if let namespace { next.namespaces[context.name] = namespace }
-        guard next.contextName != preferences.contextName || next.namespaces != preferences.namespaces else { return true }
         let changedContext = activeContext?.name != context.name
-        guard persistWithTerminalSelection(next) else { return false }
+        if next.contextName != preferences.contextName || next.namespaces != preferences.namespaces {
+            guard persistWithTerminalSelection(next) else { return false }
+        }
+        if let namespace {
+            menuBarNamespaceSelection = MenuBarNamespaceSelection(scope: contextScope(for: context), namespace: namespace, source: .fromWorkspace)
+        } else if changedContext {
+            menuBarNamespaceSelection = nil
+        }
         if changedContext { resetNamespaces() }
         return true
     }
@@ -496,26 +599,62 @@ final class WorkbenchModel: ObservableObject {
         persist(next)
     }
 
-    func saveContextSettings(displayName: String?, readOnly: Bool?, for context: KubernetesContext) -> Bool {
-        guard contexts.contains(context) else { return false }
+    func contextScope(for context: KubernetesContext) -> DesktopContextKey {
+        DesktopContextKey(context, kubeconfig: tools.kubeconfig)
+    }
+
+    func contextAlias(for context: KubernetesContext) -> String? {
+        preferences.contextAlias(for: contextScope(for: context))
+    }
+
+    func saveContextSettings(displayName: String?, readOnly: Bool?, for scope: DesktopContextKey) -> Bool {
+        guard contexts.contains(where: { contextScope(for: $0) == scope }) else { return false }
         var next = preferences
-        if let displayName {
-            var settings = menuBarSettings
-            let trimmed = displayName.trimmed
-            settings.environmentNames[context.name] = trimmed.isEmpty ? nil : trimmed
-            next.menuBar = settings
-        }
-        if let readOnly {
-            var names = next.readOnlyContexts ?? []
-            if readOnly { names.insert(context.name) } else { names.remove(context.name) }
-            next.readOnlyContexts = names
-        }
+        var settings = next.contextSettings ?? [:]
+        var scoped = settings[scope] ?? DesktopContextSettings()
+        if let displayName { scoped.displayName = displayName.trimmed }
+        if let readOnly { scoped.readOnly = readOnly }
+        settings[scope] = scoped
+        next.contextSettings = settings
         return persist(next)
     }
 
-    func saveToolPaths(aws: String, kubectl: String, kubeconfig: String) -> Bool {
+    func saveDefaultNamespace(_ name: String?, for scope: DesktopContextKey) -> Bool {
+        guard contexts.contains(where: { contextScope(for: $0) == scope }),
+              name.map(KubernetesResourceKind.validNamespace) ?? true else { return false }
         var next = preferences
-        next.awsExecutable = aws.trimmed
+        var settings = next.contextSettings ?? [:]
+        var scoped = settings[scope] ?? DesktopContextSettings()
+        scoped.defaultNamespace = name
+        settings[scope] = scoped
+        next.contextSettings = settings
+        return persistWithTerminalSelection(next)
+    }
+
+    func namespaceDisplayNames(in scope: DesktopContextKey) -> [String: String] {
+        var names: [String: String] = [:]
+        for alias in preferences.namespaceAliases ?? [] where alias.scope == scope {
+            names[alias.namespace] = alias.displayName
+        }
+        return names
+    }
+
+    func saveNamespaceDisplayName(_ displayName: String, for namespace: String, in scope: DesktopContextKey) -> Bool {
+        guard KubernetesResourceKind.validNamespace(namespace),
+              contexts.contains(where: { contextScope(for: $0) == scope }) else { return false }
+        var next = preferences
+        var aliases = next.namespaceAliases ?? []
+        aliases.removeAll { $0.scope == scope && $0.namespace == namespace }
+        let name = displayName.trimmed
+        if !name.isEmpty {
+            aliases.append(DesktopNamespaceAlias(scope: scope, namespace: namespace, displayName: name))
+        }
+        next.namespaceAliases = aliases.isEmpty ? nil : aliases
+        return persist(next)
+    }
+
+    func saveToolPaths(kubectl: String, kubeconfig: String) -> Bool {
+        var next = preferences
         next.kubectlExecutable = kubectl.trimmed
         next.kubeconfig = Toolchain.kubeconfigPaths(kubeconfig).joined(separator: ":")
         let newTools = Toolchain(preferences: next, files: files)
@@ -524,10 +663,12 @@ final class WorkbenchModel: ObservableObject {
             next.contextName = nil
             next.namespaces = [:]
             next.terminalKubeconfig = newTools.kubeconfig
+            next.terminalEnvironment = nil
         }
         guard persist(next) else { return false }
         tools = newTools
         if sourceChanged {
+            menuBarNamespaceSelection = nil
             config = .empty
             resetNamespaces()
         }
@@ -556,21 +697,16 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func refreshNamespaces() async {
-        guard let context = activeContext, let executable = tools.kubectl, !loadingNamespaces else { return }
+        guard let context = activeContext, let connection = connection(for: context), !loadingNamespaces else { return }
         let request = UUID()
         namespaceRequestID = request
         loadingNamespaces = true
         namespaceIssue = nil
-        let command = Command(
-            executable: executable,
-            arguments: ["--context", context.name, "--request-timeout=12s", "get", "namespaces",
-                        "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"],
-            environment: tools.environment(preferences: preferences)
-        )
+        let command = connection.command(["get", "namespaces", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"])
         let result = await discover(command.executable, command.arguments, environment: command.environment)
         guard request == namespaceRequestID else { return }
         loadingNamespaces = false
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, connection == self.connection(for: context) else { return }
         if let result, result.succeeded {
             namespaces = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isNewline)
                 .map(String.init)
@@ -586,14 +722,26 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func lookupScope(for context: KubernetesContext, namespace: String) -> KubernetesLookupScope? {
-        guard contexts.contains(context) else { return nil }
-        return KubernetesLookupScope(context: context, namespace: namespace, profile: preferences.awsProfile,
-                                     pinnedProfile: config.authenticationProfile(for: context), executable: tools.kubectl,
-                                     kubeconfig: tools.kubeconfig)
+        connection(for: context).map { KubernetesLookupScope(connection: $0, namespace: namespace) }
+    }
+
+    func connection(for context: KubernetesContext) -> KubernetesConnection? {
+        guard config.contexts?.contains(context) == true, let executable = tools.kubectl else { return nil }
+        let overrides = awsAuthentication(for: context).map { awsIntegration.environmentOverrides(for: $0) } ?? .init()
+        return KubernetesConnection(context: context, executable: executable, environment: overrides.applying(to: tools.environment),
+                                    environmentOverrides: overrides, configurationRevision: config.connectionRevision(for: context))
     }
 
     func isReadOnly(_ contextName: String?) -> Bool {
-        contextName.map { preferences.readOnlyContexts?.contains($0) == true } ?? false
+        guard let contextName else { return false }
+        if let context = contexts.first(where: { $0.name == contextName }) {
+            return preferences.isContextReadOnly(contextScope(for: context))
+        }
+        return preferences.readOnlyContexts?.contains(contextName) == true
+    }
+
+    func isReadOnly(_ connection: KubernetesConnection) -> Bool {
+        preferences.isContextReadOnly(DesktopContextKey(connection))
     }
 
     func resourceNames(_ kind: KubernetesResourceKind, in scope: KubernetesLookupScope) async throws -> [String] {
@@ -631,23 +779,18 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func command(for query: Query) -> Command? {
-        let env = tools.environment(preferences: preferences)
         if let arguments = query.kubernetesArguments {
             return kubectlCommand(arguments, clusterScoped: query.clusterScoped)
         }
 
         switch query {
         case .identity:
-            guard let aws = tools.aws else { return nil }
-            let profile = preferences.awsProfile.map { ["--profile", $0] } ?? []
-            return Command(executable: aws, arguments: profile + [
-                "sts", "get-caller-identity", "--output", "json", "--no-cli-pager"
-            ], environment: env)
+            return awsIntegration.identityCommand(for: activeAWSAuthentication)
         case .containers:
             guard let docker = tools.docker else { return nil }
-            return Command(executable: docker, arguments: ["ps"], environment: env)
+            return Command(executable: docker, arguments: ["ps"], environment: tools.environment)
         case .ports:
-            return Command(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN"], environment: env)
+            return Command(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN"], environment: tools.environment)
         default:
             return nil
         }
@@ -661,13 +804,9 @@ final class WorkbenchModel: ObservableObject {
 
     func kubectlCommand(_ arguments: [String], clusterScoped: Bool = false,
                         requestTimeout: String = "12s") -> Command? {
-        guard let executable = tools.kubectl, let context = activeContext, let namespace = activeNamespace else { return nil }
-        let scope = clusterScoped ? [] : ["--namespace", namespace]
-        return Command(
-            executable: executable,
-            arguments: ["--context", context.name] + scope + ["--request-timeout=\(requestTimeout)"] + arguments,
-            environment: tools.environment(preferences: preferences)
-        )
+        guard let scope = kubernetesLookupScope else { return nil }
+        return scope.connection.command(arguments, namespace: clusterScoped ? [] : ["--namespace", scope.namespace],
+                                        requestTimeout: requestTimeout)
     }
 
     func run(_ query: Query) {
@@ -676,7 +815,7 @@ final class WorkbenchModel: ObservableObject {
         if query.kubernetesArguments != nil {
             scope = kubernetesScope(clusterScoped: query.clusterScoped)
         } else if query == .identity {
-            scope = preferences.awsProfile ?? studioText("默认 AWS Profile")
+            scope = activeAWSAuthentication?.label ?? preferences.awsSettings.defaultProfile ?? studioText("默认凭证链")
         } else {
             scope = studioText("本机")
         }
@@ -693,7 +832,7 @@ final class WorkbenchModel: ObservableObject {
 
     func kubernetesScope(clusterScoped: Bool = false) -> String {
         [activeContext?.name, clusterScoped ? studioText("集群级") : activeNamespace,
-         (pinnedProfile ?? preferences.awsProfile).map { studioText("认证 Profile \($0)") }]
+         activeAWSAuthentication?.profile.map { studioText("认证 Profile \($0)") }]
             .compactMap { $0 }.joined(separator: " / ")
     }
 
@@ -757,30 +896,19 @@ final class WorkbenchModel: ObservableObject {
 
     func terminalCommand(_ action: CommandPreset, resource: String, container: String, number: String) -> String? {
         if action == .login {
-            let profile = preferences.awsProfile ?? pinnedProfile ?? "default"
-            return [tools.aws ?? "aws", "sso", "login", "--profile", profile].map(Shell.quote).joined(separator: " ")
+            return awsLoginCommand(for: activeContext)
         }
-        guard let context = activeContext, let namespace = activeNamespace else { return nil }
-        let readOnly = isReadOnly(context.name)
+        guard let scope = kubernetesLookupScope else { return nil }
+        let context = scope.context, namespace = scope.namespace
+        let readOnly = isReadOnly(scope.connection)
         guard !readOnly || action == .k9s else { return nil }
-        let arguments: [String]
         if action == .k9s {
-            arguments = [tools.k9s ?? "k9s", "--context", context.name, "-n", namespace] + (readOnly ? ["--readonly"] : [])
-        } else {
-            guard !action.runsInApp,
-                  let operation = action.kubectlArguments(resource: resource, container: container, number: number) else { return nil }
-            arguments = [tools.kubectl ?? "kubectl", "--context", context.name, "--namespace", namespace] + operation
+            return scope.connection.terminalInvocation([tools.k9s ?? "k9s", "--context", context.name, "-n", namespace]
+                                                       + (readOnly ? ["--readonly"] : []))
         }
-        var assignment = ["/usr/bin/env"]
-        if let profile = preferences.awsProfile {
-            assignment += ["-u", "AWS_DEFAULT_PROFILE", "AWS_PROFILE=" + Shell.quote(profile)]
-        }
-        assignment.append("KUBECONFIG=" + Shell.quote(tools.kubeconfig ?? EnvironmentFiles.defaultKubeconfig))
-        if let aws = tools.aws {
-            let directory = URL(fileURLWithPath: aws).deletingLastPathComponent().path
-            assignment.append("PATH=" + Shell.quote(directory) + ":\"$PATH\"")
-        }
-        return (assignment + arguments.map(Shell.quote)).joined(separator: " ")
+        guard !action.runsInApp,
+              let operation = action.kubectlArguments(resource: resource, container: container, number: number) else { return nil }
+        return scope.connection.terminalCommand(operation, namespace: namespace)
     }
 
     func copy(_ value: String) {
@@ -866,14 +994,21 @@ final class WorkbenchModel: ObservableObject {
     ) throws -> Preferences {
         var next = preferences
         let name = next.contextName ?? config.currentContext
-        if let name, let context = config.contexts?.first(where: { $0.name == name }),
-           next.contextName != nil || next.namespaces[name] != nil {
-            next.terminalKubeconfig = try files.terminalKubeconfig(
-                context: context, namespace: next.namespaces[name], base: tools.kubeconfig
-            )
-        } else {
-            next.terminalKubeconfig = tools.kubeconfig
+        let context = config.selectedContext(named: name)
+        next.terminalKubeconfig = tools.kubeconfig
+        if let context {
+            let override = next.namespaceOverride(for: context, kubeconfig: tools.kubeconfig)
+            if next.contextName != nil || override != nil {
+                next.terminalKubeconfig = try files.terminalKubeconfig(
+                    context: context, namespace: override, base: tools.kubeconfig
+                )
+            }
         }
+        let settings = preferences.awsSettings
+        next.terminalEnvironment = context.flatMap {
+            AWSIntegration.authentication(for: $0, config: config, kubeconfig: tools.kubeconfig, preferences: settings,
+                                          inherited: tools.environment)
+        }.map { TerminalEnvironment(AWSIntegration(preferences: settings, tools: tools).environmentOverrides(for: $0)) }
         return next
     }
 }

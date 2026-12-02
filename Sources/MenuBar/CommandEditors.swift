@@ -59,7 +59,7 @@ struct PresetEditor: View {
     }
 
     private func lookup<Item: Hashable>(for item: Item?) -> Lookup<Item>? {
-        guard let scope = model.kubernetesLookupScope, scope.executable != nil, let item else { return nil }
+        guard let scope = model.kubernetesLookupScope, let item else { return nil }
         return Lookup(scope: scope, item: item, generation: refreshGeneration)
     }
 
@@ -132,10 +132,10 @@ struct PresetEditor: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.muted)
                         .textSelection(.enabled)
-                    if let pinned = model.pinnedProfile {
+                    if let pinned = model.activeAWSAuthentication?.pinnedProfile {
                         Label(studioText("EKS 认证 Profile：\(pinned)"), systemImage: "lock")
                             .font(.system(size: 11))
-                            .foregroundStyle(model.preferences.awsProfile.map { $0 != pinned } == true ? palette.warning : palette.muted)
+                            .foregroundStyle(palette.muted)
                     }
                 }
 
@@ -241,7 +241,6 @@ struct PresetEditor: View {
             } label: {
                 Label(studioText("在桌面工作台中确认…"), systemImage: "macwindow")
             }
-            .disabled(scope.executable == nil)
         }
         if let openDesktopLog, action.showsLogs, let target, target.kind == .pod,
            let scope = formScope, scope == model.kubernetesLookupScope {

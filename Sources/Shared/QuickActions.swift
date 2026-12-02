@@ -26,7 +26,7 @@ enum QuickAction: Hashable, Codable, Sendable {
 }
 
 enum QuickActionCategory: CaseIterable, Identifiable {
-    case resources, troubleshooting, maintenance, local, favorites
+    case resources, troubleshooting, maintenance, local, aws, favorites
 
     var id: Self { self }
 
@@ -35,7 +35,8 @@ enum QuickActionCategory: CaseIterable, Identifiable {
         case .resources: studioText("资源与指标")
         case .troubleshooting: studioText("排障")
         case .maintenance: studioText("发布与维护")
-        case .local: studioText("本机与 AWS")
+        case .local: studioText("本机")
+        case .aws: studioText("AWS / EKS 集成")
         case .favorites: studioText("我的命令")
         }
     }
@@ -52,7 +53,9 @@ enum QuickActionCategory: CaseIterable, Identifiable {
         case .maintenance:
             [CommandPreset.rolloutStatus, .rolloutHistory, .restart, .scale, .rollback].map(QuickAction.preset)
         case .local:
-            [Query.identity, .containers, .ports].map(QuickAction.query) + [.preset(.login)]
+            [Query.containers, .ports].map(QuickAction.query)
+        case .aws:
+            [.query(.identity), .preset(.login)]
         case .favorites: []
         }
     }

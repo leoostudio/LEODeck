@@ -1,0 +1,256 @@
+import Combine
+import Foundation
+
+struct DesktopLocalShell {
+    private let directory: URL
+    private var publishedScope: Scope?
+
+    private var state: URL { directory.appendingPathComponent("scope.zsh") }
+    private var inactiveKubeconfig: URL { directory.appendingPathComponent("inactive-kubeconfig.json") }
+
+    private enum Scope: Equatable {
+        case connected(DesktopConnection, namespace: String)
+        case unavailable, allNamespaces, readOnly
+
+        init(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) {
+            if readOnly { self = .readOnly }
+            else if let connection {
+                if case .named(let name) = namespace { self = .connected(connection, namespace: name) }
+                else { self = .allNamespaces }
+            } else { self = .unavailable }
+        }
+
+        var explanation: String {
+            switch self {
+            case .connected(let connection, let namespace):
+                studioText("Kubernetes：\(connection.context.name) / \(namespace)")
+            case .unavailable:
+                studioText("此工作台没有可用的 Kubernetes 连接。")
+            case .allNamespaces:
+                studioText("在工作台选择具体命名空间以同步 Kubernetes。")
+            case .readOnly:
+                studioText("当前 Context 为只读，终端的 Kubernetes 连接已暂停。")
+            }
+        }
+    }
+
+    init(under parent: URL = FileManager.default.temporaryDirectory) throws {
+        let files = FileManager.default
+        directory = parent.appendingPathComponent("leodeck-terminal-" + UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        do {
+            try Data(startup.utf8).write(to: directory.appendingPathComponent(".zshrc"), options: .atomic)
+            try Data(#"{"apiVersion":"v1","kind":"Config","contexts":[],"clusters":[],"users":[]}"#.utf8)
+                .write(to: inactiveKubeconfig, options: .atomic)
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    func command(environment inherited: [String: String] = ProcessInfo.processInfo.environment) -> Command {
+        var environment = inherited
+        environment["LEODECK_PREVIOUS_ZDOTDIR"] = inherited["ZDOTDIR"]
+        environment["LEODECK_MANAGED_TERMINAL"] = "1"
+        environment["ZDOTDIR"] = directory.path
+        return Command(executable: "/bin/zsh", arguments: ["-i"], environment: environment)
+    }
+
+    mutating func synchronize(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) throws {
+        let scope = Scope(connection: connection, namespace: namespace, readOnly: readOnly)
+        guard publishedScope != scope else { return }
+        do {
+            // Strip control characters before displaying context names in the terminal.
+            let description = scope.explanation.unicodeScalars
+                .filter { !CharacterSet.controlCharacters.contains($0) }
+            var lines = ["_leodeck_description=" + Shell.quote(String(String.UnicodeScalarView(description)))]
+            if case .connected(let connection, let namespace) = scope {
+                let kubeconfig = try EnvironmentFiles(directory: directory).terminalKubeconfig(
+                    context: connection.context, namespace: namespace, base: connection.environment["KUBECONFIG"]
+                )
+                lines += [
+                    "_leodeck_kubectl=" + Shell.quote(connection.executable),
+                    "_leodeck_kubectl_path=" + Shell.quote(connection.environment["PATH"] ?? ""),
+                    "export KUBECONFIG=" + Shell.quote(kubeconfig),
+                ]
+                let overrides = connection.environmentOverrides
+                for name in overrides.unset {
+                    lines.append("_leodeck_override " + Shell.quote(name))
+                }
+                for (name, value) in overrides.variables.sorted(by: { $0.key < $1.key }) {
+                    lines.append("_leodeck_override " + Shell.quote(name) + " " + Shell.quote(value))
+                }
+                if let directory = overrides.executableDirectory {
+                    lines.append("_leodeck_override PATH " + Shell.quote(directory) + ":\"$PATH\"")
+                }
+            }
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: state, options: .atomic)
+            publishedScope = scope
+        } catch {
+            publishedScope = nil
+            try? FileManager.default.removeItem(at: state)
+            throw error
+        }
+    }
+
+    func close() { try? FileManager.default.removeItem(at: directory) }
+
+    private var startup: String {
+        """
+        if [[ -n ${LEODECK_PREVIOUS_ZDOTDIR:-} ]]; then
+          export ZDOTDIR="$LEODECK_PREVIOUS_ZDOTDIR"
+        else
+          unset ZDOTDIR
+        fi
+        unset LEODECK_PREVIOUS_ZDOTDIR
+        if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
+          source "${ZDOTDIR:-$HOME}/.zshrc"
+        fi
+        typeset -g _leodeck_description='' _leodeck_kubectl='' _leodeck_kubectl_path=''
+        typeset -ga _leodeck_scoped_names
+        typeset -gA _leodeck_previous_env
+
+        function _leodeck_override {
+          local name="$1"
+          _leodeck_scoped_names+=("$name")
+          if (( ${+parameters[$name]} )); then
+            _leodeck_previous_env[$name]="${(P)name}"
+          fi
+          if (( $# == 2 )); then
+            export "$name=$2"
+          else
+            unset -- "$name"
+          fi
+        }
+
+        function _leodeck_refresh_scope {
+          local previous="$_leodeck_description" name
+          _leodeck_description=\(Shell.quote(studioText("工作台终端连接不可用。")))
+          _leodeck_kubectl=''
+          _leodeck_kubectl_path=''
+          export KUBECONFIG=\(Shell.quote(inactiveKubeconfig.path))
+          for name in "${_leodeck_scoped_names[@]}"; do
+            if (( ${+_leodeck_previous_env[$name]} )); then
+              export "$name=${_leodeck_previous_env[$name]}"
+            else
+              unset -- "$name"
+            fi
+          done
+          _leodeck_scoped_names=()
+          _leodeck_previous_env=()
+          if [[ -r \(Shell.quote(state.path)) ]]; then
+            source \(Shell.quote(state.path))
+          fi
+          if [[ "$previous" != "$_leodeck_description" ]]; then
+            print -r -- "$_leodeck_description" >&2
+          fi
+          return 0
+        }
+
+        unalias kubectl 2>/dev/null || true
+        function kubectl {
+          _leodeck_refresh_scope
+          if [[ -z "$_leodeck_kubectl" ]]; then
+            print -r -- "$_leodeck_description" >&2
+            return 1
+          fi
+          local -x PATH="${_leodeck_kubectl_path:+$_leodeck_kubectl_path:}$PATH"
+          command "$_leodeck_kubectl" "$@"
+        }
+        autoload -Uz add-zsh-hook
+        add-zsh-hook precmd _leodeck_refresh_scope
+        add-zsh-hook preexec _leodeck_refresh_scope
+        _leodeck_refresh_scope
+        """ + "\n"
+    }
+}
+
+@MainActor
+final class DesktopLocalTerminalSession: ObservableObject {
+    @Published private(set) var display = DesktopTerminalScreen().display
+    @Published private(set) var running = false
+    @Published private(set) var stopping = false
+    @Published private(set) var status = StudioStatus(title: studioText("本地终端"), severity: .neutral)
+    @Published private(set) var scopeIssue: String?
+
+    private var shell: DesktopLocalShell?
+    private var process: DesktopPTY?
+    private var screen = DesktopTerminalScreen()
+    private var size = (columns: 80, rows: 24)
+
+    func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) {
+        guard process == nil else { return }
+        screen = DesktopTerminalScreen()
+        screen.resize(columns: size.columns, rows: size.rows)
+        display = screen.display
+        do {
+            let shell = try DesktopLocalShell()
+            self.shell = shell
+            synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
+            process = try DesktopPTY(shell: shell.command(), workingDirectory: FileManager.default.homeDirectoryForCurrentUser) {
+                [weak self] data in DispatchQueue.main.async { self?.receive(data) }
+            } didExit: { [weak self] code in
+                DispatchQueue.main.async { self?.finished(code) }
+            }
+            process?.resize(columns: size.columns, rows: size.rows)
+            running = true
+            status = StudioStatus(title: studioText("终端会话已启动"), severity: .healthy)
+        } catch {
+            closeScope()
+            status = StudioStatus(title: error.localizedDescription, severity: .failure)
+        }
+    }
+
+    func synchronize(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) {
+        guard shell != nil else { return }
+        do {
+            try shell?.synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
+            if scopeIssue != nil { scopeIssue = nil }
+        } catch {
+            let issue = error.localizedDescription
+            if scopeIssue != issue { scopeIssue = issue }
+        }
+    }
+
+    func send(_ text: String) {
+        if running && !stopping { process?.send(text) }
+    }
+
+    func resize(columns: Int, rows: Int) {
+        size = (columns, rows)
+        screen.resize(columns: columns, rows: rows)
+        process?.resize(columns: columns, rows: rows)
+    }
+
+    func stop() {
+        guard running, !stopping else { return }
+        stopping = true
+        closeScope()
+        process?.stop()
+    }
+
+    private func receive(_ data: Data) {
+        screen.receive(data)
+        let next = screen.display
+        if display != next { display = next }
+    }
+
+    private func finished(_ code: Int32) {
+        process = nil
+        closeScope()
+        running = false
+        let title: String
+        if stopping { title = studioText("终端会话已停止") }
+        else if code == 0 { title = studioText("终端会话已结束") }
+        else { title = studioText("终端会话已退出（\(code)）") }
+        status = StudioStatus(title: title, severity: stopping || code == 0 ? .neutral : .failure)
+        stopping = false
+    }
+
+    private func closeScope() {
+        shell?.close()
+        shell = nil
+        if scopeIssue != nil { scopeIssue = nil }
+    }
+}

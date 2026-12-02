@@ -43,9 +43,20 @@ def cron(name):
         "name": name, "namespace": "qa", "uid": f"{context}-qa-CronJob-{name}",
         "resourceVersion": str(saved.get("version", 17)), "creationTimestamp": "2026-11-26T00:00:00Z",
         "labels": {"app": "reporting", "tier.level": "batch"}},
-        "spec": {"schedule": "*/5 * * * *" if dev else "20 * * * *",
+        "status": {"lastScheduleTime": "2026-11-26T00:20:00Z"},
+        "spec": {"schedule": "*/5 * * * *" if dev else "20 * * * *", "timeZone": "Etc/UTC",
                  "suspend": saved.get("suspend", False), "jobTemplate": {"spec": {"template": {"spec": {
                      "restartPolicy": "Never", "containers": [{"name": "run", "image": "fixture/report"}]}}}}}}
+
+def job(name, owner_uid, hour, manual, start_minute=None):
+    return {"kind": "Job", "apiVersion": "batch/v1", "metadata": {
+        "name": name, "namespace": "qa", "uid": f"{context}-qa-Job-{name}",
+        "creationTimestamp": f"2026-11-26T{hour:02}:00:00Z",
+        "annotations": {"cronjob.kubernetes.io/instantiate": "manual"} if manual else {},
+        "ownerReferences": [{"apiVersion": "batch/v1", "kind": "CronJob", "name": "nightly",
+                             "uid": owner_uid, "controller": True}]},
+        "spec": {"template": {f"field{i}": i for i in range(129)}},
+        "status": {"startTime": f"2026-11-26T{hour:02}:{start_minute:02}:00Z"} if start_minute is not None else {}}
 
 
 names = ("nightly", "report-a", "report-z") if dev else ("nightly", "prod-only")
@@ -74,6 +85,12 @@ if command == "get" and (target.startswith("cronjobs") or raw.path.endswith("/cr
         else:
             emit({"metadata": {"resourceVersion": "24"},
                   "items": [cron(name) for name in names] if namespace != "ops" and "/namespaces/ops" not in raw.path else []})
+elif command == "get" and target == "jobs":
+    assert namespace == "qa"
+    owner = cron("nightly")["metadata"]["uid"]
+    emit({"items": [job("nightly-old-manual", owner, 1, True, 5), job("nightly-new-manual", owner, 2, True),
+                    job("nightly-scheduled", owner, 3, False, 15 if not dev else None),
+                    job("nightly-stale-manual", "old-uid", 4, True, 5)]})
 elif command == "auth" and any("cronjobs.batch/" in item or item == "pods/web" for item in args):
     record("auth", args=args)
     print("yes" if dev else "no", flush=True)

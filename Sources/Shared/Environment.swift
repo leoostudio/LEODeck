@@ -4,10 +4,11 @@ import Foundation
 struct KubernetesConfig: Decodable, Sendable {
     var contexts: [KubernetesContext]?
     var users: [KubernetesUser]?
+    var clusters: [Cluster]?
     var currentContext: String?
 
     enum CodingKeys: String, CodingKey {
-        case contexts, users
+        case contexts, users, clusters
         case currentContext = "current-context"
     }
 
@@ -18,8 +19,40 @@ struct KubernetesConfig: Decodable, Sendable {
         return contexts?.first { $0.name == name }
     }
 
-    func authenticationProfile(for context: KubernetesContext) -> String? {
-        users?.first(where: { $0.name == context.context.user })?.user.exec?.awsProfile
+    func credentialPlugin(for context: KubernetesContext) -> KubernetesUser.Exec? {
+        credentials(for: context)?.exec
+    }
+
+    func connectionRevision(for context: KubernetesContext) -> Int {
+        var revision = Hasher()
+        revision.combine(credentials(for: context))
+        revision.combine(clusters?.first(where: { $0.name == context.context.cluster })?.cluster)
+        return revision.finalize()
+    }
+
+    private func credentials(for context: KubernetesContext) -> KubernetesUser.Credentials? {
+        users?.first { $0.name == context.context.user }?.user
+    }
+
+    struct Cluster: Decodable, Sendable {
+        let name: String
+        let cluster: Fields
+
+        struct Fields: Decodable, Hashable, Sendable {
+            let server: String?
+            let certificateAuthority: String?
+            let tlsServerName: String?
+            let insecureSkipTLSVerify: Bool?
+            let proxyURL: String?
+
+            enum CodingKeys: String, CodingKey {
+                case server
+                case certificateAuthority = "certificate-authority"
+                case tlsServerName = "tls-server-name"
+                case insecureSkipTLSVerify = "insecure-skip-tls-verify"
+                case proxyURL = "proxy-url"
+            }
+        }
     }
 }
 
@@ -28,7 +61,6 @@ struct KubernetesContext: Codable, Hashable, Identifiable, Sendable {
     var context: Fields
 
     var id: String { name }
-    var isEKS: Bool { context.cluster.contains(":eks:") || name.contains(":eks:") }
     var label: String {
         name.contains(":eks:") ? name.components(separatedBy: ":cluster/").last ?? name : name
     }
@@ -44,33 +76,37 @@ struct KubernetesUser: Decodable, Sendable {
     let name: String
     let user: Credentials
 
-    struct Credentials: Decodable, Sendable {
+    struct Credentials: Decodable, Hashable, Sendable {
         let exec: Exec?
+        let username: String?
+        let clientCertificate: String?
+        let clientKey: String?
+        let tokenFile: String?
+        let authProvider: AuthProvider?
+
+        enum CodingKeys: String, CodingKey {
+            case exec, username, tokenFile
+            case clientCertificate = "client-certificate"
+            case clientKey = "client-key"
+            case authProvider = "auth-provider"
+        }
+
+        struct AuthProvider: Decodable, Hashable, Sendable {
+            let name: String
+        }
     }
 
-    struct Exec: Decodable, Sendable {
+    struct Exec: Decodable, Hashable, Sendable {
         let command: String
         let args: [String]?
         let env: [Variable]?
+        let apiVersion: String?
+        let interactiveMode: String?
+        let provideClusterInfo: Bool?
 
-        struct Variable: Decodable, Sendable {
+        struct Variable: Decodable, Hashable, Sendable {
             let name: String
             let value: String
-        }
-
-        var awsProfile: String? {
-            guard URL(fileURLWithPath: command).lastPathComponent == "aws" else { return nil }
-            var profile: String?
-            var remaining = (args ?? []).makeIterator()
-            while let argument = remaining.next() {
-                if argument == "--profile" {
-                    profile = remaining.next()
-                } else if argument.hasPrefix("--profile=") {
-                    profile = String(argument.dropFirst("--profile=".count))
-                }
-            }
-            return profile ?? env?.last(where: { $0.name == "AWS_DEFAULT_PROFILE" })?.value
-                ?? env?.last(where: { $0.name == "AWS_PROFILE" })?.value
         }
     }
 }
@@ -104,10 +140,12 @@ struct Preferences: Codable, Sendable {
     var contextName: String?
     var namespaces: [String: String] = [:]
     var awsExecutable = ""
+    var awsIntegration: AWSPreferences?
     var kubectlExecutable = ""
     var kubeconfig = ""
     var favorites: [SavedCommand] = []
     var terminalKubeconfig: String?
+    var terminalEnvironment: TerminalEnvironment?
     var menuBar: MenuBarSettings?
     var quickActions: QuickActionLayout?
     var podLogColor: PodLogColorMode?
@@ -117,20 +155,151 @@ struct Preferences: Codable, Sendable {
     var forwardPresets: [DesktopForwardPreset]?
     var resourceColumns: [DesktopColumnLayout]?
     var desktopSearchShortcut: DesktopSearchShortcut?
+    var namespaceAliases: [DesktopNamespaceAlias]?
+    var contextSettings: [DesktopContextKey: DesktopContextSettings]?
+    var legacyContextAliasKubeconfig: String?
 
-    func namespace(for context: KubernetesContext) -> String {
-        namespaces[context.name] ?? context.context.namespace ?? "default"
+    func contextAlias(for scope: DesktopContextKey) -> String? {
+        if let scoped = contextSettings?[scope]?.displayName {
+            return scoped.isEmpty ? nil : scoped
+        }
+        guard legacyContextAliasKubeconfig == nil || legacyContextAliasKubeconfig == scope.kubeconfig else { return nil }
+        return menuBar?.environmentNames[scope.context]
+    }
+
+    func namespaceAlias(for name: String, in scope: DesktopContextKey) -> String? {
+        namespaceAliases?.last { $0.scope == scope && $0.namespace == name }?.displayName
+    }
+
+    func isContextReadOnly(_ scope: DesktopContextKey) -> Bool {
+        contextSettings?[scope]?.readOnly ?? (readOnlyContexts?.contains(scope.context) == true)
+    }
+
+    func namespaceOverride(for context: KubernetesContext, kubeconfig: String?) -> String? {
+        namespaces[context.name] ?? contextSettings?[DesktopContextKey(context, kubeconfig: kubeconfig)]?.defaultNamespace
+    }
+
+    func workspaceNamespace(for context: KubernetesContext, kubeconfig: String?) -> NamespaceDefault {
+        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
+        if let name = contextSettings?[scope]?.defaultNamespace {
+            return NamespaceDefault(name: name, source: .environment)
+        }
+        if let name = namespaces[context.name] {
+            return NamespaceDefault(name: name, source: .menuBar)
+        }
+        return kubeconfigNamespace(for: context)
+    }
+
+    func menuBarNamespace(for context: KubernetesContext, kubeconfig: String?,
+                          selection: MenuBarNamespaceSelection? = nil) -> NamespaceDefault {
+        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
+        if let name = namespaces[context.name] {
+            let source = selection?.scope == scope && selection?.namespace == name ? selection?.source : nil
+            return NamespaceDefault(name: name, source: source ?? .menuBar)
+        }
+        return menuBarDefaultNamespace(for: context, kubeconfig: kubeconfig)
+    }
+
+    func menuBarDefaultNamespace(for context: KubernetesContext, kubeconfig: String?) -> NamespaceDefault {
+        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
+        if let name = contextSettings?[scope]?.defaultNamespace {
+            return NamespaceDefault(name: name, source: .environment)
+        }
+        return kubeconfigNamespace(for: context)
+    }
+
+    private func kubeconfigNamespace(for context: KubernetesContext) -> NamespaceDefault {
+        if let name = context.context.namespace, !name.isEmpty {
+            return NamespaceDefault(name: name, source: .kubeconfig)
+        }
+        return NamespaceDefault(name: "default", source: .fallback)
+    }
+
+    var awsSettings: AWSPreferences {
+        get { awsIntegration ?? AWSPreferences(executable: awsExecutable, defaultProfile: awsProfile) }
+        set {
+            awsIntegration = newValue
+            awsProfile = nil
+            awsExecutable = ""
+        }
+    }
+}
+
+struct NamespaceDefault {
+    let name: String
+    let source: NamespaceSource
+}
+
+struct MenuBarNamespaceSelection {
+    let scope: DesktopContextKey
+    let namespace: String
+    let source: NamespaceSource
+}
+
+enum NamespaceSource {
+    case environment, menuBar, kubeconfig, fallback
+    case manual, windowHistory, fromMenuBar, fromWorkspace, resourceNavigation
+
+    var title: String {
+        switch self {
+        case .environment: studioText("环境默认值")
+        case .menuBar: studioText("上次选择 · 菜单栏")
+        case .kubeconfig: studioText("kubeconfig 默认值")
+        case .fallback: studioText("内置默认值")
+        case .manual: studioText("手动选择")
+        case .windowHistory: studioText("上次选择 · 此窗口")
+        case .fromMenuBar: studioText("来自菜单栏")
+        case .fromWorkspace: studioText("来自工作台")
+        case .resourceNavigation: studioText("资源导航")
+        }
+    }
+
+    var menuTitle: String { studioText("当前来源：\(title)") }
+    var helpLine: String { studioText("来源：\(title)") }
+}
+
+struct NamespacePresentation {
+    let name: String
+    let alias: String?
+    let source: NamespaceSource?
+
+    var title: String {
+        guard let alias, alias != name else { return name }
+        return "\(alias) (\(name))"
+    }
+
+    var help: String {
+        source.map { "\(title)\n\($0.helpLine)" } ?? title
+    }
+
+    var menuName: String { studioText("真实名称：\(name)") }
+
+    static func resetTitle(target: String?) -> String {
+        guard let target else { return studioText("使用环境默认值") }
+        return studioText("使用环境默认值 · \(target)")
+    }
+}
+
+struct TerminalEnvironment: Codable, Equatable, Sendable {
+    let assignments: [String]
+    let unset: [String]
+    let executableDirectory: String?
+
+    init(_ overrides: CommandEnvironmentOverrides) {
+        assignments = overrides.assignments
+        unset = overrides.unset
+        executableDirectory = overrides.executableDirectory
     }
 }
 
 struct Toolchain: Sendable {
-    let path: String
+    let searchPath: [String]
     let kubeconfig: String?
-    let aws: String?
     let kubectl: String?
     let docker: String?
     let k9s: String?
     let helm: String?
+    let environment: [String: String]
 
     init(preferences: Preferences, files: EnvironmentFiles = .applicationSupport) {
         let inherited = ProcessInfo.processInfo.environment
@@ -140,13 +309,12 @@ struct Toolchain: Sendable {
             "/usr/sbin", "/sbin", "\(home)/.local/bin", "\(home)/bin"
         ]
         let inheritedDirectories = (inherited["PATH"] ?? "").split(separator: ":").map(String.init)
-        let overrides = [preferences.awsExecutable, preferences.kubectlExecutable]
+        let overrides = [preferences.kubectlExecutable]
             .filter { !$0.trimmed.isEmpty }
             .map { URL(fileURLWithPath: Self.expand($0)).deletingLastPathComponent().path }
         var seen = Set<String>()
-        let searchPath = (overrides + inheritedDirectories + directories)
+        searchPath = (overrides + inheritedDirectories + directories)
             .filter { $0.hasPrefix("/") && seen.insert($0).inserted }
-        path = searchPath.joined(separator: ":")
         let configured = Self.kubeconfigPaths(preferences.kubeconfig)
         if configured.isEmpty {
             let originalPaths = inherited["KUBECONFIG"]?.split(separator: ":").map(String.init)
@@ -155,24 +323,14 @@ struct Toolchain: Sendable {
         } else {
             kubeconfig = configured.map(Self.expand).joined(separator: ":")
         }
-        aws = Self.find("aws", override: preferences.awsExecutable, in: searchPath)
         kubectl = Self.find("kubectl", override: preferences.kubectlExecutable, in: searchPath)
         docker = Self.find("docker", in: searchPath)
         k9s = Self.find("k9s", in: searchPath)
         helm = Self.find("helm", in: searchPath)
-    }
-
-    func environment(preferences: Preferences) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = path
+        var environment = inherited
+        environment["PATH"] = searchPath.joined(separator: ":")
         environment["KUBECONFIG"] = kubeconfig
-        environment["AWS_PAGER"] = ""
-        environment["AWS_CLI_AUTO_PROMPT"] = "off"
-        if let profile = preferences.awsProfile {
-            environment["AWS_PROFILE"] = profile
-            environment["AWS_DEFAULT_PROFILE"] = nil
-        }
-        return environment
+        self.environment = environment
     }
 
     static func expand(_ path: String) -> String {
@@ -185,7 +343,7 @@ struct Toolchain: Sendable {
             .filter { !$0.isEmpty }
     }
 
-    private static func find(_ executable: String, override: String = "", in directories: [String]) -> String? {
+    static func find(_ executable: String, override: String = "", in directories: [String]) -> String? {
         let files = FileManager.default
         if !override.trimmed.isEmpty {
             let path = expand(override)
@@ -276,23 +434,30 @@ struct EnvironmentFiles {
     # Loaded once per interactive zsh session.
     () {
         local config="${${(%):-%x}:A:h}/environment.json"
+        [[ ${LEODECK_MANAGED_TERMINAL:-} != 1 ]] || return 0
         [[ -r "$config" ]] || return 0
-        local value
-        if value="$(/usr/bin/plutil -extract awsExecutable raw -expect string -o - "$config" 2>/dev/null)" && [[ -n "$value" ]]; then
+        local settings="$(<"$config")"
+        local value entry name index
+        if value="$(/usr/bin/plutil -extract kubectlExecutable raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -n "$value" ]]; then
             value="${value/#\~/$HOME}"
             [[ -x "$value" ]] && export PATH="${value:h}:$PATH"
         fi
-        if value="$(/usr/bin/plutil -extract kubectlExecutable raw -expect string -o - "$config" 2>/dev/null)" && [[ -n "$value" ]]; then
-            value="${value/#\~/$HOME}"
-            [[ -x "$value" ]] && export PATH="${value:h}:$PATH"
-        fi
-        if value="$(/usr/bin/plutil -extract awsProfile raw -expect string -o - "$config" 2>/dev/null)" && [[ -n "$value" ]]; then
-            export AWS_PROFILE="$value"
-            unset AWS_DEFAULT_PROFILE
-        fi
-        if value="$(/usr/bin/plutil -extract terminalKubeconfig raw -expect string -o - "$config" 2>/dev/null)" && [[ -n "$value" ]]; then
+        if value="$(/usr/bin/plutil -extract terminalKubeconfig raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -n "$value" ]]; then
             export KUBECONFIG="$value"
         fi
+        /usr/bin/plutil -type terminalEnvironment -expect dictionary - 2>/dev/null <<< "$settings" >/dev/null || return 0
+        if value="$(/usr/bin/plutil -extract terminalEnvironment.executableDirectory raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -d "$value" ]]; then
+            export PATH="$value:$PATH"
+        fi
+        for (( index = 0; ; index++ )); do
+            name="$(/usr/bin/plutil -extract "terminalEnvironment.unset.$index" raw -expect string -o - - 2>/dev/null <<< "$settings")" || break
+            [[ "$name" =~ '^[A-Z_][A-Z0-9_]*$' ]] && unset -- "$name"
+        done
+        for (( index = 0; ; index++ )); do
+            entry="$(/usr/bin/plutil -extract "terminalEnvironment.assignments.$index" raw -expect string -o - - 2>/dev/null <<< "$settings")" || break
+            name="${entry%%=*}"
+            [[ "$entry" == *=* && "$name" =~ '^[A-Z_][A-Z0-9_]*$' ]] && export -- "$entry"
+        done
         return 0
     }
     """# + "\n"

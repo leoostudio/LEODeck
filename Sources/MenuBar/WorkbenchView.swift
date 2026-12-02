@@ -30,7 +30,7 @@ struct WorkbenchView: View {
         var title: String {
             switch self {
             case .kubernetes: "Kubernetes"
-            case .local: studioText("本机与 AWS")
+            case .local: studioText("本机")
             case .favorites: studioText("我的命令")
             }
         }
@@ -176,7 +176,7 @@ struct WorkbenchView: View {
     }
 
     private var contextTitle: String? {
-        model.activeContext.map { model.menuBarSettings.environmentNames[$0.name] ?? $0.label }
+        model.activeContext.map { model.contextAlias(for: $0) ?? $0.label }
     }
 
     private var contextRow: some View {
@@ -198,22 +198,18 @@ struct WorkbenchView: View {
     }
 
     private var namespaceRow: some View {
-        let explicit = model.activeContext.flatMap { model.preferences.namespaces[$0.name] }
-        return menuRow("Namespace", icon: "square.stack.3d.up",
-                       value: model.activeNamespace ?? studioText("请先选择 Context"), identifier: "quickNamespace") {
-            choice(studioText("使用 context 默认值"), selected: explicit == nil) {
-                model.selectNamespace(nil)
-                namespace = ""
+        let current = model.menuBarNamespacePresentation
+        let value = current?.name ?? studioText("请先选择 Context")
+        let help = current.map { [$0.help, model.namespaceIssue].compactMap { $0 }.joined(separator: "\n") } ?? value
+        return scopeRow("Namespace", icon: "square.stack.3d.up") {
+            NativeMenuButton(makeMenu: { model.makeMenuBarNamespaceMenu { namespace = "" } },
+                             accessibilityLabel: "Namespace", accessibilityIdentifier: "quickNamespace", help: help) {
+                Text(value).lineLimit(1).truncationMode(.middle)
             }
-            Divider()
-            ForEach(model.namespaceChoices, id: \.self) { name in
-                choice(name, selected: explicit == name) {
-                    model.selectNamespace(name)
-                    namespace = ""
-                }
-            }
+            .font(.system(size: 12, weight: .medium))
+            .frame(maxWidth: 227, alignment: .trailing)
+            .disabled(model.activeContext == nil)
         }
-        .disabled(model.activeContext == nil)
     }
 
     @ViewBuilder private var quickPage: some View {
@@ -338,10 +334,11 @@ struct WorkbenchView: View {
     private func shortcutAvailable(_ action: QuickAction) -> Bool {
         switch action {
         case .query(let query): model.command(for: query) != nil
+        case .preset(.login): true
         case .preset(let preset):
-            (preset == .login || model.activeContext != nil)
+            model.activeContext != nil
                 && (!preset.runsInApp || model.tools.kubectl != nil)
-                && (!model.isReadOnly(model.activeContext?.name) || preset.runsInApp || preset == .k9s || preset == .login)
+                && (!model.isReadOnly(model.activeContext?.name) || preset.runsInApp || preset == .k9s)
         case .favorite(let id): model.preferences.favorites.contains { $0.id == id }
         case .configuration: true
         case .sessions: openSessions != nil
@@ -396,12 +393,6 @@ struct WorkbenchView: View {
                         .textSelection(.enabled)
                         .help(context.name)
                 }
-                if let pinned = model.pinnedProfile {
-                    Label(studioText("此 context 的 EKS 认证使用固定 Profile：\(pinned)"), systemImage: "lock")
-                        .font(.system(size: 11)).foregroundStyle(
-                            model.preferences.awsProfile.map { $0 != pinned } == true ? palette.warning : muted
-                        )
-                }
                 if let issue = model.kubeconfigIssue {
                     message(studioText("读取 kubeconfig"), detail: issue, icon: "exclamationmark.triangle")
                 } else if model.contexts.isEmpty && !model.refreshing {
@@ -416,25 +407,26 @@ struct WorkbenchView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle(studioText("本机与 AWS"))
-                PanelCard {
-                    menuRow("AWS Profile", icon: "person.crop.rectangle", value: model.preferences.awsProfile ?? studioText("默认凭证链")) {
-                        choice(studioText("默认凭证链"), selected: model.preferences.awsProfile == nil) { model.selectProfile(nil) }
-                        Divider()
-                        ForEach(model.profiles, id: \.self) { profile in
-                            choice(profile, selected: model.preferences.awsProfile == profile) { model.selectProfile(profile) }
+            if let context = model.activeContext, let authentication = model.activeAWSAuthentication {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle(studioText("AWS / EKS 集成"))
+                    PanelCard {
+                        menuRow("AWS Profile", icon: authentication.pinnedProfile == nil ? "person.crop.rectangle" : "lock",
+                                value: authentication.label) {
+                            AWSContextProfileOptions(model: model, context: context, authentication: authentication)
                         }
-                        if model.profiles.isEmpty { Text(studioText("未读取到 AWS Profile")) }
                     }
-                }
-                if model.tools.aws == nil {
-                    Text(studioText("未找到 AWS CLI。可在设置中指定路径。"))
-                        .font(.system(size: 11)).foregroundStyle(muted)
+                    if model.awsExecutable == nil {
+                        Text(studioText("未找到 AWS CLI。可在设置中指定路径。"))
+                            .font(.system(size: 11)).foregroundStyle(muted)
+                    }
                 }
             }
         }
-        .task(id: model.activeContext) { await model.refreshNamespaces() }
+        .task(id: model.kubernetesLookupScope?.connection) { await model.refreshNamespaces() }
+        .task(id: model.activeAWSAuthentication != nil) {
+            if model.activeAWSAuthentication != nil { await model.refreshAWSProfiles() }
+        }
     }
 
     private var commandsPage: some View {
@@ -464,9 +456,12 @@ struct WorkbenchView: View {
                     presetTiles([.rolloutStatus, .rolloutHistory, .restart, .rollback, .scale])
                 }
             case .local:
-                commandSection(studioText("本机与 AWS")) {
-                    queryTiles([.identity, .containers, .ports])
-                    presetTiles([.login])
+                commandSection(studioText("本机")) { queryTiles([.containers, .ports]) }
+                if model.activeAWSAuthentication != nil {
+                    commandSection(studioText("AWS / EKS 集成")) {
+                        queryTiles([.identity])
+                        presetTiles([.login])
+                    }
                 }
             case .favorites:
                 favorites
@@ -579,6 +574,7 @@ struct WorkbenchView: View {
         let contextAndNamespace = [context?.name, model.activeNamespace].compactMap { $0 }.joined(separator: " / ")
         let scope = context == nil ? studioText("未选择 Context") : contextAndNamespace
         let status = readOnly ? " · " + studioText("只读模式") : ""
+        let help = [scope + status, model.activeMenuBarNamespace?.source.helpLine].compactMap { $0 }.joined(separator: "\n")
         return Button { selectPage(.environment) } label: {
             HStack(spacing: 7) {
                 Image(systemName: "server.rack").frame(width: 15)
@@ -606,9 +602,9 @@ struct WorkbenchView: View {
         }
         .buttonStyle(PanelPressStyle())
         .accessibilityLabel(studioText("当前环境"))
-        .accessibilityValue(scope + status)
+        .accessibilityValue(help)
         .accessibilityIdentifier("quickScopeSummary")
-        .help(scope + status)
+        .help(help)
     }
 
     private var namespaceValid: Bool {
@@ -652,14 +648,7 @@ struct WorkbenchView: View {
         _ title: String, icon: String, value: String, identifier: String? = nil, detail: String? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 13))
-                .foregroundStyle(muted)
-                .frame(width: 17)
-                .accessibilityHidden(true)
-            Text(title).font(.system(size: 12, weight: .medium))
-            Spacer(minLength: 9)
+        scopeRow(title, icon: icon) {
             Menu(content: content) {
                 Text(value)
                     .lineLimit(1).truncationMode(.middle)
@@ -671,6 +660,19 @@ struct WorkbenchView: View {
             .accessibilityValue(detail ?? value)
             .accessibilityIdentifier(identifier ?? title)
             .help(detail ?? value)
+        }
+    }
+
+    private func scopeRow<Content: View>(_ title: String, icon: String, @ViewBuilder control: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13))
+                .foregroundStyle(muted)
+                .frame(width: 17)
+                .accessibilityHidden(true)
+            Text(title).font(.system(size: 12, weight: .medium))
+            Spacer(minLength: 9)
+            control()
         }
         .padding(.horizontal, 11)
         .frame(height: 39)
@@ -718,6 +720,32 @@ struct WorkbenchView: View {
             Text(detail.prefix(900) + "").font(.system(size: 11)).foregroundStyle(muted)
                 .textSelection(.enabled)
         }
+    }
+}
+
+extension WorkbenchModel {
+    func makeMenuBarNamespaceMenu(onSelection: @escaping () -> Void = {}) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        guard let context = activeContext, let current = menuBarNamespacePresentation else { return menu }
+        menu.addNamespaceHeader(current)
+        let scope = contextScope(for: context)
+        let target = menuBarDefaultNamespace.flatMap { name in
+            let alias = preferences.namespaceAlias(for: name, in: scope)
+            return name == current.name ? nil : NamespacePresentation(name: name, alias: alias, source: nil).title
+        }
+        menu.addItem(NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
+            self.selectNamespace(nil)
+            onSelection()
+        })
+        menu.addItem(.separator())
+        for name in namespaceChoices {
+            menu.addItem(NativeMenuActionItem(name, checked: current.name == name) {
+                self.selectNamespace(name)
+                onSelection()
+            })
+        }
+        return menu
     }
 }
 

@@ -19,7 +19,7 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     @Published private(set) var running = true
     @Published private(set) var status = studioText("正在连接容器，等待输出…")
     @Published private(set) var failed = false
-    @Published private(set) var output = ""
+    @Published private(set) var display = DesktopTerminalScreen().display
     private(set) var interactive = false
 
     private let maintenance: MaintenanceSessions
@@ -74,8 +74,9 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     private func receive(_ data: Data) {
         guard running else { return }
         screen.receive(data)
-        output = screen.text
-        if !receivedOutput, !output.trimmed.isEmpty {
+        let updatedDisplay = screen.display
+        if display != updatedDisplay { display = updatedDisplay }
+        if !receivedOutput, !display.text.trimmed.isEmpty {
             receivedOutput = true
             status = studioText("终端收到输出")
             record(status, failed: false)
@@ -87,7 +88,7 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         process = nil
         if stopped != nil { return }
         failed = exit != 0
-        let diagnostic = output.lowercased()
+        let diagnostic = display.text.lowercased()
         if exit == 0 { status = studioText("终端会话已结束") }
         else if diagnostic.contains("forbidden") || diagnostic.contains("permission denied") {
             status = studioText("权限不足 · pods/\(request.action.subresource)")
@@ -191,7 +192,7 @@ struct DesktopContainerSheet: View {
     }
 
     private func validateScope() throws {
-        guard !workbench.isReadOnly(target.connection.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
         guard workspace.containerRequest?.id == request.id, request.namespace == workspace.namespace,
               workspace.matches(target.connection, workbench: workbench) else { throw ResourceMutationFailure.changedScope }
     }
@@ -242,6 +243,7 @@ struct DesktopContainerPane: View {
                 }
                 .labelsHidden().accessibilityLabel(studioText("终端会话"))
                 DesktopContainerConsole(session: session,
+                                        isVisible: workspace.sessionsVisible,
                                         retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
                                         retry: { workspace.retryContainerSession(session) },
                                         close: { workspace.removeContainerSession(session) })
@@ -257,6 +259,7 @@ struct DesktopContainerPane: View {
 
 private struct DesktopContainerConsole: View {
     @ObservedObject var session: DesktopContainerSession
+    let isVisible: Bool
     let retryIssue: String?
     let retry: () -> Void
     let close: () -> Void
@@ -278,7 +281,78 @@ private struct DesktopContainerConsole: View {
                 }
             }
             .font(.caption)
-            DesktopTTYView(output: session.output, acceptsInput: session.running && session.interactive, send: session.send)
+            DesktopTerminalSurface(display: session.display, running: session.running, interactive: session.interactive,
+                                   isVisible: isVisible, send: session.send, resize: session.resize)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct DesktopLocalTerminalPane: View {
+    @ObservedObject var workspace: DesktopWorkspace
+
+    var body: some View {
+        if let session = workspace.localTerminal {
+            DesktopLocalTerminalConsole(session: session, isVisible: workspace.sessionsVisible,
+                                        start: workspace.startLocalTerminal)
+        } else {
+            ProgressView().controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .task { workspace.startLocalTerminal() }
+        }
+    }
+}
+
+private struct DesktopLocalTerminalConsole: View {
+    @ObservedObject var session: DesktopLocalTerminalSession
+    let isVisible: Bool
+    let start: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                StudioStatusLabel(session.status)
+                Spacer()
+                if session.running {
+                    Button(studioText("停止"), action: session.stop).disabled(session.stopping)
+                } else {
+                    Button(studioText("启动会话"), action: start)
+                }
+            }
+            .font(.caption)
+            if let issue = session.scopeIssue {
+                Text(issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            }
+            DesktopTerminalSurface(display: session.display, running: session.running && !session.stopping,
+                                   interactive: true, isVisible: isVisible, send: session.send, resize: session.resize)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("desktopLocalTerminalPane")
+    }
+}
+
+private struct DesktopTerminalSurface: View {
+    let display: DesktopTerminalScreen.Display
+    let running: Bool
+    let interactive: Bool
+    let isVisible: Bool
+    let send: (String) -> Void
+    let resize: (Int, Int) -> Void
+    @State private var inputFocused = false
+
+    private var acceptsInput: Bool { running && interactive }
+
+    private var inputHint: String? {
+        guard running else { return nil }
+        if !interactive { return studioText("仅显示输出 · 容器未启用输入") }
+        return inputFocused ? studioText("可键入命令 · ⌘V 粘贴") : studioText("点击终端输入 · ⌘V 粘贴")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            DesktopTTYView(display: display, acceptsInput: acceptsInput, autoFocus: isVisible && acceptsInput,
+                           help: inputHint, send: send, focusChanged: { inputFocused = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(.rect(cornerRadius: 6))
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -287,35 +361,47 @@ private struct DesktopContainerConsole: View {
                     let lineHeight = ceil(font.ascender - font.descender + font.leading)
                     let columns = max(20, min(240, Int((size.width - 24) / max(1, advance))))
                     let rows = max(4, min(160, Int((size.height - 14) / max(1, lineHeight))))
-                    session.resize(columns: columns, rows: rows)
+                    resize(columns, rows)
                 }
+            if let inputHint {
+                Text(inputHint)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .help(inputHint)
+                    .accessibilityIdentifier("desktopTerminalInputHint")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 private struct DesktopTTYView: NSViewRepresentable {
-    let output: String
+    let display: DesktopTerminalScreen.Display
     let acceptsInput: Bool
+    let autoFocus: Bool
+    let help: String?
     let send: (String) -> Void
+    let focusChanged: (Bool) -> Void
 
     func makeNSView(context: Context) -> TerminalScrollView {
-        let view = TerminalScrollView()
-        view.terminal.send = acceptsInput ? send : nil
-        return view
+        TerminalScrollView()
     }
 
     func updateNSView(_ view: TerminalScrollView, context: Context) {
-        view.terminal.send = acceptsInput ? send : nil
-        if view.terminal.string != output {
-            view.terminal.string = output
-            view.terminal.scrollRangeToVisible(NSRange(location: output.utf16.count, length: 0))
+        let terminal = view.terminal
+        terminal.send = acceptsInput ? send : nil
+        terminal.focusChanged = focusChanged
+        terminal.setAccessibilityHelp(help)
+        terminal.setAutoFocus(autoFocus)
+        terminal.cursor = acceptsInput ? display.cursor : nil
+        if terminal.string != display.text {
+            terminal.string = display.text
+            terminal.scrollRangeToVisible(NSRange(location: display.text.utf16.count, length: 0))
         }
     }
 }
 
 private final class TerminalScrollView: NSScrollView {
-    let terminal = TerminalTextView()
+    let terminal = TerminalTextView(usingTextLayoutManager: false)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -342,6 +428,109 @@ private final class TerminalScrollView: NSScrollView {
 
 private final class TerminalTextView: NSTextView {
     var send: ((String) -> Void)?
+    var focusChanged: ((Bool) -> Void)?
+    var cursor: DesktopTerminalScreen.Cursor? {
+        didSet { if cursor != oldValue { needsDisplay = true } }
+    }
+    private var autoFocus = false
+    private var focusPending = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let notifications = NotificationCenter.default
+        notifications.removeObserver(self)
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.didEndSheetNotification] {
+            notifications.addObserver(self, selector: #selector(windowFocusChanged), name: name, object: window)
+        }
+        windowFocusChanged()
+    }
+
+    func setAutoFocus(_ enabled: Bool) {
+        guard enabled != autoFocus else { return }
+        autoFocus = enabled
+        focusPending = enabled
+        focusIfPending()
+    }
+
+    @objc private func windowFocusChanged() {
+        reportFocus()
+        focusIfPending()
+    }
+
+    private func focusIfPending() {
+        guard focusPending else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, focusPending, let window, window.isKeyWindow,
+                  window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor else { return }
+            focusPending = !window.makeFirstResponder(self)
+        }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            focusPending = false
+            reportFocus()
+        }
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted { reportFocus() }
+        return accepted
+    }
+
+    private var hasInputFocus: Bool {
+        window?.isKeyWindow == true && window?.firstResponder === self
+    }
+
+    private func reportFocus() {
+        needsDisplay = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            focusChanged?(hasInputFocus)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if send != nil { window?.makeFirstResponder(self) }
+        super.mouseDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let cursor, let frame = caretFrame(at: cursor), dirtyRect.intersects(frame) else { return }
+        (hasInputFocus ? NSColor.keyboardFocusIndicatorColor : .secondaryLabelColor).setFill()
+        frame.fill()
+    }
+
+    private func caretFrame(at cursor: DesktopTerminalScreen.Cursor) -> NSRect? {
+        guard let layoutManager, let textContainer, let textStorage, let font else { return nil }
+        layoutManager.ensureLayout(for: textContainer)
+        let x: CGFloat
+        let line: NSRect
+        if cursor.utf16Offset < textStorage.length {
+            let glyph = layoutManager.glyphIndexForCharacter(at: cursor.utf16Offset)
+            line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            x = line.minX + layoutManager.location(forGlyphAt: glyph).x
+        } else if layoutManager.extraLineFragmentTextContainer === textContainer {
+            line = layoutManager.extraLineFragmentRect
+            x = textContainer.lineFragmentPadding
+        } else if layoutManager.numberOfGlyphs > 0 {
+            let glyph = layoutManager.numberOfGlyphs - 1
+            line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            x = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxX
+        } else {
+            line = NSRect(x: 0, y: 0, width: 0, height: layoutManager.defaultLineHeight(for: font))
+            x = textContainer.lineFragmentPadding
+        }
+        let advance = ("W" as NSString).size(withAttributes: [.font: font]).width
+        return NSRect(x: floor(textContainerOrigin.x + x + CGFloat(cursor.virtualColumns) * advance),
+                      y: floor(textContainerOrigin.y + line.minY) + 1,
+                      width: 2, height: max(2, ceil(line.height) - 2))
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if send != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,

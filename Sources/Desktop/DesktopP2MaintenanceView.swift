@@ -126,7 +126,7 @@ struct DesktopBatchSheet: View {
     }
 
     private func validate() throws {
-        guard !workbench.isReadOnly(request.connection.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !workbench.isReadOnly(request.connection) else { throw ConfigurationFailure.readOnly }
         guard workspace.batchRequest?.id == request.id, workspace.namespace == request.namespace,
               workspace.matches(request.connection, workbench: workbench) else { throw ResourceMutationFailure.changedScope }
     }
@@ -216,7 +216,7 @@ struct DesktopNodeMaintenanceSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             MaintenanceScopeHeader(title: action.title, context: target.connection.context.name,
                                    scope: studioText("集群级"), resource: target.argument)
-            if workbench.isReadOnly(target.connection.context.name) {
+            if workbench.isReadOnly(target.connection) {
                 Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock").foregroundStyle(.secondary)
             }
             if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled)
@@ -262,7 +262,7 @@ struct DesktopNodeMaintenanceSheet: View {
     }
 
     private func validate() throws {
-        guard !workbench.isReadOnly(target.connection.context.name) else { throw ConfigurationFailure.readOnly }
+        guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
         guard workspace.nodeMaintenance?.id == request.id, workspace.matches(target.connection, workbench: workbench) else {
             throw ResourceMutationFailure.changedScope
         }

@@ -7,9 +7,13 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
-    private let navigationAccessory = NSTitlebarAccessoryViewController()
+    private let openEnvironmentSettings: (DesktopContextKey?) -> Void
+    private var navigationAccessory: DesktopToolbarAccessory?
+    private var paneAccessory: DesktopToolbarAccessory?
+    private var scopeControls: DesktopScopeControls?
     private var layout: DesktopSplitLayout?
     private var layoutUpdates: AnyCancellable?
+    private var widthUpdates: AnyCancellable?
     private var titleUpdates: AnyCancellable?
     private var inputMonitor: Any?
     private var doubleShift = DesktopDoubleShift()
@@ -19,13 +23,17 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
          openSettings: @escaping () -> Void, configureKubectl: @escaping () -> Void,
+         openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
         self.didClose = didClose
+        self.openEnvironmentSettings = openEnvironmentSettings
         let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences)
         self.workspace = workspace
         let visibleFrame = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
-        let size = NSSize(width: min(1210, visibleFrame.width - 44), height: min(785, visibleFrame.height - 46))
+        let minimum = Self.minimumWindowSize(in: visibleFrame)
+        let size = NSSize(width: max(minimum.width, min(1210, visibleFrame.width - 44)),
+                          height: max(minimum.height, min(785, visibleFrame.height - 46)))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -33,13 +41,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.title = DeckBrand.name
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 820, height: 500)
+        window.minSize = minimum
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.toolbarStyle = .unified
         let layout = DesktopSplitLayout(workspace: workspace, workbench: workbench,
                                         openQuickCommands: { [weak workspace] in
                                             if let workspace { openQuickCommands(workspace) }
-                                        }, openSettings: openSettings,
+                                        }, openResourceFinder: { [weak self] in self?.showResourceFinder() }, openSettings: openSettings,
                                         configureKubectl: configureKubectl,
                                         refreshResources: { [weak self] in self?.refreshResources() })
         self.layout = layout
@@ -64,8 +71,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             self?.handleInput(event) == true ? nil : event
         }
         installToolbar()
+        widthUpdates = layout.$centerWidth.sink { [weak self] centerWidth in
+            self?.updateToolbarGeometry(centerWidth: centerWidth)
+        }
         window.setContentSize(size)
         window.center()
+        updateToolbarGeometry()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -84,35 +95,61 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
 
-        let search = DesktopToolbarButton(symbol: "magnifyingglass")
-        search.target = self
-        search.action = #selector(showCommands)
-        search.present(label: studioText("搜索"), selected: false)
-        search.toolTip = studioText("搜索（⌘K）")
-        search.setAccessibilityIdentifier("desktopSearch")
-        let navigation = DesktopToolbarGroup(leading: DesktopPaneToolbarButton(controller: self, pane: .sidebar),
-                                             trailing: search, separated: false)
-        let height: CGFloat = 36
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: navigation.intrinsicContentSize.width, height: height))
-        let glass = NSGlassEffectView(frame: container.bounds)
-        glass.cornerRadius = height / 2
-        glass.contentView = navigation
-        glass.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(glass)
-        NSLayoutConstraint.activate([
-            glass.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            glass.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            glass.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            glass.heightAnchor.constraint(equalToConstant: height),
-        ])
-        // An accessory stays next to the window buttons as the split view divider moves.
-        if let index = window.titlebarAccessoryViewControllers.firstIndex(of: navigationAccessory) {
-            window.removeTitlebarAccessoryViewController(at: index)
+        for accessory in [navigationAccessory, paneAccessory].compactMap({ $0 }) {
+            if let index = window.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
+                window.removeTitlebarAccessoryViewController(at: index)
+            }
         }
-        navigationAccessory.layoutAttribute = .left
-        navigationAccessory.view = container
-        window.addTitlebarAccessoryViewController(navigationAccessory)
+        // Side accessories keep their capsule height when AppKit compresses toolbar items.
+        let navigation = DesktopToolbarAccessory(placement: .left,
+            buttons: [DesktopPaneToolbarButton(controller: self, pane: .sidebar)])
+        let panes = DesktopToolbarAccessory(placement: .right, buttons: [
+            DesktopPaneToolbarButton(controller: self, pane: .sessions),
+            DesktopPaneToolbarButton(controller: self, pane: .inspector),
+        ], trailingInset: Self.toolbarItemSpacing)
+        navigationAccessory = navigation
+        paneAccessory = panes
+        window.addTitlebarAccessoryViewController(navigation)
+        window.addTitlebarAccessoryViewController(panes)
+        updateToolbarGeometry()
     }
+
+    private static func minimumWindowSize(in visibleFrame: NSSize) -> NSSize {
+        NSSize(width: min(820, max(680, visibleFrame.width)),
+               height: min(500, max(470, visibleFrame.height)))
+    }
+
+    private func updateToolbarGeometry(centerWidth: CGFloat? = nil) {
+        guard let window, let navigationAccessory, let paneAccessory else { return }
+        let available = window.screen?.visibleFrame.size ?? window.frame.size
+        let compact = min(window.frame.width, available.width) < 920
+            || min(window.frame.height, available.height) < 600
+            || (window.screen?.backingScaleFactor ?? 2) < 2
+        let style: NSWindow.ToolbarStyle = compact ? .unifiedCompact : .unified
+        if window.toolbarStyle != style { window.toolbarStyle = style }
+        navigationAccessory.update(compact: compact)
+        paneAccessory.update(compact: compact)
+        let windowWidth = window.frame.width
+        let centerWidth = centerWidth ?? layout?.centerWidth ?? 0
+        let sidebarWidth = centerWidth > 0 ? windowWidth - centerWidth : 0
+        let navigation = navigationAccessory.view
+        let navigationEnd = navigation.convert(navigation.bounds, to: nil).maxX
+        // The toolbar starts after both the sidebar and the titlebar accessory.
+        let leading = max(sidebarWidth, navigationEnd) + Self.toolbarItemSpacing
+        let trailing = windowWidth - paneAccessory.view.bounds.width - Self.toolbarItemSpacing
+        scopeControls?.updateAvailableWidth(trailing - leading)
+    }
+
+    func windowDidResize(_ notification: Notification) { updateToolbarGeometry() }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        if let window, let screen = window.screen {
+            window.minSize = Self.minimumWindowSize(in: screen.visibleFrame.size)
+        }
+        updateToolbarGeometry()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) { updateToolbarGeometry() }
 
     func windowWillClose(_ notification: Notification) {
         if let inputMonitor {
@@ -143,14 +180,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         default: break
         }
 
-        if !workspace.showingCommands {
+        if workspace.resourceFinder == nil, workspace.connection != nil {
             switch workbench.desktopSearchShortcut {
             case .doubleShift:
-                if doubleShift.handle(event) { showCommands() }
+                if doubleShift.handle(event) { showResourceFinder() }
             case .key(let key):
                 doubleShift.reset()
-                if key.matches(event) {
-                    if !event.isARepeat { showCommands() }
+                if key.matches(event), NSApp.mainMenu.map({ key.conflicts(with: $0) }) != true {
+                    if !event.isARepeat { showResourceFinder() }
                     return true
                 }
             case .disabled:
@@ -173,18 +210,27 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
               let index = layout?.resourceRow(at: event.locationInWindow) else { return }
         let rows = workspace.visibleRows
         guard rows.indices.contains(index) else { return }
+        workspace.dismissFoundResource()
         let row = rows[index]
         lastResourceClick = row.id
 
-        let openLog = event.clickCount == 2 && previousRow == row.id && row.pod != nil
-        guard openLog || (workspace.automaticallyOpensInspector && !workspace.compactResourceLayout && !workspace.showingInspector) else { return }
+        let doubleClick = event.clickCount == 2 && previousRow == row.id
+        let configuration = row.reference.kind.configurationKind != nil
+        let openYAML = doubleClick && configuration
+        let openLog = doubleClick && row.pod != nil
+        let alwaysInspect = configuration || row.reference.kind == .cronjobs
+        let autoInspect = workspace.automaticallyOpensInspector && !workspace.compactResourceLayout && !workspace.showingInspector
+        guard openYAML || openLog || alwaysInspect || autoInspect else { return }
         // Let the table select the row and give a second click time to arrive before resizing it.
-        let delay = !openLog && row.pod != nil ? NSEvent.doubleClickInterval : 0
+        let canReflowTable = !workspace.showingInspector || workspace.compactResourceLayout
+        let delay = !doubleClick && canReflowTable && (row.pod != nil || configuration) ? NSEvent.doubleClickInterval : 0
         inspectorClick = Task { @MainActor [weak self] in
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             guard !Task.isCancelled, let self, window?.isKeyWindow == true, window?.attachedSheet == nil,
                   workspace.request == request, let selected = workspace.selectedRow, selected.id == row.id else { return }
-            if openLog { workspace.openLog(selected) }
+            if openYAML { workspace.inspectSelection(tab: .yaml) }
+            else if openLog { workspace.openLog(selected) }
+            else if alwaysInspect { workspace.inspectSelection() }
             else if workspace.automaticallyOpensInspector && !workspace.compactResourceLayout { workspace.inspectSelection() }
         }
     }
@@ -194,7 +240,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
               event.window == nil || event.window === window,
               window.attachedSheet == nil, !event.isARepeat,
               workspace.batchMode, !workspace.readOnly, !workspace.resourceSearchActive,
-              !workspace.showingCommands, !workspace.showingPulse, !workspace.sessionPaneExpanded,
+              workspace.resourceFinder == nil, !workspace.showingPulse, !workspace.sessionPaneExpanded,
               workspace.auxiliaryPage == nil, workspace.xrayRequest == nil, workspace.rbacSubjectRequest == nil,
               !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
               !(window.firstResponder is DesktopToolbarButton) else { return false }
@@ -225,6 +271,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    @objc func toggleSessions() { workspace.toggleSessions() }
+
     @objc func toggleInspector() {
         if workspace.isInspectorVisible { workspace.hideInspector(); return }
         guard !workspace.compactResourceLayout || workspace.hasInspectorContent else { return }
@@ -232,9 +280,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         workspace.inspectSelection()
     }
 
-    @objc func showCommands() {
+    func showResourceFinder() {
         doubleShift.reset()
-        workspace.showingCommands = true
+        layout?.showResourceFinder()
     }
 
     @objc func refreshResources() {
@@ -243,6 +291,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     @objc func findInWorkspace() {
+        if workspace.resourceFinder != nil { workspace.resourceFinder = nil }
         var view = window?.firstResponder as? NSView
         while let candidate = view {
             if candidate.identifier?.rawValue == "desktopLogConsole" {
@@ -260,52 +309,25 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     private static let scopeTool = NSToolbarItem.Identifier("scope")
-    private static let inspectorTool = NSToolbarItem.Identifier("workspaceInspector")
+    private static let toolbarItemSpacing: CGFloat = 8
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarDefaultItemIdentifiers(toolbar)
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.scopeTool, .flexibleSpace, Self.inspectorTool]
+        [Self.scopeTool, .flexibleSpace]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard identifier == Self.scopeTool else { return nil }
         let item = NSToolbarItem(itemIdentifier: identifier)
-        switch identifier {
-        case Self.scopeTool:
-            guard let layout else { return nil }
-            item.label = studioText("Kubernetes 环境")
-            item.view = DesktopScopeControls(workspace: workspace, workbench: workbench, contentWidths: layout.$centerWidth)
-            item.visibilityPriority = .user
-        case Self.inspectorTool:
-            item.label = studioText("切换检查器")
-            item.paletteLabel = item.label
-            let button = DesktopPaneToolbarButton(controller: self, pane: .inspector)
-            button.usesCapsuleHighlight = true
-            let size = NSSize(width: 44, height: 36)
-            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
-            glass.cornerRadius = size.height / 2
-            let content = NSView(frame: glass.bounds)
-            button.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(button)
-            glass.contentView = content
-            NSLayoutConstraint.activate([
-                glass.widthAnchor.constraint(equalToConstant: size.width),
-                glass.heightAnchor.constraint(equalToConstant: size.height),
-                button.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-                button.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-                button.widthAnchor.constraint(equalToConstant: 36),
-                button.heightAnchor.constraint(equalToConstant: 28),
-            ])
-            item.view = glass
-            let menuItem = NSMenuItem(title: item.label, action: #selector(toggleInspector), keyEquivalent: "")
-            menuItem.target = self
-            item.menuFormRepresentation = menuItem
-            item.visibilityPriority = .high
-        default: return nil
-        }
+        item.label = studioText("Kubernetes 环境")
+        let controls = DesktopScopeControls(workspace: workspace, workbench: workbench, openEnvironmentSettings: openEnvironmentSettings)
+        if flag { scopeControls = controls }
+        item.view = controls
+        item.visibilityPriority = .user
         return item
     }
 }
@@ -331,18 +353,18 @@ private final class DesktopSplitLayout {
     private var sidebarMode: DesktopSidebarMode?
     private var sidebarVisible = true
     private var sidebarAnimation: Task<Void, Never>?
+    private var pendingResourceFinder: DesktopResourceFinderRequest?
     private var preferredInspectorWidth: CGFloat = 340
     @Published private(set) var centerWidth: CGFloat = 0
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
-         openQuickCommands: @escaping () -> Void, openSettings: @escaping () -> Void,
+         openQuickCommands: @escaping () -> Void, openResourceFinder: @escaping () -> Void, openSettings: @escaping () -> Void,
          configureKubectl: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace,
-                                                           openQuickCommands: openQuickCommands))
+                                                           openQuickCommands: openQuickCommands, openResourceFinder: openResourceFinder))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openQuickCommands: openQuickCommands, openSettings: openSettings,
-                                                       configureKubectl: configureKubectl, refreshResources: refreshResources))
+                                                       openSettings: openSettings, configureKubectl: configureKubectl))
         let inspectorHost = Self.host(DesktopInspectorPane(workspace: workspace))
         let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
@@ -464,7 +486,27 @@ private final class DesktopSplitLayout {
         }
     }
 
+    func showResourceFinder() {
+        guard let workspace, let connection = workspace.connection, workspace.resourceFinder == nil else { return }
+        pendingResourceFinder = DesktopResourceFinderRequest(connection: connection, namespace: workspace.namespace)
+        if !workspace.showingSidebar { workspace.showingSidebar = true }
+        updateSidebar(visible: true, mode: workspace.sidebarMode)
+        presentPendingResourceFinder()
+    }
+
+    private func presentPendingResourceFinder() {
+        guard sidebarAnimation == nil, !sidebar.isCollapsed, let workspace, workspace.showingSidebar,
+              let request = pendingResourceFinder else { return }
+        pendingResourceFinder = nil
+        guard workspace.connection == request.connection, workspace.namespace == request.namespace else { return }
+        workspace.resourceFinder = request
+    }
+
     private func updateSidebar(visible: Bool, mode: DesktopSidebarMode) {
+        if !visible {
+            pendingResourceFinder = nil
+            if workspace?.resourceFinder != nil { workspace?.resourceFinder = nil }
+        }
         let isVisible = !sidebar.isCollapsed
         guard mode != sidebarMode || visible != sidebarVisible ||
                 (sidebarAnimation == nil && isVisible != visible) else { return }
@@ -529,6 +571,7 @@ private final class DesktopSplitLayout {
         }
         split.layoutSubtreeIfNeeded()
         updateWidth(split.arrangedSubviews[1].bounds.width, forceLayout: true)
+        if visible { presentPendingResourceFinder() }
     }
 
     private func updateWidth(_ width: CGFloat, forceLayout: Bool = false) {
@@ -609,39 +652,64 @@ private final class DesktopScopeControls: NSView {
         case manageContext
         case refresh
         case namespace(DesktopNamespace)
+        case useEnvironmentDefaultNamespace
         case namespaceEntry
+        case editNamespaceName
+        case manageEnvironment
+    }
+
+    private enum EditTarget: Equatable {
+        case context(DesktopContextKey)
+        case namespace(DesktopContextKey, String)
     }
 
     private let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
+    private let openEnvironmentSettings: (DesktopContextKey?) -> Void
     private let contextButton = DesktopScopeButton(symbol: "server.rack")
     private let namespaceButton = DesktopScopeButton(symbol: "square.grid.2x2")
     private let separator = NSImageView()
-    private let contextEditor = NSPopover()
-    private var editingContext: KubernetesContext?
+    private let scopeEditor = NSPopover()
+    private var editingTarget: EditTarget?
     private var updates: AnyCancellable?
-    private var widthUpdates: AnyCancellable?
-    private var contentWidth: CGFloat = 0
+    private var availableWidth: CGFloat = .greatestFiniteMagnitude
     private let inset: CGFloat = 6
     private let separatorWidth: CGFloat = 16
-    private let surroundingToolbarWidth: CGFloat = 224
+    private let minimumButtonWidth: CGFloat = 88
 
     private var preferredContextWidth: CGFloat { min(contextButton.preferredWidth, 194) }
-    private var preferredNamespaceWidth: CGFloat { min(namespaceButton.preferredWidth, 178) }
+    private var preferredNamespaceWidth: CGFloat { min(namespaceButton.preferredWidth, 224) }
+    private var horizontalInsets: CGFloat { 2 * inset + separatorWidth }
     private var selectedContext: KubernetesContext? {
         workbench.contexts.first { $0.name == workspace.contextName }
     }
-
-    override var intrinsicContentSize: NSSize {
-        let preferredWidth = preferredContextWidth + separatorWidth + preferredNamespaceWidth + 2 * inset
-        // Leave room for the sidebar toggle, Search, and the panel group when the sidebar is wide.
-        let available = contentWidth > surroundingToolbarWidth ? contentWidth - surroundingToolbarWidth : preferredWidth
-        return NSSize(width: min(preferredWidth, available), height: 32)
+    private var namespaceEditTarget: EditTarget? {
+        guard let connection = workspace.connection, case .named(let namespace) = workspace.namespace else { return nil }
+        return .namespace(DesktopContextKey(connection), namespace)
     }
 
-    init(workspace: DesktopWorkspace, workbench: WorkbenchModel, contentWidths: Published<CGFloat>.Publisher) {
+    private var currentNamespacePresentation: NamespacePresentation {
+        let title = workspace.namespace.title
+        let alias: String?
+        if case .namespace(let scope, let name) = namespaceEditTarget {
+            alias = workbench.preferences.namespaceAlias(for: name, in: scope)
+        } else {
+            alias = nil
+        }
+        return NamespacePresentation(name: title, alias: alias, source: workspace.namespaceSource)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let preferredWidth = preferredContextWidth + preferredNamespaceWidth + horizontalInsets
+        let minimumWidth = min(minimumButtonWidth, preferredContextWidth)
+            + min(minimumButtonWidth, preferredNamespaceWidth) + horizontalInsets
+        return NSSize(width: min(preferredWidth, max(minimumWidth, availableWidth)), height: 32)
+    }
+
+    init(workspace: DesktopWorkspace, workbench: WorkbenchModel, openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void) {
         self.workspace = workspace
         self.workbench = workbench
+        self.openEnvironmentSettings = openEnvironmentSettings
         super.init(frame: .zero)
         separator.image = desktopToolbarSymbol("chevron.forward", pointSize: 9)
         separator.contentTintColor = .tertiaryLabelColor
@@ -651,28 +719,28 @@ private final class DesktopScopeControls: NSView {
         addSubview(namespaceButton)
         configureMenuButton(contextButton, label: "Context", id: "desktopContext", action: #selector(showContexts))
         configureMenuButton(namespaceButton, label: "Namespace", id: "desktopNamespace", action: #selector(showNamespaces))
-        contextEditor.behavior = .transient
+        scopeEditor.behavior = .transient
 
         updatePresentation()
         setFrameSize(intrinsicContentSize)
         updates = Publishers.Merge(workspace.objectWillChange, workbench.objectWillChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.updatePresentation() }
-        widthUpdates = contentWidths.sink { [weak self] width in
-            guard let self else { return }
-            let previousSize = intrinsicContentSize
-            contentWidth = width
-            if intrinsicContentSize != previousSize { invalidateIntrinsicContentSize() }
-        }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func updateAvailableWidth(_ width: CGFloat) {
+        let previousSize = intrinsicContentSize
+        availableWidth = floor(width)
+        if intrinsicContentSize != previousSize { invalidateIntrinsicContentSize() }
+    }
+
     override func layout() {
         super.layout()
-        let available = max(0, bounds.width - 2 * inset - separatorWidth)
-        let namespaceWidth = min(preferredNamespaceWidth, max(0, available - min(48, preferredContextWidth)))
-        let contextWidth = min(preferredContextWidth, available - namespaceWidth)
+        let available = max(0, bounds.width - horizontalInsets)
+        let contextWidth = min(preferredContextWidth, max(floor(available / 2), available - preferredNamespaceWidth))
+        let namespaceWidth = min(preferredNamespaceWidth, available - contextWidth)
         let leading = max(inset, (bounds.width - contextWidth - separatorWidth - namespaceWidth) / 2)
         let y = bounds.midY - 14
         contextButton.frame = NSRect(x: leading, y: y, width: contextWidth, height: 28)
@@ -693,24 +761,31 @@ private final class DesktopScopeControls: NSView {
         let previousSize = intrinsicContentSize
         let contextName = workspace.contextName
         let context = selectedContext
-        let contextLabel = contextName.map { workbench.menuBarSettings.environmentNames[$0] ?? context?.label ?? $0 }
+        let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label } ?? contextName
         let contextPrompt = studioText("选择 Context")
-        let contextHelp = contextName.map { "\(contextPrompt)\n\($0)" } ?? contextPrompt
+        let contextHelp = contextName.map { "\(contextPrompt)\n\(scopeTitle($0, displayName: contextLabel))" } ?? contextPrompt
         contextButton.present(value: contextLabel ?? studioText("选择 Context…"), help: contextHelp, placeholder: contextLabel == nil)
-        if contextEditor.isShown && editingContext != context { contextEditor.performClose(nil) }
+
+        if scopeEditor.isShown, let editingTarget {
+            let currentTarget: EditTarget? = switch editingTarget {
+            case .context: context.map { .context(workbench.contextScope(for: $0)) }
+            case .namespace: namespaceEditTarget
+            }
+            if editingTarget != currentTarget { scopeEditor.performClose(nil) }
+        }
 
         namespaceButton.isEnabled = workspace.connection != nil
-        let namespace = workspace.namespace.title
+        let current = currentNamespacePresentation
         let namespaceHelp: String
         if namespaceButton.isEnabled {
-            let prompt = "\(studioText("选择命名空间"))\n\(namespace)"
-            namespaceHelp = workspace.namespaceError.map { "\(prompt)\n\($0)" } ?? prompt
+            namespaceHelp = [current.help, workspace.namespaceError].compactMap { $0 }.joined(separator: "\n")
         } else if context != nil && workbench.tools.kubectl == nil {
             namespaceHelp = studioText("未找到 kubectl")
         } else {
             namespaceHelp = studioText("请先选择 Context")
         }
-        namespaceButton.present(value: namespaceButton.isEnabled ? namespace : studioText("命名空间"), help: namespaceHelp)
+        namespaceButton.present(value: namespaceButton.isEnabled ? (current.alias ?? current.name) : studioText("命名空间"),
+                                help: namespaceHelp)
         if intrinsicContentSize != previousSize { invalidateIntrinsicContentSize() }
         needsLayout = true
     }
@@ -718,41 +793,86 @@ private final class DesktopScopeControls: NSView {
     @objc private func showContexts() {
         let menu = NSMenu()
         for context in workbench.contexts {
-            menu.addItem(menuItem(context.name, action: .context(context),
-                                  checked: workspace.contextName == context.name))
+            let title = scopeTitle(context.name, displayName: workbench.contextAlias(for: context) ?? context.label)
+            let item = menuItem(title, action: .context(context), checked: workspace.contextName == context.name)
+            item.toolTip = title
+            menu.addItem(item)
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
         if selectedContext != nil {
             menu.addItem(menuItem(studioText("管理 Context…"), action: .manageContext))
         }
+        menu.addItem(menuItem(studioText("在设置中管理环境…"), action: .manageEnvironment))
         menu.addItem(menuItem(studioText("重新检测 kubeconfig"), action: .refresh))
         contextButton.show(menu)
     }
 
     private func showContextEditor() {
-        guard let context = selectedContext, contextButton.window != nil else { return }
-        if contextEditor.isShown {
-            contextEditor.performClose(nil)
-            return
-        }
-        editingContext = context
+        guard let context = selectedContext else { return }
         let editor = DesktopContextEditor(workbench: workbench, context: context) { [weak self] in
-            self?.contextEditor.performClose(nil)
+            self?.scopeEditor.performClose(nil)
         }
-        contextEditor.contentViewController = NSHostingController(rootView: editor.studioLocalized())
-        contextEditor.show(relativeTo: contextButton.bounds, of: contextButton, preferredEdge: .minY)
+        showEditor(editor, target: .context(workbench.contextScope(for: context)), from: contextButton)
+    }
+
+    private func showNamespaceEditor() {
+        guard let target = namespaceEditTarget, case .namespace(let scope, let namespace) = target else { return }
+        let editor = StudioNamespaceAliasEditor(workbench: workbench, scope: scope, namespace: namespace) { [weak self] in
+            self?.scopeEditor.performClose(nil)
+        }
+        showEditor(editor, target: target, from: namespaceButton)
+    }
+
+    private func showEditor(_ editor: some View, target: EditTarget, from button: DesktopScopeButton) {
+        guard button.window != nil else { return }
+        if scopeEditor.isShown {
+            scopeEditor.performClose(nil)
+            if target == editingTarget { return }
+        }
+        editingTarget = target
+        scopeEditor.contentViewController = NSHostingController(rootView: editor.studioLocalized())
+        scopeEditor.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     @objc private func showNamespaces() {
-        guard workspace.connection != nil else { return }
+        guard let connection = workspace.connection else { return }
         let menu = NSMenu()
-        let choices = [DesktopNamespace.all] + workspace.namespaceChoices.map(DesktopNamespace.named)
+        let names = workbench.namespaceDisplayNames(in: DesktopContextKey(connection))
+        let scope = workbench.contextScope(for: connection.context)
+        let configured = workbench.preferences.workspaceNamespace(for: connection.context, kubeconfig: scope.kubeconfig).name
+        let current = currentNamespacePresentation
+        menu.addNamespaceHeader(current, hasRealName: workspace.namespace != .all)
+
+        let target = scopeTitle(configured, displayName: names[configured])
+        let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(configured) ? nil : target),
+                             action: .useEnvironmentDefaultNamespace)
+        reset.toolTip = target
+        menu.addItem(reset)
+        menu.addItem(.separator())
+        let known = Set(workspace.namespaceChoices).union(names.keys).union([configured]).sorted()
+        let choices = [DesktopNamespace.all] + known.map(DesktopNamespace.named)
         for choice in choices {
-            menu.addItem(menuItem(choice.title, action: .namespace(choice), checked: workspace.namespace == choice))
+            let title: String
+            switch choice {
+            case .all: title = choice.title
+            case .named(let name): title = scopeTitle(name, displayName: names[name])
+            }
+            let item = menuItem(title, action: .namespace(choice), checked: workspace.namespace == choice)
+            item.toolTip = title
+            menu.addItem(item)
         }
         menu.addItem(.separator())
         menu.addItem(menuItem(studioText("输入命名空间…"), action: .namespaceEntry))
+        if namespaceEditTarget != nil {
+            menu.addItem(menuItem(studioText("编辑显示名称…"), action: .editNamespaceName))
+        }
+        menu.addItem(menuItem(studioText("在设置中管理环境…"), action: .manageEnvironment))
         namespaceButton.show(menu)
+    }
+
+    private func scopeTitle(_ name: String, displayName: String?) -> String {
+        guard let displayName, displayName != name else { return name }
+        return "\(displayName) (\(name))"
     }
 
     private func menuItem(_ title: String, action: MenuAction, checked: Bool = false) -> NSMenuItem {
@@ -767,7 +887,7 @@ private final class DesktopScopeControls: NSView {
         guard let action = item.representedObject as? MenuAction else { return }
         switch action {
         case .context(let context):
-            contextEditor.performClose(nil)
+            scopeEditor.performClose(nil)
             workspace.setContext(context, workbench: workbench)
         case .manageContext:
             DispatchQueue.main.async { [weak self] in self?.showContextEditor() }
@@ -775,8 +895,15 @@ private final class DesktopScopeControls: NSView {
             Task { await workbench.refresh() }
         case .namespace(let namespace):
             workspace.setNamespace(namespace)
+        case .useEnvironmentDefaultNamespace:
+            workspace.useEnvironmentDefaultNamespace(workbench: workbench)
         case .namespaceEntry:
             workspace.showingNamespaceEntry = true
+        case .editNamespaceName:
+            DispatchQueue.main.async { [weak self] in self?.showNamespaceEditor() }
+        case .manageEnvironment:
+            let scope = selectedContext.map(workbench.contextScope(for:))
+            DispatchQueue.main.async { [weak self] in self?.openEnvironmentSettings(scope) }
         }
     }
 }
@@ -784,6 +911,7 @@ private final class DesktopScopeControls: NSView {
 private struct DesktopContextEditor: View {
     @ObservedObject var workbench: WorkbenchModel
     let context: KubernetesContext
+    private let scope: DesktopContextKey
     let close: () -> Void
     private let savedDisplayName: String
     private let savedReadOnly: Bool
@@ -794,7 +922,8 @@ private struct DesktopContextEditor: View {
         self.workbench = workbench
         self.context = context
         self.close = close
-        savedDisplayName = workbench.menuBarSettings.environmentNames[context.name] ?? ""
+        scope = workbench.contextScope(for: context)
+        savedDisplayName = workbench.contextAlias(for: context) ?? ""
         savedReadOnly = workbench.isReadOnly(context.name)
         _displayName = State(initialValue: savedDisplayName)
         _readOnly = State(initialValue: savedReadOnly)
@@ -838,7 +967,7 @@ private struct DesktopContextEditor: View {
                 Button(studioText("取消"), action: close)
                     .keyboardShortcut(.cancelAction)
                 Button(studioText("保存")) {
-                    if workbench.saveContextSettings(displayName: nameChange, readOnly: readOnlyChange, for: context) { close() }
+                    if workbench.saveContextSettings(displayName: nameChange, readOnly: readOnlyChange, for: scope) { close() }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(nameChange == nil && readOnlyChange == nil)
@@ -916,27 +1045,65 @@ private final class DesktopScopeButton: DesktopToolbarButton {
     }
 }
 
+private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
+    private let group: DesktopToolbarGroup
+    private let glass = NSGlassEffectView()
+    private let glassHeight: NSLayoutConstraint
+    private let trailingInset: CGFloat
+
+    init(placement: NSLayoutConstraint.Attribute, buttons: [DesktopToolbarButton], trailingInset: CGFloat = 0) {
+        group = DesktopToolbarGroup(buttons: buttons)
+        self.trailingInset = trailingInset
+        let size = group.intrinsicContentSize
+        glassHeight = glass.heightAnchor.constraint(equalToConstant: size.height)
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = placement
+        view = NSView(frame: NSRect(x: 0, y: 0, width: size.width + trailingInset, height: size.height))
+        glass.cornerRadius = size.height / 2
+        glass.contentView = group
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(glass)
+        NSLayoutConstraint.activate([
+            glass.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -trailingInset),
+            glass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            glassHeight,
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(compact: Bool) {
+        guard group.compact != compact else { return }
+        group.compact = compact
+        let size = group.intrinsicContentSize
+        glassHeight.constant = size.height
+        glass.cornerRadius = size.height / 2
+        // AppKit owns the height of a side accessory and reads the view's width.
+        view.setFrameSize(NSSize(width: size.width + trailingInset, height: view.frame.height))
+    }
+}
+
 private final class DesktopToolbarGroup: NSView {
-    private let leading: DesktopToolbarButton
-    private let trailing: DesktopToolbarButton
-    private let separator: NSBox?
-    private let segmentWidth: CGFloat = 36
-    private var gap: CGFloat { separator == nil ? 2 : 5 }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 2 * segmentWidth + gap + 8, height: 32) }
-
-    init(leading: DesktopToolbarButton, trailing: DesktopToolbarButton, separated: Bool = true) {
-        self.leading = leading
-        self.trailing = trailing
-        separator = separated ? NSBox() : nil
-        super.init(frame: .zero)
-        addSubview(leading)
-        if let separator {
-            separator.boxType = .separator
-            separator.setAccessibilityElement(false)
-            addSubview(separator)
+    private let buttons: [DesktopToolbarButton]
+    var compact = false {
+        didSet {
+            guard compact != oldValue else { return }
+            invalidateIntrinsicContentSize()
+            needsLayout = true
         }
-        addSubview(trailing)
+    }
+    private var buttonWidth: CGFloat { compact ? 32 : 36 }
+    private var buttonsWidth: CGFloat { buttonWidth * CGFloat(buttons.count) }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: buttonsWidth + 8, height: compact ? 32 : 36)
+    }
+
+    init(buttons: [DesktopToolbarButton]) {
+        self.buttons = buttons
+        super.init(frame: .zero)
+        for button in buttons { addSubview(button) }
         setFrameSize(intrinsicContentSize)
     }
 
@@ -944,15 +1111,16 @@ private final class DesktopToolbarGroup: NSView {
 
     override func layout() {
         super.layout()
-        let y = bounds.midY - 14
-        leading.frame = NSRect(x: bounds.midX - segmentWidth - gap / 2, y: y, width: segmentWidth, height: 28)
-        separator?.frame = NSRect(x: bounds.midX - 0.5, y: bounds.midY - 7, width: 1, height: 14)
-        trailing.frame = NSRect(x: bounds.midX + gap / 2, y: y, width: segmentWidth, height: 28)
+        let start = bounds.midX - buttonsWidth / 2
+        for (index, button) in buttons.enumerated() {
+            button.frame = NSRect(x: start + CGFloat(index) * buttonWidth, y: bounds.midY - 14,
+                                  width: buttonWidth, height: 28)
+        }
     }
 }
 
 private final class DesktopPaneToolbarButton: DesktopToolbarButton {
-    enum Pane { case sidebar, inspector }
+    enum Pane { case sidebar, sessions, inspector }
 
     private var updates: AnyCancellable?
 
@@ -962,6 +1130,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         let action: Selector
         switch pane {
         case .sidebar: (symbol, action) = ("sidebar.left", #selector(DesktopWindowController.toggleSidebarMode))
+        case .sessions: (symbol, action) = ("rectangle.bottomthird.inset.filled", #selector(DesktopWindowController.toggleSessions))
         case .inspector: (symbol, action) = ("rectangle.rightthird.inset.filled", #selector(DesktopWindowController.toggleInspector))
         }
         super.init(symbol: symbol)
@@ -970,6 +1139,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         self.action = action
         switch pane {
         case .sidebar: setAccessibilityIdentifier("desktopSidebar")
+        case .sessions: setAccessibilityIdentifier("desktopSessionsToggle")
         case .inspector: setAccessibilityIdentifier("desktopInspectorToggle")
         }
         let update = { [weak self, weak workspace] in
@@ -980,6 +1150,9 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
                 let label = !workspace.showingSidebar ? studioText("显示侧边栏")
                     : compact ? studioText("展开侧边栏") : studioText("切换为纯图标侧边栏")
                 present(label: label, selected: compact)
+            case .sessions:
+                let visible = workspace.sessionsVisible
+                present(label: visible ? studioText("隐藏底部面板") : studioText("显示底部面板"), selected: visible)
             case .inspector:
                 isEnabled = !workspace.compactResourceLayout || workspace.hasInspectorContent
                 let visible = workspace.isInspectorVisible
@@ -995,7 +1168,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
 }
 
 private class DesktopToolbarButton: NSButton {
-    var usesCapsuleHighlight = false
+    private var selected = false
     private var hoverTracking: NSTrackingArea?
     private var hovering = false
     private(set) var menuOpen = false
@@ -1003,6 +1176,10 @@ private class DesktopToolbarButton: NSButton {
     init(symbol: String) {
         super.init(frame: .zero)
         setButtonType(.momentaryPushIn)
+        if let cell = cell as? NSButtonCell {
+            cell.highlightsBy = []
+            cell.showsStateBy = []
+        }
         isBordered = false
         title = ""
         imagePosition = .imageOnly
@@ -1037,16 +1214,10 @@ private class DesktopToolbarButton: NSButton {
     }
 
     func drawHighlight(hovering: Bool) {
-        if isEnabled && (hovering || menuOpen || isHighlighted || state == .on) {
-            let color: NSColor = state == .on ? .controlAccentColor : .labelColor
-            color.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
-            if usesCapsuleHighlight {
-                capsule(in: bounds.insetBy(dx: 2, dy: 2)).fill()
-            } else {
-                let radius = min(8, bounds.height / 2)
-                NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
-            }
-        }
+        guard isEnabled && (hovering || menuOpen || isHighlighted || selected) else { return }
+        let color: NSColor = selected ? .controlAccentColor : .labelColor
+        color.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
+        capsule(in: bounds.insetBy(dx: 2, dy: 2)).fill()
     }
 
     func capsule(in rect: NSRect) -> NSBezierPath {
@@ -1058,7 +1229,8 @@ private class DesktopToolbarButton: NSButton {
         toolTip = label
         setAccessibilityLabel(label)
         setAccessibilityValue(selected ? 1 : 0)
-        state = selected ? .on : .off
+        state = .off
+        self.selected = selected
         contentTintColor = selected ? .controlAccentColor : .secondaryLabelColor
         needsDisplay = true
     }
@@ -1085,218 +1257,4 @@ private func desktopToolbarSymbol(_ name: String, pointSize: CGFloat = 16) -> NS
     let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(size)
     image?.isTemplate = true
     return image
-}
-
-struct DesktopCommandPalette: View {
-    @ObservedObject var workspace: DesktopWorkspace
-    @ObservedObject var workbench: WorkbenchModel
-    let openQuickCommands: () -> Void
-    let openSettings: () -> Void
-    let refresh: () -> Void
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var searching: Bool
-    @State private var query = ""
-    @State private var selected: String?
-
-    private struct Entry: Identifiable {
-        let id: String
-        let title: String
-        let category: String
-        let symbol: String
-        let searchTerms: [String]
-        let action: () -> Void
-
-        init(_ id: String, _ title: String, _ category: String, _ symbol: String,
-             _ searchTerms: [String], action: @escaping () -> Void) {
-            self.id = id
-            self.title = title
-            self.category = category
-            self.symbol = symbol
-            self.searchTerms = searchTerms
-            self.action = action
-        }
-    }
-
-    private var commands: [Entry] {
-        var entries: [Entry] = []
-        if !workspace.showingPulse, workspace.xrayRequest == nil, workspace.rbacSubjectRequest == nil, workspace.auxiliaryPage == nil,
-           let row = workspace.selectedRow {
-            for action in MaintenanceAction.allCases where !workspace.readOnly && action.supports(row.reference.kind) && row.reference.uid != nil {
-                entries.append(Entry("maintenance-" + action.preset.rawValue, action.title, studioText("资源操作"), action.preset.icon,
-                                     [action.preset.rawValue]) { workspace.presentMaintenance(action, for: row) })
-            }
-            for action in ResourceMutation.allCases where !workspace.readOnly && action.applies(to: row) && row.reference.uid != nil {
-                entries.append(Entry("resource-" + action.rawValue, action.title, studioText("资源操作"), action.icon,
-                                     [action.rawValue]) { workspace.presentResourceMutation(action, for: row) })
-            }
-            if row.reference.kind == .nodes, !workspace.readOnly, row.reference.uid != nil {
-                for action in NodeMaintenanceAction.allCases {
-                    entries.append(Entry("node-" + action.rawValue, action.title, studioText("资源操作"), action.icon,
-                                         [action.rawValue]) { workspace.presentNodeMaintenance(action, for: row) })
-                }
-            }
-            entries.append(Entry("inspect", studioText("检查选中资源"), studioText("操作"), "sidebar.right", ["describe", "inspect"]) {
-                workspace.inspectSelection()
-                workspace.inspectorTab = .overview
-            })
-            entries.append(Entry("relations", studioText("关联资源"), studioText("操作"), "link", ["relations"]) {
-                workspace.inspectSelection()
-                workspace.inspectorTab = .relations
-            })
-            entries.append(Entry("xray", studioText("展开依赖树"), studioText("操作"), "point.3.connected.trianglepath.dotted", ["xray", "usedby"]) {
-                workspace.openXRay(row)
-            })
-            if workspace.shows(.tools), row.reference.uid != nil {
-                entries.append(Entry("capture-snapshot", studioText("保存资源快照…"), studioText("操作"), "archivebox",
-                                     ["save snapshot", "dump"]) { workspace.presentSnapshot(row) })
-            }
-            entries.append(Entry("events", studioText("查看相关事件"), studioText("操作"), "clock.arrow.circlepath", ["related events"]) {
-                workspace.inspectSelection()
-                workspace.inspectorTab = .events
-            })
-            if row.pod != nil {
-                if !workspace.readOnly && row.reference.uid != nil {
-                    for action in DesktopContainerOperation.allCases {
-                        entries.append(Entry("container-" + action.rawValue, action.title, studioText("会话"), "terminal",
-                                             [action.rawValue, action.subresource]) { workspace.presentContainer(action, for: row) })
-                    }
-                }
-                entries.append(Entry("logs", studioText("查看当前日志"), studioText("操作"), "text.alignleft", ["log", "logs"]) {
-                    workspace.openLog(row)
-                })
-                entries.append(Entry("previous", studioText("查看上次日志"), studioText("操作"), "clock.arrow.circlepath", ["previous", "logs"]) {
-                    workspace.openLog(row, previous: true)
-                })
-            }
-        }
-        if workspace.shows(.tools) {
-            entries.append(Entry("pulse", studioText("Pulse 集群概览"), studioText("工具"), "waveform.path.ecg",
-                                 ["pulse", "health"], action: workspace.openPulse))
-            entries.append(Entry("snapshots", studioText("资源快照"), studioText("工具"), "archivebox", ["snapshots", "screendump", "sd"]) {
-                workspace.openAuxiliary(.snapshots)
-            })
-            entries.append(Entry("helm", "Helm", studioText("工具"), "shippingbox", ["helm", "releases"]) {
-                workspace.openAuxiliary(.helm)
-            })
-            entries.append(Entry("quick", studioText("打开快操作"), studioText("工具"), "bolt.circle", ["tools", "commands"], action: openQuickCommands))
-        }
-        if workspace.shows(.rbac), workspace.connection != nil {
-            entries.append(Entry("rbac-subjects", studioText("RBAC 主体"), "RBAC", "person.2", ["subjects", "can-i"]) {
-                workspace.openRBACSubjects()
-            })
-        }
-        entries.append(Entry("refresh", studioText("刷新当前视图"), studioText("操作"), "arrow.clockwise", ["refresh"], action: refresh))
-        for tab in DesktopSessionTab.allCases {
-            let aliases: [String]
-            switch tab {
-            case .logs: aliases = ["logs", "sessions"]
-            case .forwards: aliases = ["pf", "port-forward"]
-            case .activity: aliases = ["activity"]
-            case .terminal: aliases = ["terminal", "shell sessions"]
-            }
-            entries.append(Entry("session-" + tab.rawValue, StudioTranslations.lookup(tab.rawValue), studioText("会话"), "rectangle.bottomthird.inset.filled",
-                                 aliases) { workspace.showSessions(tab) })
-        }
-        entries.append(Entry("settings", studioText("打开设置"), studioText("设置"), "gearshape", ["settings"], action: openSettings))
-        entries += DesktopResourceKind.allCases.filter { workspace.showsResource($0) }.map { kind in
-            Entry("kind-" + kind.rawValue, kind.title, StudioTranslations.lookup(kind.group.rawValue), kind.symbol,
-                  [kind.rawValue] + kind.aliases) { workspace.setKind(kind) }
-        }
-        if workspace.shows(.moreResources) {
-            entries += workspace.discovered.map { api in
-                let kind = DesktopResourceKind.discovered(api)
-                return Entry("api-" + api.argument, api.kind, api.groupVersion, kind.symbol,
-                             [api.name, api.singularName, api.argument, api.group] + api.shortNames) { workspace.setKind(kind) }
-            }
-        }
-        entries += workbench.contexts.map { context in
-            Entry("ctx-" + context.name, context.name, "Context", "server.rack",
-                  [context.label, "ctx " + context.name]) { workspace.setContext(context, workbench: workbench) }
-        }
-        if workspace.connection != nil {
-            entries.append(Entry("ns-all", DesktopNamespace.all.title, "Namespace", "folder", ["all", "ns all"]) {
-                workspace.setNamespace(.all)
-            })
-            entries += workspace.namespaceChoices.map { name in
-                Entry("ns-" + name, name, "Namespace", "folder", ["ns " + name]) { workspace.setNamespace(.named(name)) }
-            }
-        }
-        let filter = query.trimmed.lowercased()
-        guard !filter.isEmpty else { return entries }
-        return entries.filter { entry in
-            ([entry.title, entry.category] + entry.searchTerms).contains { $0.localizedStandardContains(filter) }
-        }.sorted { first, second in
-            let left = first.searchTerms.contains(where: { $0.lowercased() == filter })
-            let right = second.searchTerms.contains(where: { $0.lowercased() == filter })
-            if left != right { return left }
-            return first.title.localizedStandardCompare(second.title) == .orderedAscending
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField(studioText("搜索资源、Context、Namespace 或操作"), text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searching)
-                    .onSubmit { activateSelection() }
-                    .onKeyPress(.downArrow) { move(by: 1); return .handled }
-                    .onKeyPress(.upArrow) { move(by: -1); return .handled }
-                    .accessibilityIdentifier("desktopCommandSearch")
-            }
-            .padding(14)
-            Divider()
-            if commands.isEmpty {
-                ContentUnavailableView(studioText("没有匹配的命令"), systemImage: "magnifyingglass")
-            } else {
-                ScrollViewReader { scroll in
-                    List(selection: $selected) {
-                        ForEach(commands) { entry in
-                            HStack {
-                                Label(entry.title, systemImage: entry.symbol).lineLimit(1)
-                                Spacer()
-                                Text(entry.category).foregroundStyle(.secondary).font(.caption)
-                            }
-                            .tag(entry.id)
-                            .id(entry.id)
-                            .accessibilityAction { activate(entry) }
-                        }
-                    }
-                    .contextMenu(forSelectionType: String.self) { _ in } primaryAction: { ids in
-                        if let entry = commands.first(where: { ids.contains($0.id) }) { activate(entry) }
-                    }
-                    .onChange(of: selected) {
-                        if let selected { scroll.scrollTo(selected) }
-                    }
-                }
-            }
-            Divider()
-            HStack {
-                Text(studioText("↑↓ 选择 · Return 执行")).font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            .padding(10)
-        }
-        .frame(width: 510, height: 390)
-        .onAppear { selected = commands.first?.id; searching = true }
-        .onChange(of: query) { selected = commands.first?.id }
-    }
-
-    private func move(by offset: Int) {
-        let entries = commands
-        guard !entries.isEmpty else { return }
-        let current = entries.firstIndex { $0.id == selected } ?? 0
-        selected = entries[max(0, min(current + offset, entries.count - 1))].id
-    }
-
-    private func activateSelection() {
-        if let entry = commands.first(where: { $0.id == selected }) ?? commands.first { activate(entry) }
-    }
-
-    private func activate(_ entry: Entry) {
-        dismiss()
-        entry.action()
-    }
 }

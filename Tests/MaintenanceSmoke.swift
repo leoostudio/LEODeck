@@ -10,10 +10,18 @@ struct MaintenanceSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try verifyPreferences(in: root)
+        try verifyDefaultNamespace()
+        try await verifyAWSIsolation(in: root)
+        try await verifyLocalTerminal(in: root)
+        if let kubeconfig = ProcessInfo.processInfo.environment["LEODECK_TEST_KIND_KUBECONFIG"] {
+            try await verifyKindWithoutAWS(kubeconfig: kubeconfig, in: root)
+        }
         verifyDesktopBetaPreferences()
         try await verifyUpdateChecks()
         verifyLogLevels()
         verifyPodDescribe()
+        verifyResourceSearch()
+        try verifyResourceSearchHistory()
         try verifyResourceDiscovery()
         try await verifyYAMLEditing()
         try await verifyResourceMutations(in: root)
@@ -414,6 +422,41 @@ struct MaintenanceSmoke {
         print("PASS GitHub release checks and version ordering")
     }
 
+    static func verifyDefaultNamespace() throws {
+        let context = KubernetesContext(name: "prod", context: .init(cluster: "prod", user: "fixture", namespace: "platform-system"))
+        let kubeconfig = "/fixture/config"
+        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
+        var preferences = Preferences()
+        preferences.namespaces[context.name] = "debug"
+        check(preferences.workspaceNamespace(for: context, kubeconfig: kubeconfig).source == .menuBar, "legacy menu choice is inherited")
+        preferences.contextSettings = [scope: .init(defaultNamespace: "observability")]
+        preferences = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(preferences))
+        check(preferences.workspaceNamespace(for: context, kubeconfig: kubeconfig).name == "observability",
+              "new workbench uses the saved environment default ahead of the menu choice")
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "debug", "explicit menu choice wins for quick actions")
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).source == .menuBar,
+              "saved menu choice without session provenance is previous selection")
+        preferences.namespaces[context.name] = nil
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "observability", "menu reset uses the environment default")
+        let manual = MenuBarNamespaceSelection(scope: scope, namespace: "observability", source: .manual)
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: manual).source == .environment,
+              "cleared override keeps its default provenance even when the namespace string matches")
+        preferences.namespaces[context.name] = "observability"
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: manual).source == .manual,
+              "explicitly choosing an identical value changes the reported source")
+        check(preferences.menuBarNamespace(for: context, kubeconfig: "/fixture/other", selection: manual).source == .menuBar,
+              "session provenance is bound to the kubeconfig and context")
+        preferences.namespaces[context.name] = nil
+        check(preferences.workspaceNamespace(for: context, kubeconfig: "/fixture/other").source == .kubeconfig,
+              "a same-named context from another kubeconfig does not inherit the environment default")
+        preferences.contextSettings?[scope]?.defaultNamespace = nil
+        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "platform-system", "clearing the override restores kubeconfig")
+        var unconfigured = context
+        unconfigured.context.namespace = nil
+        check(preferences.workspaceNamespace(for: unconfigured, kubeconfig: kubeconfig).source == .fallback, "unset kubeconfig uses the built-in fallback")
+        print("PASS default namespace precedence, persistence and kubeconfig isolation")
+    }
+
     static func verifyPreferences(in root: URL) throws {
         check(StudioLanguage.system.resolved(preferredLanguages: ["fr-FR", "zh-CN", "en-US"]) == .simplifiedChinese,
               "system language follows supported preference order")
@@ -430,14 +473,18 @@ struct MaintenanceSmoke {
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Preferences())) as! [String: Any]
         legacy["javaHome"] = "/fixture/legacy-jdk"
         legacy["awsProfile"] = "keep-profile"
+        legacy["awsExecutable"] = "/fixture/aws executable"
         legacy["kubeconfig"] = "~/.kube/team alpha:/fixture/team,beta"
         legacy["menuBar"] = ["fields": ["java", "awsProfile"], "environmentNames": ["qa": "Keep Alias"]]
         try JSONSerialization.data(withJSONObject: legacy).write(to: files.settings)
         let migrated = try files.load()
         check(migrated.menuBar?.fields == [.awsProfile] && migrated.menuBar?.environmentNames["qa"] == "Keep Alias",
               "legacy Java status field is ignored without losing other fields")
-        check(migrated.awsProfile == "keep-profile", "legacy AWS profile retained")
+        check(migrated.awsSettings.defaultProfile == "keep-profile", "legacy AWS profile retained")
         let model = WorkbenchModel(files: files)
+        let savedAWS = try files.load().awsIntegration
+        check(savedAWS?.defaultProfile == "keep-profile" && savedAWS?.executable == "/fixture/aws executable",
+              "legacy AWS profile and executable are migrated into the integration")
         check(model.quickActions.groups.flatMap(\.items).count == 6 && model.podLogColor == .level,
               "existing preferences receive shortcut and log defaults")
         check(model.desktopSearchShortcut == .doubleShift, "existing preferences default to double Shift search")
@@ -474,13 +521,332 @@ struct MaintenanceSmoke {
               "legacy kubeconfig paths still reach kubectl in order")
         let edited = "  /fixture/team,beta\r\n\r\n ~/.kube/team alpha  : /fixture/extra"
         let editedPaths = ["/fixture/team,beta", "~/.kube/team alpha", "/fixture/extra"]
-        check(model.saveToolPaths(aws: "/usr/bin/false", kubectl: "/usr/bin/false", kubeconfig: edited),
+        check(model.saveToolPaths(kubectl: "/usr/bin/false", kubeconfig: edited),
               "multiline kubeconfig paths save successfully")
         let savedPaths = try files.load()
         check(savedPaths.kubeconfig == editedPaths.joined(separator: ":"),
               "paths retain their order and ignore blank lines and surrounding spaces")
-        check(model.tools.environment(preferences: savedPaths)["KUBECONFIG"] == editedPaths.map(Toolchain.expand).joined(separator: ":"),
+        check(model.tools.environment["KUBECONFIG"] == editedPaths.map(Toolchain.expand).joined(separator: ":"),
               "multiline settings become a colon-separated KUBECONFIG with expanded home paths")
+    }
+
+    static func verifyAWSIsolation(in root: URL) async throws {
+        let directory = root.appendingPathComponent("authentication", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let files = EnvironmentFiles(directory: directory)
+        let kubeconfig = directory.appendingPathComponent("mixed kubeconfig.json")
+        let kubectl = directory.appendingPathComponent("test kubectl")
+        let awsDirectory = directory.appendingPathComponent("AWS CLI bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: awsDirectory, withIntermediateDirectories: true)
+        let aws = awsDirectory.appendingPathComponent("aws")
+        let started = directory.appendingPathComponent("profiles-started")
+        let proceed = directory.appendingPathComponent("profiles-proceed")
+
+        func executable(_ text: String, at url: URL) throws {
+            try Data(text.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+
+        func writeKubeconfig(remoteServer: String) throws {
+            let users: [[String: Any]] = [
+                ["name": "local", "user": ["client-certificate": "/fixture/cert"]],
+                ["name": "eks", "user": ["exec": ["command": "/usr/local/bin/aws", "args": ["eks", "get-token"]]]],
+                ["name": "fixed", "user": ["exec": ["command": "aws", "args": ["--profile=pinned", "eks", "get-token"],
+                                                      "env": [["name": "AWS_PROFILE", "value": "ignored"]]]]],
+                ["name": "oidc", "user": ["exec": ["command": "credential-wrapper", "args": ["login"]]]]
+            ]
+            let entries = [("local", "local-api", "local"), ("eks alias", "remote-api", "eks"), ("fixed", "remote-api", "fixed"),
+                           ("oidc", "arn:aws:eks:region:account:cluster/unrelated", "oidc")]
+            let contexts = entries.map { name, cluster, user in
+                ["name": name, "context": ["cluster": cluster, "user": user, "namespace": "dev"]] as [String: Any]
+            }
+            let document: [String: Any] = ["current-context": "local", "contexts": contexts, "users": users,
+                                           "clusters": [["name": "remote-api", "cluster": ["server": remoteServer]]]]
+            try JSONSerialization.data(withJSONObject: document).write(to: kubeconfig, options: .atomic)
+        }
+        try writeKubeconfig(remoteServer: "https://cluster.example.invalid")
+        try executable("""
+        #!/bin/sh
+        if [ "$1 $2" = 'config view' ]; then exec /bin/cat "$KUBECONFIG"; fi
+        case " $* " in
+          *' get namespaces '*) printf 'default\\ndev\\n';;
+          *' get pod '*) printf 'pod/fixture-worker\\n';;
+          *) exit 1;;
+        esac
+        """ + "\n", at: kubectl)
+        var legacy = Preferences()
+        legacy.kubeconfig = kubeconfig.path
+        legacy.kubectlExecutable = kubectl.path
+        legacy.awsProfile = "legacy"
+        legacy.awsExecutable = aws.path
+        try files.save(legacy)
+        let model = WorkbenchModel(files: files)
+
+        await model.refresh()
+        check(model.kubeconfigIssue == nil && model.contexts.count == 4 && model.awsExecutable == nil,
+              "ordinary and AWS contexts are discovered even with a missing AWS CLI")
+        let local = model.activeContext!
+        let localConnection = model.connection(for: local)!
+        check(model.activeAWSAuthentication == nil && localConnection.environment == model.tools.environment,
+              "ordinary context preserves the base environment with a legacy AWS profile configured")
+        await model.refreshNamespaces()
+        check(model.namespaces == ["default", "dev"], "namespace discovery works with the AWS CLI absent")
+        let resources = try await model.resourceNames(.pod, in: model.kubernetesLookupScope!)
+        check(resources == ["fixture-worker"], "resource lookup works with the AWS CLI absent")
+        check(!localConnection.terminalCommand(["get", "pods"], namespace: "dev").contains("AWS_PROFILE"),
+              "ordinary external terminal command preserves the user's shell credentials")
+
+        let eks = model.contexts.first { $0.name == "eks alias" }!
+        let pinned = model.contexts.first { $0.name == "fixed" }!
+        let wrapper = model.contexts.first { $0.name == "oidc" }!
+        check(model.awsAuthentication(for: eks)?.profile == "legacy" && model.awsAuthentication(for: wrapper) == nil,
+              "AWS authentication follows the exec plugin, including aliased contexts, rather than the cluster name")
+        check(model.awsAuthentication(for: pinned)?.pinnedProfile == "pinned", "an explicit exec argument wins over exec.env")
+        check(model.awsLoginCommand(for: pinned) == "aws sso login --profile pinned",
+              "SSO still works when the AWS CLI is available only on the external shell's PATH")
+        let staleConnection = model.connection(for: eks)!
+        try writeKubeconfig(remoteServer: "https://replacement.example.invalid")
+        await model.refresh()
+        check(model.connection(for: eks) != staleConnection, "a changed API server invalidates the old connection")
+        check(model.connection(for: local) == localConnection, "ordinary connection is stable when another API server changes")
+
+        try executable("""
+        #!/bin/sh
+        if [ "$1 $2" = 'sso login' ]; then printf '%s' "$4"; exit; fi
+        [ "$1 $2" = 'configure list-profiles' ] || exit 1
+        /usr/bin/touch \(Shell.quote(started.path))
+        until [ -e \(Shell.quote(proceed.path)) ]; do /bin/sleep 0.05; done
+        printf 'prod\\ndev\\nprod\\n'
+        """ + "\n", at: aws)
+        let discovery = Task { await model.refreshAWSProfiles() }
+        try await wait { FileManager.default.fileExists(atPath: started.path) }
+        await model.refresh()
+        check(model.loadingAWSProfiles && model.kubeconfigIssue == nil && model.connection(for: local) == localConnection,
+              "Kubernetes discovery completes while AWS profile discovery is blocked")
+        try Data().write(to: proceed)
+        await discovery.value
+        check(model.profiles == ["dev", "prod"], "AWS profiles are discovered independently")
+
+        model.selectAWSProfile(.named("dev"), for: eks)
+        let awsConnection = model.connection(for: eks)!
+        check(awsConnection.environment["AWS_PROFILE"] == "dev", "per-context profile reaches kubectl")
+        let firstSearchDirectory = awsConnection.environment["PATH"]?.split(separator: ":").first.map {
+            URL(fileURLWithPath: String($0)).resolvingSymlinksInPath().path
+        }
+        check(firstSearchDirectory == awsDirectory.resolvingSymlinksInPath().path,
+              "AWS CLI lookup directory is scoped to AWS connections")
+        check(model.connection(for: local) == localConnection, "changing an AWS profile leaves the ordinary connection intact")
+        let login = Command(executable: "/bin/zsh", arguments: ["-f", "-c", model.awsLoginCommand(for: pinned)], environment: [:])
+        let loginResult = try await CommandRunner.runInMemory(login)
+        check(loginResult.succeeded && String(decoding: loginResult.stdout, as: UTF8.self) == "pinned",
+              "the external SSO command uses the configured CLI and kubeconfig's pinned profile")
+        model.selectContext(eks)
+        check(model.awsLoginCommand(for: eks).hasSuffix("sso login --profile dev")
+              && model.command(for: .identity)?.arguments.suffix(2) == ["--profile", "dev"],
+              "SSO and STS use the selected context profile")
+        func terminalProfiles(managed: Bool = false) async throws -> String {
+            let script = "source " + Shell.quote(files.shellScript.path) + #"; printf '%s|%s' "${AWS_PROFILE-}" "${AWS_DEFAULT_PROFILE-}""#
+            var environment = ["AWS_PROFILE": "terminal-profile", "AWS_DEFAULT_PROFILE": "terminal-default"]
+            if managed { environment["LEODECK_MANAGED_TERMINAL"] = "1" }
+            let command = Command(executable: "/bin/zsh", arguments: ["-f", "-c", script], environment: environment)
+            let result = try await CommandRunner.runInMemory(command)
+            check(result.succeeded, "desktop zsh integration starts")
+            return String(decoding: result.stdout, as: UTF8.self)
+        }
+        let scopedProfiles = try await terminalProfiles()
+        check(scopedProfiles == "dev|", "external zsh integration follows the AWS context")
+        let managedProfiles = try await terminalProfiles(managed: true)
+        check(managedProfiles == "terminal-profile|terminal-default", "embedded terminal avoids sourcing the global context")
+        model.selectContext(local)
+        let localProfiles = try await terminalProfiles()
+        check(localProfiles == "terminal-profile|terminal-default", "switching to an ordinary context preserves shell credentials")
+
+        model.selectAWSProfile(.credentialChain, for: eks)
+        check(model.awsAuthentication(for: eks)?.selectedProfile == nil
+              && model.connection(for: eks)?.environment["AWS_PROFILE"] == model.tools.environment["AWS_PROFILE"],
+              "explicit use of the local chain overrides the integration default")
+        check(model.saveAWSContextSettings(.init(explicitlyEnabled: true, profile: .named("wrapper profile")), for: wrapper),
+              "custom exec scripts can opt into AWS integration")
+        let reloaded = WorkbenchModel(files: files)
+        await reloaded.refresh()
+        check(reloaded.awsAuthentication(for: wrapper)?.profile == "wrapper profile"
+              && reloaded.awsAuthentication(for: eks)?.selection == .credentialChain,
+              "per-context profile and custom integration settings persist")
+        func failure(_ message: String) -> CommandResult {
+            CommandResult(status: 1, stdout: Data(), stderr: Data(message.utf8), timedOut: false, truncated: false)
+        }
+        let unauthorized = failure("Unauthorized")
+        check(!commandDiagnosis(unauthorized).contains("AWS") && AWSIntegration.diagnosis(unauthorized).contains("AWS"),
+              "only AWS-specific authentication errors suggest AWS settings")
+        check(commandDiagnosis(failure("exec: executable oidc-helper not found")) == studioText("找不到 kubeconfig 的凭据插件。请检查插件安装和 PATH。"),
+              "a missing non-AWS exec plugin reports a plugin installation issue")
+        check(commandDiagnosis(failure("token has expired")) == commandDiagnosis(unauthorized),
+              "an expired non-AWS token receives the generic authentication hint")
+        print("PASS kubeconfig discovery without AWS, isolated AWS profile lookup, context scope, migration and SSO")
+    }
+
+    static func verifyKindWithoutAWS(kubeconfig: String, in root: URL) async throws {
+        let directory = root.appendingPathComponent("live-kind", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let files = EnvironmentFiles(directory: directory)
+        var preferences = Preferences()
+        preferences.kubeconfig = kubeconfig
+        preferences.awsProfile = "legacy-profile-must-not-leak"
+        let kubectl = Toolchain(preferences: preferences, files: files).kubectl!
+        let wrapper = directory.appendingPathComponent("isolated-kubectl")
+        let cache = directory.appendingPathComponent("cache").path
+        try Data("#!/bin/sh\nexec \(Shell.quote(kubectl)) --cache-dir=\(Shell.quote(cache)) \"$@\"\n".utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        preferences.kubectlExecutable = wrapper.path
+        try files.save(preferences)
+
+        let model = WorkbenchModel(files: files)
+        await model.refresh()
+        check(model.awsExecutable == nil, "live test is running without AWS CLI")
+        guard let context = model.activeContext, context.name.hasPrefix("kind-"), let connection = model.connection(for: context) else {
+            throw DesktopReadError("Expected an isolated kind context in LEODECK_TEST_KIND_KUBECONFIG")
+        }
+        check(model.activeAWSAuthentication == nil && connection.environmentOverrides == .init(), "live kind context has no AWS integration")
+        model.selectNamespace("kube-system")
+        await model.refreshNamespaces()
+        check(model.namespaces.contains("kube-system"), "live namespaces load in the workbench")
+        let menuCommand = model.command(for: .pods)!
+        let result = try await CommandRunner.runInMemory(menuCommand)
+        check(result.succeeded, "menu-bar kubectl command reaches the live API server")
+        let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: .named("kube-system"))
+        guard let dns = pods.first(where: { $0.reference.name.hasPrefix("coredns-") }), let uid = dns.reference.uid else {
+            throw DesktopReadError("No CoreDNS Pod available on the test kind cluster")
+        }
+        let logs = try await DesktopResourceReader.text(["logs", dns.reference.name, "--tail=4"], in: connection,
+                                                         namespace: ["--namespace", "kube-system"])
+        check(!logs.isEmpty, "real Pod logs are readable")
+
+        let registry = MaintenanceSessions()
+        defer { registry.stopAll() }
+        let target = MaintenanceTarget(connection: connection, resource: dns.reference)
+        let ports = ForwardPorts(local: "", remote: "9153", namedPorts: [])!
+        let forward = try registry.start(target, uid: uid, ports: ports)
+        try await wait { forward.state == .listening || forward.state.failed }
+        guard let port = forward.boundPort else { throw DesktopReadError("Port forwarding did not bind") }
+        let http = try await CommandRunner.runInMemory(Command(executable: "/usr/bin/curl",
+            arguments: ["--fail", "--silent", "--max-time", "4", "http://127.0.0.1:\(port)/metrics"], environment: [:]))
+        check(http.succeeded && String(decoding: http.stdout, as: UTF8.self).contains("process_cpu_seconds_total"),
+              "port forwarding reaches the live CoreDNS endpoint")
+
+        var shell = try DesktopLocalShell(under: directory)
+        defer { shell.close() }
+        try shell.synchronize(connection: connection, namespace: .named("kube-system"), readOnly: false)
+        var output = ""
+        let terminal = try DesktopPTY(shell: shell.command(environment: ["HOME": directory.path, "PATH": fixturePath]),
+                                      workingDirectory: directory) { data in
+            DispatchQueue.main.async { output += String(decoding: data, as: UTF8.self) }
+        } didExit: { _ in }
+        defer { terminal.stop() }
+        terminal.send("kubectl get namespace kube-system -o name\r")
+        try await wait { output.contains("namespace/kube-system\r\n") }
+        print("PASS real kind cluster without AWS CLI: contexts, namespaces, Pods, logs, port forwarding and terminal")
+    }
+
+    static func verifyLocalTerminal(in root: URL) async throws {
+        let fixture = root.appendingPathComponent("terminal fixture", isDirectory: true)
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+        let kubectl = fixture.appendingPathComponent("kubectl fixture")
+        let stub = #"""
+        #!/bin/sh
+        overlay="${KUBECONFIG%%:*}"
+        context=$(/usr/bin/plutil -extract current-context raw -o - "$overlay") || exit 2
+        namespace=$(/usr/bin/plutil -extract contexts.0.context.namespace raw -o - "$overlay") || exit 2
+        printf '%s|%s|%s|%s|%s|%s\n' "$context" "$namespace" "${KUBECONFIG#*:}" "${AWS_PROFILE-}" "${AWS_DEFAULT_PROFILE-}" "$1"
+        """# + "\n"
+        try Data(stub.utf8).write(to: kubectl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: kubectl.path)
+        let primaryBase = fixture.appendingPathComponent("primary config")
+        let alternateBase = fixture.appendingPathComponent("alternate config")
+        try Data("[]".utf8).write(to: primaryBase)
+        try Data("{}".utf8).write(to: alternateBase)
+        func connection(_ name: String, base: URL, profile: String, profileKey: String) -> DesktopConnection {
+            let context = KubernetesContext(name: name, context: .init(cluster: name, user: "fixture", namespace: nil))
+            let otherProfileKey = profileKey == "AWS_PROFILE" ? "AWS_DEFAULT_PROFILE" : "AWS_PROFILE"
+            let overrides = CommandEnvironmentOverrides(variables: [profileKey: profile], unset: [otherProfileKey])
+            return .init(context: context, executable: kubectl.path,
+                         environment: overrides.applying(to: ["KUBECONFIG": base.path, "PATH": fixturePath]),
+                         environmentOverrides: overrides)
+        }
+
+        let primary = connection("dev's fixture", base: primaryBase, profile: "dev profile", profileKey: "AWS_PROFILE")
+        let alternate = connection("qa fixture", base: alternateBase, profile: "qa profile", profileKey: "AWS_DEFAULT_PROFILE")
+        let userStartup = fixture.appendingPathComponent("fixture startup", isDirectory: true)
+        try FileManager.default.createDirectory(at: userStartup, withIntermediateDirectories: true)
+        try Data("PROMPT='fixture> '\nunsetopt PROMPT_SP\nprint -r -- fixture-startup-ready\n".utf8)
+            .write(to: userStartup.appendingPathComponent(".zshrc"))
+        let environment = ["HOME": fixture.path, "ZDOTDIR": userStartup.path, "PATH": fixturePath,
+                           "AWS_PROFILE": "local profile"]
+        var shell = try DesktopLocalShell(under: fixture)
+        defer { shell.close() }
+        try shell.synchronize(connection: primary, namespace: .named("dev"), readOnly: false)
+        var output = ""
+        var exitStatus: Int32?
+        let terminal = try DesktopPTY(shell: shell.command(environment: environment), workingDirectory: fixture) { data in
+            DispatchQueue.main.async { output += String(decoding: data, as: UTF8.self) }
+        } didExit: { code in
+            DispatchQueue.main.async { exitStatus = code }
+        }
+        defer { terminal.stop() }
+        func expectLine(_ line: String) async throws {
+            try await wait { output.contains(line + "\r\n") || exitStatus != nil }
+            check(exitStatus == nil && output.contains(line + "\r\n"), "local terminal produced \(line)")
+        }
+        try await expectLine("fixture-startup-ready")
+        terminal.send("kubectl first\r")
+        try await expectLine("dev's fixture|dev|\(primaryBase.path)|dev profile||first")
+        try shell.synchronize(connection: primary, namespace: .named("dev-two"), readOnly: false)
+        terminal.send("kubectl second\r")
+        try await expectLine("dev's fixture|dev-two|\(primaryBase.path)|dev profile||second")
+        try shell.synchronize(connection: alternate, namespace: .named("qa"), readOnly: false)
+        terminal.send("kubectl third\r")
+        try await expectLine("qa fixture|qa|\(alternateBase.path)||qa profile|third")
+
+        let ordinary = DesktopConnection(context: alternate.context, executable: kubectl.path,
+                                         environment: ["KUBECONFIG": alternateBase.path, "PATH": fixturePath])
+        try shell.synchronize(connection: ordinary, namespace: .named("qa"), readOnly: false)
+        terminal.send("kubectl ordinary\r")
+        try await expectLine("qa fixture|qa|\(alternateBase.path)|local profile||ordinary")
+
+        try shell.synchronize(connection: alternate, namespace: .all, readOnly: false)
+        terminal.send("kubectl blocked-all; printf 'all:%s\\n' $?\r")
+        try await expectLine("all:1")
+        try shell.synchronize(connection: alternate, namespace: .named("qa"), readOnly: true)
+        terminal.send("kubectl blocked-readonly; printf 'readonly:%s\\n' $?\r")
+        try await expectLine("readonly:1")
+        try shell.synchronize(connection: nil, namespace: .named("qa"), readOnly: false)
+        terminal.send("kubectl blocked-disconnected; printf 'disconnected:%s\\n' $?\r")
+        try await expectLine("disconnected:1")
+
+        terminal.resize(columns: 102, rows: 33)
+        terminal.send("/bin/stty size\r")
+        try await expectLine("33 102")
+        terminal.send("/bin/sh -c 'echo fixture-sleeping; exec /bin/sleep 20'\r")
+        try await expectLine("fixture-sleeping")
+        terminal.send("\u{03}")
+        terminal.send("printf 'interrupt:%s\\n' ready\r")
+        try await expectLine("interrupt:ready")
+        terminal.send("exit 7\r")
+        try await wait { exitStatus != nil }
+        check(exitStatus == 7, "local terminal reports the shell exit status")
+
+        var otherWindow = try DesktopLocalShell(under: fixture)
+        defer { otherWindow.close() }
+        try otherWindow.synchronize(connection: primary, namespace: .named("other"), readOnly: false)
+        let other = otherWindow.command(environment: environment)
+        let result = try await CommandRunner.runInMemory(.init(executable: other.executable,
+            arguments: other.arguments + ["-c", "kubectl other"], environment: other.environment))
+        check(result.succeeded && result.output.contains("dev's fixture|other|\(primaryBase.path)|dev profile||other"),
+              "another workspace launches an independently scoped local shell")
+        let primaryData = try Data(contentsOf: primaryBase)
+        let alternateData = try Data(contentsOf: alternateBase)
+        check(primaryData == Data("[]".utf8) && alternateData == Data("{}".utf8),
+              "desktop terminal keeps base kubeconfig files unchanged")
+        print("PASS embedded local shell, PTY resize and interrupt, workspace scope synchronization and isolation")
     }
 
     static func verifyPodDescribe() {
@@ -798,11 +1164,143 @@ struct MaintenanceSmoke {
         let unicode = Data("中文".utf8)
         screen.receive(unicode.prefix(2))
         screen.receive(unicode.dropFirst(2))
-        check(screen.text == "result中文", "native terminal redraws lines and preserves split UTF-8 sequences")
+        check(screen.display.text == "result中文", "native terminal redraws lines and preserves split UTF-8 sequences")
+        screen.receive(Data("\r\n🙂ab\u{1B}[D".utf8))
+        check(screen.display.cursor == .init(utf16Offset: "result中文\n🙂a".utf16.count, virtualColumns: 0),
+              "native terminal caret follows cursor movement across UTF-16 characters")
+        screen.receive(Data("\u{1B}[?25l".utf8))
+        check(screen.display.cursor == nil, "native terminal honors a hidden caret without changing the text")
+        screen.receive(Data("\u{1B}[?25h\u{1B}[10G".utf8))
+        check(screen.display.cursor == .init(utf16Offset: screen.display.text.utf16.count, virtualColumns: 6),
+              "native terminal restores the caret in empty cells past the end of a line")
         print("PASS XRay, UsedBy, Pod/Container metrics, RBAC subjects, Watch events and terminal screen")
     }
 
+    static func verifyCronJobTiming() {
+        func date(_ raw: String) -> Date {
+            guard let timestamp = DesktopCronJobTiming.timestamp(raw) else {
+                fatalError("Invalid CronJob fixture timestamp: " + raw)
+            }
+            return timestamp
+        }
+        func timing(_ schedule: String, zone: String? = "Etc/UTC", suspended: Bool = false) -> DesktopCronJobTiming {
+            var spec: [String: Any] = ["schedule": schedule, "suspend": suspended]
+            spec["timeZone"] = zone
+            return .init(spec: spec, status: ["lastScheduleTime": "2025-01-06T12:03:00.125Z"],
+                         created: "2025-01-01T00:00:00Z")
+        }
+        let monday = date("2025-01-06T12:10:00Z")
+        check(timing("*/5 * * * *").nextScheduled(after: monday) == date("2025-01-06T12:15:00Z"),
+              "CronJob schedules start strictly after the current minute")
+        check(timing("10,20 12-14/2 13 jan Mon").nextScheduled(after: monday) == date("2025-01-06T12:20:00Z"),
+              "CronJob expressions support lists, ranges, steps, names and day-of-month/weekday OR")
+        check(timing("0 9 13 * ?").nextScheduled(after: monday) == date("2025-01-13T09:00:00Z"),
+              "CronJob question marks act as wildcard fields")
+        check(timing("@weekly").nextScheduled(after: monday) == date("2025-01-12T00:00:00Z"),
+              "CronJob schedule macros expand to the expected time")
+        let interval = timing("@every 15m2.5s", zone: nil)
+        check(interval.lastScheduled == date("2025-01-06T12:03:00.125Z")
+              && interval.nextScheduled(after: monday) == date("2025-01-06T12:18:02Z")
+              && !interval.estimatesInUTC, "interval schedules are anchored to the last recorded schedule")
+        let spring = timing("30 2 * * *", zone: "America/Los_Angeles")
+        check(spring.nextScheduled(after: date("2025-03-09T08:00:00Z")) == date("2025-03-10T09:30:00Z"),
+              "CronJob calculations skip wall-clock times missing at Spring DST")
+        let fall = timing("30 1 * * *", zone: "America/Los_Angeles")
+        check(fall.nextScheduled(after: date("2025-11-02T08:30:00Z")) == date("2025-11-02T09:30:00Z"),
+              "CronJob calculations visit repeated wall-clock times at Fall DST")
+        check(timing("0 * * * *", zone: nil).estimatesInUTC && timing("@daily", zone: "Invalid/Zone").nextScheduled(after: monday) == nil
+              && timing("@daily", suspended: true).nextScheduled(after: monday) == nil
+              && timing("0 0 31 2 *").nextScheduled(after: monday) == nil,
+              "unknown default zones are identified, while invalid or suspended schedules have no next run")
+    }
+
+    static func verifyResourceSearch() {
+        var scope = DesktopResourceSearchScope(.named("payments"))
+        scope.set(.named("staging"), selected: true)
+        check(scope.namespaces == [.named("payments"), .named("staging")], "search scope keeps both explicit namespaces")
+        scope.set(.named("payments"), selected: false)
+        check(scope.namespaces == [.named("staging")], "search scope removes one namespace independently")
+        scope.set(.all, selected: true)
+        check(scope.namespaces == [.all], "all namespaces replaces explicit selections")
+        scope.set(.named("staging"), selected: true)
+        check(scope.namespaces == [.named("staging")], "explicit selection replaces all namespaces")
+        scope.set(.named("staging"), selected: false)
+        check(scope.namespaces.isEmpty, "an empty draft scope does not become all namespaces")
+
+        check(DesktopResourceSearchInventory.supportedKinds == [.pods, .deployments, .services],
+              "resource finder supports Pods, Deployments, and Services")
+        let app = DesktopResourceSearchInventory.Label(key: "app", value: "api")
+        let tier = DesktopResourceSearchInventory.Label(key: "tier", value: "backend")
+        let empty = DesktopResourceSearchInventory.Label(key: "empty", value: "")
+        var allRows: [DesktopResourceRow] = []
+        for kind in DesktopResourceSearchInventory.supportedKinds {
+            func row(_ name: String, _ namespace: String, _ labels: [String: String]) -> DesktopResourceRow {
+                .init(reference: .init(kind: kind, name: name, namespace: namespace, uid: nil), name: name,
+                      status: "", summary: "", created: "", warning: false, labels: labels, annotations: [:])
+            }
+            let rows = [
+                row("api", "staging", ["app": "api", "tier": "backend"]),
+                row("00-api-canary", "dev", ["app": "api", "tier": "backend", "kind": kind.rawValue]),
+                row("api", "dev", ["app": "api", "tier": "backend"]),
+                row("api-worker", "dev", ["app": "worker", "tier": "backend", "empty": ""]),
+                row("api-frontend", "dev", ["app": "api", "tier": "frontend"]),
+                row("api-without-tier", "dev", ["app": "api"]),
+                row("unrelated", "dev", ["app": "api", "tier": "backend"])
+            ]
+            allRows += rows
+            let inventory = DesktopResourceSearchInventory(rows)
+            check(inventory.matches(name: "", labels: []).isEmpty, "no results before a \(kind) search")
+            check(inventory.matches(name: " API ", labels: [app, tier]).map(\.id) == ["dev/api", "staging/api", "dev/00-api-canary"],
+                  "\(kind) name and every label must match, with exact names first and same-name namespaces retained")
+            check(inventory.matches(name: "api", labels: [app]).count == 5 && inventory.matches(name: "api", labels: []).count == 6,
+                  "removing a label broadens \(kind) results while preserving the name filter")
+            check(inventory.matches(name: "", labels: [app, tier]).count == 4 && inventory.labelValues["app"] == ["api", "worker"],
+                  "\(kind) label-only search and deduplicated label suggestions")
+            check(inventory.matches(name: "", labels: [tier, empty]).map(\.id) == ["dev/api-worker"],
+                  "empty \(kind) label values match only resources carrying the label")
+        }
+        let allTypes = DesktopResourceSearchInventory(allRows)
+        let groups = allTypes.groups(name: "api", labels: [app, tier])
+        check(groups.map(\.kind) == [.pods, .deployments, .services] && groups.allSatisfy { group in
+            group.rows.map(\.id) == ["dev/api", "staging/api", "dev/00-api-canary"]
+                && group.rows.allSatisfy { $0.reference.kind == group.kind }
+        }, "all-types search groups same-name resources and preserves exact-match ordering within each type")
+        let serviceOnly = DesktopResourceSearchInventory.Label(key: "kind", value: "services")
+        check(allTypes.labelValues["kind"] == ["deployments", "pods", "services"]
+            && allTypes.groups(name: "api", labels: [app, tier, serviceOnly]).map(\.kind) == [.services],
+              "all-types label suggestions include every type and empty groups are omitted")
+    }
+
+    static func verifyResourceSearchHistory() throws {
+        let context = KubernetesContext(name: "fixture", context: .init(cluster: "demo", user: "reader", namespace: "payments"))
+        let currentContext = DesktopContextKey(context, kubeconfig: "/fixture/config")
+        let otherContext = DesktopContextKey(context, kubeconfig: "/fixture/other")
+        var scope = DesktopResourceSearchScope(.named("billing"))
+        scope.set(.named("staging"), selected: true)
+        let labels: [DesktopResourceSearchInventory.Label] = [.init(key: "app", value: "api"), .init(key: "tier", value: "backend")]
+        let recent = DesktopResourceSearchHistory.Query(kind: nil, scope: scope, name: " api ", labels: labels)
+        let labelsOnly = DesktopResourceSearchHistory.Query(kind: .services, scope: .init(.all), name: "", labels: labels)
+        var history = DesktopResourceSearchHistory()
+        history.record(.init(kind: .pods, scope: scope, name: " ", labels: []), in: currentContext)
+        check(history.entries(in: currentContext).isEmpty, "blank finder visits do not create history")
+        history.record(recent, in: currentContext)
+        history.record(labelsOnly, in: currentContext)
+        history.record(labelsOnly, in: otherContext)
+        history.record(.init(kind: nil, scope: scope, name: "API", labels: Array(labels.reversed())), in: currentContext)
+        let data = try JSONEncoder().encode(history)
+        let restored = try JSONDecoder().decode(DesktopResourceSearchHistory.self, from: data)
+        check(restored.entries(in: currentContext).map(\.query) == [recent, labelsOnly],
+              "history restores name, all types, multiple namespaces and labels and promotes equivalent queries")
+        check(restored.entries(in: otherContext).map(\.query) == [labelsOnly], "same-named contexts keep separate history across kubeconfigs")
+        for index in 0..<25 {
+            history.record(.init(kind: .deployments, scope: scope, name: "app-\(index)", labels: []), in: currentContext)
+        }
+        check(history.entries(in: currentContext).count == 20
+            && history.entries(in: currentContext).last?.query.name == "app-5", "history evicts the oldest searches")
+    }
+
     static func verifyP4(in root: URL) async throws {
+        verifyCronJobTiming()
         let fixture = root.appendingPathComponent("kubectl-p4.py").path
         func connection(_ name: String) -> DesktopConnection {
             .init(context: .init(name: name, context: .init(cluster: name, user: "test", namespace: "qa")),
@@ -828,8 +1326,17 @@ struct MaintenanceSmoke {
         try await expectError("权限不足") { _ = try await ResourceMutations.prepare(denied) }
         let prodRow = try await DesktopResourceReader.row(cron(prod).resource, in: prod)
         check(!prodRow.cronSuspended && prodRow.tableField("spec.schedule") == "20 * * * *"
-              && prodRow.tableField("metadata.labels.tier.level") == "batch",
+              && prodRow.tableField("metadata.labels.tier.level") == "batch"
+              && prodRow.cronTiming?.lastScheduled == DesktopCronJobTiming.timestamp("2026-11-26T00:20:00Z")
+              && prodRow.cronTiming?.timeZoneName == "Etc/UTC",
               "same-name prod CronJob is unchanged and nested columns resolve")
+        let prodHistory = try await DesktopResourceRelations.cronJobRunHistory(for: prodRow.reference, in: prod)
+        check(prodHistory.lastManuallyTriggered == DesktopCronJobTiming.timestamp("2026-11-26T02:00:00Z")
+              && prodHistory.lastStarted == DesktopCronJobTiming.timestamp("2026-11-26T03:15:00Z"),
+              "CronJob history distinguishes the most recent actual Job start from manual creation and verifies the owner UID")
+        let devHistory = try await DesktopResourceRelations.cronJobRunHistory(for: cron(dev).resource, in: dev)
+        check(devHistory.lastStarted == DesktopCronJobTiming.timestamp("2026-11-26T01:05:00Z"),
+              "CronJob start history includes manual Jobs and skips Jobs with no recorded start")
         let regex = DesktopResourceSearch("^night", mode: .regex, inverted: false)
         let inverse = DesktopResourceSearch("^night", mode: .regex, inverted: true)
         check(regex.matches(["nightly"]) && !inverse.matches(["nightly"]) && inverse.matches(["report-a"]),
@@ -898,7 +1405,7 @@ struct MaintenanceSmoke {
         let values = try await helm(dev).detail(devReleases[0], tab: .values, revision: 1)
         check(values.contains("fixtureValues: dev"), "read-only Helm revision and values")
         try await expectError("Forbidden") { _ = try await helm(prod).detail(prodReleases[0], tab: .manifest, revision: nil) }
-        print("PASS CronJob suspension, scoped presets, filters, columns, snapshots and read-only Helm")
+        print("PASS CronJob timing and suspension, scoped presets, filters, columns, snapshots and read-only Helm")
     }
 
     static func verifyResourceMutations(in root: URL) async throws {

@@ -7,8 +7,9 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 ## Features
 
 - **Browse resources.** Switch contexts and namespaces, explore built-in and discovered API resources, and inspect events and related objects. Press `⌘N` to open another workspace window.
+- **Find resources across namespaces.** Open **Find Resources** from the sidebar or press `⌘K`. Filter supported resource types by name and labels, reopen a recent search for the current context, and open a result in the inspector.
 - **Troubleshoot Pods.** Stream container logs, view logs from previous container instances and Pod details, open an interactive container terminal, and manage local port forwards for eligible Pods and Services.
-- **Manage workloads and YAML.** Check rollout status and restart, scale, or roll back supported workloads. Review and edit YAML for supported resources, and save and compare local snapshots.
+- **Manage workloads and YAML.** Check rollouts, restart, scale, or roll back supported workloads. Inspect CronJob run history and estimated next runs, and trigger Jobs where permitted. Review or edit YAML and compare local snapshots for supported resources.
 - **Inspect Helm, access, and metrics.** Browse Helm releases, revisions, manifests, and values in read-only mode. Inspect RBAC bindings and check permissions. View Pod and node metrics when the cluster exposes the metrics API.
 - **Use menu bar shortcuts.** Open frequently used actions from the menu bar. Choose English, Simplified Chinese, or the system language under **Settings → General**.
 
@@ -16,7 +17,7 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 
 ## Install
 
-The packaged DMG targets Apple Silicon (M-series Macs) and requires macOS 26 or later. If a DMG is available on [GitHub Releases](https://github.com/leoostudio/LEODeck/releases), open it and drag **LEO Deck.app** to **Applications**. You can also [build from source](#build-and-launch).
+LEO Deck 0.2.3 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.3/LEO-Deck-0.2.3-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.3) · [Build from source](#build-and-launch)
 
 Install `kubectl` separately for Kubernetes features and choose a version supported by your cluster. [Install kubectl on macOS](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [Version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -27,13 +28,19 @@ Install `kubectl` separately for Kubernetes features and choose a version suppor
 | [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | List local containers when a Docker engine is running. |
 | [k9s](https://k9scli.io/topics/install/) | Open the selected context and namespace in a terminal. |
 
-LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew/bin` and `/usr/local/bin`. Use **Settings → Tools** to set an explicit executable path for `kubectl` or `aws`.
+LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew/bin` and `/usr/local/bin`. Use **Settings → Tools** to set the `kubectl` path and manage kubeconfig files.
 
 ## Connect to a Kubernetes cluster
 
 1. Press `⌘,` and open **Tools**. Use **Add Files…** to select kubeconfig files, or add or paste paths into the list. Drag the rows into load order and choose **Save and Scan Again**. With the list empty, the app uses its inherited `KUBECONFIG` or defaults to `~/.kube/config`. Use a trusted kubeconfig because its credential plugins can run local commands.
 2. In the workspace toolbar, choose a **Context** and **Namespace**, then select a resource such as **Pods**.
-3. For inspection, choose **Manage Context…** from the **Context** menu and enable **Read-only Context**. This restricts actions in LEO Deck. Kubernetes permissions are enforced by the cluster according to the credentials in use.
+3. In **Settings → Environment**, select a context to set its display name, namespace aliases, or default namespace for new workspaces. Enable **Read-only Context** there to restrict actions in LEO Deck. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
+
+### AWS / EKS integration
+
+Open **Settings → AWS / EKS Integration** to set the AWS CLI path, refresh discovered profiles, and choose an optional integration default. LEO Deck detects contexts that use `aws eks get-token`. For a custom AWS credential wrapper, select the context and enable the integration manually.
+
+For an AWS context, the Profile pinned in kubeconfig takes priority. Otherwise, choose a Profile for that context, inherit the integration default, or use your local credential chain. The SSO action copies a login command for the effective Profile and opens your preferred terminal. Paste the command to sign in. Existing default Profiles and AWS CLI paths move to this settings page on upgrade.
 
 ### Troubleshooting
 
@@ -42,7 +49,9 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 
 ## Terminal integration
 
-To load the selected Kubernetes environment and AWS profile in new zsh sessions, copy the setup command from **Settings → Terminal** and run it once. It adds a source line to `.zshrc` for the app-managed `environment.zsh`. Remove that line to disable the integration.
+Press `⌘⇧T` or choose **View → Open Local Terminal** to open a local zsh session in the workspace. It follows the workspace context and a specific namespace. The terminal pauses its workspace Kubernetes connection while the context is read-only or the workspace is browsing all namespaces.
+
+To load the selected Kubernetes environment in new zsh sessions, copy the setup command from **Settings → Terminal** and run it once. New sessions also apply the credential settings for a selected AWS context. The setup command adds a source line to `.zshrc` for the app-managed `environment.zsh`. Remove that line to disable the integration.
 
 Local preferences, terminal integration files, and saved resource snapshots live under `~/Library/Application Support/Superloo Workbench/`.
 
@@ -72,6 +81,8 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
 The tests require Xcode and Python 3 on `PATH`. Local fixtures simulate `kubectl` and Helm to cover resource operations, troubleshooting, and other app behavior without a cluster or credentials. [GitHub Actions](.github/workflows/ci.yml) runs the Debug build and smoke tests on pushes and pull requests targeting `main`.
+
+To also verify against a disposable, ready kind cluster without the AWS CLI, run `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`. The test checks context discovery, resource lists, logs, port forwarding, and the embedded terminal.
 
 ### Apple Silicon DMG
 

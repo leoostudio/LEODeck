@@ -36,18 +36,29 @@ struct MenuBarPresentation: Equatable {
     let title: String
     let details: String
 
-    init(preferences: Preferences, config: KubernetesConfig) {
+    init(preferences: Preferences, config: KubernetesConfig, kubeconfig: String? = nil,
+         selection: MenuBarNamespaceSelection? = nil) {
         let settings = preferences.menuBar ?? MenuBarSettings()
         let context = config.selectedContext(named: preferences.contextName)
-        let environment = context.map { settings.environmentNames[$0.name] ?? $0.label }
+        let environment = context.map {
+            preferences.contextAlias(for: DesktopContextKey($0, kubeconfig: kubeconfig)) ?? $0.label
+        }
         let environmentDetails = context.flatMap { context in
             environment.map { $0 == context.name ? $0 : "\($0) (\(context.name))" }
         }
-        let namespace = context.map { preferences.namespace(for: $0) }
+        let namespace = context.map { context in
+            let current = preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: selection)
+            let alias = preferences.namespaceAlias(for: current.name, in: DesktopContextKey(context, kubeconfig: kubeconfig))
+            return NamespacePresentation(name: current.name, alias: alias, source: current.source)
+        }
+        let aws = context.flatMap {
+            AWSIntegration.authentication(for: $0, config: config, kubeconfig: kubeconfig, preferences: preferences.awsSettings,
+                                          inherited: ProcessInfo.processInfo.environment)
+        }
         let candidates: [(MenuBarField, String?, String?)] = [
             (.environment, environment, environmentDetails),
-            (.namespace, namespace, namespace),
-            (.awsProfile, preferences.awsProfile ?? studioText("AWS 默认"), preferences.awsProfile ?? studioText("默认凭证链"))
+            (.namespace, namespace?.name, namespace?.help),
+            (.awsProfile, aws?.label, aws?.label)
         ]
         let visible = candidates.compactMap { field, label, fullName -> (String, String)? in
             guard settings.fields.contains(field), let label, let fullName else { return nil }

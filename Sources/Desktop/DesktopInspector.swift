@@ -5,13 +5,16 @@ struct DesktopInspector: View {
     let row: DesktopResourceRow
     let connection: DesktopConnection
     let width: CGFloat
-    var fromTree = false
+    var isListSelection = true
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @State private var loaded: Content?
     @State private var expanded = false
     @State private var wrapsText = true
     @State private var outputMode = OutputMode.structured
+    @State private var showingConfigurationKeys = false
+    @State private var configurationKey: String?
     @State private var warningsOnly = false
     @State private var expandedEvents: Set<DesktopResourceRow.ID> = []
 
@@ -37,6 +40,8 @@ struct DesktopInspector: View {
         let resource: DesktopResourceReference
         let connection: DesktopConnection
         let revision: Int
+        let configurationKeys: Bool
+        let lastCronSchedule: Date?
     }
 
     private struct Content {
@@ -49,10 +54,14 @@ struct DesktopInspector: View {
         var podDescribe: PodDescribe?
         var rollout: RolloutOutput?
         var endpointReadiness: DesktopResourceRelations.EndpointReadiness?
+        var cronJobRunHistory: DesktopResourceRelations.CronJobRunHistory?
+        var configurationEntries: [ConfigurationEntry] = []
     }
 
     private var request: Request {
-        Request(tab: tab, resource: row.reference, connection: connection, revision: workspace.revision)
+        Request(tab: tab, resource: row.reference, connection: connection, revision: workspace.revision,
+                configurationKeys: tab == .yaml && row.reference.kind == .configmaps && showingConfigurationKeys,
+                lastCronSchedule: tab == .overview ? row.cronTiming?.lastScheduled : nil)
     }
 
     private var tab: DesktopInspectorTab { workspace.inspectorTab }
@@ -78,7 +87,9 @@ struct DesktopInspector: View {
                 } else {
                     textPanel
                 }
-            case .yaml: textPanel
+            case .yaml:
+                if row.reference.kind == .configmaps { configurationPanel }
+                else { textPanel }
             case .rollout: rolloutPanel
             }
         }
@@ -126,7 +137,7 @@ struct DesktopInspector: View {
                     .lineLimit(2).truncationMode(.middle).help(scope)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if !fromTree { resourceActions }
+            if isListSelection { resourceActions }
         }
     }
 
@@ -226,7 +237,11 @@ struct DesktopInspector: View {
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                overviewSummary
+                if let timing = row.cronTiming {
+                    cronJobOverview(timing)
+                } else {
+                    overviewSummary
+                }
                 if row.reference.kind == .events {
                     eventTimelineItem(row, allowNavigation: true)
                 }
@@ -256,9 +271,8 @@ struct DesktopInspector: View {
                     if !access.rules.isEmpty { accessValues(studioText("授权规则"), access.rules) }
                 }
                 if row.reference.kind.configurationKind != nil {
-                    Button(studioText("编辑配置…")) { workspace.presentConfiguration(row) }
-                        .disabled(workspace.readOnly || row.reference.uid == nil)
-                        .accessibilityIdentifier("desktopInspectorEditConfiguration")
+                    Button(studioText("查看 YAML")) { workspace.inspectorTab = .yaml }
+                        .accessibilityIdentifier("desktopInspectorViewConfigurationYAML")
                     if row.reference.kind == .secrets {
                         Text(studioText("敏感字段已隐藏。")).font(.caption).foregroundStyle(.secondary)
                     }
@@ -269,6 +283,53 @@ struct DesktopInspector: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func cronJobOverview(_ timing: DesktopCronJobTiming) -> some View {
+        let cadence = timing.refreshInterval
+        let now = Date.now.timeIntervalSince1970
+        let tick = Date(timeIntervalSince1970: floor(now / cadence) * cadence)
+        let format = Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timing.timeZone ?? .gmt)
+            .timeZone(.specificName(.short))
+        return VStack(alignment: .leading, spacing: 8) {
+            statusField
+            field(studioText("调度表达式"), row.summary).monospaced()
+            if let started = activeContent?.cronJobRunHistory?.lastStarted {
+                field(studioText("最近一次 Job 启动"), started.formatted(format))
+                    .monospacedDigit()
+                    .accessibilityIdentifier("desktopCronJobLastStart")
+            }
+            field(studioText("最近一次调度"), timing.lastScheduled?.formatted(format) ?? studioText("暂无调度记录"))
+                .monospacedDigit()
+                .accessibilityIdentifier("desktopCronJobLastSchedule")
+            if let manual = activeContent?.cronJobRunHistory?.lastManuallyTriggered {
+                field(studioText("最近一次手动触发"), manual.formatted(format)).monospacedDigit()
+            }
+            TimelineView(.periodic(from: tick, by: cadence)) { _ in
+                let next = timing.nextScheduled(after: .now)
+                VStack(alignment: .leading, spacing: 4) {
+                    field(studioText("下次计划执行"), next?.formatted(format)
+                          ?? studioText(timing.suspended ? "已挂起" : "无法计算下次执行时间"))
+                        .monospacedDigit()
+                        .accessibilityIdentifier("desktopCronJobNextSchedule")
+                    if next != nil && timing.estimatesInUTC {
+                        Text(studioText("未设置调度时区，按 UTC 估算。"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if isListSelection {
+                Button { workspace.presentResourceMutation(.triggerCronJob, for: row) } label: {
+                    Label(studioText("立即执行…"), systemImage: ResourceMutation.triggerCronJob.icon)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(workspace.readOnly || row.reference.uid == nil)
+                .accessibilityIdentifier("desktopCronJobRunNow")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
     }
 
     @ViewBuilder private var overviewSummary: some View {
@@ -415,7 +476,7 @@ struct DesktopInspector: View {
             if let termination = container.termination {
                 Text(termination).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if !fromTree { containerActions(container) }
+            if isListSelection { containerActions(container) }
             DisclosureGroup(studioText("容器详情")) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(container.image).foregroundStyle(palette.configuration)
@@ -472,7 +533,7 @@ struct DesktopInspector: View {
     private var relations: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                if !fromTree {
+                if isListSelection {
                     Button { workspace.openXRay(row) } label: {
                         Label(studioText("展开依赖树"), systemImage: "point.3.connected.trianglepath.dotted")
                     }
@@ -642,6 +703,24 @@ struct DesktopInspector: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .controlSize(.small)
+                    } else if tab == .yaml && row.reference.kind.configurationKind != nil {
+                        ViewThatFits(in: .horizontal) {
+                            HStack {
+                                Button(studioText("复制")) { copy(content.text) }
+                                configurationEditButton(startsInYAML: true)
+                                textControls
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Button(studioText("复制")) { copy(content.text) }
+                                    configurationEditButton(startsInYAML: true)
+                                }
+                                HStack { textControls }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .controlSize(.small)
                     } else {
                         HStack {
                             Button(studioText("复制")) { copy(content.text) }
@@ -655,6 +734,73 @@ struct DesktopInspector: View {
             }
         } else {
             ProgressView(studioText("正在读取…")).controlSize(.small).padding(12)
+        }
+    }
+
+    private var configurationPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Picker(studioText("资源 YAML"), selection: $showingConfigurationKeys) {
+                Text(studioText("资源 YAML")).tag(false)
+                Text(studioText("数据键")).tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .accessibilityIdentifier("desktopConfigurationFormat")
+
+            if showingConfigurationKeys { configurationKeyPanel }
+            else { textPanel }
+        }
+    }
+
+    @ViewBuilder private var configurationKeyPanel: some View {
+        if let content = activeContent {
+            if let error = content.error {
+                ScrollView { errorLabel(error).padding(12) }
+            } else if let entry = content.configurationEntries.first(where: { $0.key == configurationKey })
+                ?? content.configurationEntries.first {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(studioText("键名"), selection: Binding(get: { entry.key }, set: { configurationKey = $0 })) {
+                        ForEach(content.configurationEntries, id: \.key) { item in
+                            Text(item.key).lineLimit(1).tag(item.key)
+                        }
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("desktopConfigurationKey")
+                    HStack {
+                        Button(studioText("复制")) { copy(entry.value) }
+                        configurationEditButton(startsInYAML: false)
+                        Spacer(minLength: 0)
+                        if entry.format == .base64 { Text("Base64").font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .controlSize(.small)
+                    Group {
+                        if entry.format == .text && ["yaml", "yml"].contains((entry.key as NSString).pathExtension.lowercased()) {
+                            YAMLDocumentView(text: entry.value, wraps: wrapsText)
+                        } else {
+                            ConsoleTextView(text: entry.value, search: "", wraps: wrapsText)
+                        }
+                    }
+                    .id(entry.key)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .accessibilityIdentifier("desktopConfigurationKeyValue")
+                }
+                .padding(10)
+            } else {
+                ContentUnavailableView(studioText("没有数据键。"), systemImage: "doc")
+            }
+        } else {
+            ProgressView(studioText("正在读取…")).controlSize(.small).padding(12)
+        }
+    }
+
+    @ViewBuilder private func configurationEditButton(startsInYAML: Bool) -> some View {
+        if isListSelection {
+            Button(studioText("编辑配置…")) { workspace.presentConfiguration(row, startsInYAML: startsInYAML) }
+                .disabled(workspace.readOnly || row.reference.uid == nil)
+                .accessibilityIdentifier("desktopInspectorEditConfiguration")
         }
     }
 
@@ -856,7 +1002,7 @@ struct DesktopInspector: View {
         do {
             switch request.tab {
             case .overview:
-                if resource.kind == .pods, fromTree {
+                if resource.kind == .pods, !isListSelection {
                     let metrics = try await DesktopPodMetric.list(in: request.connection, namespace: .named(resource.namespace))
                     value.podMetric = metrics[resource.namespace + "/" + resource.name].flatMap { $0.applies(to: row) ? $0 : nil }
                 } else if resource.kind == .nodes {
@@ -865,6 +1011,8 @@ struct DesktopInspector: View {
                     ).split(whereSeparator: \.isWhitespace).dropFirst().joined(separator: " · ")
                 } else if resource.kind == .services {
                     value.endpointReadiness = await DesktopResourceRelations.endpointReadiness(for: resource, in: request.connection)
+                } else if resource.kind == .cronjobs {
+                    value.cronJobRunHistory = try await DesktopResourceRelations.cronJobRunHistory(for: resource, in: request.connection)
                 }
             case .relations:
                 value.relations = try await DesktopResourceRelations.load(for: row, in: request.connection)
@@ -874,6 +1022,18 @@ struct DesktopInspector: View {
                 value.text = events.raw
             case .yaml:
                 if resource.kind == .secrets { value.text = row.redactedSecretYAML }
+                else if request.configurationKeys {
+                    let data = try await DesktopResourceReader.read(request.connection.command(
+                        ["get", argument, "-o", "json"], namespace: namespace
+                    ))
+                    let document = try JSONDecoder().decode(KubernetesConfiguration.self, from: data)
+                    guard document.kind == KubernetesResourceKind.configMap.title,
+                          document.metadata.name == resource.name, document.metadata.namespace == resource.namespace,
+                          resource.uid == nil || document.metadata.uid == resource.uid else {
+                        throw ResourceMutationFailure.targetChanged
+                    }
+                    value.configurationEntries = document.entries
+                }
                 else {
                     value.text = try await DesktopResourceReader.text(
                         ["get", argument, "-o", "yaml"], in: request.connection, namespace: namespace

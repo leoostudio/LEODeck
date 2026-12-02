@@ -45,7 +45,7 @@ struct KubernetesConfigurationList: View {
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     private var request: Request? {
-        guard let scope = model.kubernetesLookupScope, scope.executable != nil else { return nil }
+        guard let scope = model.kubernetesLookupScope else { return nil }
         return Request(scope: scope, generation: generation)
     }
 

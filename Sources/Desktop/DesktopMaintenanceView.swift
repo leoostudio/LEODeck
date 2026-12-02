@@ -48,7 +48,7 @@ struct DesktopMaintenanceSheet: View {
     }
 
     private var canSubmit: Bool {
-        guard let preview, !submitting, !workbench.isReadOnly(target.connection.context.name),
+        guard let preview, !submitting, !workbench.isReadOnly(target.connection),
               current else { return false }
         switch action {
         case .restart: return true
@@ -66,21 +66,20 @@ struct DesktopMaintenanceSheet: View {
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
             LabeledContent(studioText("资源"), value: target.argument)
-            if let profile = target.connection.pinnedProfile {
-                LabeledContent(studioText("kubeconfig 固定的 AWS Profile"), value: profile)
-            } else if let profile = target.connection.profile {
-                LabeledContent("AWS Profile", value: profile)
+            if current, let authentication = workbench.awsAuthentication(for: target.connection.context) {
+                LabeledContent(authentication.pinnedProfile == nil ? "AWS Profile" : studioText("kubeconfig 固定的 AWS Profile"),
+                               value: authentication.label)
             }
 
             Divider()
-            if workbench.isReadOnly(target.connection.context.name) {
+            if workbench.isReadOnly(target.connection) {
                 Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock")
                     .foregroundStyle(.secondary)
             } else if !current {
                 Text(ResourceMutationFailure.changedScope.localizedDescription).foregroundStyle(.orange)
             }
             if action == .forward, workloadUID != nil {
-                forwardPodPicker.disabled(submitting || !current || workbench.isReadOnly(target.connection.context.name))
+                forwardPodPicker.disabled(submitting || !current || workbench.isReadOnly(target.connection))
             }
             if let preview {
                 inputs(preview)
@@ -404,7 +403,7 @@ struct DesktopMaintenanceSheet: View {
         error = nil
         Task {
             do {
-                guard !workbench.isReadOnly(target.connection.context.name) else { throw ConfigurationFailure.readOnly }
+                guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
                 guard current else { throw ResourceMutationFailure.changedScope }
                 try await WorkloadMaintenance.execute(request, preview: preview, value: desired)
                 workspace.maintenance.record(action.title, target: target, detail: success(desired), failed: false)
@@ -437,7 +436,7 @@ struct DesktopMaintenanceSheet: View {
         guard startingForward?.id == session.id else { return }
         startingForward = nil
         submitting = false
-        guard current, !workbench.isReadOnly(target.connection.context.name) else {
+        guard current, !workbench.isReadOnly(target.connection) else {
             session.stop()
             return
         }
@@ -535,7 +534,7 @@ private struct DesktopSessionTargetPicker: View {
     @State private var error: String?
 
     private var scopeIssue: String? {
-        if workbench.isReadOnly(choice.connection.context.name) { return ConfigurationFailure.readOnly.localizedDescription }
+        if workbench.isReadOnly(choice.connection) { return ConfigurationFailure.readOnly.localizedDescription }
         guard workspace.namespace == choice.namespace, workspace.matches(choice.connection, workbench: workbench) else {
             return ResourceMutationFailure.changedScope.localizedDescription
         }
@@ -645,14 +644,11 @@ struct DesktopSessionPane: View {
     private var content: some View {
         VStack(spacing: 0) {
             HStack {
-                Picker(studioText("会话"), selection: $workspace.sessionTab) {
-                    ForEach(DesktopSessionTab.allCases) { tab in
-                        Text(tab == .forwards && maintenance.activeCount > 0
-                             ? StudioTranslations.lookup(tab.rawValue) + " (\(maintenance.activeCount))" : StudioTranslations.lookup(tab.rawValue)).tag(tab)
-                    }
+                ViewThatFits(in: .horizontal) {
+                    sessionPicker.pickerStyle(.segmented).fixedSize()
+                    sessionPicker.pickerStyle(.menu)
                 }
-                .pickerStyle(.segmented).labelsHidden().fixedSize()
-                Spacer()
+                Spacer(minLength: 0)
                 Button {
                     workspace.sessionPaneExpanded.toggle()
                 } label: {
@@ -670,6 +666,8 @@ struct DesktopSessionPane: View {
             case .terminal:
                 launchBar([.container(.shell), .container(.attach)])
                 DesktopContainerPane(workspace: workspace)
+            case .localTerminal:
+                DesktopLocalTerminalPane(workspace: workspace)
             case .logs:
                 if workspace.logs.isEmpty {
                     ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
@@ -709,6 +707,17 @@ struct DesktopSessionPane: View {
                 pendingTarget = (choice, row)
             }
         }
+    }
+
+    private var sessionPicker: some View {
+        Picker(studioText("会话"), selection: $workspace.sessionTab) {
+            ForEach(DesktopSessionTab.allCases) { tab in
+                let title = StudioTranslations.lookup(tab.rawValue)
+                Text(tab == .forwards && maintenance.activeCount > 0 ? title + " (\(maintenance.activeCount))" : title)
+                    .tag(tab)
+            }
+        }
+        .labelsHidden()
     }
 
     private func launchBar(_ launches: [DesktopSessionLaunch]) -> some View {

@@ -23,33 +23,91 @@ enum DesktopContainerOperation: String, CaseIterable {
 }
 
 final class DesktopPTY: @unchecked Sendable {
-    private let process: Process
-    private let group: pid_t?
+    private enum Child {
+        case process(Process, group: pid_t?)
+        case shell(pid_t)
+
+        func signal(_ signal: Int32) {
+            switch self {
+            case .process(let process, let group):
+                guard process.isRunning else { return }
+                kill(group.map { -$0 } ?? process.processIdentifier, signal)
+            case .shell(let pid):
+                if kill(-pid, signal) == -1 { kill(pid, signal) }
+            }
+        }
+    }
+
+    private let child: Child
     private let lock = NSLock()
     private var master: Int32
 
-    init(_ command: Command, output: @escaping @Sendable (Data) -> Void,
-         didExit: @escaping @Sendable (Int32) -> Void) throws {
+    convenience init(_ command: Command, output: @escaping @Sendable (Data) -> Void,
+                     didExit: @escaping @Sendable (Int32) -> Void) throws {
         var master: Int32 = -1
         var slave: Int32 = -1
         var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
         guard openpty(&master, &slave, nil, nil, &size) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        self.master = master
         _ = fcntl(master, F_SETFD, FD_CLOEXEC)
         _ = fcntl(slave, F_SETFD, FD_CLOEXEC)
-        let child = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
-        process = CommandRunner.makeProcess(command)
+        let handle = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+        let process = CommandRunner.makeProcess(command)
         process.environment?["TERM"] = "vt100"
-        process.standardInput = child
-        process.standardOutput = child
-        process.standardError = child
+        process.standardInput = handle
+        process.standardOutput = handle
+        process.standardError = handle
         do { try process.run() }
         catch { Darwin.close(master); throw error }
-        try? child.close()
+        try? handle.close()
         let pid = process.processIdentifier
-        group = getpgid(pid) == pid ? pid : nil
+        let group = getpgid(pid) == pid ? pid : nil
+        self.init(master: master, child: .process(process, group: group), output: output, didExit: didExit)
+    }
+
+    convenience init(shell command: Command, workingDirectory: URL, output: @escaping @Sendable (Data) -> Void,
+                     didExit: @escaping @Sendable (Int32) -> Void) throws {
+        var environment = command.environment
+        environment["TERM"] = "vt100"
+        var arguments = ([command.executable] + command.arguments).map { strdup($0) }
+        var variables = environment.map { strdup("\($0.key)=\($0.value)") }
+        defer {
+            arguments.forEach { free($0) }
+            variables.forEach { free($0) }
+        }
+        guard !arguments.contains(nil), !variables.contains(nil) else { throw POSIXError(.ENOMEM) }
+        arguments.append(nil)
+        variables.append(nil)
+        var master: Int32 = -1
+        var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
+        let pid = command.executable.withCString { executable in
+            workingDirectory.path.withCString { directory in
+                arguments.withUnsafeMutableBufferPointer { argv in
+                    variables.withUnsafeMutableBufferPointer { envp in
+                        let childArguments = argv.baseAddress!
+                        let childEnvironment = envp.baseAddress!
+                        let pid = forkpty(&master, nil, nil, &size)
+                        // The child can only use async-signal-safe calls until exec.
+                        if pid == 0 {
+                            if chdir(directory) != 0 { _exit(126) }
+                            execve(executable, childArguments, childEnvironment)
+                            _exit(127)
+                        }
+                        return pid
+                    }
+                }
+            }
+        }
+        guard pid > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        _ = fcntl(master, F_SETFD, FD_CLOEXEC)
+        self.init(master: master, child: .shell(pid), output: output, didExit: didExit)
+    }
+
+    private init(master: Int32, child: Child, output: @escaping @Sendable (Data) -> Void,
+                 didExit: @escaping @Sendable (Int32) -> Void) {
+        self.master = master
+        self.child = child
 
         DispatchQueue.global(qos: .userInitiated).async {
             var buffer = [UInt8](repeating: 0, count: 16 * 1024)
@@ -59,13 +117,35 @@ final class DesktopPTY: @unchecked Sendable {
                 guard count > 0 else { break }
                 output(Data(buffer.prefix(count)))
             }
-            self.process.waitUntilExit()
-            self.lock.withLock {
-                Darwin.close(self.master)
-                self.master = -1
-            }
-            didExit(self.process.terminationStatus)
+            didExit(self.waitForExit())
         }
+    }
+
+    private func waitForExit() -> Int32 {
+        switch child {
+        case .process(let process, _):
+            process.waitUntilExit()
+            lock.withLock { closeMaster() }
+            return process.terminationStatus
+        case .shell(let pid):
+            // Keep the PID reserved until reaping and disabling further signals under the lock.
+            var info = siginfo_t()
+            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 && errno == EINTR {}
+            return lock.withLock {
+                defer { closeMaster() }
+                var status: Int32 = 0
+                var result: pid_t
+                repeat { result = waitpid(pid, &status, 0) } while result == -1 && errno == EINTR
+                guard result == pid else { return 1 }
+                let signal = status & 0x7f
+                return signal == 0 ? (status >> 8) & 0xff : 128 + signal
+            }
+        }
+    }
+
+    private func closeMaster() {
+        Darwin.close(master)
+        master = -1
     }
 
     private let inputQueue = DispatchQueue(label: "LEOStudio.terminal.input")
@@ -83,22 +163,43 @@ final class DesktopPTY: @unchecked Sendable {
 
     func resize(columns: Int, rows: Int) {
         lock.withLock {
-            guard master >= 0, process.isRunning else { return }
+            guard master >= 0 else { return }
             var size = winsize(ws_row: UInt16(clamping: rows), ws_col: UInt16(clamping: columns), ws_xpixel: 0, ws_ypixel: 0)
-            if ioctl(master, TIOCSWINSZ, &size) == 0 { kill(process.processIdentifier, SIGWINCH) }
+            if ioctl(master, TIOCSWINSZ, &size) == 0, case .process(let process, _) = child, process.isRunning {
+                kill(process.processIdentifier, SIGWINCH)
+            }
         }
     }
 
     func stop() {
-        guard process.isRunning else { return }
-        if let group { kill(-group, SIGTERM) } else { process.terminate() }
+        let stopping = lock.withLock {
+            guard master >= 0 else { return false }
+            switch child {
+            case .process: child.signal(SIGTERM)
+            case .shell: child.signal(SIGHUP)
+            }
+            return true
+        }
+        guard stopping else { return }
         DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-            if self.process.isRunning { kill(self.group.map { -$0 } ?? self.process.processIdentifier, SIGKILL) }
+            self.lock.withLock {
+                if self.master >= 0 { self.child.signal(SIGKILL) }
+            }
         }
     }
 }
 
 struct DesktopTerminalScreen {
+    struct Cursor: Equatable, Sendable {
+        let utf16Offset: Int
+        let virtualColumns: Int
+    }
+
+    struct Display: Equatable, Sendable {
+        let text: String
+        let cursor: Cursor?
+    }
+
     private var lines: [[Character]] = [[]]
     private var row = 0
     private var column = 0
@@ -108,8 +209,16 @@ struct DesktopTerminalScreen {
     private var sequence: String?
     private var pendingUTF8 = Data()
     private var primary: (lines: [[Character]], row: Int, column: Int)?
+    private var cursorVisible = true
 
-    var text: String { lines.map { String($0) }.joined(separator: "\n") }
+    var display: Display {
+        let renderedLines = lines.map { String($0) }
+        let text = renderedLines.joined(separator: "\n")
+        guard cursorVisible, lines.indices.contains(row) else { return Display(text: text, cursor: nil) }
+        let offset = renderedLines.prefix(row).reduce(0) { $0 + $1.utf16.count + 1 }
+            + String(lines[row].prefix(column)).utf16.count
+        return Display(text: text, cursor: Cursor(utf16Offset: offset, virtualColumns: max(0, column - lines[row].count)))
+    }
 
     mutating func resize(columns: Int, rows: Int) {
         self.columns = max(20, min(240, columns))
@@ -145,7 +254,11 @@ struct DesktopTerminalScreen {
                 case 56: (row, column) = saved
                 case 68: step()
                 case 69: column = 0; step()
-                case 99: lines = [[]]; row = 0; column = 0
+                case 99:
+                    lines = [[]]
+                    row = 0
+                    column = 0
+                    cursorVisible = true
                 default: break
                 }
                 sequence = nil
@@ -222,6 +335,8 @@ struct DesktopTerminalScreen {
                 lines = Array(lines.prefix(row + 1))
                 lines[row] = Array(lines[row].prefix(column))
             }
+        case "h" where arguments == "?25": cursorVisible = true
+        case "l" where arguments == "?25": cursorVisible = false
         case "h" where ["?47", "?1047", "?1049"].contains(arguments):
             if primary == nil { primary = (lines, row, column); lines = [[]]; row = 0; column = 0 }
         case "l" where ["?47", "?1047", "?1049"].contains(arguments):

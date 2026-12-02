@@ -1,4 +1,110 @@
+import AppKit
 import SwiftUI
+
+extension NSMenu {
+    func addNamespaceHeader(_ current: NamespacePresentation, hasRealName: Bool = true) {
+        if let source = current.source { addItem(Self.namespaceHeaderRow(source.menuTitle)) }
+        addItem(Self.namespaceHeaderRow(hasRealName ? current.menuName : current.name))
+        addItem(.separator())
+    }
+
+    private static func namespaceHeaderRow(_ title: String) -> NSMenuItem {
+        let label = NSTextField(labelWithString: title)
+        label.font = .menuFont(ofSize: 0)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byTruncatingMiddle
+        label.translatesAutoresizingMaskIntoConstraints = false
+        let size = label.intrinsicContentSize
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: size.width + 48, height: max(24, size.height + 6)))
+        container.autoresizingMask = .width
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 30),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+            label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.view = container
+        return item
+    }
+}
+
+final class NativeMenuActionItem: NSMenuItem {
+    private let perform: () -> Void
+
+    init(_ title: String, checked: Bool = false, enabled: Bool = true, perform: @escaping () -> Void) {
+        self.perform = perform
+        super.init(title: title, action: nil, keyEquivalent: "")
+        target = self
+        action = #selector(invoke)
+        state = checked ? .on : .off
+        isEnabled = enabled
+    }
+
+    required init(coder: NSCoder) { fatalError("NativeMenuActionItem is created in code") }
+
+    @objc private func invoke() { perform() }
+}
+
+struct NativeMenuButton<Label: View>: View {
+    let makeMenu: () -> NSMenu
+    let accessibilityLabel: String
+    var accessibilityIdentifier: String? = nil
+    var help: String? = nil
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        HStack(spacing: 4) {
+            label()
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .semibold))
+        }
+        .accessibilityHidden(true)
+        .overlay {
+            MenuTrigger(makeMenu: makeMenu, accessibilityLabel: accessibilityLabel,
+                        accessibilityIdentifier: accessibilityIdentifier, help: help)
+        }
+    }
+
+    private struct MenuTrigger: NSViewRepresentable {
+        let makeMenu: () -> NSMenu
+        let accessibilityLabel: String
+        let accessibilityIdentifier: String?
+        let help: String?
+
+        func makeNSView(context: Context) -> TriggerButton {
+            let button = TriggerButton()
+            button.title = ""
+            button.isBordered = false
+            button.isTransparent = true
+            button.target = button
+            button.action = #selector(TriggerButton.openMenu)
+            button.setAccessibilityRole(.popUpButton)
+            return button
+        }
+
+        func updateNSView(_ button: TriggerButton, context: Context) {
+            button.makeMenu = makeMenu
+            button.isEnabled = context.environment.isEnabled
+            button.toolTip = help
+            button.setAccessibilityLabel(accessibilityLabel)
+            button.setAccessibilityIdentifier(accessibilityIdentifier)
+            button.setAccessibilityHelp(help)
+        }
+    }
+
+    private final class TriggerButton: NSButton {
+        var makeMenu: (() -> NSMenu)?
+
+        @objc func openMenu() {
+            guard let menu = makeMenu?(), window != nil else { return }
+            setAccessibilityExpanded(true)
+            defer { setAccessibilityExpanded(false) }
+            menu.popUp(positioning: nil, at: NSPoint(x: bounds.minX, y: bounds.minY - 4), in: self)
+        }
+    }
+}
 
 extension WorkbenchTheme {
     var colorScheme: ColorScheme { self == .dark ? .dark : .light }
