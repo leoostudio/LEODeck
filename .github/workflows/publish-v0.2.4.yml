@@ -14,7 +14,7 @@ concurrency:
 
 env:
   VERSION: 0.2.4
-  RELEASE_COMMIT: 06730f26232b83afd0f6c9bce9342da9782610e7
+  RELEASE_COMMIT: 04e1416753ec7d61fbd14ea3a2f2080345decb98
 
 jobs:
   publish:
@@ -41,9 +41,10 @@ jobs:
           else
             status=$?
             tail -n 100 "$build_log"
-            diagnostic=$(grep -m 1 -E 'error:|fatal error:|hdiutil:.*failed' "$build_log" || true)
-            diagnostic=${diagnostic//%/%25}
-            printf '::error::%s\n' "${diagnostic:-Release packaging exited with status $status}"
+            diagnostics=$(grep -E 'error:|hdiutil:.*failed' "$build_log" | awk '!seen[$0]++ && ++count <= 8' || true)
+            while IFS= read -r diagnostic; do
+              printf '::error::%s\n' "${diagnostic//%/%25}"
+            done <<< "${diagnostics:-Release packaging exited with status $status}"
             exit "$status"
           fi
           asset="$RUNNER_TEMP/LEO-Deck-$VERSION-arm64.dmg"
