@@ -1,0 +1,56 @@
+name: Publish LEO Deck 0.2.4 preview
+run-name: Publish LEO Deck 0.2.4 preview
+
+on:
+  push:
+    branches: [codex/publish-v0.2.4]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-leodeck-v0.2.4
+  cancel-in-progress: false
+
+env:
+  VERSION: 0.2.4
+
+jobs:
+  publish:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select and test the release source
+        run: |
+          set -euo pipefail
+          release_commit=$(git rev-parse "$GITHUB_SHA^1")
+          git checkout --detach "$release_commit"
+          cp ".github/release-notes-v$VERSION.md" "$RUNNER_TEMP/leodeck-release-notes.md"
+          xcodebuild -version
+          ./scripts/test-maintenance.command
+      - name: Build and verify the Apple Silicon disk image
+        run: |
+          set -euo pipefail
+          ./scripts/package-arm64.command
+          asset="$RUNNER_TEMP/LEO-Deck-$VERSION-arm64.dmg"
+          cp ".build/Distribution/LEO Deck-$VERSION-arm64.dmg" "$asset"
+          digest=$(shasum -a 256 "$asset" | cut -d ' ' -f 1)
+          printf '\n**DMG SHA-256**\n\n`%s`\n' "$digest" >> "$RUNNER_TEMP/leodeck-release-notes.md"
+      - name: Upload and publish the GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          asset="LEO-Deck-$VERSION-arm64.dmg"
+          gh release create "$tag" "$RUNNER_TEMP/$asset" \
+            --repo "$GITHUB_REPOSITORY" --target "$(git rev-parse HEAD)" \
+            --draft --prerelease --latest=false --title "LEO Deck $VERSION · Public Preview / 公开测试版" \
+            --notes-file "$RUNNER_TEMP/leodeck-release-notes.md"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,isPrerelease,assets \
+            | jq -e --arg asset "$asset" 'select(.isPrerelease and (.isDraft | not) and any(.assets[]; .name == $asset and .size > 0)) | .url'
