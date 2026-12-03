@@ -726,6 +726,11 @@ struct DesktopResourceSidebar: View {
 
     private var pins = DesktopSidebarPins()
 
+    init(workspace: DesktopWorkspace, openQuickCommands: @escaping () -> Void) {
+        self.workspace = workspace
+        self.openQuickCommands = openQuickCommands
+    }
+
     private struct NavigationItem: Identifiable {
         let id: String
         let title: String
@@ -982,6 +987,10 @@ struct DesktopResourcePinButton: View {
     let kind: DesktopResourceKind
     @Environment(\.colorScheme) private var scheme
     private var pins = DesktopSidebarPins()
+
+    init(kind: DesktopResourceKind) {
+        self.kind = kind
+    }
 
     var body: some View {
         if !DesktopSidebarPins.permanentKinds.contains(kind) {
