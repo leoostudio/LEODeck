@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -91,6 +92,25 @@ elif command == "get" and target == "jobs":
     emit({"items": [job("nightly-old-manual", owner, 1, True, 5), job("nightly-new-manual", owner, 2, True),
                     job("nightly-scheduled", owner, 3, False, 15 if not dev else None),
                     job("nightly-stale-manual", "old-uid", 4, True, 5)]})
+elif command == "get" and target == "secrets/tls":
+    assert namespace == "qa"
+    if not dev:
+        fail("Error from server (Forbidden): fixture secret cannot be read")
+    template = flag("-o")
+    identity = r'''go-template={{.metadata.name}}{{"\n"}}{{.metadata.namespace}}{{"\n"}}{{.metadata.uid}}{{"\n"}}'''
+    assert template.startswith(identity)
+    prefix = f"tls\nqa\n{context}-qa-Secret-tls\n"
+    fields = template.removeprefix(identity)
+    values = {"token": "Zml4dHVyZS10b2tlbg==", "binary": "/wA=", "empty": ""}
+    if fields == r'''{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}''':
+        print(prefix + "\n".join(values) + "\n", end="", flush=True)
+    else:
+        opening = '{{range $key, $value := .data}}{{if eq $key "'
+        closing = r'''"}}present{{"\n"}}{{$value}}{{end}}{{end}}'''
+        assert fields.startswith(opening) and fields.endswith(closing)
+        key = fields.removeprefix(opening).removesuffix(closing)
+        assert re.fullmatch(r"[a-zA-Z0-9._-]+", key), "the caller must select exactly one key"
+        print(prefix + ("present\n" + values[key] if key in values else ""), end="", flush=True)
 elif command == "auth" and any("cronjobs.batch/" in item or item == "pods/web" for item in args):
     record("auth", args=args)
     print("yes" if dev else "no", flush=True)

@@ -31,6 +31,7 @@ struct KubernetesConnection: Hashable, Sendable {
     var environmentOverrides = CommandEnvironmentOverrides()
     var configurationRevision: Int? = nil
 
+    /// Builds kubectl arguments using the selected context and the authentication environment captured for it.
     func command(_ arguments: [String], namespace: [String] = [], requestTimeout: String = "12s") -> Command {
         Command(executable: executable,
                 arguments: ["--context", context.name, "--request-timeout=\(requestTimeout)"] + namespace + arguments,

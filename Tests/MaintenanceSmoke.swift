@@ -1388,6 +1388,23 @@ struct MaintenanceSmoke {
         let secret = DesktopResourceReference(kind: .secrets, name: "tls", namespace: "qa", uid: "dev-fixture-qa-Secret-tls")
         let redacted = try await DesktopSnapshotCapture.yaml(secret, in: dev)
         check(redacted.contains("tls") && !redacted.contains("\ndata:"), "Secret snapshot contains metadata only")
+        let keys = try await DesktopResourceReader.secretKeys(for: secret, in: dev)
+        check(keys == ["binary", "empty", "token"], "Secret detail discovery returns key names only")
+        let token = try await DesktopResourceReader.secretValue(for: "token", resource: secret, in: dev)
+        let binary = try await DesktopResourceReader.secretValue(for: "binary", resource: secret, in: dev)
+        let empty = try await DesktopResourceReader.secretValue(for: "empty", resource: secret, in: dev)
+        check(token.value == "fixture-token" && token.format == .text && binary.value == "/wA="
+            && binary.format == .base64 && empty.value.isEmpty, "Explicit Secret reveal reads one key and preserves empty and binary entries")
+        try await expectError("读取资源失败") {
+            _ = try await DesktopResourceReader.secretValue(for: "missing", resource: secret, in: dev)
+        }
+        let replacedSecret = DesktopResourceReference(kind: .secrets, name: "tls", namespace: "qa", uid: "replacement")
+        try await expectError("环境已切换") {
+            _ = try await DesktopResourceReader.secretValue(for: "token", resource: replacedSecret, in: dev)
+        }
+        try await expectError("Kubernetes 权限") {
+            _ = try await DesktopResourceReader.secretKeys(for: secret, in: prod)
+        }
 
         func helm(_ connection: DesktopConnection) -> DesktopHelmReader {
             .init(executable: root.appendingPathComponent("helm-p4.py").path, connection: connection, namespace: qa)

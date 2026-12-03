@@ -66,6 +66,7 @@ struct DesktopWatchSource: Sendable {
     }
 
     func subscribe(version: String) throws -> DesktopWatchSubscription {
+        // Start from the list snapshot so the watch can deliver changes between the two requests.
         let command = request.connection.command(["get", "--raw", path(resourceVersion: version)], requestTimeout: "55s")
         return try WatchProcess.lines(command)
     }

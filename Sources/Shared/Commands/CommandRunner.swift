@@ -33,12 +33,14 @@ struct CommandResult: Sendable {
 }
 
 enum CommandRunner {
+    /// Captures CLI output in private temporary files and removes them after the command returns.
     static func run(_ command: Command, timeout: TimeInterval = 20) async throws -> CommandResult {
         try await Task.detached(priority: .userInitiated) {
             try runBlocking(command, timeout: timeout)
         }.value
     }
 
+    /// Uses bounded pipe capture for commands that handle Secrets or other sensitive data.
     static func runInMemory(_ command: Command, input: Data? = nil, timeout: TimeInterval = 20,
                             outputLimit: Int = 2 * 1024 * 1024) async throws -> CommandResult {
         try await Task.detached(priority: .userInitiated) {

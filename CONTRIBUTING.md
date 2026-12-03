@@ -9,6 +9,35 @@ Bug reports, translations, documentation, and code changes are welcome. Please f
 3. Follow the conventions of the files you edit. For user-facing strings, use the existing localization helpers and update `Sources/Resources/StudioEnglish.json` as needed.
 4. For Kubernetes changes, keep the selected context and namespace explicit, preserve read-only mode, and test against synthetic fixtures or a disposable cluster. Use synthetic identifiers in any examples and test data.
 
+## Source map
+
+The app builds as one Xcode target. The folders group code by responsibility and the Xcode navigator mirrors the source tree.
+
+| Folder | Responsibility |
+| --- | --- |
+| [App](Sources/App) | AppKit lifecycle, application menu, About window, and update checks |
+| [Desktop/Workspace](Sources/Desktop/Workspace) | Per-window scope, selection, navigation, and split layout |
+| [Desktop/ResourceBrowser](Sources/Desktop/ResourceBrowser) | Resource rows and readers, API discovery, watches, table columns, and resource search |
+| [Desktop/Inspector](Sources/Desktop/Inspector) | Resource details, relationships, X-Ray, Pod metrics, and RBAC |
+| [Desktop/Operations](Sources/Desktop/Operations) | Resource changes, workload maintenance, batch and node actions, and forward presets |
+| [Desktop/Sessions](Sources/Desktop/Sessions) | Logs and local or in-container terminals |
+| [Desktop/Tools](Sources/Desktop/Tools) | Cluster health, Helm, and resource snapshots |
+| [Desktop/Settings](Sources/Desktop/Settings) | Settings windows, context preferences, and quick-action editing |
+| [MenuBar/Workbench](Sources/MenuBar/Workbench) | Menu panel, its status presentation, and the quick-action grid |
+| [MenuBar/Configuration](Sources/MenuBar/Configuration) · [MenuBar/Diagnostics](Sources/MenuBar/Diagnostics) | ConfigMap and Secret editors, command forms and results, logs, and Pod details |
+| [Kubernetes](Sources/Kubernetes) | Scoped command construction, [configuration](Sources/Kubernetes/Configuration) reads and writes, [operations](Sources/Kubernetes/Operations), and [diagnostic models](Sources/Kubernetes/Diagnostics) |
+| [Shared](Sources/Shared) | [Workbench state](Sources/Shared/Workbench), [CLI execution](Sources/Shared/Commands), [toolchain and preferences](Sources/Shared/Environment), [localization and presentation](Sources/Shared/Presentation), and [text views](Sources/Shared/Text) |
+| [Resources](Sources/Resources) | Bundle metadata, assets, and English translation strings |
+| [Tests](Tests) and [scripts](scripts) | Smoke tests, synthetic CLI fixtures, and build and packaging scripts |
+
+## Key code paths
+
+- **App and window state.** The app delegate creates one shared `WorkbenchModel` for tool discovery and preferences. Each desktop window owns its own `DesktopWorkspace` and can select a different context or namespace. Keep window-specific state in the workspace and resolve commands from that window's connection. [App entry point](Sources/App/LEOStudioApp.swift), [shared model](Sources/Shared/Workbench/WorkbenchModel.swift), [desktop workspace](Sources/Desktop/Workspace/DesktopWorkspace.swift)
+- **Resource reads and watches.** The list request captures the connection, resource kind, namespace, and filters sent to Kubernetes. The workspace checks the request and its revision before publishing results. A watch starts from the list snapshot's Kubernetes resource version, while selection and search results also carry their scope. [Workspace state](Sources/Desktop/Workspace/DesktopWorkspace.swift), [watch source](Sources/Desktop/ResourceBrowser/DesktopResourceWatch.swift), [resource search](Sources/Desktop/ResourceBrowser/DesktopResourceFinder.swift)
+- **Command execution.** Build Kubernetes commands from a `KubernetesConnection` to carry the selected context, authentication environment, and request timeout. The regular runner uses temporary files for CLI output. Use `runInMemory` for inputs and outputs that may contain credentials or Secret contents. [Connection](Sources/Kubernetes/KubernetesConnection.swift), [command runner](Sources/Shared/Commands/CommandRunner.swift)
+- **Writes and confirmations.** The UI prepares a scoped preview, then checks scope and read-only settings again before submission. Preserve resource identity and version preconditions when extending write paths. YAML inputs follow the configuration parser and review flow. [Resource operations](Sources/Kubernetes/Operations/ResourceMutations.swift), [configuration writes](Sources/Kubernetes/Configuration/KubernetesConfiguration.swift), [YAML parser and batch review](Sources/Kubernetes/Configuration/KubernetesConfigurationYAML.swift)
+- **Localization and verification.** Add user-facing strings through `studioText` and update the English string table. When adding a Swift file, include it in the Xcode target and update the explicit smoke-test source list if the suite uses it. Run both the shared Xcode scheme and the smoke test. The smoke suite compiles selected production sources and uses CLI fixtures for local coverage. [Localization helpers](Sources/Shared/Presentation/StudioLanguage.swift), [English strings](Sources/Resources/StudioEnglish.json), [smoke script](scripts/test-maintenance.command), [CI workflow](.github/workflows/ci.yml)
+
 ## Open a pull request
 
 Keep the change focused and describe the user-visible behavior and how you verified it. Include screenshots for relevant UI changes, with cluster names, identifiers, and credentials removed. Include the macOS and Xcode versions when reporting build or runtime issues. By submitting a contribution, you agree to license it under the repository's [Apache-2.0 license](LICENSE).

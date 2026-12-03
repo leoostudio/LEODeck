@@ -2,12 +2,6 @@ import Combine
 import Foundation
 import SwiftUI
 
-enum DesktopSidebarMode: String {
-    case expanded, icons
-
-    static let defaultsKey = "desktop.sidebarMode"
-}
-
 struct DesktopConfigurationEdit: Identifiable {
     let id = UUID()
     let connection: DesktopConnection
@@ -28,6 +22,8 @@ struct DesktopTerminalAction: Identifiable {
 
 enum DesktopInspectorTab: String, CaseIterable, Identifiable {
     case overview = "概览"
+    case data = "数据"
+    case metadata = "元数据"
     case events = "事件"
     case yaml = "YAML"
     case describe = "Describe"
@@ -35,6 +31,14 @@ enum DesktopInspectorTab: String, CaseIterable, Identifiable {
     case relations = "关联资源"
 
     var id: Self { self }
+}
+
+struct DesktopRelationInspection: Identifiable {
+    let id = UUID()
+    let target: DesktopResourceReference
+    let connection: DesktopConnection
+    var row: DesktopResourceRow?
+    var issue: String?
 }
 
 enum DesktopSessionTab: String, CaseIterable, Identifiable {
@@ -85,6 +89,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var xrayIssue: String?
     @Published private(set) var rbacSubjectRequest: DesktopRBACSubjectRequest?
     @Published private(set) var foundResource: DesktopResourceRow?
+    @Published private(set) var relationInspection: DesktopRelationInspection?
     @Published var showingResourceCatalog = false
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
@@ -95,22 +100,20 @@ final class DesktopWorkspace: ObservableObject {
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
-            if oldValue != selection, foundResource == nil { inspectorTab = .overview }
-            if selection == nil, foundResource == nil { compactInspectorOpen = false }
+            if oldValue != selection, foundResource == nil, xrayRequest == nil {
+                dismissRelationInspection()
+                if oldValue == nil || selection == nil { inspectorTab = .overview }
+            }
+            if selection == nil, foundResource == nil, xrayRequest == nil { compactInspectorOpen = false }
         }
     }
     @Published var inspectorTab = DesktopInspectorTab.overview
     @Published var activeLog: DesktopLogSession.ID?
     @Published var sessionsVisible = false
-    @Published var showingInspector = false
+    @Published var showingInspector = true
     @Published var compactResourceLayout = false
     @Published var compactInspectorOpen = false
     @Published var showingSidebar = true
-    @Published var sidebarMode = UserDefaults.standard.string(forKey: DesktopSidebarMode.defaultsKey)
-        .flatMap(DesktopSidebarMode.init(rawValue:)) ?? .expanded {
-        didSet { UserDefaults.standard.set(sidebarMode.rawValue, forKey: DesktopSidebarMode.defaultsKey) }
-    }
-    private(set) var automaticallyOpensInspector = true
     @Published var resourceFinder: DesktopResourceFinderRequest?
     @Published var showingNamespaceEntry = false
     @Published var findRequest = 0
@@ -147,6 +150,21 @@ final class DesktopWorkspace: ObservableObject {
     private var previousKinds: [DesktopResourceKind] = []
     private var history: [NavigationStep] = []
     private var restoringTab: DesktopInspectorTab?
+    private var relationHistory: [RelationStep] = []
+
+    private struct RelationStep {
+        let source: DesktopResourceReference
+        let inspection: DesktopRelationInspection?
+        let tab: DesktopInspectorTab
+        let filters: RelationFilters?
+    }
+
+    private struct RelationFilters {
+        let search: String
+        let mode: DesktopSearchMode
+        let inverted: Bool
+        let warningsOnly: Bool
+    }
 
     private struct NavigationStep {
         let request: DesktopListRequest
@@ -193,6 +211,10 @@ final class DesktopWorkspace: ObservableObject {
         if !disabled.isEmpty {
             history.removeAll { !showsResource($0.request.kind) }
             canNavigateBack = !history.isEmpty
+            if let relationInspection, !showsResource(relationInspection.target.kind)
+                || relationHistory.contains(where: { !showsResource($0.source.kind) }) {
+                dismissRelationInspection()
+            }
         }
         if !showsResource(kind) {
             nodeMaintenance = nil
@@ -215,27 +237,32 @@ final class DesktopWorkspace: ObservableObject {
 
     var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
 
+    var hasResourceBrowser: Bool {
+        !showingPulse && auxiliaryPage == nil && xrayRequest == nil && rbacSubjectRequest == nil
+    }
+
     var hasInspectorContent: Bool {
-        foundResource != nil || xrayRequest != nil || (!showingPulse && auxiliaryPage == nil && rbacSubjectRequest == nil
-            && selectedRow != nil && connection != nil)
+        relationInspection != nil || foundResource != nil || xrayRequest != nil
+            || (hasResourceBrowser && selectedRow != nil && connection != nil)
+    }
+
+    var canShowInspector: Bool {
+        if hasResourceBrowser && batchMode && foundResource == nil { return false }
+        return compactResourceLayout ? hasInspectorContent : hasResourceBrowser || hasInspectorContent
     }
 
     var isInspectorVisible: Bool {
-        showingInspector && !sessionPaneExpanded && (!compactResourceLayout || (compactInspectorOpen && hasInspectorContent))
+        showingInspector && !sessionPaneExpanded && canShowInspector && (!compactResourceLayout || compactInspectorOpen)
     }
 
+    var usesResourceList: Bool { hasResourceBrowser && !batchMode && !compactResourceLayout && isInspectorVisible }
+
     func inspectSelection(tab: DesktopInspectorTab? = nil) {
+        dismissRelationInspection()
         dismissFoundResource()
         if let tab { inspectorTab = tab }
         showingInspector = true
         compactInspectorOpen = compactResourceLayout
-    }
-
-    func hideInspector() {
-        dismissFoundResource()
-        automaticallyOpensInspector = false
-        showingInspector = false
-        compactInspectorOpen = false
     }
 
     @discardableResult
@@ -244,6 +271,7 @@ final class DesktopWorkspace: ObservableObject {
         guard !closed, self.connection == connection, namespace == workspaceNamespace,
               DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
               Self.validNamespace(row.namespace) else { return false }
+        dismissRelationInspection()
         if sessionPaneExpanded { sessionPaneExpanded = false }
         foundResource = row
         inspectorTab = .overview
@@ -254,8 +282,78 @@ final class DesktopWorkspace: ObservableObject {
 
     func dismissFoundResource() {
         guard foundResource != nil else { return }
+        clearRelationInspection()
         foundResource = nil
         inspectorTab = .overview
+    }
+
+    var relationBackTarget: DesktopResourceReference? { relationHistory.last?.source }
+
+    var relationPath: [DesktopResourceReference] { relationHistory.map(\.source) }
+
+    private var inspectedResource: DesktopResourceReference? {
+        if let relationInspection { return relationInspection.row?.reference }
+        if let foundResource { return foundResource.reference }
+        if xrayRequest != nil { return xrayRow?.reference }
+        return hasResourceBrowser ? selectedRow?.reference : nil
+    }
+
+    func inspectRelation(_ target: DesktopResourceReference, from source: DesktopResourceReference, in connection: DesktopConnection) {
+        guard !closed, connection == self.connection, source == inspectedResource, source != target,
+              showsResource(target.kind), KubernetesResourceKind.validName(target.name),
+              target.kind.clusterScoped ? target.namespace.isEmpty : Self.validNamespace(target.namespace) else { return }
+        let filters = relationHistory.isEmpty && foundResource == nil && hasResourceBrowser
+            ? RelationFilters(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly) : nil
+        relationHistory.append(.init(source: source, inspection: relationInspection, tab: inspectorTab, filters: filters))
+        relationInspection = .init(target: target, connection: connection)
+        inspectorTab = .overview
+        sessionPaneExpanded = false
+        showingInspector = true
+        compactInspectorOpen = compactResourceLayout
+    }
+
+    func loadRelationInspection(_ inspection: DesktopRelationInspection) async {
+        guard currentRelationInspection(inspection), relationInspection?.row == nil, relationInspection?.issue == nil else { return }
+        do {
+            let row = try await DesktopResourceReader.row(inspection.target, in: inspection.connection)
+            guard currentRelationInspection(inspection) else { return }
+            relationInspection?.row = row
+        } catch {
+            guard currentRelationInspection(inspection) else { return }
+            relationInspection?.issue = error.localizedDescription
+        }
+    }
+
+    private func currentRelationInspection(_ inspection: DesktopRelationInspection) -> Bool {
+        !closed && !Task.isCancelled && connection == inspection.connection && relationInspection?.id == inspection.id
+    }
+
+    func retryRelationInspection() {
+        guard let inspection = relationInspection, inspection.issue != nil else { return }
+        relationInspection = .init(target: inspection.target, connection: inspection.connection)
+    }
+
+    func navigateBackInInspector() {
+        guard let step = relationHistory.popLast() else { return }
+        if let filters = step.filters, let selection, !filteredRows.contains(where: { $0.id == selection }) {
+            search = filters.search
+            searchMode = filters.mode
+            invertSearch = filters.inverted
+            warningsOnly = filters.warningsOnly
+        }
+        relationInspection = step.inspection
+        inspectorTab = step.tab
+    }
+
+    func dismissRelationInspection() {
+        guard let root = relationHistory.first else { return }
+        clearRelationInspection()
+        inspectorTab = root.tab
+    }
+
+    private func clearRelationInspection() {
+        relationHistory.removeAll()
+        if relationInspection != nil { relationInspection = nil }
     }
 
     var resourceSearch: DesktopResourceSearch { .init(search, mode: searchMode, inverted: invertSearch) }
@@ -389,6 +487,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func setKind(_ value: DesktopResourceKind) {
         guard showsResource(value) else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         if showingPulse { showingPulse = false }
         closeAuxiliary()
@@ -541,6 +640,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func setBatchMode(_ enabled: Bool) {
+        if enabled && !readOnly && !batchMode { dismissFoundResource() }
         batchMode = enabled && !readOnly
         if !batchMode { clearBatchMarks() }
     }
@@ -750,6 +850,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openXRay(_ row: DesktopResourceRow) {
         guard let connection, filledRequest == request, rows.contains(where: { $0.reference == row.reference }) else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         closeAuxiliary()
         let request = DesktopXRayRequest(connection: connection, namespace: namespace, root: row.reference)
@@ -764,6 +865,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func inspectXRay(_ resource: DesktopResourceReference, request: DesktopXRayRequest) {
         guard showsResource(resource.kind), xrayRequest == request, connection == request.connection else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         if compactResourceLayout { inspectSelection() }
         guard xraySelection != resource else { return }
@@ -787,6 +889,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func closeXRay() {
         guard xrayRequest != nil else { return }
+        dismissRelationInspection()
         xrayRequest = nil
         xraySelection = nil
         xrayRow = nil
@@ -796,6 +899,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openRBACSubjects(_ subject: DesktopRBACSubject? = nil, checkResource: DesktopResourceReference? = nil) {
         guard shows(.rbac), let connection else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
         closeAuxiliary()
@@ -809,6 +913,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openPulse() {
         guard shows(.tools) else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
         closeRBACSubjects()
@@ -818,6 +923,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openAuxiliary(_ page: DesktopAuxiliaryPage) {
         guard shows(.tools) else { return }
+        dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
         closeRBACSubjects()
@@ -947,9 +1053,15 @@ final class DesktopWorkspace: ObservableObject {
         selectPending(reportMissing: true)
     }
 
+    func canOpenLog(_ row: DesktopResourceRow) -> Bool {
+        guard !closed, let connection, row.reference.kind == .pods, row.pod != nil else { return false }
+        if filledRequest == request, rows.contains(where: { $0.reference == row.reference }) { return true }
+        return relationInspection?.connection == connection && relationInspection?.row?.reference == row.reference
+            && (namespace == .all || namespace == .named(row.namespace))
+    }
+
     func openLog(_ row: DesktopResourceRow, container: String? = nil, previous: Bool = false, range: PodLogRange? = nil) {
-        guard let connection, let pod = row.pod, filledRequest == request,
-              rows.contains(where: { $0.id == row.id }) else { return }
+        guard let connection, let pod = row.pod, canOpenLog(row) else { return }
         let session: DesktopLogSession
         if let existing = logs.first(where: { $0.connection == connection && $0.target == row.reference }) {
             session = existing
@@ -981,6 +1093,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func close() {
         closed = true
+        clearRelationInspection()
         localTerminal?.stop()
         localTerminal = nil
         betaUpdates?.cancel()
@@ -991,6 +1104,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func clearResult(preservingPage: Bool = false) {
+        clearRelationInspection()
         dismissFoundResource()
         stopWatch()
         if !preservingPage {
@@ -1027,6 +1141,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func current(_ pending: DesktopListRequest, revision: Int) -> Bool {
+        // Recheck after an await so a prior scope or refresh cannot publish over the current list.
         !closed && !Task.isCancelled && request == pending && self.revision == revision
     }
 

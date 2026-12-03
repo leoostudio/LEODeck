@@ -12,7 +12,7 @@ enum DesktopRelationCategory {
 
     init(label: String) {
         switch label {
-        case "服务端点", "服务后端": self = .network
+        case "服务端点", "服务后端", "匹配的 Service": self = .network
         case "引用的配置", "引用此配置的 Pod", "绑定的角色", "授权绑定": self = .configuration
         default: self = .reference
         }
@@ -66,6 +66,24 @@ struct DesktopResourceRelations: Sendable {
             links += access.links
             if let issue = access.issue { issues.append(issue) }
         }
+        if source.kind == .pods && !tree {
+            async let deployment = deploymentOwner(of: row, in: connection)
+            async let services = matchingServices(for: row, in: connection)
+            do {
+                if let owner = try await deployment { links.append(.init(label: "上级资源", target: owner)) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                issues.append(error.localizedDescription)
+            }
+            do {
+                links += try await services.map { .init(label: "匹配的 Service", target: $0) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                issues.append(error.localizedDescription)
+            }
+        }
 
         do {
             let targets: [DesktopResourceReference]
@@ -94,13 +112,7 @@ struct DesktopResourceRelations: Sendable {
                 targets = try await usedBy(source, in: connection)
                 label = "引用此配置的 Pod"
             case .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs:
-                if tree && source.kind == .deployments {
-                    targets = try await DesktopResourceReader.list(.replicasets, in: connection, namespace: .named(source.namespace))
-                        .filter { source.uid != nil && $0.owner?.uid == source.uid && $0.owner?.kind == .deployments }
-                        .map(\.reference)
-                } else {
-                    targets = try await descendants(of: source, in: connection)
-                }
+                targets = try await children(of: source, in: connection)
                 label = "下级资源"
             default:
                 targets = []
@@ -128,24 +140,31 @@ struct DesktopResourceRelations: Sendable {
         }
     }
 
-    static func descendants(of owner: DesktopResourceReference, in connection: DesktopConnection)
+    private static func deploymentOwner(of row: DesktopResourceRow, in connection: DesktopConnection)
+        async throws -> DesktopResourceReference? {
+        guard let replicaSet = row.owner, replicaSet.kind == .replicasets, replicaSet.uid != nil else { return nil }
+        let parent = try await DesktopResourceReader.row(replicaSet, in: connection)
+        return parent.owner?.kind == .deployments ? parent.owner : nil
+    }
+
+    private static func matchingServices(for row: DesktopResourceRow, in connection: DesktopConnection)
         async throws -> [DesktopResourceReference] {
-        guard let uid = owner.uid, !owner.namespace.isEmpty else { return [] }
-        let namespace = DesktopNamespace.named(owner.namespace)
-        if owner.kind == .cronjobs {
-            return try await jobsOwned(by: owner, in: connection).map(\.reference)
-        }
-        async let pods = DesktopResourceReader.list(.pods, in: connection, namespace: namespace)
-        if owner.kind == .deployments {
-            let replicas = try await DesktopResourceReader.list(.replicasets, in: connection, namespace: namespace)
-                .filter { $0.owner?.uid == uid && $0.owner?.kind == .deployments }
-            let ownerUIDs = Set(replicas.compactMap { $0.reference.uid })
-            let matching = try await pods.filter { pod in
-                pod.owner?.kind == .replicasets && pod.owner?.uid.map(ownerUIDs.contains) == true
+        guard !row.labels.isEmpty, KubernetesResourceKind.validNamespace(row.namespace) else { return [] }
+        return try await DesktopResourceReader.list(.services, in: connection, namespace: .named(row.namespace))
+            .filter { service in
+                !service.serviceSelector.isEmpty && service.serviceSelector.allSatisfy { row.labels[$0.key] == $0.value }
             }
-            return replicas.map(\.reference) + matching.map(\.reference)
+            .map(\.reference)
+    }
+
+    private static func children(of owner: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> [DesktopResourceReference] {
+        let kind: DesktopResourceKind = switch owner.kind {
+        case .deployments: .replicasets
+        case .cronjobs: .jobs
+        default: .pods
         }
-        return try await pods.filter { $0.owner?.uid == uid && $0.owner?.kind == owner.kind }.map(\.reference)
+        return try await owned(kind, by: owner, in: connection).map(\.reference)
     }
 
     static func cronJobRunHistory(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> CronJobRunHistory {
@@ -158,9 +177,15 @@ struct DesktopResourceRelations: Sendable {
     }
 
     private static func jobsOwned(by owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
-        guard owner.kind == .cronjobs, let uid = owner.uid, !owner.namespace.isEmpty else { return [] }
-        return try await DesktopResourceReader.list(.jobs, in: connection, namespace: .named(owner.namespace))
-            .filter { $0.owner?.uid == uid && $0.owner?.kind == .cronjobs }
+        guard owner.kind == .cronjobs else { return [] }
+        return try await owned(.jobs, by: owner, in: connection)
+    }
+
+    private static func owned(_ kind: DesktopResourceKind, by owner: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> [DesktopResourceRow] {
+        guard let uid = owner.uid, KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
+        return try await DesktopResourceReader.list(kind, in: connection, namespace: .named(owner.namespace))
+            .filter { $0.owner?.uid == uid && $0.owner?.kind == owner.kind && $0.owner?.name == owner.name }
     }
 
     private struct EndpointSlice: Decodable {

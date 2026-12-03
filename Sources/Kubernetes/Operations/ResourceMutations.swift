@@ -98,6 +98,7 @@ enum ResourceMutations {
     private static let editableMetadata = ["annotations", "labels"]
     private static let appliedConfiguration = "kubectl.kubernetes.io/last-applied-configuration"
 
+    /// Captures the permitted target's UID and resource version for the confirmation and write.
     static func prepare(_ request: ResourceMutationRequest) async throws -> ResourceMutationPreview {
         let target = request.target
         let resource = target.resource

@@ -323,6 +323,7 @@ struct DesktopEventDetail: Sendable {
 
 struct DesktopWorkloadProgress: Sendable {
     let desired: Int?
+    let current: Int?
     let updated: Int?
     let ready: Int?
     let available: Int?
@@ -332,11 +333,13 @@ struct DesktopWorkloadProgress: Sendable {
         switch kind {
         case .deployments, .replicasets, .statefulsets:
             desired = spec["replicas"] as? Int
+            current = state["replicas"] as? Int
             updated = state["updatedReplicas"] as? Int
             ready = state["readyReplicas"] as? Int
             available = state["availableReplicas"] as? Int
         case .daemonsets:
             desired = state["desiredNumberScheduled"] as? Int
+            current = state["currentNumberScheduled"] as? Int
             updated = state["updatedNumberScheduled"] as? Int
             ready = state["numberReady"] as? Int
             available = state["numberAvailable"] as? Int
@@ -348,6 +351,84 @@ struct DesktopWorkloadProgress: Sendable {
         } else {
             currentGeneration = nil
         }
+    }
+}
+
+enum DesktopWorkloadDetails: Sendable {
+    struct Rollout: Sendable {
+        let strategy: String?
+        let maxSurge: String?
+        let maxUnavailable: String?
+        let revision: String?
+        let images: [String]
+    }
+
+    struct ReplicaTemplate: Sendable {
+        let selectors: [String]
+        let images: [String]
+    }
+
+    struct JobRun: Sendable {
+        let completions: Int?
+        let succeeded: Int?
+        let active: Int?
+        let failed: Int?
+        let started: Date?
+        let finished: Date?
+        let images: [String]
+    }
+
+    struct Schedule: Sendable {
+        let active: Int?
+        let concurrencyPolicy: String?
+        let lastSuccessful: Date?
+    }
+
+    case deployment(Rollout)
+    case replicaSet(ReplicaTemplate)
+    case job(JobRun)
+    case cronJob(Schedule)
+
+    init?(kind: DesktopResourceKind, spec: [String: Any], status: [String: Any], annotations: [String: String]) {
+        switch kind {
+        case .deployments:
+            let strategy = spec["strategy"] as? [String: Any]
+            let rolling = strategy?["rollingUpdate"] as? [String: Any]
+            self = .deployment(.init(strategy: strategy?["type"] as? String,
+                maxSurge: Self.scalar(rolling?["maxSurge"]), maxUnavailable: Self.scalar(rolling?["maxUnavailable"]),
+                revision: annotations["deployment.kubernetes.io/revision"], images: Self.images(in: spec)))
+        case .replicasets:
+            let selector = spec["selector"] as? [String: Any]
+            let matchLabels = selector?["matchLabels"] as? [String: String] ?? [:]
+            var terms = matchLabels.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+            for expression in selector?["matchExpressions"] as? [[String: Any]] ?? [] {
+                guard let key = expression["key"] as? String, let op = expression["operator"] as? String else { continue }
+                let values = expression["values"] as? [String] ?? []
+                terms.append(values.isEmpty ? "\(key) \(op)" : "\(key) \(op) (\(values.joined(separator: ", ")))")
+            }
+            self = .replicaSet(.init(selectors: terms, images: Self.images(in: spec)))
+        case .jobs:
+            self = .job(.init(completions: spec["completions"] as? Int,
+                succeeded: status["succeeded"] as? Int, active: status["active"] as? Int, failed: status["failed"] as? Int,
+                started: DesktopCronJobTiming.timestamp(status["startTime"] as? String),
+                finished: DesktopCronJobTiming.timestamp(status["completionTime"] as? String), images: Self.images(in: spec)))
+        case .cronjobs:
+            self = .cronJob(.init(active: (status["active"] as? [[String: Any]])?.count,
+                concurrencyPolicy: spec["concurrencyPolicy"] as? String,
+                lastSuccessful: DesktopCronJobTiming.timestamp(status["lastSuccessfulTime"] as? String)))
+        default:
+            return nil
+        }
+    }
+
+    private static func scalar(_ value: Any?) -> String? {
+        (value as? String) ?? (value as? Int)?.description
+    }
+
+    private static func images(in spec: [String: Any]) -> [String] {
+        let template = spec["template"] as? [String: Any]
+        let pod = template?["spec"] as? [String: Any]
+        return (pod?["containers"] as? [[String: Any]] ?? []).compactMap { $0["image"] as? String }
     }
 }
 
@@ -364,6 +445,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var owner: DesktopResourceReference? = nil
     var access: DesktopRBACDetails? = nil
     var configurationReferences: Set<DesktopResourceReference> = []
+    var serviceSelector: [String: String] = [:]
     var containerResources: [String: (requests: DesktopCompute, limits: DesktopCompute)] = [:]
     var node: String? = nil
     var ready = ""
@@ -372,6 +454,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var tableFields: [String: String] = [:]
     var eventDetail: DesktopEventDetail?
     var workloadProgress: DesktopWorkloadProgress?
+    var workloadDetails: DesktopWorkloadDetails?
     private var reportedStatus: StudioStatus?
 
     var id: String { reference.uid ?? "\(namespace)/\(reference.name)" }
@@ -435,6 +518,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
         workloadProgress = .init(kind: kind, metadata: metadata, spec: spec, state: state)
+        workloadDetails = .init(kind: kind, spec: spec, status: state, annotations: annotations)
         ready = pod?.ready ?? ""
         restarts = pod?.restartCount ?? 0
         node = kind == .pods ? spec["nodeName"] as? String : nil
@@ -448,6 +532,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
             }
         }
         if kind.group == .access { access = DesktopRBACDetails(object, source: reference) }
+        if kind == .services { serviceSelector = spec["selector"] as? [String: String] ?? [:] }
         if kind == .pods {
             configurationReferences = Self.configurationReferences(in: spec, namespace: namespace)
             for key in ["containers", "initContainers", "ephemeralContainers"] {
@@ -650,6 +735,54 @@ enum DesktopResourceReader {
     static func text(_ arguments: [String], in connection: DesktopConnection,
                      namespace: [String] = []) async throws -> String {
         String(decoding: try await read(connection.command(arguments, namespace: namespace)), as: UTF8.self).trimmed
+    }
+
+    static func secretKeys(for resource: DesktopResourceReference, in connection: DesktopConnection) async throws -> [String] {
+        let fields = #"{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}"#
+        let output = try await secretOutput(for: resource, in: connection, fields: fields)
+        return output.filter { !$0.isEmpty }.sorted()
+    }
+
+    static func secretValue(for key: String, resource: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> ConfigurationEntry {
+        guard key.range(of: #"\A[a-zA-Z0-9._-]+\z"#, options: .regularExpression) != nil else {
+            throw ConfigurationFailure.invalidKey
+        }
+        let fields = #"{{range $key, $value := .data}}{{if eq $key "\#(key)"}}present{{"\n"}}{{$value}}{{end}}{{end}}"#
+        let output = try await secretOutput(for: resource, in: connection, fields: fields)
+        guard output.count == 2, output[0] == "present" else { throw ConfigurationFailure.read }
+        let display = KubernetesConfiguration.displaySecretValue(output[1])
+        return ConfigurationEntry(section: .data, format: display.format, key: key, value: display.value)
+    }
+
+    private static func secretOutput(for resource: DesktopResourceReference, in connection: DesktopConnection, fields: String)
+        async throws -> [String] {
+        guard resource.kind == .secrets, let uid = resource.uid, !uid.isEmpty,
+              KubernetesResourceKind.validName(resource.name), KubernetesResourceKind.validNamespace(resource.namespace)
+        else { throw ConfigurationFailure.environmentChanged }
+        let namespace = DesktopNamespace.named(resource.namespace).listArguments
+        let identity = #"{{.metadata.name}}{{"\n"}}{{.metadata.namespace}}{{"\n"}}{{.metadata.uid}}{{"\n"}}"#
+        let command = connection.command(
+            ["get", resource.qualifiedName, "-o", "go-template=" + identity + fields], namespace: namespace)
+        // Keep kubectl diagnostics and any response content out of ordinary error displays.
+        let result: CommandResult
+        do {
+            result = try await CommandRunner.runInMemory(command, timeout: 16, outputLimit: 2 * 1024 * 1024)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ConfigurationFailure.read
+        }
+        try Task.checkCancellation()
+        if !result.succeeded || result.truncated {
+            if result.errorText.localizedCaseInsensitiveContains("forbidden") { throw ConfigurationFailure.permission }
+            throw ConfigurationFailure.read
+        }
+        let lines = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.count >= 4, lines[0] == resource.name, lines[1] == resource.namespace, lines[2] == uid else {
+            throw ConfigurationFailure.environmentChanged
+        }
+        return lines.dropFirst(3).map(String.init)
     }
 
     static func namespaces(in connection: DesktopConnection) async throws -> [String] {

@@ -18,9 +18,22 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \
     "$project_root/Sources/App/StudioUpdates.swift" \
-    "$project_root/Sources/Shared/"{AWSIntegration,CommandRunner,DeckBrand,Environment,StudioLanguage,StudioStatus,WorkbenchModel,PodLogPresentation,QuickActions,DesktopSearchShortcut,YAMLSyntax}.swift \
-    "$project_root/Sources/MenuBar/MenuBarPresentation.swift" \
-    "$project_root/Sources/Kubernetes/"{CommandResultPresentation,PodDescribe,WorkloadMaintenance,MaintenanceSessions,KubernetesConnection,KubernetesConfiguration,KubernetesConfigurationYAML,ResourceMutations,NodeMaintenance,BatchResourceOperations}.swift \
-    "$project_root/Sources/Desktop/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopResourceWatch,DesktopPodMetrics,DesktopPTY,DesktopLocalTerminal,DesktopP4Models,DesktopResourceSnapshots,DesktopHelmReader}.swift
+    "$project_root/Sources/Shared/Environment/"{AWSIntegration,Environment}.swift \
+    "$project_root/Sources/Shared/Commands/CommandRunner.swift" \
+    "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
+    "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
+    "$project_root/Sources/Desktop/Workspace/DesktopSearchShortcut.swift" \
+    "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
+    "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
+    "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
+    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,NodeMaintenance,BatchResourceOperations}.swift \
+    "$project_root/Sources/Kubernetes/KubernetesConnection.swift" \
+    "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
+    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns}.swift \
+    "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics}.swift \
+    "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal}.swift \
+    "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \
+    "$project_root/Sources/Desktop/Settings/DesktopContextPreferences.swift" \
+    "$project_root/Sources/Desktop/Tools/"{DesktopResourceSnapshots,DesktopHelmReader}.swift
 PATH="$python_directory:/usr/bin:/bin" \
     "$test_app/Contents/MacOS/maintenance-smoke" "$run_directory" -studioLanguage simplifiedChinese

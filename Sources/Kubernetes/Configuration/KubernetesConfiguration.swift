@@ -93,8 +93,12 @@ struct KubernetesConfiguration: Decodable {
     }
 
     func display(_ value: String, section: ConfigurationSection) -> (value: String, format: ConfigurationFormat) {
-        if !isSecret && section == .data { return (value, .text) }
-        if isSecret, let display = Data(base64Encoded: value).flatMap({ String(data: $0, encoding: .utf8) }),
+        if isSecret { return Self.displaySecretValue(value) }
+        return (value, section == .data ? .text : .base64)
+    }
+
+    static func displaySecretValue(_ value: String) -> (value: String, format: ConfigurationFormat) {
+        if let display = Data(base64Encoded: value).flatMap({ String(data: $0, encoding: .utf8) }),
            display.unicodeScalars.allSatisfy({ $0.value >= 32 || [9, 10, 13].contains($0.value) }) {
             return (display, .text)
         }
@@ -404,6 +408,7 @@ extension WorkbenchModel {
         } catch {
             throw ConfigurationFailure.uncertainWrite
         }
+        // The API may have accepted the write even when the client loses or truncates the response.
         if result.timedOut || result.truncated { throw ConfigurationFailure.uncertainWrite }
         if !result.succeeded {
             let message = result.errorText.lowercased()

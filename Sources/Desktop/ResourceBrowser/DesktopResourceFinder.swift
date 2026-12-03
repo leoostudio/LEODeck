@@ -7,15 +7,13 @@ struct DesktopResourceFinderRequest: Identifiable {
 }
 
 struct DesktopResourceFinder: View {
-    let connection: DesktopConnection
-    let workspaceNamespace: DesktopNamespace
-    let namespaces: [String]
+    @ObservedObject var workspace: DesktopWorkspace
+    let scope: DesktopResourceFinderRequest
     let updateSearch: (DesktopResourceSearchHistory.Query) -> Void
-    let showDetails: (DesktopResourceRow) -> Bool
+    let closeFinder: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @Binding private var historyData: Data
+    @AppStorage(DesktopResourceSearchHistory.storageKey) private var historyData = Data()
     @ScaledMetric(relativeTo: .callout) private var resultRowHeight: CGFloat = 40
     @ScaledMetric(relativeTo: .caption) private var labelRowHeight: CGFloat = 24
     @ScaledMetric(relativeTo: .caption) private var groupHeadingHeight: CGFloat = 22
@@ -49,17 +47,18 @@ struct DesktopResourceFinder: View {
         let issues: [String]
     }
 
-    init(connection: DesktopConnection, workspaceNamespace: DesktopNamespace, namespaces: [String], historyData: Binding<Data>,
-         updateSearch: @escaping (DesktopResourceSearchHistory.Query) -> Void,
-         showDetails: @escaping (DesktopResourceRow) -> Bool) {
-        self.connection = connection
-        self.workspaceNamespace = workspaceNamespace
-        self.namespaces = namespaces
+    init(workspace: DesktopWorkspace, scope: DesktopResourceFinderRequest,
+         updateSearch: @escaping (DesktopResourceSearchHistory.Query) -> Void, close: @escaping () -> Void) {
+        self.workspace = workspace
+        self.scope = scope
         self.updateSearch = updateSearch
-        self.showDetails = showDetails
-        _historyData = historyData
-        _searchScope = State(initialValue: DesktopResourceSearchScope(workspaceNamespace))
+        closeFinder = close
+        _searchScope = State(initialValue: DesktopResourceSearchScope(scope.namespace))
     }
+
+    private var connection: DesktopConnection { scope.connection }
+    private var workspaceNamespace: DesktopNamespace { scope.namespace }
+    private var namespaces: [String] { workspace.connection == connection ? workspace.namespaces : [] }
 
     private var request: Request {
         .init(kinds: kind.map { [$0] } ?? DesktopResourceSearchInventory.supportedKinds,
@@ -101,7 +100,8 @@ struct DesktopResourceFinder: View {
                 TextField(studioText("输入资源名称或片段"), text: $name)
                     .textFieldStyle(.plain)
                     .focused($nameFocused)
-                    .onSubmit { if !showingHistory, draftScope == nil, let active { open(active) } }
+                    .onSubmit { submit(active) }
+                    .onKeyPress(.return) { submit(active) }
                     .onKeyPress(.downArrow) { move(1, from: active, in: results) }
                     .onKeyPress(.upArrow) { move(-1, from: active, in: results) }
                     .accessibilityLabel(studioText("资源名称"))
@@ -184,7 +184,7 @@ struct DesktopResourceFinder: View {
             .controlSize(.small)
             .frame(maxWidth: 125, alignment: .trailing)
             .accessibilityIdentifier("desktopResourceFinderKind")
-            Button { dismiss() } label: { Image(systemName: "xmark") }
+            Button(action: closeFinder) { Image(systemName: "xmark") }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .accessibilityLabel(studioText("关闭"))
@@ -472,11 +472,18 @@ struct DesktopResourceFinder: View {
         return .handled
     }
 
+    @discardableResult
+    private func submit(_ row: DesktopResourceRow?) -> KeyPress.Result {
+        guard !showingHistory, draftScope == nil, let row else { return .ignored }
+        open(row)
+        return .handled
+    }
+
     private func close() {
         if showingHistory { showingHistory = false; nameFocused = true }
         else if draftScope != nil { closeScopeEditor() }
         else if editingLabel { editingLabel = false; nameFocused = true }
-        else { dismiss() }
+        else { closeFinder() }
     }
 
     private func toggleHistory() {
@@ -558,7 +565,7 @@ struct DesktopResourceFinder: View {
             let row = try await DesktopResourceReader.row(target, in: connection)
             guard openingResource == target, self.request == request, !Task.isCancelled else { return }
             openingResource = nil
-            if showDetails(row) { dismiss() }
+            if workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspaceNamespace) { closeFinder() }
             else { openIssue = ResourceMutationFailure.changedScope.localizedDescription }
         } catch {
             guard openingResource == target, self.request == request, !Task.isCancelled else { return }

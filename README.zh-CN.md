@@ -6,8 +6,8 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 功能
 
-- **浏览集群资源。** 切换上下文和命名空间，浏览内置资源及集群 API 发现的资源，查看事件和关联对象。按 `⌘N` 可打开新的工作台窗口。
-- **跨命名空间查找资源。** 从侧栏打开**查找资源**，或按 `⌘K`。按名称和标签筛选支持的资源类型，恢复当前 Context 的最近搜索，并在检查器中打开结果。
+- **浏览集群资源。** 切换上下文和命名空间，通过宽表格或三栏布局浏览内置资源及集群 API 发现的资源。可固定常用资源入口，并直接在检查器中打开关联对象。按 `⌘N` 可打开新的工作台窗口。
+- **跨命名空间查找资源。** 点击右上角的**查找资源**，或按 `⌘K`。按名称和标签筛选支持的资源类型，恢复当前 Context 的最近搜索，并在检查器中打开结果。
 - **排查 Pod 问题。** 实时查看容器日志、上一次容器实例的日志和 Pod 详情，打开交互式容器终端，并为支持的 Pod 和 Service 管理本地端口转发。
 - **维护工作负载和 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚。查看 CronJob 执行记录和下次预计调度时间，并在权限允许时手动触发 Job。可查看或编辑支持的资源 YAML，并在本地保存和对比快照。
 - **查看 Helm、权限和指标。** 以只读方式浏览 Helm Release、修订历史、清单和 values。可查看 RBAC 绑定、检查权限，并在集群提供指标 API 时查看 Pod 和节点指标。
@@ -17,7 +17,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.3 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.3/LEO-Deck-0.2.3-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.3) · [从源码构建](#构建和运行)
+LEO Deck 0.2.4 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.4/LEO-Deck-0.2.4-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.4) · [从源码构建](#构建和运行)
 
 Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -93,6 +93,8 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 脚本会构建 `arm64` Release 应用、校验架构和临时签名，并生成 `.build/Distribution/LEO Deck-<version>-arm64.dmg`。面向公众分发的安装包应进行 Developer ID 签名和 Apple 公证。
 
 ## 项目结构
+
+[开发者指南](CONTRIBUTING.md#source-map)列出了各功能目录，以及资源读取、实时监视和写入操作的代码入口。
 
 | 路径 | 内容 |
 | --- | --- |

@@ -19,6 +19,8 @@ enum LEOStudioApp {
 
 @MainActor
 final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    // The menu bar and desktop windows share tool discovery and preferences through this model.
+    // Each desktop window owns its active context and namespace in DesktopWorkspace.
     private let model: WorkbenchModel
     private let maintenance = MaintenanceSessions()
     private let updates = StudioUpdateController()
@@ -310,7 +312,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func desktopRefresh() { activeDesktop?.refreshResources() }
     @objc private func desktopFind() { activeDesktop?.findInWorkspace() }
     @objc private func desktopSidebar() { activeDesktop?.toggleSidebar() }
-    @objc private func desktopSidebarMode() { activeDesktop?.toggleSidebarMode() }
     @objc private func desktopInspector() { activeDesktop?.toggleInspector() }
     @objc private func desktopOpenLocalTerminal() { activeDesktop?.workspace.openLocalTerminal() }
 
@@ -469,8 +470,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(menuItem(studioText("刷新资源"), #selector(desktopRefresh), "r"))
         viewMenu.addItem(.separator())
         viewMenu.addItem(menuItem(studioText("切换侧边栏"), #selector(desktopSidebar), ""))
-        viewMenu.addItem(menuItem(studioText("切换侧边栏显示模式"), #selector(desktopSidebarMode), ""))
-        viewMenu.addItem(menuItem(studioText("切换检查器"), #selector(desktopInspector), ""))
+        viewMenu.addItem(menuItem(studioText("切换资源视图"), #selector(desktopInspector), ""))
         let localTerminal = menuItem(studioText("打开本地终端"), #selector(desktopOpenLocalTerminal), "T")
         localTerminal.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(localTerminal)
@@ -511,9 +511,9 @@ extension LEOStudioDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(desktopFindResources): activeDesktop?.workspace.connection != nil
+        case #selector(desktopInspector): activeDesktop?.workspace.canShowInspector == true
         case #selector(desktopRefresh), #selector(desktopFind),
-             #selector(desktopSidebar), #selector(desktopSidebarMode), #selector(desktopInspector),
-             #selector(desktopOpenLocalTerminal): activeDesktop != nil
+             #selector(desktopSidebar), #selector(desktopOpenLocalTerminal): activeDesktop != nil
         case #selector(closeActiveWindow): NSApp.keyWindow != nil
         case #selector(checkForUpdates): updates.canCheckManually
         default: true
