@@ -182,7 +182,7 @@ struct LiveLogView: View {
         guard !Task.isCancelled, session == request, model.kubernetesLookupScope == scope,
               let command = model.logCommand(for: target, container: container, previous: previous, range: range) else { return }
         do {
-            let stream = try CommandLogProcess(command)
+            let stream = try CommandLogProcess(command, recordsHistory: previous)
             defer { stream.stop() }
             var revision = -1
             while !Task.isCancelled && session == request && model.kubernetesLookupScope == scope {

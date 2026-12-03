@@ -13,6 +13,14 @@
         000000000000000000000013 /* WorkbenchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000023; };
         000000000000000000000014 /* Environment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000024; };
         00000000000000000000017B /* AWSIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000017A; };
+        000000000000000000000219 /* KubeconfigSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000218; };
+        000000000000000000000221 /* DesktopWorkspaceRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000220; };
+        000000000000000000000223 /* DesktopLogSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000222; };
+        000000000000000000000225 /* DesktopContainerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000224; };
+        000000000000000000000228 /* AIModelClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000227; };
+        00000000000000000000022A /* DesktopAIAssistant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000229; };
+        00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022B; };
+        00000000000000000000022E /* AILocalCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022D; };
         00000000000000000000017D /* KubernetesConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000017C; };
         000000000000000000000105 /* DesktopSearchShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000115; };
         000000000000000000000015 /* CommandRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000025; };
@@ -83,6 +91,8 @@
         000000000000000000000201 /* DesktopForwardPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000200; };
         000000000000000000000203 /* DesktopResourceSearchModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000202; };
         000000000000000000000205 /* DesktopResourceTableColumns.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000204; };
+        F8CF9CB02F013DB800773121 /* CommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773120; };
+        F8CF9CB02F013DB800773123 /* DesktopCommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773122; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -94,6 +104,14 @@
         000000000000000000000023 /* WorkbenchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchModel.swift; sourceTree = "<group>"; };
         000000000000000000000024 /* Environment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Environment.swift; sourceTree = "<group>"; };
         00000000000000000000017A /* AWSIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWSIntegration.swift; sourceTree = "<group>"; };
+        000000000000000000000218 /* KubeconfigSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubeconfigSecurity.swift; sourceTree = "<group>"; };
+        000000000000000000000220 /* DesktopWorkspaceRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspaceRequests.swift; sourceTree = "<group>"; };
+        000000000000000000000222 /* DesktopLogSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLogSession.swift; sourceTree = "<group>"; };
+        000000000000000000000227 /* AIModelClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIModelClient.swift; sourceTree = "<group>"; };
+        000000000000000000000229 /* DesktopAIAssistant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistant.swift; sourceTree = "<group>"; };
+        00000000000000000000022B /* DesktopAIAssistantView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistantView.swift; sourceTree = "<group>"; };
+        00000000000000000000022D /* AILocalCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AILocalCLIClient.swift; sourceTree = "<group>"; };
+        000000000000000000000224 /* DesktopContainerSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopContainerSession.swift; sourceTree = "<group>"; };
         00000000000000000000017C /* KubernetesConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubernetesConnection.swift; sourceTree = "<group>"; };
         000000000000000000000115 /* DesktopSearchShortcut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSearchShortcut.swift; sourceTree = "<group>"; };
         000000000000000000000025 /* CommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandRunner.swift; sourceTree = "<group>"; };
@@ -165,6 +183,8 @@
         000000000000000000000200 /* DesktopForwardPreset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopForwardPreset.swift; sourceTree = "<group>"; };
         000000000000000000000202 /* DesktopResourceSearchModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceSearchModels.swift; sourceTree = "<group>"; };
         000000000000000000000204 /* DesktopResourceTableColumns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceTableColumns.swift; sourceTree = "<group>"; };
+        F8CF9CB02F013DB800773120 /* CommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandHistory.swift; sourceTree = "<group>"; };
+        F8CF9CB02F013DB800773122 /* DesktopCommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCommandHistory.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -206,6 +226,7 @@
                 00000000000000000000020A /* Sessions */,
                 00000000000000000000020B /* Tools */,
                 00000000000000000000020C /* Settings */,
+                000000000000000000000226 /* Assistant */,
             );
             path = Desktop;
             sourceTree = "<group>";
@@ -216,9 +237,21 @@
                 000000000000000000000115 /* DesktopSearchShortcut.swift */,
                 0000000000000000000000AA /* DesktopWindowController.swift */,
                 0000000000000000000000A6 /* DesktopWorkspace.swift */,
+                000000000000000000000220 /* DesktopWorkspaceRequests.swift */,
                 0000000000000000000000A9 /* DesktopWorkspaceView.swift */,
             );
             path = Workspace;
+            sourceTree = "<group>";
+        };
+        000000000000000000000226 /* Assistant */ = {
+            isa = PBXGroup;
+            children = (
+                000000000000000000000227 /* AIModelClient.swift */,
+                000000000000000000000229 /* DesktopAIAssistant.swift */,
+                00000000000000000000022B /* DesktopAIAssistantView.swift */,
+                00000000000000000000022D /* AILocalCLIClient.swift */,
+            );
+            path = Assistant;
             sourceTree = "<group>";
         };
         000000000000000000000207 /* ResourceBrowser */ = {
@@ -265,9 +298,11 @@
         00000000000000000000020A /* Sessions */ = {
             isa = PBXGroup;
             children = (
+                000000000000000000000224 /* DesktopContainerSession.swift */,
                 000000000000000000000135 /* DesktopContainerTerminal.swift */,
                 000000000000000000000174 /* DesktopLocalTerminal.swift */,
                 0000000000000000000000A7 /* DesktopLogs.swift */,
+                000000000000000000000222 /* DesktopLogSession.swift */,
                 000000000000000000000134 /* DesktopPTY.swift */,
             );
             path = Sessions;
@@ -276,6 +311,7 @@
         00000000000000000000020B /* Tools */ = {
             isa = PBXGroup;
             children = (
+                F8CF9CB02F013DB800773122 /* DesktopCommandHistory.swift */,
                 000000000000000000000155 /* DesktopHelm.swift */,
                 000000000000000000000156 /* DesktopHelmReader.swift */,
                 000000000000000000000111 /* DesktopPulse.swift */,
@@ -393,6 +429,7 @@
         000000000000000000000213 /* Commands */ = {
             isa = PBXGroup;
             children = (
+                F8CF9CB02F013DB800773120 /* CommandHistory.swift */,
                 000000000000000000000025 /* CommandRunner.swift */,
             );
             path = Commands;
@@ -403,6 +440,7 @@
             children = (
                 00000000000000000000017A /* AWSIntegration.swift */,
                 000000000000000000000024 /* Environment.swift */,
+                000000000000000000000218 /* KubeconfigSecurity.swift */,
             );
             path = Environment;
             sourceTree = "<group>";
@@ -513,6 +551,14 @@
                 000000000000000000000171 /* StudioUpdates.swift in Sources */,
                 000000000000000000000014, 000000000000000000000015, 000000000000000000000016,
                 00000000000000000000017B /* AWSIntegration.swift in Sources */,
+                000000000000000000000219 /* KubeconfigSecurity.swift in Sources */,
+                000000000000000000000221 /* DesktopWorkspaceRequests.swift in Sources */,
+                000000000000000000000223 /* DesktopLogSession.swift in Sources */,
+                000000000000000000000228 /* AIModelClient.swift in Sources */,
+                00000000000000000000022A /* DesktopAIAssistant.swift in Sources */,
+                00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */,
+                00000000000000000000022E /* AILocalCLIClient.swift in Sources */,
+                000000000000000000000225 /* DesktopContainerSession.swift in Sources */,
                 00000000000000000000017D /* KubernetesConnection.swift in Sources */,
                 000000000000000000000105,
                 000000000000000000000017, 000000000000000000000018, 000000000000000000000019,
@@ -559,6 +605,8 @@
                 000000000000000000000145 /* DesktopHelm.swift in Sources */,
                 000000000000000000000146 /* DesktopHelmReader.swift in Sources */,
                 000000000000000000000144 /* DesktopSnapshotViews.swift in Sources */,
+                F8CF9CB02F013DB800773121 /* CommandHistory.swift in Sources */,
+                F8CF9CB02F013DB800773123 /* DesktopCommandHistory.swift in Sources */,
                 000000000000000000000143 /* DesktopResourceSnapshots.swift in Sources */,
                 000000000000000000000142 /* DesktopColumnEditor.swift in Sources */,
                 000000000000000000000141 /* DesktopForwardPresets.swift in Sources */,
@@ -611,11 +659,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 6;
+                CURRENT_PROJECT_VERSION = 7;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.4;
+                MARKETING_VERSION = 0.2.5;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -627,11 +675,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 6;
+                CURRENT_PROJECT_VERSION = 7;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.4;
+                MARKETING_VERSION = 0.2.5;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

@@ -9,8 +9,12 @@ struct MaintenanceSmoke {
 
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        try await CommandRunnerRegression.run(in: root)
+        try await CommandHistoryRegression.run(in: root)
+        verifyBatchSelectionRegression()
         try verifyPreferences(in: root)
         try verifyDefaultNamespace()
+        try await verifyKubeconfigSecurity(in: root)
         try await verifyAWSIsolation(in: root)
         try await verifyLocalTerminal(in: root)
         if let kubeconfig = ProcessInfo.processInfo.environment["LEODECK_TEST_KIND_KUBECONFIG"] {
@@ -18,15 +22,21 @@ struct MaintenanceSmoke {
         }
         verifyDesktopBetaPreferences()
         try await verifyUpdateChecks()
+        try await AIAssistantRegression.verifyTransport()
+        try await AIAssistantRegression.verifyLocalCLI(in: root)
         verifyLogLevels()
         verifyPodDescribe()
+        verifyDescribeLabel()
         verifyResourceSearch()
         try verifyResourceSearchHistory()
         try verifyResourceDiscovery()
         try await verifyYAMLEditing()
         try await verifyResourceMutations(in: root)
         try await verifyP2(in: root)
+        try await verifyOperationsP2Regression(in: root)
         try await verifyP3(in: root)
+        verifyProductP2Regression()
+        try await WorkspaceP2Regression.run(in: root)
         try await verifyP4(in: root)
         let fixture = root.appendingPathComponent("kubectl-maintenance.py").path
         let state = root.appendingPathComponent("state.json")
@@ -549,7 +559,7 @@ struct MaintenanceSmoke {
 
         func writeKubeconfig(remoteServer: String) throws {
             let users: [[String: Any]] = [
-                ["name": "local", "user": ["client-certificate": "/fixture/cert"]],
+                ["name": "local", "user": [:]],
                 ["name": "eks", "user": ["exec": ["command": "/usr/local/bin/aws", "args": ["eks", "get-token"]]]],
                 ["name": "fixed", "user": ["exec": ["command": "aws", "args": ["--profile=pinned", "eks", "get-token"],
                                                       "env": [["name": "AWS_PROFILE", "value": "ignored"]]]]],
@@ -560,8 +570,14 @@ struct MaintenanceSmoke {
             let contexts = entries.map { name, cluster, user in
                 ["name": name, "context": ["cluster": cluster, "user": user, "namespace": "dev"]] as [String: Any]
             }
+            let clusters = [
+                ["name": "local-api", "cluster": ["server": "https://local.example.invalid"]],
+                ["name": "remote-api", "cluster": ["server": remoteServer]],
+                ["name": "arn:aws:eks:region:account:cluster/unrelated",
+                 "cluster": ["server": "https://oidc.example.invalid"]]
+            ]
             let document: [String: Any] = ["current-context": "local", "contexts": contexts, "users": users,
-                                           "clusters": [["name": "remote-api", "cluster": ["server": remoteServer]]]]
+                                           "clusters": clusters]
             try JSONSerialization.data(withJSONObject: document).write(to: kubeconfig, options: .atomic)
         }
         try writeKubeconfig(remoteServer: "https://cluster.example.invalid")
@@ -599,6 +615,8 @@ struct MaintenanceSmoke {
         let eks = model.contexts.first { $0.name == "eks alias" }!
         let pinned = model.contexts.first { $0.name == "fixed" }!
         let wrapper = model.contexts.first { $0.name == "oidc" }!
+        check(model.connection(for: eks) == nil, "discovered exec configurations require approval before connecting")
+        for request in model.pendingKubeconfigTrust { await model.approveKubeconfigTrust(request) }
         check(model.awsAuthentication(for: eks)?.profile == "legacy" && model.awsAuthentication(for: wrapper) == nil,
               "AWS authentication follows the exec plugin, including aliased contexts, rather than the cluster name")
         check(model.awsAuthentication(for: pinned)?.pinnedProfile == "pinned", "an explicit exec argument wins over exec.env")
@@ -609,6 +627,7 @@ struct MaintenanceSmoke {
         await model.refresh()
         check(model.connection(for: eks) != staleConnection, "a changed API server invalidates the old connection")
         check(model.connection(for: local) == localConnection, "ordinary connection is stable when another API server changes")
+        for request in model.pendingKubeconfigTrust { await model.approveKubeconfigTrust(request) }
 
         try executable("""
         #!/bin/sh
@@ -1140,24 +1159,21 @@ struct MaintenanceSmoke {
                                               selector: "tier in (a,b)", owner: nil))!
         let initial = try await source.snapshot()
         check(initial.version == "20" && initial.rows.contains { $0.name == "dev-baseline" }, "Watch starts from a scoped LIST version")
-        let task = Task {
-            var changes: [String] = []
-            let subscription = try source.subscribe(version: initial.version)
-            defer { subscription.stop() }
-            for try await line in subscription.events {
-                switch try source.event(line) {
-                case .upsert(let row): changes.append(row.name + "=" + row.status)
-                case .delete(let row): changes.append("delete:" + row.name)
-                case .bookmark: break
-                }
-                if changes.count == 3 {
-                    check(changes[0].hasPrefix("dev-stream-event=") && changes[1] == "web=Pending"
-                        && changes[2] == "delete:dev-baseline", "Watch preserves event order")
-                    break
-                }
+        try Data(#"{"finish_watch":true}"#.utf8).write(to: control)
+        defer { try? FileManager.default.removeItem(at: control) }
+        let subscription = try source.subscribe(version: initial.version)
+        defer { subscription.stop() }
+        var changes: [String] = []
+        for try await line in subscription.events {
+            switch try source.event(line) {
+            case .upsert(let row): changes.append(row.name + "=" + row.status)
+            case .delete(let row): changes.append("delete:" + row.name)
+            case .bookmark: break
             }
         }
-        try await task.value
+        check(changes.count == 3 && changes[0].hasPrefix("dev-stream-event=")
+            && changes[1] == "web=Pending" && changes[2] == "delete:dev-baseline",
+              "Watch delivers all events in order before EOF")
 
         var screen = DesktopTerminalScreen()
         screen.receive(Data("command\r\u{1B}[2Kresult".utf8))
@@ -1409,17 +1425,25 @@ struct MaintenanceSmoke {
         func helm(_ connection: DesktopConnection) -> DesktopHelmReader {
             .init(executable: root.appendingPathComponent("helm-p4.py").path, connection: connection, namespace: qa)
         }
-        let devReleases = try await helm(dev).releases()
+        let pinnedConfig = root.appendingPathComponent("bound-helm-config.json")
+        let helmEnvironment = dev.environment.merging([
+            "KUBECONFIG": root.appendingPathComponent("original-helm-config.json").path,
+            "HELM_KUBEAPISERVER": "https://ignored.example.invalid",
+            "LEODECK_EXPECTED_HELM_KUBECONFIG": pinnedConfig.path,
+        ]) { _, override in override }
+        let boundHelm = helm(.init(context: dev.context, executable: dev.executable,
+                                   environment: helmEnvironment, kubeconfigSnapshot: pinnedConfig))
+        let devReleases = try await boundHelm.releases()
         let prodReleases = try await helm(prod).releases()
         check(devReleases.first?.chart == "dev-service-2.0" && prodReleases.first?.chart == "prod-service-9.0",
               "same-name Helm releases resolve to their own contexts")
-        let history = try await helm(dev).history(devReleases[0])
+        let history = try await boundHelm.history(devReleases[0])
         check(history.map(\.revision) == [2, 1], "Helm history keeps revisions")
-        let detailedStatus = try await helm(dev).detail(devReleases[0], tab: .status, revision: 2)
+        let detailedStatus = try await boundHelm.detail(devReleases[0], tab: .status, revision: 2)
         let parsedStatus = DesktopHelmStatusOutput(detailedStatus + "\nNOTES:\nSTATUS: example output", release: devReleases[0])
         check(parsedStatus?.status == "deployed" && parsedStatus?.description == "dev fixture release"
               && parsedStatus?.notes == "STATUS: example output", "Helm status keeps status and freeform notes separate")
-        let values = try await helm(dev).detail(devReleases[0], tab: .values, revision: 1)
+        let values = try await boundHelm.detail(devReleases[0], tab: .values, revision: 1)
         check(values.contains("fixtureValues: dev"), "read-only Helm revision and values")
         try await expectError("Forbidden") { _ = try await helm(prod).detail(prodReleases[0], tab: .manifest, revision: nil) }
         print("PASS CronJob timing and suspension, scoped presets, filters, columns, snapshots and read-only Helm")

@@ -1,0 +1,36 @@
+# Offline desktop interaction checks
+
+Prepare a fresh directory for each run from the repository root.
+
+```sh
+fixture=$(python3 Tests/Fixtures/desktop-gui.py --prepare "$(mktemp -d /tmp/leodeck-desktop.XXXXXX)")
+```
+
+Use a development app with a separate bundle identifier. In its development entry point, set `UserDefaults.standard.set(false, forKey: "automaticallyCheckForUpdates")` before constructing the app delegate. Inject the returned directory into `WorkbenchModel(files: EnvironmentFiles(directory: …))` and use `-studioLanguage english` for the labels below. The fixture's executable handles all Kubernetes commands locally and rejects writes. It reads the fixture kubeconfig path exclusively. Its cluster address ends in `.invalid`.
+
+## Finder
+
+1. Open the `desktopResourceFinderButton` toolbar control. Verify focus moves to `desktopResourceFinderName`.
+2. Enter `api-02`. Verify that `desktopResourceFinderResult-pods/qa/api-02` is selected ahead of `desktopResourceFinderResult-pods/qa/api-02-worker`. Press Return and expect the inspector to show `api-02` in `qa`. Reopen Finder and search `02-w` to verify partial matching opens `api-02-worker`.
+3. Open `desktopResourceFinderScope`, add `ops` with `desktopResourceFinderNamespace-ops`, and apply using `desktopResourceFinderApplyNamespaces`. Search exactly `api-02` and verify `desktopResourceFinderSameNameResults` reports two same-name resources. The selected result changes between `ops` and `qa` with the arrow keys. Press Return and verify the inspector displays the selected namespace and keeps the main workspace namespace until you choose Locate in Resource List.
+4. When the inspected result belongs to `ops` and the window remains in `qa`, verify `desktopInspectorLocateFoundResource` is available. Activate it and verify the main resource table selects the `ops` Pod. Reopen Finder and use `desktopResourceFinderHistory` to restore the previous search.
+
+With `api-02` open, the last matching `detail` record in the fixture's `gui-audit.jsonl` identifies the namespace and UID read by kubectl. QA and ops use `desktop-qa-Pod-api-02` and `desktop-ops-Pod-api-02`, respectively. The resource table independently supports non-contiguous matching. Set the list's search mode to Fuzzy and enter `a02` to find `api-02` and `api-02-worker`.
+
+## Batch keyboard selection
+
+1. In the `qa` resource table, clear search and turn on `desktopBatchMode`. Focus `desktopResourceTable` and select `api-01`. Space should mark that row and update `desktopBatchSelectionCount` to one visible item.
+2. Move to `api-02` and press Shift–Space. Both rows should be marked. Press Shift–Command–A and expect all four visible QA rows marked. Escape should clear the marks.
+3. Focus the resource filter and type a space. The filter should receive the keystroke and the number of marked rows should remain unchanged. The batch mark controls expose `Mark <resource name>` labels.
+
+## VoiceOver
+
+Turn on VoiceOver for the isolated app walkthrough. Use the VoiceOver cursor to move from the Find Resources toolbar button to the popover heading and search field. Verify the no-text icon controls have spoken labels and that both `api-02` results are distinguishable by their kind, namespace, and status. Compare the selected result with the visible keyboard highlight. In the main table, verify the batch toggle, row mark checkboxes, and visible/hidden count can be reached and identified. Tab order, VoiceOver cursor order, and spoken state should each be checked on the running app.
+
+## First run without a kubeconfig
+
+```sh
+fixture=$(python3 Tests/Fixtures/desktop-gui.py --prepare "$(mktemp -d /tmp/leodeck-desktop.XXXXXX)" --no-kubeconfig)
+```
+
+Start the isolated app with that fixture. Activate **Configure Kubeconfig…** (`desktopConfigureKubeconfig`) and verify it opens **Settings → Tools**, where `settingsAddKubeconfigFiles` is present. Set the kubeconfig path to `$fixture/fixture.kubeconfig` and verify that the workspace loads the QA Pod table. The initial preference targets an absent path inside the fixture directory.

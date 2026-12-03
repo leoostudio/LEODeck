@@ -45,6 +45,8 @@ struct PodResult: Sendable {
         let state: String
         let restarts: Int
         var termination: String? = nil
+        var terminationReason: String? = nil
+        var terminationExitCode: Int? = nil
         var isRunning = false
         var stdin = false
         var tty = false
@@ -282,6 +284,7 @@ enum RenderedCommandResult: Sendable {
                 }
                 containers.append(.init(name: container, role: role, image: definition["image"] as? String ?? "–",
                                         state: health.presentationStatus.title, restarts: restarts, termination: termination,
+                                        terminationReason: exited?["reason"] as? String, terminationExitCode: exited?["exitCode"] as? Int,
                                         isRunning: state["running"] != nil, stdin: definition["stdin"] as? Bool == true,
                                         tty: definition["tty"] as? Bool == true, health: health))
             }

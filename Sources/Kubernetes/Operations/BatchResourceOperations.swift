@@ -24,6 +24,26 @@ enum BatchAction: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct BatchResourceSelection {
+    private let marks: Set<DesktopResourceRow.ID>
+    private let visibleMarks: Set<DesktopResourceRow.ID>
+
+    init(marks: Set<DesktopResourceRow.ID>, visibleRows: [DesktopResourceRow]) {
+        self.marks = marks
+        visibleMarks = marks.intersection(visibleRows.lazy.filter { $0.reference.uid != nil }.map(\.id))
+    }
+
+    var visibleCount: Int { visibleMarks.count }
+    var hiddenCount: Int { marks.count - visibleCount }
+
+    func targets(for action: BatchAction, in rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
+        let eligibleMarks = action == .delete ? visibleMarks : marks
+        return rows.lazy.filter {
+            eligibleMarks.contains($0.id) && $0.reference.uid != nil && action.supports($0.reference.kind)
+        }.map(\.reference).sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
+    }
+}
+
 struct BatchResourceRequest: Identifiable, Sendable {
     let id = UUID()
     let action: BatchAction

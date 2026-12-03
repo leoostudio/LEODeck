@@ -1,12 +1,5 @@
 import SwiftUI
 
-struct DesktopXRayRequest: Identifiable, Equatable {
-    let id = UUID()
-    let connection: DesktopConnection
-    let namespace: DesktopNamespace
-    let root: DesktopResourceReference
-}
-
 struct DesktopXRay: View {
     @ObservedObject var workspace: DesktopWorkspace
     let request: DesktopXRayRequest

@@ -17,7 +17,7 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 
 ## Install
 
-LEO Deck 0.2.4 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.4/LEO-Deck-0.2.4-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.4) · [Build from source](#build-and-launch)
+LEO Deck 0.2.5 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.5/LEO-Deck-0.2.5-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.5) · [Build from source](#build-and-launch)
 
 Install `kubectl` separately for Kubernetes features and choose a version supported by your cluster. [Install kubectl on macOS](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [Version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -32,13 +32,13 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 
 ## Connect to a Kubernetes cluster
 
-1. Press `⌘,` and open **Tools**. Use **Add Files…** to select kubeconfig files, or add or paste paths into the list. Drag the rows into load order and choose **Save and Scan Again**. With the list empty, the app uses its inherited `KUBECONFIG` or defaults to `~/.kube/config`. Use a trusted kubeconfig because its credential plugins can run local commands.
+1. Press `⌘,` and open **Tools**. Use **Add Files…** to select kubeconfig files, or add or paste paths into the list. Drag the rows into load order and choose **Save and Scan Again**. With the list empty, the app uses its inherited `KUBECONFIG` or defaults to `~/.kube/config`. If a context requires trust review, check the listed configuration sources and credential plugins in **Tools** before approving the connection. Credential plugins can run local commands.
 2. In the workspace toolbar, choose a **Context** and **Namespace**, then select a resource such as **Pods**.
-3. In **Settings → Environment**, select a context to set its display name, namespace aliases, or default namespace for new workspaces. Enable **Read-only Context** there to restrict actions in LEO Deck. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
+3. In **Settings → Environment**, select a context to set its display name, namespace aliases, or default namespace for new workspaces. Enable **Read-only Context** to restrict actions in LEO Deck and stop its active port forwards for that target. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
 
-### AWS / EKS integration
+### EKS integration
 
-Open **Settings → AWS / EKS Integration** to set the AWS CLI path, refresh discovered profiles, and choose an optional integration default. LEO Deck detects contexts that use `aws eks get-token`. For a custom AWS credential wrapper, select the context and enable the integration manually.
+Open **Settings → EKS Integration** to set the AWS CLI path, refresh discovered profiles, and choose an optional integration default. LEO Deck detects contexts that use `aws eks get-token`. For a custom AWS credential wrapper, select the context and enable the integration manually.
 
 For an AWS context, the Profile pinned in kubeconfig takes priority. Otherwise, choose a Profile for that context, inherit the integration default, or use your local credential chain. The SSO action copies a login command for the effective Profile and opens your preferred terminal. Paste the command to sign in. Existing default Profiles and AWS CLI paths move to this settings page on upgrade.
 
@@ -51,7 +51,9 @@ For an AWS context, the Profile pinned in kubeconfig takes priority. Otherwise, 
 
 Press `⌘⇧T` or choose **View → Open Local Terminal** to open a local zsh session in the workspace. It follows the workspace context and a specific namespace. The terminal pauses its workspace Kubernetes connection while the context is read-only or the workspace is browsing all namespaces.
 
-To load the selected Kubernetes environment in new zsh sessions, copy the setup command from **Settings → Terminal** and run it once. New sessions also apply the credential settings for a selected AWS context. The setup command adds a source line to `.zshrc` for the app-managed `environment.zsh`. Remove that line to disable the integration.
+Run Kubernetes commands generated by LEO Deck while the app is open. Each generated command uses the configuration snapshot for its context.
+
+To load the selected Kubernetes environment in new zsh sessions, copy the setup command from **Settings → Terminal** and run it once. While LEO Deck is running, new sessions use a copy of the reviewed kubeconfig and apply the credential settings for a selected AWS context. The setup command adds a source line to `.zshrc` for the app-managed `environment.zsh`. Remove that line to disable the integration.
 
 Local preferences, terminal integration files, and saved resource snapshots live under `~/Library/Application Support/Superloo Workbench/`.
 
@@ -88,7 +90,7 @@ To also verify against a disposable, ready kind cluster without the AWS CLI, run
 
 ```sh
 ./scripts/package-arm64.command
-````
+```
 
 The script builds the `arm64` Release app, verifies its architecture and ad hoc signature, and writes `.build/Distribution/LEO Deck-<version>-arm64.dmg`. An installer for public distribution should go through Developer ID signing and Apple notarization.
 

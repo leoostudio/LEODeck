@@ -5,7 +5,7 @@ struct DesktopWorkspaceView: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     let openSettings: () -> Void
-    let configureKubectl: () -> Void
+    let openToolsSettings: () -> Void
     @Environment(\.colorScheme) private var scheme
     @AppStorage("desktop.showResourceStatus") private var showStatus = true
     @AppStorage("desktop.showResourceDetails") private var showDetails = true
@@ -17,6 +17,7 @@ struct DesktopWorkspaceView: View {
     @State private var editingLabels = false
     @State private var namespaceEntry = ""
     @State private var columnEdit: ColumnEdit?
+    @State private var loadedInitialResourceRequest = false
 
     private struct ColumnEdit: Identifiable {
         let id = UUID()
@@ -78,17 +79,21 @@ struct DesktopWorkspaceView: View {
         .onChange(of: workspace.findRequest) { resourceSearchFocused = true }
         .onChange(of: resourceSearchFocused) { workspace.resourceSearchActive = resourceSearchFocused }
         .task(id: workspace.connection) {
-            await workspace.loadNamespaces(for: workspace.connection)
+            await CommandHistory.$source.withValue(.backgroundRefresh) {
+                await workspace.loadNamespaces(for: workspace.connection)
+            }
         }
         .task(id: workspace.shows(.moreResources) ? workspace.connection : nil) { [connection = workspace.connection] in
-            await workspace.discover(for: connection)
+            await CommandHistory.$source.withValue(.backgroundRefresh) { await workspace.discover(for: connection) }
         }
         .task(id: refreshPlan) { await refresh(refreshPlan) }
         .task(id: refreshPlan) {
             let plan = refreshPlan
             guard let request = plan.request, request.kind == .pods else { return }
             repeat {
-                await workspace.loadMetrics(request, revision: plan.revision)
+                await CommandHistory.$source.withValue(.backgroundRefresh) {
+                    await workspace.loadMetrics(request, revision: plan.revision)
+                }
                 guard plan.repeats else { return }
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
             } while !Task.isCancelled && plan == refreshPlan
@@ -122,7 +127,8 @@ struct DesktopWorkspaceView: View {
         .modifier(DesktopSessionSheets(workspace: workspace, workbench: workbench))
         .sheet(item: $workspace.terminalAction) { action in
             DesktopTerminalSheet(action: action, readOnly: workbench.isReadOnly(action.connection)) { command in
-                guard !workbench.isReadOnly(action.connection), workspace.connection == action.connection else { return }
+                guard !workbench.isReadOnly(action.connection),
+                      workspace.matches(action.connection, workbench: workbench) else { return }
                 workbench.copy(command)
                 workbench.openTerminal()
                 workspace.terminalAction = nil
@@ -134,7 +140,9 @@ struct DesktopWorkspaceView: View {
     }
 
     @ViewBuilder private var resourceArea: some View {
-        if workspace.showingPulse {
+        if workspace.showingCommandHistory {
+            DesktopCommandHistory(findRequest: workspace.commandHistoryFindRequest, close: workspace.closeCommandHistory)
+        } else if workspace.showingPulse {
             DesktopPulse(workspace: workspace)
         } else if let page = workspace.auxiliaryPage {
             switch page {
@@ -392,30 +400,41 @@ struct DesktopWorkspaceView: View {
     }
 
     private func batchActions(width: CGFloat) -> some View {
-        HStack(spacing: 6) {
-            if width < 400 {
-                Menu(studioText("批量选项")) {
+        let selection = workspace.batchSelection
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if width < 400 {
+                    Menu(studioText("批量选项")) {
+                        Button(studioText("标记可见资源"), action: workspace.markVisibleBatchRows)
+                            .disabled(workspace.visibleRows.isEmpty)
+                        Button(studioText("清除标记"), action: workspace.clearBatchMarks)
+                            .disabled(workspace.batchMarks.isEmpty)
+                    }
+                } else {
                     Button(studioText("标记可见资源"), action: workspace.markVisibleBatchRows)
                         .disabled(workspace.visibleRows.isEmpty)
                     Button(studioText("清除标记"), action: workspace.clearBatchMarks)
                         .disabled(workspace.batchMarks.isEmpty)
                 }
-            } else {
-                Button(studioText("标记可见资源"), action: workspace.markVisibleBatchRows)
-                    .disabled(workspace.visibleRows.isEmpty)
-                Button(studioText("清除标记"), action: workspace.clearBatchMarks)
-                    .disabled(workspace.batchMarks.isEmpty)
-            }
-            Image(systemName: "keyboard")
-                .help(studioText("空格标记，⇧空格标记区间，⇧⌘A 标记可见项，Esc 清除。"))
-                .accessibilityLabel(studioText("空格标记，⇧空格标记区间，⇧⌘A 标记可见项，Esc 清除。"))
-            Spacer(minLength: 0)
-            Menu(studioText("批量操作") + " (" + workspace.batchMarks.count.formatted() + ")") {
-                ForEach(BatchAction.allCases.filter { $0.supports(workspace.kind) }) { action in
-                    Button(action.title) { workspace.presentBatch(action) }
+                Image(systemName: "keyboard")
+                    .help(studioText("空格标记，⇧空格标记区间，⇧⌘A 标记可见项，Esc 清除。"))
+                    .accessibilityLabel(studioText("空格标记，⇧空格标记区间，⇧⌘A 标记可见项，Esc 清除。"))
+                Spacer(minLength: 0)
+                Menu(studioText("批量操作")) {
+                    ForEach(BatchAction.allCases.filter { $0.supports(workspace.kind) }) { action in
+                        Button(action.title) { workspace.presentBatch(action) }
+                            .disabled(action == .delete && selection.visibleCount == 0)
+                    }
                 }
+                .disabled(workspace.batchMarks.isEmpty).accessibilityIdentifier("desktopBatchActions")
             }
-            .disabled(workspace.batchMarks.isEmpty).accessibilityIdentifier("desktopBatchActions")
+            Text(studioText("已标记：\(selection.visibleCount.formatted()) 项可见，\(selection.hiddenCount.formatted()) 项隐藏"))
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityIdentifier("desktopBatchSelectionCount")
+            if selection.hiddenCount > 0 {
+                Text(studioText("批量删除仅针对当前筛选结果中已标记的资源。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -437,14 +456,24 @@ struct DesktopWorkspaceView: View {
                 ProgressView(studioText("正在检测 Kubernetes 配置…")).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 let missingKubectl = workbench.tools.kubectl == nil
+                let needsTrust = workbench.kubeconfigTrustRequest(for: workspace.contextName) != nil
+                    || (workspace.contextName == nil && !workbench.pendingKubeconfigTrust.isEmpty)
                 ContentUnavailableView {
-                    Label(missingKubectl ? studioText("未找到 kubectl") : studioText("未连接集群"), systemImage: "server.rack")
+                    Label(needsTrust ? studioText("需要确认 kubeconfig 信任")
+                        : missingKubectl ? studioText("未找到 kubectl") : studioText("未连接集群"), systemImage: "server.rack")
                 } description: {
-                    Text(workbench.kubeconfigIssue ?? studioText("在工具栏选择 Context，或在设置中指定 kubeconfig。"))
+                    Text(needsTrust ? studioText("在工具设置中核对配置来源，再允许此 Context 连接。")
+                        : workbench.kubeconfigIssue ?? studioText("在工具栏选择 Context，或在设置中指定 kubeconfig。"))
                 } actions: {
                     if missingKubectl {
-                        Button(studioText("配置 kubectl 路径…"), action: configureKubectl)
+                        Button(studioText("配置 kubectl 路径…"), action: openToolsSettings)
                             .accessibilityIdentifier("desktopConfigureKubectl")
+                    } else if needsTrust {
+                        Button(studioText("检查 kubeconfig 信任…"), action: openToolsSettings)
+                            .accessibilityIdentifier("desktopReviewKubeconfigTrust")
+                    } else if workspace.contextName == nil && workbench.contexts.isEmpty {
+                        Button(studioText("配置 kubeconfig…"), action: openToolsSettings)
+                            .accessibilityIdentifier("desktopConfigureKubeconfig")
                     } else {
                         Button(studioText("打开设置…"), action: openSettings)
                     }
@@ -500,7 +529,6 @@ struct DesktopWorkspaceView: View {
                         set: { workspace.mark(row, enabled: $0) }
                     ))
                     .labelsHidden().disabled(row.reference.uid == nil)
-                    .accessibilityLabel(studioText("标记") + " " + row.name)
                 }
                 .width(DesktopColumnLayout.batchColumnWidth)
             }
@@ -542,7 +570,7 @@ struct DesktopWorkspaceView: View {
                     }
                 }
                 if row.reference.kind == .pods {
-                    Button("Describe") {
+                    Button(DesktopInspectorTab.describe.title()) {
                         workspace.selection = row.id
                         workspace.inspectSelection()
                         workspace.inspectorTab = .describe
@@ -577,6 +605,9 @@ struct DesktopWorkspaceView: View {
             table.id(columnIdentity)
                 .onAppear {
                     if let selection = workspace.selection { proxy.scrollTo(selection) }
+                }
+                .onChange(of: workspace.selection) { _, selection in
+                    if let selection { proxy.scrollTo(selection) }
                 }
         }
     }
@@ -698,14 +729,20 @@ struct DesktopWorkspaceView: View {
 
     private func refresh(_ plan: RefreshPlan) async {
         guard let request = plan.request else { return }
+        var source: CommandHistory.Source = loadedInitialResourceRequest ? .resourceBrowser : .backgroundRefresh
+        loadedInitialResourceRequest = true
         repeat {
-            if plan.repeats, let source = DesktopWatchSource(request),
-               await workspace.watch(source, revision: plan.revision) {
+            let activeSource = source
+            source = .backgroundRefresh
+            if plan.repeats, let watch = DesktopWatchSource(request),
+               await CommandHistory.$source.withValue(activeSource, operation: {
+                   await workspace.watch(watch, revision: plan.revision)
+               }) {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 continue
             }
             guard !Task.isCancelled, plan == refreshPlan else { return }
-            await workspace.load(request, revision: plan.revision)
+            await CommandHistory.$source.withValue(activeSource) { await workspace.load(request, revision: plan.revision) }
             guard plan.repeats else { return }
             do { try await Task.sleep(for: .seconds(12)) }
             catch { return }
@@ -751,7 +788,8 @@ struct DesktopResourceSidebar: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     private var selectedKind: DesktopResourceKind? {
-        workspace.showingPulse || workspace.rbacSubjectRequest != nil || workspace.auxiliaryPage != nil ? nil : workspace.kind
+        workspace.showingCommandHistory || workspace.showingPulse || workspace.rbacSubjectRequest != nil ||
+            workspace.auxiliaryPage != nil ? nil : workspace.kind
     }
 
     private var navigationSections: [NavigationSection] {
@@ -810,7 +848,8 @@ struct DesktopResourceSidebar: View {
         let pinned = pins.ids.compactMap { id in items.first { $0.id == id } }
         let workloads = DesktopSidebarPins.workloads.map(resourceItem)
         let configuration = DesktopSidebarPins.configuration.map(resourceItem)
-        let activeInOverflow = !(workloads + configuration + pinned).contains { $0.isSelected }
+        let activeInOverflow = !workspace.showingCommandHistory &&
+            !(workloads + configuration + pinned).contains { $0.isSelected }
 
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -823,19 +862,18 @@ struct DesktopResourceSidebar: View {
                             railDivider
                             ForEach(pinned) { railButton($0, canUnpin: true).id($0.id) }
                         }
+                        railDivider
+                        catalogButton(sections, selected: activeInOverflow).id("desktopSidebarMore")
                     }
-                    .padding(.top, 8)
+                    .padding(.vertical, 8)
                 }
                 .scrollIndicators(.automatic)
                 .onChange(of: pinned.map(\.id)) { previous, current in
-                    if let added = current.first(where: { !previous.contains($0) }) {
-                        proxy.scrollTo(added, anchor: .bottom)
+                    if current.contains(where: { !previous.contains($0) }) {
+                        proxy.scrollTo("desktopSidebarMore", anchor: .bottom)
                     }
                 }
             }
-            railDivider
-            catalogButton(sections, selected: activeInOverflow)
-                .padding(.bottom, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("desktopResourceSidebar")
@@ -865,12 +903,13 @@ struct DesktopResourceSidebar: View {
         }
     }
 
-    private func railIcon(_ symbol: String, selected: Bool) -> some View {
+    private func railIcon(_ symbol: String, selected: Bool, showsSelectionBackground: Bool = true) -> some View {
         Image(systemName: symbol)
             .font(.system(size: 15, weight: selected ? .semibold : .regular))
             .foregroundStyle(selected ? palette.reference : palette.muted)
             .frame(width: 36, height: 30)
-            .background(selected ? palette.reference.opacity(0.15) : .clear, in: .rect(cornerRadius: 6))
+            .background(selected && showsSelectionBackground ? palette.reference.opacity(0.15) : .clear,
+                        in: .rect(cornerRadius: 6))
             .contentShape(.rect(cornerRadius: 6))
     }
 
@@ -879,7 +918,7 @@ struct DesktopResourceSidebar: View {
             catalogSearch = ""
             showingCatalog = true
         } label: {
-            railIcon("ellipsis", selected: selected || showingCatalog)
+            railIcon("ellipsis", selected: selected || showingCatalog, showsSelectionBackground: false)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(studioText("更多资源与功能"))
@@ -1070,8 +1109,7 @@ struct DesktopWindowStatusBar: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     private var showingResourceList: Bool {
-        !workspace.showingPulse && workspace.auxiliaryPage == nil && workspace.xrayRequest == nil &&
-            workspace.rbacSubjectRequest == nil && !workspace.sessionPaneExpanded &&
+        workspace.hasResourceBrowser && !workspace.sessionPaneExpanded &&
             !(workspace.compactResourceLayout && workspace.isInspectorVisible)
     }
 
@@ -1119,6 +1157,7 @@ struct DesktopWindowStatusBar: View {
             } else {
                 Spacer(minLength: 0)
             }
+            commandHistoryButton
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -1130,6 +1169,21 @@ struct DesktopWindowStatusBar: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopWindowStatusBar")
         .onChange(of: status.issue) { showsIssue = false }
+    }
+
+    private var commandHistoryButton: some View {
+        Button(action: workspace.toggleCommandHistory) {
+            Label(studioText("命令记录"), systemImage: "clock.arrow.circlepath")
+                .foregroundStyle(workspace.showingCommandHistory ? palette.reference : palette.muted)
+                .padding(.horizontal, 5)
+                .frame(height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .help(studioText("命令执行记录"))
+        .accessibilityAddTraits(workspace.showingCommandHistory ? .isSelected : [])
+        .accessibilityIdentifier("desktopCommandHistory")
     }
 
     private func statusButton(_ status: Status) -> some View {
@@ -1304,26 +1358,9 @@ struct DesktopInspectorPane: View {
 
     @ViewBuilder private func content(width: CGFloat) -> some View {
         if let inspection = workspace.relationInspection {
-            Group {
-                if let row = inspection.row {
-                    DesktopInspector(workspace: workspace, row: row, connection: inspection.connection, width: width, isListSelection: false)
-                        .id(inspection.id)
-                } else if let issue = inspection.issue {
-                    ContentUnavailableView {
-                        Label(studioText("无法打开关联资源"), systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(issue).textSelection(.enabled)
-                    } actions: {
-                        Button(studioText("重试"), action: workspace.retryRelationInspection)
-                    }
-                } else {
-                    ProgressView(studioText("正在读取资源…"))
-                }
-            }
-            .task(id: inspection.id) { await workspace.loadRelationInspection(inspection) }
-        } else if let row = workspace.foundResource, let connection = workspace.connection {
-            DesktopInspector(workspace: workspace, row: row, connection: connection, width: width, isListSelection: false)
-                .id("found:" + row.id)
+            inspectionContent(inspection, from: .relation, width: width)
+        } else if let inspection = workspace.foundInspection {
+            inspectionContent(inspection, from: .finder, width: width)
         } else if let request = workspace.xrayRequest {
             if let row = workspace.xrayRow {
                 DesktopInspector(workspace: workspace, row: row, connection: request.connection, width: width, isListSelection: false)
@@ -1340,6 +1377,28 @@ struct DesktopInspectorPane: View {
             ContentUnavailableView(studioText("选择资源"), systemImage: "sidebar.right",
                                    description: Text(studioText("在列表中选中一条资源查看详情。")))
         }
+    }
+
+    private func inspectionContent(_ inspection: DesktopResourceInspection, from source: DesktopInspectionSource, width: CGFloat) -> some View {
+        let key = inspection.loadKey(revision: workspace.revision)
+        return Group {
+            if let row = inspection.row {
+                DesktopInspector(workspace: workspace, row: row, connection: inspection.connection, width: width,
+                                 isListSelection: false, inspectionRevision: inspection.loadedRevision)
+                    .id(inspection.id)
+            } else if let issue = inspection.issue {
+                ContentUnavailableView {
+                    Label(studioText(source == .relation ? "无法打开关联资源" : "读取失败"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(issue).textSelection(.enabled)
+                } actions: {
+                    Button(studioText("重试")) { workspace.retryInspection(from: source) }
+                }
+            } else {
+                ProgressView(studioText("正在读取资源…"))
+            }
+        }
+        .task(id: key) { await workspace.loadInspection(inspection, from: source, revision: key.revision) }
     }
 }
 
@@ -1373,7 +1432,8 @@ struct DesktopLogPane: View {
             }
             if let session = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
                 DesktopLogView(session: session, colorMode: $colorMode, findRequest: workspace.logFindRequest,
-                               searchFocusChanged: { workspace.logSearchFocused = $0 })
+                               searchFocusChanged: { workspace.logSearchFocused = $0 },
+                               analyzeLog: { text, selected in workspace.analyzeLog(session, text: text, selected: selected) })
                     .id(session.id)
             }
         }

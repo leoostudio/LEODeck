@@ -157,7 +157,7 @@ struct PodInspectionView: View {
         } else {
             args = ["get", "pod", pod.name, "-o", "yaml", "--show-managed-fields=false"]
         }
-        guard let command = model.kubectlCommand(args) else {
+        guard let command = model.kubectlCommand(args, historyCategory: .diagnostics, historySource: .menuBar) else {
             error = studioText("找不到 kubectl，无法读取 Pod。")
             loaded = request.tab
             return

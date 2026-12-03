@@ -115,6 +115,9 @@ enum NodeMaintenance {
         do {
             for pod in candidates where pod.disposition == .evict {
                 try validate()
+                // Pod eviction cannot carry a Node precondition. Recheck the reviewed Node before every request.
+                try await requireCordonedNode(target)
+                try validate()
                 try await evict(pod.reference, connection: target.connection)
                 accepted += 1
             }
@@ -123,8 +126,9 @@ enum NodeMaintenance {
             repeat {
                 try validate()
                 let remaining = try await readPods(target).filter { $0.disposition.isCandidate || $0.disposition.isBlocked }
+                try await requireCordonedNode(target)
+                try validate()
                 if remaining.isEmpty {
-                    guard try await readNode(target).unschedulable else { throw ResourceMutationFailure.conflict }
                     return studioText("节点已排空并保持禁止调度")
                 }
                 if remaining.contains(where: { !reviewed.contains($0.reference) }) {
@@ -144,7 +148,14 @@ enum NodeMaintenance {
                 let serverMessage = detail.split(separator: "\n", maxSplits: 1).last.map(String.init) ?? detail
                 reason = studioText("PodDisruptionBudget 或驱逐限流阻止了驱逐。") + " " + serverMessage
             } else { reason = detail }
-            throw DesktopReadError(state + " " + studioText("已接受驱逐请求：\(accepted)。") + " " + reason)
+            throw DesktopReadError(state + " " + studioText("已确认接受的驱逐请求：\(accepted)。") + " " + reason)
+        }
+    }
+
+    private static func requireCordonedNode(_ target: MaintenanceTarget) async throws {
+        // readNode also checks the Node UID. Status updates alone may change resourceVersion during a drain.
+        guard try await readNode(target).unschedulable else {
+            throw DesktopReadError(studioText("节点允许调度，已停止排空。请重新预览。"))
         }
     }
 

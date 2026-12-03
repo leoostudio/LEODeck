@@ -99,7 +99,7 @@ struct StudioEnvironmentSettings: View {
                 .lineLimit(2)
                 .truncationMode(.middle)
                 Spacer(minLength: 5)
-                if model.preferences.isContextReadOnly(scope) {
+                if model.isReadOnly(scope) {
                     Label(studioText("只读模式"), systemImage: "lock").font(.caption).foregroundStyle(.secondary)
                 }
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
@@ -153,12 +153,12 @@ private struct StudioEnvironmentDetail: View {
         self.context = context
         self.scope = scope
         _draft = State(initialValue: ContextDraft(alias: model.preferences.contextAlias(for: scope) ?? "",
-                                                  readOnly: model.preferences.isContextReadOnly(scope)))
+                                                  readOnly: model.isReadOnly(scope)))
         _defaultNamespaceDraft = State(initialValue: model.preferences.contextSettings?[scope]?.defaultNamespace)
     }
 
     private var saved: ContextDraft {
-        ContextDraft(alias: model.preferences.contextAlias(for: scope) ?? "", readOnly: model.preferences.isContextReadOnly(scope))
+        ContextDraft(alias: model.preferences.contextAlias(for: scope) ?? "", readOnly: model.isReadOnly(scope))
     }
 
     private var connection: KubernetesConnection? { model.connection(for: context) }
@@ -223,7 +223,7 @@ private struct StudioEnvironmentDetail: View {
                         navigation.awsContextName = context.name
                         navigation.section = .aws
                     } label: {
-                        Text(authentication.map { "AWS / EKS · \($0.label)" } ?? studioText("AWS / EKS 集成"))
+                        Text(authentication.map { studioText("EKS 集成 · \($0.label)") } ?? studioText("EKS 集成"))
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }

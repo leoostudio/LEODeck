@@ -56,6 +56,11 @@ struct DesktopResourceSearchScope: Codable, Equatable {
 
     var namespaces: [DesktopNamespace] { selection.sorted { $0.title < $1.title } }
 
+    static func namedNamespace(_ input: String) -> DesktopNamespace? {
+        let name = input.trimmed
+        return KubernetesResourceKind.validNamespace(name) ? .named(name) : nil
+    }
+
     mutating func set(_ namespace: DesktopNamespace, selected: Bool) {
         if !selected { selection.remove(namespace) }
         else if namespace == .all { selection = [.all] }
@@ -150,6 +155,18 @@ struct DesktopResourceSearchInventory: Sendable {
         let rows: [DesktopResourceRow]
 
         var id: DesktopResourceKind { kind }
+    }
+
+    struct KeyboardSelection {
+        let active: DesktopResourceRow?
+        let exactMatchCount: Int
+
+        init(rows: [DesktopResourceRow], name: String, highlighted: DesktopResourceReference?) {
+            let name = name.trimmed.lowercased()
+            let exact = name.isEmpty ? [] : rows.filter { $0.reference.name == name }
+            active = highlighted.flatMap { target in rows.first { $0.reference == target } } ?? exact.first ?? rows.first
+            exactMatchCount = exact.count
+        }
     }
 
     let labelValues: [String: [String]]

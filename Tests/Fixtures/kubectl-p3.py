@@ -191,6 +191,8 @@ def raw_get(path):
             if event == "MODIFIED":
                 item["status"]["phase"] = "Pending"
             emit({"type": event, "object": item})
+    if control().get("finish_watch"):
+        return
     while True:
         time.sleep(1)
 
@@ -230,7 +232,8 @@ elif op == "get":
         elif resource == "secrets":
             for row in rows:
                 meta = row["metadata"]
-                print("\t".join((meta["uid"], meta["namespace"], meta["name"], row["type"], meta["creationTimestamp"])))
+                print("\t".join((meta["uid"], meta["namespace"], meta["name"], row["type"], meta["creationTimestamp"],
+                                 meta["resourceVersion"])))
         else:
             emit(inventory(rows))
 elif op == "create":

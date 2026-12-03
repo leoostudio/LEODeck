@@ -107,7 +107,7 @@ struct NativeMenuButton<Label: View>: View {
 }
 
 extension WorkbenchTheme {
-    var colorScheme: ColorScheme { self == .dark ? .dark : .light }
+    var appearance: NSAppearance? { NSAppearance(named: self == .dark ? .darkAqua : .aqua) }
 }
 
 struct WorkbenchPalette {

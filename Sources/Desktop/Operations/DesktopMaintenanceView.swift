@@ -436,6 +436,10 @@ struct DesktopMaintenanceSheet: View {
         guard startingForward?.id == session.id else { return }
         startingForward = nil
         submitting = false
+        if session.state == .stopped {
+            error = session.statusText
+            return
+        }
         guard current, !workbench.isReadOnly(target.connection) else {
             session.stop()
             return
@@ -461,32 +465,6 @@ struct DesktopMaintenanceSheet: View {
         case .rollback: studioText("已提交回滚到 Revision \(desired)")
         case .forward: studioText("已提交端口转发")
         }
-    }
-}
-
-enum DesktopSessionLaunch {
-    case forward
-    case container(DesktopContainerOperation)
-
-    var title: String {
-        switch self {
-        case .forward: studioText("新建转发")
-        case .container(.shell): studioText("打开 Shell")
-        case .container(.attach): DesktopContainerOperation.attach.title
-        }
-    }
-
-    var kinds: [DesktopResourceKind] {
-        switch self {
-        case .forward: [.pods, .services, .deployments, .statefulsets, .daemonsets]
-        case .container: [.pods]
-        }
-    }
-
-    func supports(_ row: DesktopResourceRow) -> Bool {
-        guard row.reference.uid != nil, kinds.contains(row.reference.kind) else { return false }
-        if case .container = self { return row.pod?.containers.isEmpty == false }
-        return true
     }
 }
 
@@ -626,6 +604,7 @@ struct DesktopSessionPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var maintenance: MaintenanceSessions
+    let openAISettings: () -> Void
     var expandedPane = false
     @State private var choosingTarget: DesktopSessionTargetChoice?
     @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopResourceRow)?
@@ -668,6 +647,9 @@ struct DesktopSessionPane: View {
                 DesktopContainerPane(workspace: workspace)
             case .localTerminal:
                 DesktopLocalTerminalPane(workspace: workspace)
+            case .aiAssistant:
+                DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
+                                       openSettings: openAISettings)
             case .logs:
                 if workspace.logs.isEmpty {
                     ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
@@ -773,7 +755,7 @@ private struct ForwardSessionRow: View {
         case .stopped: severity = .neutral
         case .bindingFailed, .failed: severity = .failure
         }
-        return StudioStatus(title: session.state.text, severity: severity)
+        return StudioStatus(title: session.statusText, severity: severity)
     }
 
     private var mapping: String {

@@ -78,7 +78,12 @@ struct DesktopBatchSheet: View {
                                    scope: request.namespace.title, resource: nil)
             Text(studioText("逐项核对并提交。单项失败会保留结果，其余获准目标继续处理。"))
                 .font(.caption).foregroundStyle(.secondary)
-            if request.action == .resume {
+            if request.action == .delete {
+                LabeledContent(studioText("候选目标"), value: request.resources.count.formatted())
+                    .accessibilityIdentifier("desktopBatchDeleteTargetCount")
+                Text(studioText("集群将按普通删除流程处理这些资源及其依赖对象。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if request.action == .resume {
                 Text(studioText("恢复后，集群可能立即补跑符合条件的错过任务。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -108,9 +113,12 @@ struct DesktopBatchSheet: View {
                 Button(finished ? studioText("完成") : studioText("取消")) { dismiss() }
                     .keyboardShortcut(.cancelAction).disabled(running)
                 if !finished {
-                    Button(studioText("确认批量操作"), role: request.action == .delete ? .destructive : nil) { submit() }
+                    let readyCount = entries.count(where: { $0.status.ready })
+                    let title = request.action == .delete && readyCount > 0
+                        ? studioText("确认删除 \(readyCount.formatted()) 项") : studioText("确认批量操作")
+                    Button(title, role: request.action == .delete ? .destructive : nil) { submit() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(preparing || running || !entries.contains(where: { $0.status.ready }) || resultIssue != nil)
+                        .disabled(preparing || running || readyCount == 0 || resultIssue != nil)
                         .accessibilityIdentifier("desktopBatchConfirm")
                 }
             }
@@ -142,10 +150,7 @@ struct DesktopBatchSheet: View {
                 entries[index].status = .ready(item)
             } catch is CancellationError { return }
             catch {
-                let target = MaintenanceTarget(connection: request.connection, resource: entries[index].reference)
-                let detail = error.localizedDescription
-                entries[index].status = .blocked(detail)
-                record(target, detail: studioText("已跳过") + " · " + detail, failed: true)
+                entries[index].status = .blocked(error.localizedDescription)
             }
         }
     }

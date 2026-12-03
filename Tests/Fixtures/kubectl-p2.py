@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Two isolated Kubernetes contexts for Pulse, RBAC, batching and node maintenance."""
 import json
+import os
 from pathlib import Path
 import sys
+import time
 
 args = sys.argv[1:]
 root = Path(__file__).resolve().parent
@@ -37,12 +39,15 @@ if "config" in args:
     emit({"current-context": "dev-fixture", "contexts": [
         {"name": name, "context": {"cluster": name, "user": "test", "namespace": "qa"}}
         for name in ("dev-fixture", "prod-fixture")
+    ], "clusters": [
+        {"name": name, "cluster": {"server": f"https://{name}.example.invalid"}}
+        for name in ("dev-fixture", "prod-fixture")
     ]})
     raise SystemExit()
 
 context = value("--context")
 namespace = value("--namespace")
-cmd = next((a for a in args if a in ("get", "api-resources", "auth", "patch", "delete", "create", "top")), "")
+cmd = next((a for a in args if a in ("get", "api-resources", "auth", "patch", "delete", "create", "top", "port-forward")), "")
 operand = args[args.index(cmd) + 1] if cmd and args.index(cmd) + 1 < len(args) else ""
 payload = json.load(sys.stdin) if cmd in ("patch", "delete", "create") else None
 with (root / "p2-commands.jsonl").open("a") as log:
@@ -65,8 +70,11 @@ def metadata(kind, name, ns="", version=11):
 
 
 def node():
+    info = metadata("Node", "shared-node", version=state.get("node_version", 11) if dev else 11)
+    if dev and state.get("node_replaced"):
+        info["uid"] = "replacement-node-uid"
     return {"kind": "Node", "apiVersion": "v1",
-            "metadata": metadata("Node", "shared-node", version=state.get("node_version", 11) if dev else 11),
+            "metadata": info,
             "spec": {"unschedulable": dev and state.get("cordoned", False)},
             "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
 
@@ -91,6 +99,8 @@ def namespaced_pods(ns):
     rows = [pod("agent", "ops", "shared-node", "DaemonSet")]
     if not (dev and state.get("evicted")):
         rows.append(pod("work", "ops", "shared-node", "ReplicaSet"))
+    if dev and state.get("two_pods") and not state.get("evicted_two"):
+        rows.append(pod("work-two", "ops", "shared-node", "ReplicaSet"))
     if dev and state.get("empty_dir"):
         rows.append(pod("local", "ops", "shared-node", "ReplicaSet"))
     return rows
@@ -138,6 +148,13 @@ elif cmd == "get":
         if value("--field-selector"):
             assert value("--field-selector") == "spec.nodeName=shared-node" and "--all-namespaces" in args
             inventory(namespaced_pods("ops"))
+            if dev and (change := state.pop("change_after_pod_read", None)):
+                if change == "uncordon":
+                    state["cordoned"] = False
+                elif change == "replace":
+                    state["node_replaced"] = True
+                state["node_version"] = state.get("node_version", 11) + 1
+                persist()
         else:
             items = (namespaced_pods("qa") + namespaced_pods("ops") if not namespace
                      else namespaced_pods(namespace))
@@ -145,6 +162,10 @@ elif cmd == "get":
                 found = next((x for x in items if x["metadata"]["name"] == name), None)
                 if not found:
                     fail("Error from server (NotFound): pod not found")
+                if os.environ.get("P2_PAUSE_FORWARD_IDENTITY") == "1":
+                    (root / "p2-forward-identity-started").write_text(str(os.getpid()))
+                    while not (root / "p2-forward-identity-proceed").exists():
+                        time.sleep(0.02)
                 emit_object(found)
             else:
                 inventory(items)
@@ -196,15 +217,25 @@ elif cmd == "patch":
     emit(node())
 elif cmd == "create":
     assert dev and namespace == "ops"
-    assert value("--raw") == "/api/v1/namespaces/ops/pods/work/eviction"
+    name = payload["metadata"]["name"]
+    assert name == "work" or (name == "work-two" and state.get("two_pods"))
+    assert value("--raw") == f"/api/v1/namespaces/ops/pods/{name}/eviction"
     assert payload["kind"] == "Eviction" and payload["apiVersion"] == "policy/v1"
-    assert payload["deleteOptions"]["preconditions"]["uid"] == metadata("Pod", "work", "ops")["uid"]
+    assert payload["deleteOptions"]["preconditions"]["uid"] == metadata("Pod", name, "ops")["uid"]
     assert state.get("cordoned")
     if state.pop("pdb_once", False):
         persist()
         fail("Error from server (TooManyRequests): Cannot evict pod as it would violate the pod disruption budget.")
-    state["evicted"] = True
+    state["evicted" if name == "work" else "evicted_two"] = True
+    if state.pop("uncordon_after_eviction", False):
+        state["cordoned"] = False
+        state["node_version"] = state.get("node_version", 11) + 1
     persist()
     emit({"status": "Success"})
+elif cmd == "port-forward":
+    local, remote = args[args.index(operand) + 1].split(":")
+    print(f"Forwarding from 127.0.0.1:{local} -> {remote}", flush=True)
+    while True:
+        time.sleep(0.02)
 else:
     fail("unhandled fixture operation")

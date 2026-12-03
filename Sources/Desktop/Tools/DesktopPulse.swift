@@ -224,10 +224,17 @@ struct DesktopPulse: View {
 
     private func load(_ scope: Scope) async {
         snapshot = .init(scope: scope)
+        var source = CommandHistory.Source.pulse
         repeat {
+            let activeSource = source
+            source = .backgroundRefresh
             await withTaskGroup(of: (PulseSection, PulseResult).self) { group in
                 for section in PulseSection.allCases {
-                    group.addTask { (section, await section.load(scope.connection, namespace: scope.namespace)) }
+                    group.addTask {
+                        await CommandHistory.$source.withValue(activeSource) {
+                            (section, await section.load(scope.connection, namespace: scope.namespace))
+                        }
+                    }
                 }
                 for await (key, result) in group {
                     if !Task.isCancelled, self.scope == scope {

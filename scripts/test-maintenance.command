@@ -11,18 +11,29 @@ sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 run_directory="$(mktemp -d "${TMPDIR:-/tmp}/leostudio-maintenance.XXXXXX")"
 trap 'rm -rf -- "$run_directory"' EXIT
 cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4}.py "$run_directory/"
+xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
 cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Resources/"
 xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \
+    "$project_root/Tests/AIAssistantRegression.swift" \
+    "$project_root/Tests/CommandRunnerRegression.swift" \
+    "$project_root/Tests/CommandHistoryRegression.swift" \
+    "$project_root/Tests/BatchSelectionRegression.swift" \
+    "$project_root/Tests/KubeconfigRegression.swift" \
+    "$project_root/Tests/OperationsP2Regression.swift" \
+    "$project_root/Tests/ProductP2Regression.swift" \
+    "$project_root/Tests/WorkspaceP2Regression.swift" \
+    "$project_root/Tests/DescribeLabelRegression.swift" \
     "$project_root/Sources/App/StudioUpdates.swift" \
-    "$project_root/Sources/Shared/Environment/"{AWSIntegration,Environment}.swift \
-    "$project_root/Sources/Shared/Commands/CommandRunner.swift" \
+    "$project_root/Sources/Shared/Environment/"{AWSIntegration,Environment,KubeconfigSecurity}.swift \
+    "$project_root/Sources/Shared/Commands/"{CommandRunner,CommandHistory}.swift \
     "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
     "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
-    "$project_root/Sources/Desktop/Workspace/DesktopSearchShortcut.swift" \
+    "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceRequests}.swift \
+    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,DesktopAIAssistant}.swift \
     "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
@@ -31,7 +42,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
     "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics}.swift \
-    "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal}.swift \
+    "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \
     "$project_root/Sources/Desktop/Settings/DesktopContextPreferences.swift" \
     "$project_root/Sources/Desktop/Tools/"{DesktopResourceSnapshots,DesktopHelmReader}.swift

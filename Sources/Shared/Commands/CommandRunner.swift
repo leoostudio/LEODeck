@@ -5,6 +5,17 @@ struct Command: Sendable {
     let executable: String
     let arguments: [String]
     let environment: [String: String]
+    let history: CommandHistory.Metadata?
+    let workingDirectory: URL?
+
+    init(executable: String, arguments: [String], environment: [String: String], history: CommandHistory.Metadata? = nil,
+         workingDirectory: URL? = nil) {
+        self.executable = executable
+        self.arguments = arguments
+        self.environment = environment
+        self.history = history
+        self.workingDirectory = workingDirectory
+    }
 
     var preview: String {
         ([executable] + arguments).map { Shell.quote($0) }.joined(separator: " ")
@@ -17,8 +28,19 @@ struct CommandResult: Sendable {
     let stderr: Data
     let timedOut: Bool
     let truncated: Bool
+    let exitedNormally: Bool
+
+    init(status: Int32, stdout: Data, stderr: Data, timedOut: Bool, truncated: Bool, exitedNormally: Bool = true) {
+        self.status = status
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timedOut = timedOut
+        self.truncated = truncated
+        self.exitedNormally = exitedNormally
+    }
 
     var succeeded: Bool { status == 0 && !timedOut }
+    var exitCode: Int32? { exitedNormally ? status : nil }
     var errorText: String { String(decoding: stderr, as: UTF8.self).trimmed }
 
     var output: String {
@@ -35,21 +57,57 @@ struct CommandResult: Sendable {
 enum CommandRunner {
     /// Captures CLI output in private temporary files and removes them after the command returns.
     static func run(_ command: Command, timeout: TimeInterval = 20) async throws -> CommandResult {
-        try await Task.detached(priority: .userInitiated) {
-            try runBlocking(command, timeout: timeout)
-        }.value
+        try await execute(command.history) { invocation in
+            try runBlocking(command, timeout: timeout, invocation: invocation)
+        }
     }
 
     /// Uses bounded pipe capture for commands that handle Secrets or other sensitive data.
     static func runInMemory(_ command: Command, input: Data? = nil, timeout: TimeInterval = 20,
                             outputLimit: Int = 2 * 1024 * 1024) async throws -> CommandResult {
-        try await Task.detached(priority: .userInitiated) {
-            try runInMemoryBlocking(command, input: input, timeout: timeout, outputLimit: outputLimit)
-        }.value
+        try await execute(command.history) { invocation in
+            try runInMemoryBlocking(command, input: input, timeout: timeout, outputLimit: outputLimit, invocation: invocation)
+        }
+    }
+
+    private static func execute(_ metadata: CommandHistory.Metadata?,
+                                _ work: @escaping @Sendable (ProcessLifetime) throws -> CommandResult) async throws -> CommandResult {
+        let invocation = ProcessLifetime()
+        let recording = CommandHistory.Recording(metadata)
+        var completed: CommandResult?
+        do {
+            let result = try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                // Process and pipe waits are blocking. Keep them off the Swift task executor.
+                let response = await withCheckedContinuation { (continuation: CheckedContinuation<Result<CommandResult, Error>, Never>) in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        continuation.resume(returning: Result { try work(invocation) })
+                    }
+                }
+                completed = try? response.get()
+                try Task.checkCancellation()
+                return try response.get()
+            } onCancel: {
+                invocation.cancel()
+            }
+            if let recording { await recording.store.append(recording.entry(for: result)) }
+            return result
+        } catch {
+            if let recording {
+                let status: CommandHistory.Status
+                let diagnosis: CommandHistory.Diagnosis
+                if error is CancellationError { (status, diagnosis) = (.cancelled, .cancelled) }
+                else if invocation.didTimeOut { (status, diagnosis) = (.timeout, .timeout) }
+                else if invocation.didFailToStart { (status, diagnosis) = (.launchFailed, .launchFailed) }
+                else { (status, diagnosis) = (.failed, .failed) }
+                await recording.store.append(recording.entry(status, diagnosis: diagnosis, exitCode: completed?.exitCode))
+            }
+            throw error
+        }
     }
 
     private static func runInMemoryBlocking(_ command: Command, input: Data?, timeout: TimeInterval,
-                                           outputLimit: Int) throws -> CommandResult {
+                                           outputLimit: Int, invocation: ProcessLifetime) throws -> CommandResult {
         let process = makeProcess(command)
         let stdout = Pipe()
         let stderr = Pipe()
@@ -57,7 +115,8 @@ enum CommandRunner {
         process.standardOutput = stdout
         process.standardError = stderr
         process.standardInput = stdin.map { $0 as Any } ?? FileHandle.nullDevice
-        try process.run()
+        try invocation.start(process, timeout: timeout)
+        defer { invocation.finish() }
 
         let group = DispatchGroup()
         let output = PipeCapture()
@@ -84,13 +143,20 @@ enum CommandRunner {
             }
         }
 
-        let timedOut = wait(for: process, timeout: timeout)
-        guard group.wait(timeout: .now() + 1) == .success else { throw CocoaError(.fileReadUnknown) }
+        process.waitUntilExit()
+        if group.wait(timeout: .now() + 1) != .success {
+            // A child can outlive the group leader and keep a pipe open after it exits.
+            invocation.forceStop()
+            guard group.wait(timeout: .now() + 1) == .success else {
+                throw CocoaError(.fileReadUnknown)
+            }
+        }
         return CommandResult(status: process.terminationStatus, stdout: output.data, stderr: errors.data,
-                             timedOut: timedOut, truncated: output.truncated || errors.truncated)
+                             timedOut: invocation.didTimeOut, truncated: output.truncated || errors.truncated,
+                             exitedNormally: process.terminationReason == .exit)
     }
 
-    private static func runBlocking(_ command: Command, timeout: TimeInterval) throws -> CommandResult {
+    private static func runBlocking(_ command: Command, timeout: TimeInterval, invocation: ProcessLifetime) throws -> CommandResult {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -113,12 +179,14 @@ enum CommandRunner {
         process.standardOutput = outputHandle
         process.standardError = errorHandle
 
-        try process.run()
-        let timedOut = wait(for: process, timeout: timeout)
+        try invocation.start(process, timeout: timeout)
+        defer { invocation.finish() }
+        process.waitUntilExit()
         let output = try readOutput(stdout)
         let errors = try readOutput(stderr)
         return CommandResult(status: process.terminationStatus, stdout: output.data, stderr: errors.data,
-                             timedOut: timedOut, truncated: output.truncated || errors.truncated)
+                             timedOut: invocation.didTimeOut, truncated: output.truncated || errors.truncated,
+                             exitedNormally: process.terminationReason == .exit)
     }
 
     static func makeProcess(_ command: Command) -> Process {
@@ -126,26 +194,99 @@ enum CommandRunner {
         process.executableURL = URL(fileURLWithPath: command.executable)
         process.arguments = command.arguments
         process.environment = command.environment
+        if let directory = command.workingDirectory { process.currentDirectoryURL = directory }
         return process
     }
 
-    private static func wait(for process: Process, timeout: TimeInterval) -> Bool {
-        let deadline = DispatchTime.now() + timeout
-        let watchdog = DispatchWorkItem {
-            if process.isRunning {
-                process.terminate()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
-                    if process.isRunning {
-                        kill(process.processIdentifier, SIGKILL)
-                    }
+    final class ProcessLifetime: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var ownedGroup: pid_t?
+        private var watchdog: DispatchWorkItem?
+        private var escalation: DispatchWorkItem?
+        private var cancelled = false
+        private var timedOut = false
+        private var forced = false
+        private var launchFailed = false
+
+        var didTimeOut: Bool { lock.withLock { timedOut } }
+        var didFailToStart: Bool { lock.withLock { launchFailed } }
+
+        func start(_ process: Process, timeout: TimeInterval? = nil) throws {
+            try lock.withLock {
+                if cancelled { throw CancellationError() }
+                // Publish the process and its group under the same lock that handles cancellation.
+                do { try process.run() }
+                catch { launchFailed = true; throw error }
+                self.process = process
+                let pid = process.processIdentifier
+                ownedGroup = getpgid(pid) == pid ? pid : nil
+
+                if let timeout {
+                    let timer = DispatchWorkItem { [weak self] in self?.expire() }
+                    watchdog = timer
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timer)
                 }
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: deadline, execute: watchdog)
-        process.waitUntilExit()
-        watchdog.cancel()
 
-        return process.terminationReason == .uncaughtSignal && DispatchTime.now() >= deadline
+        func cancel() {
+            lock.withLock {
+                cancelled = true
+                requestStop()
+            }
+        }
+
+        private func expire() {
+            lock.withLock {
+                guard hasRunningProcess else { return }
+                // Record the deadline even if the program catches TERM and returns a zero exit status.
+                timedOut = true
+                requestStop()
+            }
+        }
+
+        // Called with the lock held. Both cancellation and the deadline share one escalation timer.
+        private func requestStop() {
+            guard escalation == nil, hasRunningProcess else { return }
+            signal(SIGTERM)
+            let timer = DispatchWorkItem { [weak self] in self?.forceStop() }
+            escalation = timer
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1, execute: timer)
+        }
+
+        func forceStop() {
+            lock.withLock { forceStopLocked() }
+        }
+
+        func finish() {
+            lock.withLock {
+                // The leader can exit before its descendants. Finish cleanup before discarding the group.
+                if escalation != nil, ownedGroup != nil { forceStopLocked() }
+                watchdog?.cancel()
+                escalation?.cancel()
+                process = nil
+                ownedGroup = nil
+            }
+        }
+
+        private func forceStopLocked() {
+            guard !forced else { return }
+            forced = true
+            signal(SIGKILL)
+        }
+
+        private var hasRunningProcess: Bool {
+            process?.isRunning == true || ownedGroup.map { kill(-$0, 0) == 0 } == true
+        }
+
+        private func signal(_ value: Int32) {
+            if let ownedGroup {
+                kill(-ownedGroup, value)
+            } else if let process, process.isRunning {
+                kill(process.processIdentifier, value)
+            }
+        }
     }
 
     // Each capture has a single writer. The caller reads it after its dispatch group finishes.
@@ -210,14 +351,22 @@ final class CommandLogProcess: @unchecked Sendable {
     private var stopped = false
     private var revision = 0
 
-    init(_ command: Command) throws {
+    init(_ command: Command, recordsHistory: Bool = false) throws {
+        let recording = recordsHistory ? CommandHistory.Recording(command.history) : nil
         process = CommandRunner.makeProcess(command)
         let output = Pipe()
         let errors = Pipe()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = errors
-        try process.run()
+        do { try process.run() }
+        catch {
+            if let recording {
+                let entry = recording.entry(.launchFailed, diagnosis: .launchFailed)
+                Task { await recording.store.append(entry) }
+            }
+            throw error
+        }
         let pid = process.processIdentifier
         ownedGroup = getpgid(pid) == pid ? pid : nil
 
@@ -235,10 +384,17 @@ final class CommandLogProcess: @unchecked Sendable {
         }
         readers.notify(queue: queue) {
             self.process.waitUntilExit()
-            self.lock.withLock {
+            let entry = self.lock.withLock { () -> CommandHistory.Entry? in
                 self.status = self.process.terminationStatus
                 self.revision += 1
+                guard let recording else { return nil }
+                let result = CommandResult(status: self.process.terminationStatus, stdout: Data(), stderr: self.stderr.bytes,
+                                           timedOut: false, truncated: self.stdout.truncated || self.stderr.truncated,
+                                           exitedNormally: self.process.terminationReason == .exit)
+                return self.stopped ? recording.entry(.cancelled, diagnosis: .cancelled, exitCode: result.exitCode)
+                    : recording.entry(for: result)
             }
+            if let recording, let entry { Task { await recording.store.append(entry) } }
         }
     }
 

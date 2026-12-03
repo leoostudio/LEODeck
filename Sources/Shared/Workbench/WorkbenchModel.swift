@@ -303,6 +303,7 @@ final class WorkbenchModel: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var loadingNamespaces = false
     @Published private(set) var kubeconfigIssue: String?
+    @Published private(set) var pendingKubeconfigTrust: [KubeconfigTrustRequest] = []
     @Published private(set) var namespaceIssue: String?
     @Published private(set) var storageIssue: String?
     @Published private(set) var output: QueryOutput?
@@ -317,6 +318,10 @@ final class WorkbenchModel: ObservableObject {
     private var awsProfilesRequestID = UUID()
     private var settingsReadable = true
     private var outputTask: Task<Void, Never>?
+    private var kubeconfigSnapshots: KubeconfigSnapshotStore?
+    private var terminalKubeconfigSnapshots: KubeconfigSnapshotStore?
+    private var activeKubeconfigTargets: [String: (url: URL, policyTarget: String)] = [:]
+    private var discoveredKubeconfigTargets: [String: String] = [:]
 
     init(files: EnvironmentFiles = .applicationSupport) {
         self.files = files
@@ -329,6 +334,9 @@ final class WorkbenchModel: ObservableObject {
             if preferences.legacyContextAliasKubeconfig == nil, preferences.menuBar?.environmentNames.isEmpty == false {
                 preferences.legacyContextAliasKubeconfig = tools.kubeconfig ?? EnvironmentFiles.defaultKubeconfig
             }
+            // Restore shell synchronization only after the current configuration passes discovery and trust checks.
+            preferences.terminalKubeconfig = nil
+            preferences.terminalEnvironment = nil
             try files.save(preferences)
         } catch {
             storageIssue = error.localizedDescription
@@ -455,31 +463,85 @@ final class WorkbenchModel: ObservableObject {
         let previousConnection = activeContext.flatMap(connection)
         let previousScope = activeContext.map(contextScope(for:))
         let toolchain = Toolchain(preferences: preferences, files: files)
+        if toolchain.kubeconfig != tools.kubeconfig || toolchain.kubectl != tools.kubectl {
+            clearKubeconfigDiscovery()
+            updateManagedTerminal()
+        }
         tools = toolchain
-        let kubeResult = await discover(toolchain.kubectl, ["config", "view", "-o", "json"], environment: toolchain.environment)
-        guard discoveryID == request else { return }
-        refreshing = false
-
-        if let kubeResult, kubeResult.succeeded,
-           let discovered = try? JSONDecoder().decode(KubernetesConfig.self, from: kubeResult.stdout) {
-            config = discovered
+        defer { if discoveryID == request { refreshing = false } }
+        guard let executable = toolchain.kubectl else {
+            clearKubeconfigDiscovery()
+            kubeconfigIssue = studioText("找不到 kubectl。可以在设置里指定路径。")
+            updateManagedTerminal()
+            return
+        }
+        do {
+            let scan = try await KubeconfigScan.load(using: toolchain, executable: executable)
+            guard !Task.isCancelled, discoveryID == request,
+                  tools.kubeconfig == toolchain.kubeconfig, tools.kubectl == executable else { return }
+            let trusted = preferences.trustedKubeconfigDefinitions ?? []
+            let pending = scan.candidates.values.compactMap(\.trust).filter { !trusted.contains($0.id) }
+            let eligible = scan.candidates.filter { _, candidate in candidate.trust.map { trusted.contains($0.id) } ?? true }
+            var targets: [String: (url: URL, policyTarget: String)] = [:]
+            if !eligible.isEmpty {
+                let store = try kubeconfigSnapshots ?? KubeconfigSnapshotStore()
+                kubeconfigSnapshots = store
+                for (name, candidate) in eligible {
+                    targets[name] = (url: try store.url(for: candidate.contents), policyTarget: candidate.policyTarget)
+                }
+            }
+            activeKubeconfigTargets = targets
+            discoveredKubeconfigTargets = scan.candidates.mapValues(\.policyTarget)
+            pendingKubeconfigTrust = pending.sorted { $0.context.localizedStandardCompare($1.context) == .orderedAscending }
+            config = scan.config
             kubeconfigIssue = nil
             if activeContext.map(contextScope(for:)) != previousScope {
                 menuBarNamespaceSelection = nil
             }
             if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
-        } else {
-            config = .empty
-            resetNamespaces()
-            if toolchain.kubectl == nil {
-                kubeconfigIssue = studioText("找不到 kubectl。可以在设置里指定路径。")
-            } else {
-                let details = kubeResult?.errorText ?? ""
-                kubeconfigIssue = details.isEmpty ? studioText("无法读取 kubeconfig。") : details
-            }
+        } catch {
+            guard !Task.isCancelled, discoveryID == request else { return }
+            clearKubeconfigDiscovery()
+            kubeconfigIssue = studioText("无法读取 kubeconfig。")
         }
-        if settingsReadable, let next = try? withTerminalSelection(preferences, tools: tools, config: config),
-           next.terminalKubeconfig != preferences.terminalKubeconfig || next.terminalEnvironment != preferences.terminalEnvironment {
+        updateManagedTerminal()
+    }
+
+    func approveKubeconfigTrust(_ request: KubeconfigTrustRequest) async {
+        guard !refreshing, pendingKubeconfigTrust.contains(request) else { return }
+        var next = preferences
+        next.trustedKubeconfigDefinitions = (next.trustedKubeconfigDefinitions ?? []).union([request.id])
+        if persist(next) { await refresh() }
+    }
+
+    func kubeconfigTrustRequest(for context: String?) -> KubeconfigTrustRequest? {
+        pendingKubeconfigTrust.first { $0.context == context }
+    }
+
+    func removeKubeconfigSnapshots() {
+        kubeconfigSnapshots?.removeSnapshots()
+        terminalKubeconfigSnapshots?.removeSnapshots()
+    }
+
+    private func clearKubeconfigDiscovery() {
+        activeKubeconfigTargets = [:]
+        discoveredKubeconfigTargets = [:]
+        pendingKubeconfigTrust = []
+        config = .empty
+        resetNamespaces()
+    }
+
+    private func updateManagedTerminal() {
+        guard settingsReadable else { return }
+        var next: Preferences
+        do {
+            next = try withTerminalSelection(preferences, tools: tools, config: config)
+        } catch {
+            next = preferences
+            next.terminalKubeconfig = nil
+            next.terminalEnvironment = nil
+        }
+        if next.terminalKubeconfig != preferences.terminalKubeconfig || next.terminalEnvironment != preferences.terminalEnvironment {
             persist(next)
         }
     }
@@ -613,7 +675,14 @@ final class WorkbenchModel: ObservableObject {
         var settings = next.contextSettings ?? [:]
         var scoped = settings[scope] ?? DesktopContextSettings()
         if let displayName { scoped.displayName = displayName.trimmed }
-        if let readOnly { scoped.readOnly = readOnly }
+        if let readOnly {
+            scoped.readOnly = readOnly
+            if let policyTarget = discoveredKubeconfigTargets[scope.context] {
+                var policies = next.kubeconfigReadOnlyTargets ?? [:]
+                policies[policyTarget] = readOnly
+                next.kubeconfigReadOnlyTargets = policies
+            }
+        }
         settings[scope] = scoped
         next.contextSettings = settings
         return persist(next)
@@ -659,19 +728,23 @@ final class WorkbenchModel: ObservableObject {
         next.kubeconfig = Toolchain.kubeconfigPaths(kubeconfig).joined(separator: ":")
         let newTools = Toolchain(preferences: next, files: files)
         let sourceChanged = newTools.kubeconfig != tools.kubeconfig
+        let discoveryChanged = sourceChanged || newTools.kubectl != tools.kubectl
         if sourceChanged {
             next.contextName = nil
             next.namespaces = [:]
-            next.terminalKubeconfig = newTools.kubeconfig
+        }
+        if discoveryChanged {
+            next.terminalKubeconfig = nil
             next.terminalEnvironment = nil
         }
         guard persist(next) else { return false }
-        tools = newTools
-        if sourceChanged {
-            menuBarNamespaceSelection = nil
-            config = .empty
-            resetNamespaces()
+        if discoveryChanged {
+            discoveryID = UUID()
+            refreshing = false
+            clearKubeconfigDiscovery()
         }
+        tools = newTools
+        if sourceChanged { menuBarNamespaceSelection = nil }
         Task { await refresh() }
         return true
     }
@@ -702,8 +775,9 @@ final class WorkbenchModel: ObservableObject {
         namespaceRequestID = request
         loadingNamespaces = true
         namespaceIssue = nil
-        let command = connection.command(["get", "namespaces", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"])
-        let result = await discover(command.executable, command.arguments, environment: command.environment)
+        let command = connection.command(["get", "namespaces", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"],
+                                         historySource: .backgroundRefresh)
+        let result = try? await CommandRunner.run(command)
         guard request == namespaceRequestID else { return }
         loadingNamespaces = false
         guard !Task.isCancelled, connection == self.connection(for: context) else { return }
@@ -726,22 +800,28 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func connection(for context: KubernetesContext) -> KubernetesConnection? {
-        guard config.contexts?.contains(context) == true, let executable = tools.kubectl else { return nil }
+        guard config.contexts?.contains(context) == true, let executable = tools.kubectl,
+              let captured = activeKubeconfigTargets[context.name] else { return nil }
         let overrides = awsAuthentication(for: context).map { awsIntegration.environmentOverrides(for: $0) } ?? .init()
         return KubernetesConnection(context: context, executable: executable, environment: overrides.applying(to: tools.environment),
-                                    environmentOverrides: overrides, configurationRevision: config.connectionRevision(for: context))
+                                    environmentOverrides: overrides, kubeconfigSnapshot: captured.url,
+                                    readOnlyPolicyTarget: captured.policyTarget)
     }
 
     func isReadOnly(_ contextName: String?) -> Bool {
         guard let contextName else { return false }
         if let context = contexts.first(where: { $0.name == contextName }) {
-            return preferences.isContextReadOnly(contextScope(for: context))
+            return isReadOnly(contextScope(for: context))
         }
         return preferences.readOnlyContexts?.contains(contextName) == true
     }
 
     func isReadOnly(_ connection: KubernetesConnection) -> Bool {
-        preferences.isContextReadOnly(DesktopContextKey(connection))
+        preferences.isContextReadOnly(DesktopContextKey(connection), target: connection.readOnlyPolicyTarget)
+    }
+
+    func isReadOnly(_ scope: DesktopContextKey) -> Bool {
+        preferences.isContextReadOnly(scope, target: discoveredKubeconfigTargets[scope.context])
     }
 
     func resourceNames(_ kind: KubernetesResourceKind, in scope: KubernetesLookupScope) async throws -> [String] {
@@ -770,7 +850,7 @@ final class WorkbenchModel: ObservableObject {
         guard scope == kubernetesLookupScope, let command = kubectlCommand(arguments) else {
             throw KubernetesLookupError()
         }
-        let result = try await CommandRunner.run(command)
+        let result = try await CommandHistory.$source.withValue(.backgroundRefresh) { try await CommandRunner.run(command) }
         try Task.checkCancellation()
         guard scope == kubernetesLookupScope, result.succeeded, !result.truncated else {
             throw KubernetesLookupError()
@@ -788,9 +868,11 @@ final class WorkbenchModel: ObservableObject {
             return awsIntegration.identityCommand(for: activeAWSAuthentication)
         case .containers:
             guard let docker = tools.docker else { return nil }
-            return Command(executable: docker, arguments: ["ps"], environment: tools.environment)
+            return Command(executable: docker, arguments: ["ps"], environment: tools.environment,
+                           history: .init("docker ps", category: .query, source: .menuBar))
         case .ports:
-            return Command(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN"], environment: tools.environment)
+            return Command(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP", "-sTCP:LISTEN"], environment: tools.environment,
+                           history: .init("lsof -nP -iTCP -sTCP:LISTEN", category: .diagnostics, source: .menuBar))
         default:
             return nil
         }
@@ -803,10 +885,12 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func kubectlCommand(_ arguments: [String], clusterScoped: Bool = false,
-                        requestTimeout: String = "12s") -> Command? {
+                        requestTimeout: String = "12s", historyCategory: CommandHistory.Category? = nil,
+                        historySource: CommandHistory.Source? = nil) -> Command? {
         guard let scope = kubernetesLookupScope else { return nil }
         return scope.connection.command(arguments, namespace: clusterScoped ? [] : ["--namespace", scope.namespace],
-                                        requestTimeout: requestTimeout)
+                                        requestTimeout: requestTimeout,
+                                        historyCategory: historyCategory, historySource: historySource)
     }
 
     func run(_ query: Query) {
@@ -853,7 +937,7 @@ final class WorkbenchModel: ObservableObject {
             return nil
         }
         if let range, let index = args.firstIndex(of: "--tail=150") { args[index] = range.argument }
-        return kubectlCommand(args, requestTimeout: previous ? "12s" : "0")
+        return kubectlCommand(args, requestTimeout: previous ? "12s" : "0", historySource: .menuBar)
     }
 
     private func run(_ current: QueryOutput) {
@@ -866,7 +950,9 @@ final class WorkbenchModel: ObservableObject {
         let start = ProcessInfo.processInfo.systemUptime
         outputTask = Task {
             do {
-                let result = try await CommandRunner.runInMemory(current.command)
+                let result = try await CommandHistory.$source.withValue(.menuBar) {
+                    try await CommandRunner.runInMemory(current.command)
+                }
                 let elapsed = ProcessInfo.processInfo.systemUptime - start
                 let presentation = await Task.detached {
                     RenderedCommandResult(current.query, preset: current.preset, result: result)
@@ -926,11 +1012,6 @@ final class WorkbenchModel: ObservableObject {
         }
     }
 
-    private func discover(_ executable: String?, _ arguments: [String], environment: [String: String]) async -> CommandResult? {
-        guard let executable else { return nil }
-        return try? await CommandRunner.run(Command(executable: executable, arguments: arguments, environment: environment))
-    }
-
     private func resetNamespaces() {
         namespaceRequestID = UUID()
         loadingNamespaces = false
@@ -965,6 +1046,17 @@ final class WorkbenchModel: ObservableObject {
     }
 
     @discardableResult
+    func saveAIProvider(_ configuration: AIProviderConfiguration, activate: Bool = true) -> Bool {
+        var next = preferences
+        switch configuration {
+        case .api(let api): next.aiModel = api
+        case .cli(let cli): next.aiLocalCLI = cli
+        }
+        if activate { next.aiConnectionMode = configuration.mode }
+        return persist(next)
+    }
+
+    @discardableResult
     private func persist(_ next: Preferences) -> Bool {
         guard settingsReadable else { return false }
         do {
@@ -995,20 +1087,26 @@ final class WorkbenchModel: ObservableObject {
         var next = preferences
         let name = next.contextName ?? config.currentContext
         let context = config.selectedContext(named: name)
-        next.terminalKubeconfig = tools.kubeconfig
-        if let context {
-            let override = next.namespaceOverride(for: context, kubeconfig: tools.kubeconfig)
-            if next.contextName != nil || override != nil {
-                next.terminalKubeconfig = try files.terminalKubeconfig(
-                    context: context, namespace: override, base: tools.kubeconfig
-                )
-            }
+        guard let context, let captured = activeKubeconfigTargets[context.name] else {
+            next.terminalKubeconfig = nil
+            next.terminalEnvironment = nil
+            return next
+        }
+        // Shell commands can edit kubeconfig. Keep the reviewed in-app revision separate from the shell's copy.
+        let store = try terminalKubeconfigSnapshots ?? KubeconfigSnapshotStore()
+        terminalKubeconfigSnapshots = store
+        let base = try store.url(for: Data(contentsOf: captured.url), replacingExisting: true).path
+        next.terminalKubeconfig = base
+        let override = next.namespaceOverride(for: context, kubeconfig: tools.kubeconfig)
+        if next.contextName != nil || override != nil {
+            next.terminalKubeconfig = try files.terminalKubeconfig(
+                context: context, namespace: override, base: base
+            )
         }
         let settings = preferences.awsSettings
-        next.terminalEnvironment = context.flatMap {
-            AWSIntegration.authentication(for: $0, config: config, kubeconfig: tools.kubeconfig, preferences: settings,
-                                          inherited: tools.environment)
-        }.map { TerminalEnvironment(AWSIntegration(preferences: settings, tools: tools).environmentOverrides(for: $0)) }
+        next.terminalEnvironment = AWSIntegration.authentication(for: context, config: config, kubeconfig: tools.kubeconfig,
+            preferences: settings, inherited: tools.environment
+        ).map { TerminalEnvironment(AWSIntegration(preferences: settings, tools: tools).environmentOverrides(for: $0)) }
         return next
     }
 }

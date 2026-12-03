@@ -7,19 +7,21 @@ struct WorkbenchView: View {
     let chooseFile: (@escaping (URL) -> Void) -> Void
     let saveYAMLFile: (String, @escaping (URL?) -> Void) -> Void
     let openSettings: () -> Void
+    let openToolsSettings: () -> Void
     var openDesktop: (() -> Void)? = nil
     var editQuickActions: (() -> Void)? = nil
     var openSessions: (() -> Void)? = nil
     var openMaintenance: ((CommandPreset, KubernetesResource, MaintenanceInput, KubernetesLookupScope) -> Void)? = nil
     var openDesktopLog: ((MenuDesktopLogSelection) -> Void)? = nil
 
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editor: Editor?
     @State private var namespace = ""
     @State private var quickDraft: QuickActionLayout?
     @State private var commandGroup = CommandGroup.kubernetes
 
-    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: model.theme.colorScheme) }
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     private var muted: Color { palette.muted }
 
     private enum CommandGroup: CaseIterable, Identifiable {
@@ -81,8 +83,7 @@ struct WorkbenchView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(palette.border).allowsHitTesting(false) }
         .foregroundStyle(palette.ink)
-        .environment(\.colorScheme, model.theme.colorScheme)
-        .animation(PanelMotion.page(reduceMotion), value: model.theme)
+        .animation(PanelMotion.page(reduceMotion), value: scheme)
         .onChange(of: model.page) {
             editor = nil
             quickDraft = nil
@@ -336,8 +337,7 @@ struct WorkbenchView: View {
         case .query(let query): model.command(for: query) != nil
         case .preset(.login): true
         case .preset(let preset):
-            model.activeContext != nil
-                && (!preset.runsInApp || model.tools.kubectl != nil)
+            model.kubernetesLookupScope != nil
                 && (!model.isReadOnly(model.activeContext?.name) || preset.runsInApp || preset == .k9s)
         case .favorite(let id): model.preferences.favorites.contains { $0.id == id }
         case .configuration: true
@@ -376,7 +376,7 @@ struct WorkbenchView: View {
                                 .buttonStyle(.bordered).controlSize(.small).disabled(!namespaceValid)
                             if model.loadingNamespaces {
                                 ProgressView().controlSize(.small).frame(width: 29)
-                            } else {
+                            } else if model.kubernetesLookupScope != nil {
                                 iconButton("list.bullet", label: studioText("从集群读取 namespaces")) {
                                     Task { await model.refreshNamespaces() }
                                 }
@@ -395,6 +395,12 @@ struct WorkbenchView: View {
                 }
                 if let issue = model.kubeconfigIssue {
                     message(studioText("读取 kubeconfig"), detail: issue, icon: "exclamationmark.triangle")
+                } else if model.kubeconfigTrustRequest(for: model.activeContext?.name) != nil {
+                    message(studioText("需要确认 kubeconfig 信任"),
+                            detail: studioText("在工具设置中核对配置来源，再允许此 Context 连接。"),
+                            icon: "exclamationmark.triangle")
+                    Button(studioText("打开工具设置"), action: openToolsSettings)
+                        .buttonStyle(.bordered).controlSize(.small)
                 } else if model.contexts.isEmpty && !model.refreshing {
                     Text(studioText("kubeconfig 中还没有 context。可在设置中指定配置文件。"))
                         .font(.system(size: 11)).foregroundStyle(muted)
@@ -409,7 +415,7 @@ struct WorkbenchView: View {
 
             if let context = model.activeContext, let authentication = model.activeAWSAuthentication {
                 VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle(studioText("AWS / EKS 集成"))
+                    sectionTitle(studioText("EKS 集成"))
                     PanelCard {
                         menuRow("AWS Profile", icon: authentication.pinnedProfile == nil ? "person.crop.rectangle" : "lock",
                                 value: authentication.label) {
@@ -425,7 +431,8 @@ struct WorkbenchView: View {
         }
         .task(id: model.kubernetesLookupScope?.connection) { await model.refreshNamespaces() }
         .task(id: model.activeAWSAuthentication != nil) {
-            if model.activeAWSAuthentication != nil { await model.refreshAWSProfiles() }
+            guard model.activeAWSAuthentication != nil else { return }
+            await CommandHistory.$source.withValue(.backgroundRefresh) { await model.refreshAWSProfiles() }
         }
     }
 
@@ -458,7 +465,7 @@ struct WorkbenchView: View {
             case .local:
                 commandSection(studioText("本机")) { queryTiles([.containers, .ports]) }
                 if model.activeAWSAuthentication != nil {
-                    commandSection(studioText("AWS / EKS 集成")) {
+                    commandSection(studioText("EKS 集成")) {
                         queryTiles([.identity])
                         presetTiles([.login])
                     }
@@ -486,14 +493,15 @@ struct WorkbenchView: View {
 
     private func presetTiles(_ presets: [CommandPreset]) -> some View {
         ForEach(presets) { preset in
-            let readOnly = model.isReadOnly(model.activeContext?.name) && !preset.runsInApp && preset != .k9s && preset != .login
-            let needsContext = preset != .login && model.activeContext == nil
-            let missingCLI = preset.runsInApp && model.tools.kubectl == nil
+            let help: String = if shortcutAvailable(.preset(preset)) { preset.title }
+            else if model.kubeconfigTrustRequest(for: model.activeContext?.name) != nil { studioText("需要确认 kubeconfig 信任") }
+            else if model.kubernetesLookupScope == nil { studioText("先配置 kubectl 和 context") }
+            else { studioText("只读模式") }
             commandTile(preset.title, icon: preset.icon, indicator: "chevron.right") {
                 editor = .terminal(preset, nil)
             }
-            .disabled(needsContext || missingCLI || readOnly)
-            .help(readOnly ? studioText("只读模式") : needsContext || missingCLI ? studioText("先配置 kubectl 和 context") : preset.title)
+            .disabled(!shortcutAvailable(.preset(preset)))
+            .help(help)
         }
     }
 

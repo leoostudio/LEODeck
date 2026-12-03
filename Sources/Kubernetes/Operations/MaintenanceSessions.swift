@@ -41,18 +41,30 @@ final class MaintenanceSessions: ObservableObject {
     @Published private(set) var records: [MaintenanceRecord] = []
     @Published private(set) var activeCount = 0
     let workloadChanged = PassthroughSubject<MaintenanceTarget, Never>()
+    private var forwardPolicy = Preferences()
+    private var policyUpdates: AnyCancellable?
+
+    init(workbench: WorkbenchModel? = nil) {
+        policyUpdates = workbench?.$preferences.sink { [weak self] preferences in
+            self?.applyForwardPolicy(preferences)
+        }
+    }
 
     @discardableResult
     func start(_ target: MaintenanceTarget, uid: String, ports: ForwardPorts,
                onStartup: ((ForwardSession) -> Void)? = nil) throws -> ForwardSession {
+        try validateForwardPolicy(target.connection)
         if let local = ports.local,
            forwards.contains(where: { $0.active && ($0.boundPort == local || $0.ports.local == local) }) {
             throw DesktopReadError(studioText("本机端口 \(local) 已被 \(DeckBrand.name) 的端口转发占用。"))
         }
-        let session = ForwardSession(target: target, uid: uid, ports: ports, onStartup: onStartup) { [weak self] session in
+        let session = ForwardSession(target: target, uid: uid, ports: ports, onStartup: onStartup, validate: { [weak self] in
+            guard let self else { throw CancellationError() }
+            try self.validateForwardPolicy(target.connection)
+        }) { [weak self] session in
             guard let self else { return }
             self.activeCount = self.forwards.count(where: \.active)
-            self.record(studioText("端口转发"), target: session.target, detail: session.state.text, failed: session.state.failed)
+            self.record(studioText("端口转发"), target: session.target, detail: session.statusText, failed: session.state.failed)
         }
         forwards.insert(session, at: 0)
         session.start()
@@ -65,6 +77,22 @@ final class MaintenanceSessions: ObservableObject {
     }
 
     func stopAll() { forwards.forEach { $0.stop() } }
+
+    private func applyForwardPolicy(_ preferences: Preferences) {
+        // @Published delivers the new value before the WorkbenchModel property itself is updated.
+        forwardPolicy = preferences
+        for session in forwards where session.active && isReadOnly(session.target.connection) {
+            session.stop(reason: ConfigurationFailure.readOnly.localizedDescription)
+        }
+    }
+
+    private func validateForwardPolicy(_ connection: DesktopConnection) throws {
+        if isReadOnly(connection) { throw ConfigurationFailure.readOnly }
+    }
+
+    private func isReadOnly(_ connection: DesktopConnection) -> Bool {
+        forwardPolicy.isContextReadOnly(DesktopContextKey(connection), target: connection.readOnlyPolicyTarget)
+    }
 
     func record(_ action: String, target: MaintenanceTarget, detail: String, failed: Bool) {
         records.insert(MaintenanceRecord(action: action, target: target.title, detail: detail, failed: failed), at: 0)
@@ -109,26 +137,31 @@ final class ForwardSession: ObservableObject, Identifiable {
     @Published private(set) var diagnostics = ""
 
     var active: Bool { state.isActive }
+    var statusText: String { state == .stopped ? stopReason ?? state.text : state.text }
     var boundPort: Int? { binding?.local }
     var address: String? { boundPort.map { "127.0.0.1:\($0)" } }
 
     private let uid: String
+    private let validate: () throws -> Void
     private let changed: (ForwardSession) -> Void
     private var onStartup: ((ForwardSession) -> Void)?
     private var process: CommandLogProcess?
     private var task: Task<Void, Never>?
+    private var stopReason: String?
 
-    init(target: MaintenanceTarget, uid: String, ports: ForwardPorts, onStartup: ((ForwardSession) -> Void)?,
-         changed: @escaping (ForwardSession) -> Void) {
+    fileprivate init(target: MaintenanceTarget, uid: String, ports: ForwardPorts, onStartup: ((ForwardSession) -> Void)?,
+                     validate: @escaping () throws -> Void, changed: @escaping (ForwardSession) -> Void) {
         self.target = target
         self.uid = uid
         self.ports = ports
         self.onStartup = onStartup
+        self.validate = validate
         self.changed = changed
     }
 
-    func start() {
+    fileprivate func start() {
         guard !active else { return }
+        stopReason = nil
         update(.starting)
         let target = self.target
         let uid = self.uid
@@ -138,9 +171,7 @@ final class ForwardSession: ObservableObject, Identifiable {
             do {
                 try await WorkloadMaintenance.verifyIdentity(target, uid: uid)
                 try Task.checkCancellation()
-                guard self?.state == .starting else { return }
-                let stream = try CommandLogProcess(command)
-                self?.process = stream
+                guard let stream = try self?.openStream(command) else { return }
                 defer {
                     stream.stop()
                     self?.process = nil
@@ -167,8 +198,17 @@ final class ForwardSession: ObservableObject, Identifiable {
         }
     }
 
-    func stop() {
+    private func openStream(_ command: Command) throws -> CommandLogProcess? {
+        guard state == .starting else { return nil }
+        try validate()
+        let stream = try CommandLogProcess(command)
+        process = stream
+        return stream
+    }
+
+    func stop(reason: String? = nil) {
         guard active, state != .stopping else { return }
+        stopReason = reason
         if let process {
             update(.stopping)
             process.stop()

@@ -70,7 +70,9 @@ struct DesktopPodMetric: Decodable, Sendable {
         case .all: path = base + "/pods"
         case .named(let name): path = base + "/namespaces/" + name + "/pods"
         }
-        let data = try await DesktopResourceReader.read(connection.command(["get", "--raw", path]))
+        let command = connection.command(["get", "--raw", path], historyScope: .from(arguments: namespace.listArguments),
+                                         historyResource: "pods.metrics.k8s.io", historyCategory: .diagnostics)
+        let data = try await DesktopResourceReader.read(command)
         let items = try JSONDecoder().decode(List.self, from: data).items
         let scoped = items.filter { item in
             if case .named(let requested) = namespace { return item.metadata.namespace == requested }

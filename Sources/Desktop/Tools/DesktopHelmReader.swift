@@ -115,8 +115,15 @@ struct DesktopHelmReader: Equatable, Sendable {
     }
 
     private func read(_ args: [String], scope: DesktopNamespace) async throws -> Data {
+        var environment = connection.commandEnvironment
+        // Helm-specific overrides can otherwise replace the API server and credentials from the bound kubeconfig.
+        for name in ["HELM_KUBEAPISERVER", "HELM_KUBETOKEN", "HELM_KUBEASUSER", "HELM_KUBEASGROUPS",
+                     "HELM_KUBECAFILE", "HELM_KUBEINSECURE_SKIP_TLS_VERIFY", "HELM_KUBETLS_SERVER_NAME"] {
+            environment[name] = nil
+        }
         let command = Command(executable: executable, arguments: args + ["--kube-context", connection.context.name] + scope.listArguments,
-                              environment: connection.environment)
+                              environment: environment, history: .helm(args, context: connection.context.name,
+                                                                      scope: .from(arguments: scope.listArguments)))
         return try await DesktopResourceReader.read(command, timeout: 24, outputLimit: 8 * 1024 * 1024)
     }
 }

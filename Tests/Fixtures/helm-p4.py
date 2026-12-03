@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline Helm read-only fixture for two contexts with a same-name release."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -16,6 +17,10 @@ namespace = flag("--namespace")
 dev = context == "dev-fixture"
 assert context in ("dev-fixture", "prod-fixture")
 assert namespace == "qa" or "--all-namespaces" in args
+expected_kubeconfig = os.environ.get("LEODECK_EXPECTED_HELM_KUBECONFIG")
+if expected_kubeconfig is not None:
+    assert os.environ.get("KUBECONFIG") == expected_kubeconfig
+    assert "HELM_KUBEAPISERVER" not in os.environ
 op = args[0]
 with (Path(__file__).resolve().parent / "p4-audit.jsonl").open("a") as audit:
     audit.write(json.dumps({"operation": "helm-" + op, "context": context, "namespace": namespace, "args": args}) + "\n")

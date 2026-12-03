@@ -31,14 +31,35 @@ enum DesktopInspectorTab: String, CaseIterable, Identifiable {
     case relations = "关联资源"
 
     var id: Self { self }
+
+    func title(in language: StudioLanguage = .preference) -> String {
+        StudioTranslations.lookup(self == .describe ? "资源描述" : rawValue, language: language)
+    }
+
+    func configurationVersion(for row: DesktopResourceRow) -> String? {
+        guard self == .data || self == .yaml, row.reference.kind.configurationKind != nil else { return nil }
+        return row.resourceVersion
+    }
 }
 
-struct DesktopRelationInspection: Identifiable {
+struct DesktopResourceInspection: Identifiable {
+    struct LoadKey: Equatable {
+        let inspection: UUID
+        let revision: Int
+    }
+
     let id = UUID()
-    let target: DesktopResourceReference
+    var target: DesktopResourceReference
     let connection: DesktopConnection
     var row: DesktopResourceRow?
     var issue: String?
+    var loadedRevision: Int?
+
+    func loadKey(revision: Int) -> LoadKey { .init(inspection: id, revision: revision) }
+}
+
+enum DesktopInspectionSource: Equatable {
+    case finder, relation
 }
 
 enum DesktopSessionTab: String, CaseIterable, Identifiable {
@@ -47,6 +68,7 @@ enum DesktopSessionTab: String, CaseIterable, Identifiable {
     case activity = "操作记录"
     case terminal = "终端会话"
     case localTerminal = "本地终端"
+    case aiAssistant = "AI 助手"
 
     var id: Self { self }
 }
@@ -54,6 +76,7 @@ enum DesktopSessionTab: String, CaseIterable, Identifiable {
 @MainActor
 final class DesktopWorkspace: ObservableObject {
     let maintenance: MaintenanceSessions
+    let aiAssistant = DesktopAIAssistant()
     @Published private(set) var betaFeatures: Set<DesktopBetaFeature>
     @Published private(set) var connection: DesktopConnection?
     @Published private(set) var contextName: String?
@@ -80,6 +103,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var navigationIssue: String?
     @Published private(set) var canNavigateBack = false
     @Published private(set) var showingPulse = false
+    @Published private(set) var showingCommandHistory = false
     @Published private(set) var auxiliaryPage: DesktopAuxiliaryPage?
     @Published private(set) var auxiliaryRevision = UUID()
     @Published var snapshotRequest: DesktopSnapshotRequest?
@@ -88,8 +112,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var xrayRow: DesktopResourceRow?
     @Published private(set) var xrayIssue: String?
     @Published private(set) var rbacSubjectRequest: DesktopRBACSubjectRequest?
-    @Published private(set) var foundResource: DesktopResourceRow?
-    @Published private(set) var relationInspection: DesktopRelationInspection?
+    @Published private(set) var foundInspection: DesktopResourceInspection?
+    @Published private(set) var relationInspection: DesktopResourceInspection?
     @Published var showingResourceCatalog = false
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
@@ -100,11 +124,11 @@ final class DesktopWorkspace: ObservableObject {
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
-            if oldValue != selection, foundResource == nil, xrayRequest == nil {
+            if oldValue != selection, foundInspection == nil, xrayRequest == nil {
                 dismissRelationInspection()
                 if oldValue == nil || selection == nil { inspectorTab = .overview }
             }
-            if selection == nil, foundResource == nil, xrayRequest == nil { compactInspectorOpen = false }
+            if selection == nil, foundInspection == nil, xrayRequest == nil { compactInspectorOpen = false }
         }
     }
     @Published var inspectorTab = DesktopInspectorTab.overview
@@ -119,6 +143,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var findRequest = 0
     @Published var logFindRequest = 0
     @Published var activityFindRequest = 0
+    @Published var commandHistoryFindRequest = 0
     @Published var sessionPaneExpanded = false
     @Published var batchMode = false
     @Published var batchMarks: Set<DesktopResourceRow.ID> = []
@@ -144,6 +169,7 @@ final class DesktopWorkspace: ObservableObject {
     private var pendingSelection: DesktopResourceReference?
     private var pendingMenuLog: (item: MenuDesktopLogSelection, connection: DesktopConnection)?
     private var closed = false
+    private var connectionGeneration = UUID()
     private var discoveryGeneration = UUID()
     private var watchSubscription: DesktopWatchSubscription?
     private var betaUpdates: AnyCancellable?
@@ -154,7 +180,7 @@ final class DesktopWorkspace: ObservableObject {
 
     private struct RelationStep {
         let source: DesktopResourceReference
-        let inspection: DesktopRelationInspection?
+        let inspection: DesktopResourceInspection?
         let tab: DesktopInspectorTab
         let filters: RelationFilters?
     }
@@ -237,17 +263,20 @@ final class DesktopWorkspace: ObservableObject {
 
     var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
 
+    var foundResource: DesktopResourceRow? { foundInspection?.row }
+
     var hasResourceBrowser: Bool {
-        !showingPulse && auxiliaryPage == nil && xrayRequest == nil && rbacSubjectRequest == nil
+        !showingCommandHistory && !showingPulse && auxiliaryPage == nil && xrayRequest == nil && rbacSubjectRequest == nil
     }
 
     var hasInspectorContent: Bool {
-        relationInspection != nil || foundResource != nil || xrayRequest != nil
+        relationInspection != nil || foundInspection != nil || xrayRequest != nil
             || (hasResourceBrowser && selectedRow != nil && connection != nil)
     }
 
     var canShowInspector: Bool {
-        if hasResourceBrowser && batchMode && foundResource == nil { return false }
+        if showingCommandHistory { return false }
+        if hasResourceBrowser && batchMode && foundInspection == nil { return false }
         return compactResourceLayout ? hasInspectorContent : hasResourceBrowser || hasInspectorContent
     }
 
@@ -271,19 +300,32 @@ final class DesktopWorkspace: ObservableObject {
         guard !closed, self.connection == connection, namespace == workspaceNamespace,
               DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
               Self.validNamespace(row.namespace) else { return false }
+        closeCommandHistory()
         dismissRelationInspection()
         if sessionPaneExpanded { sessionPaneExpanded = false }
-        foundResource = row
+        foundInspection = .init(target: row.reference, connection: connection, row: row, loadedRevision: revision)
         inspectorTab = .overview
         showingInspector = true
         compactInspectorOpen = compactResourceLayout
         return true
     }
 
+    func canLocateFoundResource(_ row: DesktopResourceRow, in connection: DesktopConnection) -> Bool {
+        !closed && self.connection == connection && relationInspection == nil
+            && foundInspection?.connection == connection && foundResource?.reference == row.reference
+            && row.reference.uid?.isEmpty == false && showsResource(row.reference.kind)
+    }
+
+    func locateFoundResource(_ row: DesktopResourceRow, in connection: DesktopConnection) {
+        guard canLocateFoundResource(row, in: connection) else { return }
+        navigate(to: row.reference, remember: true)
+        compactInspectorOpen = false
+    }
+
     func dismissFoundResource() {
-        guard foundResource != nil else { return }
+        guard foundInspection != nil else { return }
         clearRelationInspection()
-        foundResource = nil
+        foundInspection = nil
         inspectorTab = .overview
     }
 
@@ -293,7 +335,7 @@ final class DesktopWorkspace: ObservableObject {
 
     private var inspectedResource: DesktopResourceReference? {
         if let relationInspection { return relationInspection.row?.reference }
-        if let foundResource { return foundResource.reference }
+        if let foundInspection { return foundInspection.row?.reference }
         if xrayRequest != nil { return xrayRow?.reference }
         return hasResourceBrowser ? selectedRow?.reference : nil
     }
@@ -302,7 +344,7 @@ final class DesktopWorkspace: ObservableObject {
         guard !closed, connection == self.connection, source == inspectedResource, source != target,
               showsResource(target.kind), KubernetesResourceKind.validName(target.name),
               target.kind.clusterScoped ? target.namespace.isEmpty : Self.validNamespace(target.namespace) else { return }
-        let filters = relationHistory.isEmpty && foundResource == nil && hasResourceBrowser
+        let filters = relationHistory.isEmpty && foundInspection == nil && hasResourceBrowser
             ? RelationFilters(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly) : nil
         relationHistory.append(.init(source: source, inspection: relationInspection, tab: inspectorTab, filters: filters))
         relationInspection = .init(target: target, connection: connection)
@@ -312,25 +354,41 @@ final class DesktopWorkspace: ObservableObject {
         compactInspectorOpen = compactResourceLayout
     }
 
-    func loadRelationInspection(_ inspection: DesktopRelationInspection) async {
-        guard currentRelationInspection(inspection), relationInspection?.row == nil, relationInspection?.issue == nil else { return }
+    func loadInspection(_ inspection: DesktopResourceInspection, from source: DesktopInspectionSource, revision: Int) async {
+        let state = inspectionState(for: source)
+        func isCurrent() -> Bool {
+            !closed && !Task.isCancelled && connection == inspection.connection && self.revision == revision
+                && self[keyPath: state]?.id == inspection.id
+        }
+        guard isCurrent(), var refreshed = self[keyPath: state], refreshed.loadedRevision != revision else { return }
         do {
-            let row = try await DesktopResourceReader.row(inspection.target, in: inspection.connection)
-            guard currentRelationInspection(inspection) else { return }
-            relationInspection?.row = row
+            let row = try await DesktopResourceReader.row(refreshed.target, in: refreshed.connection)
+            // A name-only relation becomes pinned to the object once its UID is known.
+            refreshed.target = row.reference
+            refreshed.row = row
+            refreshed.issue = nil
+        } catch is CancellationError {
+            return
         } catch {
-            guard currentRelationInspection(inspection) else { return }
-            relationInspection?.issue = error.localizedDescription
+            refreshed.row = nil
+            refreshed.issue = error.localizedDescription
+        }
+        guard isCurrent() else { return }
+        refreshed.loadedRevision = revision
+        self[keyPath: state] = refreshed
+    }
+
+    private func inspectionState(for source: DesktopInspectionSource) -> ReferenceWritableKeyPath<DesktopWorkspace, DesktopResourceInspection?> {
+        switch source {
+        case .finder: \.foundInspection
+        case .relation: \.relationInspection
         }
     }
 
-    private func currentRelationInspection(_ inspection: DesktopRelationInspection) -> Bool {
-        !closed && !Task.isCancelled && connection == inspection.connection && relationInspection?.id == inspection.id
-    }
-
-    func retryRelationInspection() {
-        guard let inspection = relationInspection, inspection.issue != nil else { return }
-        relationInspection = .init(target: inspection.target, connection: inspection.connection)
+    func retryInspection(from source: DesktopInspectionSource) {
+        let state = inspectionState(for: source)
+        guard let inspection = self[keyPath: state], inspection.issue != nil else { return }
+        self[keyPath: state] = .init(target: inspection.target, connection: inspection.connection)
     }
 
     func navigateBackInInspector() {
@@ -384,6 +442,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func synchronize(with workbench: WorkbenchModel) {
         guard !closed else { return }
+        aiAssistant.providerChanged(to: workbench.preferences.aiProvider)
         defer { synchronizeLocalTerminal() }
         let policy = workbench.isReadOnly(contextName)
         if readOnly != policy {
@@ -403,21 +462,9 @@ final class DesktopWorkspace: ObservableObject {
                 return
             }
             let updated = workbench.connection(for: context)
-            if updated != connection {
-                connection = updated
-                resetDiscovery()
-                pendingMenuLog = nil
-                namespaces = []
-                namespaceError = nil
-                clearResult()
-            }
+            if updated != connection { replaceConnection(with: updated) }
         } else if connection != nil {
-            connection = nil
-            resetDiscovery()
-            pendingMenuLog = nil
-            namespaces = []
-            namespaceError = nil
-            clearResult()
+            replaceConnection(with: nil)
         }
     }
 
@@ -428,8 +475,6 @@ final class DesktopWorkspace: ObservableObject {
         namespaceScope = scope
         contextName = context.name
         readOnly = workbench.isReadOnly(context.name)
-        setBatchMode(false)
-        resetDiscovery()
         if let remembered = namespacesByContext[scope] {
             namespace = remembered
             namespaceSource = .windowHistory
@@ -437,14 +482,32 @@ final class DesktopWorkspace: ObservableObject {
             namespace = .named(configured.name)
             namespaceSource = configured.source
         }
-        connection = workbench.connection(for: context)
-        namespaces = []
-        namespaceError = nil
-        clearResult()
+        replaceConnection(with: workbench.connection(for: context))
+        synchronizeLocalTerminal()
+    }
+
+    private func replaceConnection(with updated: DesktopConnection?) {
+        // A connection can change without changing the Context's identity or chosen namespace.
+        aiAssistant.expire()
+        connectionGeneration = UUID()
+        revision &+= 1
+        connection = updated
+        resetDiscovery()
+        setBatchMode(false)
+        relatedOwner = nil
         pendingSelection = nil
         pendingMenuLog = nil
-        relatedOwner = nil
-        synchronizeLocalTerminal()
+        namespaces = []
+        namespaceError = nil
+        batchRequest = nil
+        nodeMaintenance = nil
+        resourceMutation = nil
+        configurationEdit = nil
+        maintenanceRequest = nil
+        containerRequest = nil
+        terminalAction = nil
+        snapshotRequest = nil
+        clearResult()
     }
 
     @discardableResult
@@ -465,6 +528,7 @@ final class DesktopWorkspace: ObservableObject {
     private func applyNamespace(_ value: DesktopNamespace, source: NamespaceSource) {
         if namespaceSource != source { namespaceSource = source }
         guard value != namespace else { return }
+        aiAssistant.expire()
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
         namespace = value
@@ -487,6 +551,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func setKind(_ value: DesktopResourceKind) {
         guard showsResource(value) else { return }
+        closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
         if showingPulse { showingPulse = false }
@@ -531,6 +596,65 @@ final class DesktopWorkspace: ObservableObject {
         sessionsVisible = true
     }
 
+    private func aiScope(for pod: DesktopResourceReference, connection: DesktopConnection) -> AIPodScope? {
+        guard !closed, connection == self.connection, pod.kind == .pods, pod.uid?.isEmpty == false,
+              KubernetesResourceKind.validName(pod.name), Self.validNamespace(pod.namespace),
+              namespace == .all || namespace == .named(pod.namespace) else { return nil }
+        return .init(connection: connection, workspaceNamespace: namespace, pod: pod)
+    }
+
+    func canAnalyzePod(_ row: DesktopResourceRow, connection: DesktopConnection) -> Bool {
+        row.pod != nil && inspectedResource == row.reference && aiScope(for: row.reference, connection: connection) != nil
+    }
+
+    func analyzePod(_ row: DesktopResourceRow, connection: DesktopConnection) {
+        guard canAnalyzePod(row, connection: connection), let scope = aiScope(for: row.reference, connection: connection) else { return }
+        aiAssistant.open(scope)
+        showSessions(.aiAssistant)
+    }
+
+    func analyzeLog(_ session: DesktopLogSession, text: String, selected: Bool) {
+        guard logs.contains(where: { $0 === session }), session.isInScope,
+              let scope = aiScope(for: session.target, connection: session.connection),
+              let log = AILogEvidence(text: text, container: session.container, previous: session.previous,
+                                      range: session.range, sessionID: session.id, selected: selected,
+                                      bufferTruncated: session.truncated) else { return }
+        aiAssistant.open(scope, log: log)
+        showSessions(.aiAssistant)
+    }
+
+    func canRevealAIScope(_ scope: AIPodScope) -> Bool {
+        !aiAssistant.expired && aiAssistant.scope == scope && aiScope(for: scope.pod, connection: scope.connection) == scope
+    }
+
+    func revealAIPod(_ scope: AIPodScope, tab: DesktopInspectorTab) async -> Bool {
+        guard canRevealAIScope(scope), tab == .overview || tab == .events else { return false }
+        let requestGeneration = connectionGeneration
+        guard let row = try? await DesktopResourceReader.row(scope.pod, in: scope.connection),
+              !Task.isCancelled, requestGeneration == connectionGeneration, canRevealAIScope(scope) else { return false }
+        if inspectedResource != scope.pod {
+            guard inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.workspaceNamespace) else { return false }
+        }
+        inspectorTab = tab
+        showingInspector = true
+        compactInspectorOpen = compactResourceLayout
+        sessionPaneExpanded = false
+        return true
+    }
+
+    func canRevealAILog(_ log: AILogEvidence, scope: AIPodScope) -> Bool {
+        canRevealAIScope(scope) && logs.contains {
+            $0.id == log.sessionID && $0.connection == scope.connection && $0.target == scope.pod
+                && $0.isInScope && $0.container == log.container && $0.previous == log.previous
+        }
+    }
+
+    func revealAILog(_ log: AILogEvidence, scope: AIPodScope) {
+        guard canRevealAILog(log, scope: scope) else { return }
+        activeLog = log.sessionID
+        showSessions(.logs)
+    }
+
     func toggleSessions() {
         if sessionsVisible {
             hideSessions()
@@ -555,7 +679,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func selectedSessionTarget(for launch: DesktopSessionLaunch) -> DesktopResourceRow? {
-        guard !showingPulse, auxiliaryPage == nil, xrayRequest == nil, rbacSubjectRequest == nil,
+        guard hasResourceBrowser,
               filledRequest == request, let row = selectedRow, launch.supports(row) else { return nil }
         return row
     }
@@ -673,10 +797,14 @@ final class DesktopWorkspace: ObservableObject {
         return true
     }
 
+    var batchSelection: BatchResourceSelection {
+        .init(marks: batchMarks, visibleRows: filteredRows)
+    }
+
     func presentBatch(_ action: BatchAction) {
         guard batchMode, !readOnly, let connection, filledRequest == request else { return }
-        let targets = rows.filter { batchMarks.contains($0.id) && $0.reference.uid != nil && action.supports($0.reference.kind) }
-            .map(\.reference).sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
+        // Keep the target list fixed so changes in the live table cannot add unreviewed resources.
+        let targets = batchSelection.targets(for: action, in: rows)
         guard !targets.isEmpty else { return }
         batchRequest = .init(action: action, connection: connection, namespace: namespace, resources: targets)
     }
@@ -850,6 +978,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openXRay(_ row: DesktopResourceRow) {
         guard let connection, filledRequest == request, rows.contains(where: { $0.reference == row.reference }) else { return }
+        closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
         closeAuxiliary()
@@ -899,6 +1028,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openRBACSubjects(_ subject: DesktopRBACSubject? = nil, checkResource: DesktopResourceReference? = nil) {
         guard shows(.rbac), let connection else { return }
+        closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
@@ -913,6 +1043,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openPulse() {
         guard shows(.tools) else { return }
+        closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
@@ -923,6 +1054,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openAuxiliary(_ page: DesktopAuxiliaryPage) {
         guard shows(.tools) else { return }
+        closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
         closeXRay()
@@ -934,6 +1066,14 @@ final class DesktopWorkspace: ObservableObject {
 
     func closeAuxiliary() {
         if auxiliaryPage != nil { auxiliaryPage = nil }
+    }
+
+    func toggleCommandHistory() {
+        showingCommandHistory.toggle()
+    }
+
+    func closeCommandHistory() {
+        if showingCommandHistory { showingCommandHistory = false }
     }
 
     func presentSnapshot(_ row: DesktopResourceRow) {
@@ -949,13 +1089,14 @@ final class DesktopWorkspace: ObservableObject {
 
     func loadNamespaces(for requested: DesktopConnection?) async {
         guard let requested, requested == connection, !closed else { return }
+        let generation = connectionGeneration
         do {
             let values = try await DesktopResourceReader.namespaces(in: requested)
-            guard requested == connection, !Task.isCancelled, !closed else { return }
+            guard generation == connectionGeneration, !Task.isCancelled, !closed else { return }
             namespaces = values
             namespaceError = nil
         } catch {
-            guard requested == connection, !Task.isCancelled, !closed else { return }
+            guard generation == connectionGeneration, !Task.isCancelled, !closed else { return }
             namespaceError = error.localizedDescription
         }
     }
@@ -1056,8 +1197,9 @@ final class DesktopWorkspace: ObservableObject {
     func canOpenLog(_ row: DesktopResourceRow) -> Bool {
         guard !closed, let connection, row.reference.kind == .pods, row.pod != nil else { return false }
         if filledRequest == request, rows.contains(where: { $0.reference == row.reference }) { return true }
-        return relationInspection?.connection == connection && relationInspection?.row?.reference == row.reference
-            && (namespace == .all || namespace == .named(row.namespace))
+        guard namespace == .all || namespace == .named(row.namespace) else { return false }
+        return (relationInspection?.connection == connection && relationInspection?.row?.reference == row.reference)
+            || (row.reference.uid != nil && canLocateFoundResource(row, in: connection))
     }
 
     func openLog(_ row: DesktopResourceRow, container: String? = nil, previous: Bool = false, range: PodLogRange? = nil) {
@@ -1093,6 +1235,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func close() {
         closed = true
+        aiAssistant.close()
         clearRelationInspection()
         localTerminal?.stop()
         localTerminal = nil

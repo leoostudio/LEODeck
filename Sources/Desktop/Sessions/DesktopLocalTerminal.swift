@@ -66,8 +66,9 @@ struct DesktopLocalShell {
                 .filter { !CharacterSet.controlCharacters.contains($0) }
             var lines = ["_leodeck_description=" + Shell.quote(String(String.UnicodeScalarView(description)))]
             if case .connected(let connection, let namespace) = scope {
+                let base = try terminalBaseKubeconfig(for: connection)
                 let kubeconfig = try EnvironmentFiles(directory: directory).terminalKubeconfig(
-                    context: connection.context, namespace: namespace, base: connection.environment["KUBECONFIG"]
+                    context: connection.context, namespace: namespace, base: base
                 )
                 lines += [
                     "_leodeck_kubectl=" + Shell.quote(connection.executable),
@@ -92,6 +93,15 @@ struct DesktopLocalShell {
             try? FileManager.default.removeItem(at: state)
             throw error
         }
+    }
+
+    private func terminalBaseKubeconfig(for connection: DesktopConnection) throws -> String? {
+        guard let snapshot = connection.kubeconfigSnapshot else { return connection.commandEnvironment["KUBECONFIG"] }
+        // kubectl config can write its active files. Give the interactive shell its own copy of the bound revision.
+        let destination = directory.appendingPathComponent("base-" + snapshot.lastPathComponent)
+        let files = FileManager.default
+        if !files.fileExists(atPath: destination.path) { try files.copyItem(at: snapshot, to: destination) }
+        return destination.path
     }
 
     func close() { try? FileManager.default.removeItem(at: directory) }

@@ -16,18 +16,11 @@ struct KubernetesConfig: Decodable, Sendable {
 
     func selectedContext(named selection: String?) -> KubernetesContext? {
         guard let name = selection ?? currentContext else { return nil }
-        return contexts?.first { $0.name == name }
+        return contexts?.first { $0.name.utf8.elementsEqual(name.utf8) }
     }
 
     func credentialPlugin(for context: KubernetesContext) -> KubernetesUser.Exec? {
         credentials(for: context)?.exec
-    }
-
-    func connectionRevision(for context: KubernetesContext) -> Int {
-        var revision = Hasher()
-        revision.combine(credentials(for: context))
-        revision.combine(clusters?.first(where: { $0.name == context.context.cluster })?.cluster)
-        return revision.finalize()
     }
 
     private func credentials(for context: KubernetesContext) -> KubernetesUser.Credentials? {
@@ -136,6 +129,9 @@ enum TerminalPreference: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 struct Preferences: Codable, Sendable {
+    var aiModel: AIModelConfiguration?
+    var aiConnectionMode: AIConnectionMode?
+    var aiLocalCLI: AILocalCLIConfiguration?
     var awsProfile: String?
     var contextName: String?
     var namespaces: [String: String] = [:]
@@ -158,6 +154,15 @@ struct Preferences: Codable, Sendable {
     var namespaceAliases: [DesktopNamespaceAlias]?
     var contextSettings: [DesktopContextKey: DesktopContextSettings]?
     var legacyContextAliasKubeconfig: String?
+    var trustedKubeconfigDefinitions: Set<String>?
+    var kubeconfigReadOnlyTargets: [String: Bool]?
+
+    var aiProvider: AIProviderConfiguration? {
+        switch aiConnectionMode ?? .api {
+        case .api: aiModel.map(AIProviderConfiguration.api)
+        case .cli: aiLocalCLI.map(AIProviderConfiguration.cli)
+        }
+    }
 
     func contextAlias(for scope: DesktopContextKey) -> String? {
         if let scoped = contextSettings?[scope]?.displayName {
@@ -171,8 +176,13 @@ struct Preferences: Codable, Sendable {
         namespaceAliases?.last { $0.scope == scope && $0.namespace == name }?.displayName
     }
 
-    func isContextReadOnly(_ scope: DesktopContextKey) -> Bool {
-        contextSettings?[scope]?.readOnly ?? (readOnlyContexts?.contains(scope.context) == true)
+    func isContextReadOnly(_ scope: DesktopContextKey, target: String? = nil) -> Bool {
+        if let target, let policy = kubeconfigReadOnlyTargets?[target] { return policy }
+        if contextSettings?.contains(where: { previous, settings in
+            previous.context == scope.context && previous.cluster == scope.cluster && previous.user == scope.user
+                && settings.readOnly == true
+        }) == true { return true }
+        return contextSettings?[scope]?.readOnly ?? (readOnlyContexts?.contains(scope.context) == true)
     }
 
     func namespaceOverride(for context: KubernetesContext, kubeconfig: String?) -> String? {
@@ -318,7 +328,7 @@ struct Toolchain: Sendable {
         let configured = Self.kubeconfigPaths(preferences.kubeconfig)
         if configured.isEmpty {
             let originalPaths = inherited["KUBECONFIG"]?.split(separator: ":").map(String.init)
-                .filter { !$0.hasPrefix(files.kubeDirectory.path + "/") } ?? []
+                .filter { !$0.hasPrefix(files.kubeDirectory.path + "/") && !KubeconfigSnapshotStore.isManagedPath($0) } ?? []
             kubeconfig = originalPaths.isEmpty ? nil : originalPaths.joined(separator: ":")
         } else {
             kubeconfig = configured.map(Self.expand).joined(separator: ":")
@@ -442,9 +452,9 @@ struct EnvironmentFiles {
             value="${value/#\~/$HOME}"
             [[ -x "$value" ]] && export PATH="${value:h}:$PATH"
         fi
-        if value="$(/usr/bin/plutil -extract terminalKubeconfig raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -n "$value" ]]; then
-            export KUBECONFIG="$value"
-        fi
+        value="$(/usr/bin/plutil -extract terminalKubeconfig raw -expect string -o - - 2>/dev/null <<< "$settings")" || return 0
+        [[ -n "$value" && -r "${value##*:}" ]] || return 0
+        export KUBECONFIG="$value"
         /usr/bin/plutil -type terminalEnvironment -expect dictionary - 2>/dev/null <<< "$settings" >/dev/null || return 0
         if value="$(/usr/bin/plutil -extract terminalEnvironment.executableDirectory raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -d "$value" ]]; then
             export PATH="$value:$PATH"

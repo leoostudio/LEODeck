@@ -17,7 +17,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.4 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.4/LEO-Deck-0.2.4-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.4) · [从源码构建](#构建和运行)
+LEO Deck 0.2.5 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.5/LEO-Deck-0.2.5-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.5) · [从源码构建](#构建和运行)
 
 Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -32,13 +32,13 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 
 ## 连接 Kubernetes 集群
 
-1. 按 `⌘,` 打开设置，进入**工具**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。请使用可信的 kubeconfig，其中的凭据插件可以执行本地命令。
+1. 按 `⌘,` 打开设置，进入**工具**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。如果 Context 需要信任确认，请先在**工具**中核对列出的配置来源与凭据插件，再允许连接。凭据插件可以执行本地命令。
 2. 在工作台工具栏选择 **Context** 和 **Namespace**，然后打开 **Pods** 等资源列表。
-3. 在**设置 → 环境**中选择 Context，可设置其显示名称、命名空间别名，以及新工作台的默认命名空间。开启**此 Context 只读**可限制 LEO Deck 内的操作，集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
+3. 在**设置 → 环境**中选择 Context，可设置其显示名称、命名空间别名，以及新工作台的默认命名空间。开启**此 Context 只读**可限制 LEO Deck 内的操作，并停止应用对该目标的端口转发。集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
 
-### AWS / EKS 集成
+### EKS 集成
 
-打开**设置 → AWS / EKS 集成**配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
+打开**设置 → EKS 集成**配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
 
 kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile、继承集成默认值，或使用本机凭据链。SSO 按钮会复制对应 Profile 的登录命令并打开首选终端，粘贴即可登录。升级时，原有的默认 Profile 和 AWS CLI 路径会迁移至此设置页。
 
@@ -51,7 +51,9 @@ kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile
 
 按 `⌘⇧T`，或从**显示 → 打开本地终端**启动工作台内的 zsh 会话。会话会跟随当前 Context 和选定的具体命名空间。Context 处于只读模式或工作台正在浏览所有命名空间时，会话会暂停 Kubernetes 连接。
 
-如果希望新开的 zsh 会话加载所选 Kubernetes 环境，请在**设置 → 终端**中复制设置命令并运行一次。选中 AWS context 时，新终端也会加载该 context 的认证设置。命令会在 `.zshrc` 中加入一行，用于加载应用管理的 `environment.zsh`。删除这一行即可停用集成。
+请在 LEO Deck 运行期间执行应用生成的 Kubernetes 命令。命令使用生成时对应 Context 的配置快照。
+
+如果希望新开的 zsh 会话加载所选 Kubernetes 环境，请在**设置 → 终端**中复制设置命令并运行一次。LEO Deck 运行期间，新终端会加载已审核的 kubeconfig 副本。选中 AWS Context 时，还会加载对应的认证设置。命令会在 `.zshrc` 中加入一行，用于加载应用管理的 `environment.zsh`。删除这一行即可停用集成。
 
 应用偏好设置、终端集成文件和保存的资源快照位于 `~/Library/Application Support/Superloo Workbench/`。
 

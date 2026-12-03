@@ -1,8 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum DesktopAuxiliaryPage { case snapshots, helm }
-
 struct DesktopSnapshotSheet: View {
     let request: DesktopSnapshotRequest
     @ObservedObject var workspace: DesktopWorkspace

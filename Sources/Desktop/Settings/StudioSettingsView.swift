@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum StudioSettingsSection: String, CaseIterable, Identifiable {
-    case general, menuBar, quickActions, tools, environment, aws, shortcuts, terminal
+    case general, menuBar, quickActions, tools, environment, aws, aiAssistant, shortcuts, terminal
 
     var id: Self { self }
 
@@ -14,7 +14,8 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
         case .shortcuts: studioText("快捷键")
         case .tools: studioText("工具")
         case .environment: studioText("环境")
-        case .aws: studioText("AWS / EKS 集成")
+        case .aws: studioText("EKS 集成")
+        case .aiAssistant: studioText("AI 助手")
         case .terminal: studioText("终端")
         }
     }
@@ -28,6 +29,7 @@ enum StudioSettingsSection: String, CaseIterable, Identifiable {
         case .tools: "wrench.and.screwdriver"
         case .environment: "square.stack.3d.up"
         case .aws: "cloud"
+        case .aiAssistant: "sparkles"
         case .terminal: "terminal"
         }
     }
@@ -142,6 +144,7 @@ struct StudioSettingsView: View {
     @State private var kubectlPath = ""
     @State private var kubeconfigEntries: [KubeconfigEntry] = []
     @State private var kubeconfigRowFrames: [UUID: CGRect] = [:]
+    @State private var reviewedKubeconfigTrust: KubeconfigTrustRequest?
     @GestureState private var kubeconfigInsertionIndex: Int? = nil
     @State private var pathsSaved = false
     @State private var copied = false
@@ -210,6 +213,7 @@ struct StudioSettingsView: View {
         }
         .onChange(of: kubectlPath) { pathsSaved = false }
         .onChange(of: kubeconfigPathsChanged) { _, changed in if changed { pathsSaved = false } }
+        .sheet(item: $reviewedKubeconfigTrust, content: kubeconfigTrustReview)
     }
 
     @ViewBuilder private func sectionContent(scroll: ScrollViewProxy) -> some View {
@@ -240,7 +244,10 @@ struct StudioSettingsView: View {
                     scroll.scrollTo("settingsEnvironmentTop", anchor: .top)
                 }
         case .aws:
-            awsSection.task(id: model.preferences.awsSettings.executable) { await model.refreshAWSProfiles() }
+            awsSection.task(id: model.preferences.awsSettings.executable) {
+                await CommandHistory.$source.withValue(.backgroundRefresh) { await model.refreshAWSProfiles() }
+            }
+        case .aiAssistant: StudioAISettingsView(workbench: model)
         }
     }
 
@@ -250,6 +257,11 @@ struct StudioSettingsView: View {
                 ForEach(StudioLanguage.allCases) { Text($0.label).tag($0) }
             }
             .accessibilityIdentifier("studioLanguagePicker")
+            Picker(studioText("应用外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
+                Text(studioText("浅色")).tag(WorkbenchTheme.light)
+                Text(studioText("深色")).tag(WorkbenchTheme.dark)
+            }
+            .accessibilityIdentifier("studioAppearancePicker")
             Section(studioText("Beta 功能")) {
                 ForEach(DesktopBetaFeature.allCases) { feature in
                     Toggle(feature.title, isOn: Binding(
@@ -374,65 +386,55 @@ struct StudioSettingsView: View {
     }
 
     private var menuBarSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PanelCard {
-                HStack(spacing: 9) {
-                    Text(studioText("菜单栏预览"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(palette.muted)
-                        .fixedSize()
-                    Spacer(minLength: 0)
-                    HStack(spacing: 6) {
-                        Image(nsImage: DeckBrand.statusIcon)
-                            .renderingMode(.template)
-                            .accessibilityHidden(true)
-                        if !model.menuBarPresentation.title.isEmpty {
-                            Text(model.menuBarPresentation.title)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .contentTransition(reduceMotion ? .identity : .opacity)
-                        }
-                    }
+        PanelCard {
+            HStack(spacing: 9) {
+                Text(studioText("菜单栏预览"))
                     .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(palette.well, in: Capsule())
-                    .help(model.menuBarPresentation.details)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(model.menuBarPresentation.details)
-                    .animation(PanelMotion.feedback(reduceMotion), value: model.menuBarPresentation.title)
+                    .foregroundStyle(palette.muted)
+                    .fixedSize()
+                Spacer(minLength: 0)
+                HStack(spacing: 6) {
+                    Image(nsImage: DeckBrand.statusIcon)
+                        .renderingMode(.template)
+                        .accessibilityHidden(true)
+                    if !model.menuBarPresentation.title.isEmpty {
+                        Text(model.menuBarPresentation.title)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .contentTransition(reduceMotion ? .identity : .opacity)
+                    }
+                }
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(palette.well, in: Capsule())
+                .help(model.menuBarPresentation.details)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(model.menuBarPresentation.details)
+                .animation(PanelMotion.feedback(reduceMotion), value: model.menuBarPresentation.title)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            rule
+
+            ForEach(MenuBarField.allCases) { field in
+                HStack {
+                    Text(field.label)
+                        .font(.system(size: 12))
+                        .accessibilityHidden(true)
+                    Spacer()
+                    Toggle(field.label, isOn: Binding(
+                        get: { model.menuBarSettings.fields.contains(field) },
+                        set: { model.showMenuBarField(field, $0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("statusField.\(field.rawValue)")
                 }
                 .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                rule
-
-                ForEach(MenuBarField.allCases) { field in
-                    HStack {
-                        Text(field.label)
-                            .font(.system(size: 12))
-                            .accessibilityHidden(true)
-                        Spacer()
-                        Toggle(field.label, isOn: Binding(
-                            get: { model.menuBarSettings.fields.contains(field) },
-                            set: { model.showMenuBarField(field, $0) }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .accessibilityIdentifier("statusField.\(field.rawValue)")
-                    }
-                    .padding(.horizontal, 11)
-                    .frame(height: 34)
-                    if field != MenuBarField.allCases.last { rule }
-                }
-            }
-
-            PanelCard {
-                Picker(studioText("弹出面板外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
-                    Text(studioText("浅色")).tag(WorkbenchTheme.light)
-                    Text(studioText("深色")).tag(WorkbenchTheme.dark)
-                }
-                .padding(11)
+                .frame(height: 34)
+                if field != MenuBarField.allCases.last { rule }
             }
         }
     }
@@ -705,6 +707,20 @@ struct StudioSettingsView: View {
                 note(String(issue.prefix(350))).textSelection(.enabled)
             }
             note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 namespace。"))
+            note(studioText("请仅添加可信的 kubeconfig。凭据插件可以执行本机命令。"))
+            if !toolPathsChanged && !model.pendingKubeconfigTrust.isEmpty {
+                ForEach(model.pendingKubeconfigTrust) { request in
+                    HStack {
+                        Label { Text(verbatim: request.context) } icon: { Image(systemName: "lock.shield") }
+                            .lineLimit(2)
+                        Spacer()
+                        Button(studioText("核对并信任…")) { reviewedKubeconfigTrust = request }
+                            .disabled(model.refreshing)
+                            .accessibilityIdentifier("settingsReviewKubeconfigTrust")
+                    }
+                    .controlSize(.small)
+                }
+            }
             Button(studioText("管理环境…")) {
                 navigation.environmentSelection = nil
                 navigation.section = .environment
@@ -712,6 +728,46 @@ struct StudioSettingsView: View {
             .controlSize(.small)
             .accessibilityIdentifier("settingsManageEnvironments")
         }
+    }
+
+    private func kubeconfigTrustReview(_ request: KubeconfigTrustRequest) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(studioText("信任此 kubeconfig 配置？")).font(.headline)
+            Text(verbatim: request.context).font(.callout.monospaced()).textSelection(.enabled)
+            Text(studioText("仅在你信任以下配置来源时允许连接。"))
+                .font(.callout)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(request.sources, id: \.self) { source in
+                        Text(verbatim: source).font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                    if let executable = request.executable {
+                        LabeledContent(studioText("凭据命令")) {
+                            Text(verbatim: executable).font(.callout.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                    if request.usesLocalFiles { Text(studioText("此配置引用本机证书、密钥或令牌文件。")) }
+                    if request.usesAuthProvider { Text(studioText("此配置使用额外的身份验证提供程序。")) }
+                    if request.overridesTransport { Text(studioText("此配置使用代理或更改 TLS 安全设置。")) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.callout)
+            }
+            .frame(maxHeight: 210)
+            HStack {
+                Spacer()
+                Button(studioText("取消")) { reviewedKubeconfigTrust = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button(studioText("信任并允许连接")) {
+                    reviewedKubeconfigTrust = nil
+                    Task { await model.approveKubeconfigTrust(request) }
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("settingsApproveKubeconfigTrust")
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
     }
 
     private func kubeconfigRow(_ entry: Binding<KubeconfigEntry>) -> some View {
@@ -829,6 +885,9 @@ struct StudioSettingsView: View {
         }
         if model.kubeconfigIssue != nil {
             return StudioStatus(title: studioText("读取失败"), severity: .attention)
+        }
+        if !model.pendingKubeconfigTrust.isEmpty {
+            return StudioStatus(title: studioText("需要确认 kubeconfig 信任"), severity: .attention)
         }
         let count = model.contexts.count
         return StudioStatus(title: studioText("\(count) 个 context"), severity: count == 0 ? .neutral : .healthy)

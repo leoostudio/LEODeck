@@ -1,13 +1,5 @@
 import SwiftUI
 
-struct DesktopRBACSubjectRequest: Identifiable, Equatable {
-    let id = UUID()
-    let connection: DesktopConnection
-    let namespace: DesktopNamespace
-    let selected: DesktopRBACSubject?
-    var checkResource: DesktopResourceReference? = nil
-}
-
 struct DesktopRBACSubjects: View {
     @ObservedObject var workspace: DesktopWorkspace
     let request: DesktopRBACSubjectRequest

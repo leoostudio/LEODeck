@@ -3,15 +3,17 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSPopoverDelegate {
+final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
     private let openEnvironmentSettings: (DesktopContextKey?) -> Void
     private var paneAccessory: DesktopToolbarAccessory?
     private var finderButton: DesktopToolbarButton?
-    private var finderPopover: NSPopover?
+    private var finderOverlay: DesktopResourceFinderOverlay?
     private var finderQuery: DesktopResourceSearchHistory.Query?
+    private weak var finderPreviousResponder: NSView?
+    private var finderScreenChanges: AnyCancellable?
     private var scopeControls: DesktopScopeControls?
     private var layout: DesktopSplitLayout?
     private var layoutUpdates: AnyCancellable?
@@ -23,7 +25,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
-         openSettings: @escaping () -> Void, configureKubectl: @escaping () -> Void,
+         openSettings: @escaping () -> Void, openToolsSettings: @escaping () -> Void,
+         openAISettings: @escaping () -> Void,
          openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
@@ -41,6 +44,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         super.init(window: window)
         window.title = DeckBrand.name
         window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
         window.isReleasedWhenClosed = false
         window.minSize = minimum
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -48,10 +52,18 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
                                         openQuickCommands: { [weak workspace] in
                                             if let workspace { openQuickCommands(workspace) }
                                         }, openSettings: openSettings,
-                                        configureKubectl: configureKubectl,
+                                        openToolsSettings: openToolsSettings,
+                                        openAISettings: openAISettings,
                                         refreshResources: { [weak self] in self?.refreshResources() })
         self.layout = layout
-        window.contentViewController = layout.controller
+        let content = NSViewController()
+        content.view = NSView()
+        content.addChild(layout.controller)
+        let splitView = layout.controller.view
+        splitView.frame = content.view.bounds
+        splitView.autoresizingMask = [.width, .height]
+        content.view.addSubview(splitView)
+        window.contentViewController = content
         layoutUpdates = Publishers.MergeMany(
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingInspector.map { _ in () }.eraseToAnyPublisher(),
@@ -59,10 +71,11 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             workspace.$sessionPaneExpanded.map { _ in () }.eraseToAnyPublisher(),
             workspace.$batchMode.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingPulse.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$showingCommandHistory.map { _ in () }.eraseToAnyPublisher(),
             workspace.$auxiliaryPage.map { _ in () }.eraseToAnyPublisher(),
             workspace.$xrayRequest.map { _ in () }.eraseToAnyPublisher(),
             workspace.$rbacSubjectRequest.map { _ in () }.eraseToAnyPublisher(),
-            workspace.$foundResource.map { _ in () }.eraseToAnyPublisher()
+            workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher()
         )
             .receive(on: DispatchQueue.main)
             .sink { [weak layout] _ in layout?.updateVisibility() }
@@ -109,15 +122,11 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         let search = DesktopToolbarButton(symbol: "magnifyingglass")
         search.target = self
-        search.action = #selector(showResourceFinder)
-        search.present(label: studioText("查找资源"), selected: false)
-        search.contentTintColor = .labelColor
-        search.toolTip = studioText("查找资源… ⌘K")
-        search.setAccessibilityHelp(search.toolTip)
+        search.action = #selector(toggleResourceFinder)
         search.setAccessibilityIdentifier("desktopResourceFinderButton")
         search.isEnabled = workspace.connection != nil
         finderButton = search
-        // The right accessory keeps both capsules the same height when AppKit compresses toolbar items.
+        updateFinderButton(expanded: false)
         let panes = DesktopToolbarAccessory(searchButton: search, buttons: [
             DesktopPaneToolbarButton(controller: self, pane: .sessions),
             DesktopPaneToolbarButton(controller: self, pane: .inspector),
@@ -134,13 +143,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     private func updateToolbarGeometry() {
         guard let window, let paneAccessory else { return }
-        let available = window.screen?.visibleFrame.size ?? window.frame.size
-        let compact = min(window.frame.width, available.width) < 920
-            || min(window.frame.height, available.height) < 600
-            || (window.screen?.backingScaleFactor ?? 2) < 2
-        let style: NSWindow.ToolbarStyle = compact ? .unifiedCompact : .unified
-        if window.toolbarStyle != style { window.toolbarStyle = style }
-        paneAccessory.update(compact: compact)
         let windowButtons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         let windowButtonsEnd = windowButtons.compactMap { type -> CGFloat? in
             guard let button = window.standardWindowButton(type), !button.isHiddenOrHasHiddenAncestor else { return nil }
@@ -153,16 +155,20 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         scopeControls?.updateAvailableWidth(trailing - leading)
     }
 
-    func windowDidResize(_ notification: Notification) { updateToolbarGeometry() }
+    func windowDidResize(_ notification: Notification) {
+        updateToolbarGeometry()
+        updateResourceFinderGeometry()
+    }
+
+    func windowDidMove(_ notification: Notification) { updateResourceFinderGeometry() }
 
     func windowDidChangeScreen(_ notification: Notification) {
         if let window, let screen = window.screen {
             window.minSize = Self.minimumWindowSize(in: screen.visibleFrame.size)
         }
         updateToolbarGeometry()
+        updateResourceFinderGeometry()
     }
-
-    func windowDidChangeBackingProperties(_ notification: Notification) { updateToolbarGeometry() }
 
     func windowWillClose(_ notification: Notification) {
         if let inputMonitor {
@@ -179,6 +185,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         doubleShift.reset()
         lastResourceClick = nil
         inspectorClick?.cancel()
+        closeResourceFinder()
     }
 
     private func handleInput(_ event: NSEvent) -> Bool {
@@ -188,6 +195,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             return false
         }
 
+        // Finder and the resource table now share a window. Let Finder consume its own input.
+        guard finderOverlay == nil else { return false }
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             handleResourceClick(event)
@@ -217,16 +226,19 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         inspectorClick?.cancel()
         guard event.type == .leftMouseDown, event.clickCount <= 2,
               event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers).isEmpty,
-              !workspace.showingPulse, workspace.auxiliaryPage == nil,
-              workspace.xrayRequest == nil, workspace.rbacSubjectRequest == nil,
+              workspace.hasResourceBrowser,
               !(workspace.compactResourceLayout && workspace.compactInspectorOpen),
               let request = workspace.request,
-              let index = layout?.resourceRow(at: event.locationInWindow) else { return }
+              let hit = layout?.resourceRow(at: event.locationInWindow) else { return }
         let rows = workspace.visibleRows
-        guard rows.indices.contains(index) else { return }
+        guard rows.indices.contains(hit.index) else { return }
         workspace.dismissRelationInspection()
         workspace.dismissFoundResource()
-        let row = rows[index]
+        if workspace.batchMode {
+            // SwiftUI can select the row while leaving keyboard focus on the window.
+            window?.makeFirstResponder(hit.table)
+        }
+        let row = rows[hit.index]
         lastResourceClick = row.id
 
         let doubleClick = event.clickCount == 2 && previousRow == row.id
@@ -247,12 +259,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
               event.window == nil || event.window === window,
               window.attachedSheet == nil, !event.isARepeat,
               workspace.batchMode, !workspace.readOnly, !workspace.resourceSearchActive,
-              workspace.resourceFinder == nil, !workspace.showingPulse, !workspace.sessionPaneExpanded,
-              workspace.auxiliaryPage == nil, workspace.xrayRequest == nil, workspace.rbacSubjectRequest == nil,
+              workspace.resourceFinder == nil, workspace.hasResourceBrowser, !workspace.sessionPaneExpanded,
               !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
               !(window.firstResponder is DesktopToolbarButton) else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if (event.keyCode == 49 || event.charactersIgnoringModifiers == " ") && (modifiers.isEmpty || modifiers == .shift) {
+            guard layout?.resourceTableHasFocus(window.firstResponder) == true else { return false }
             return workspace.markBatchSelection(throughRange: modifiers.contains(.shift))
         }
         if event.keyCode == 53 && modifiers.isEmpty && !workspace.batchMarks.isEmpty {
@@ -289,33 +301,59 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
     }
 
+    @objc private func toggleResourceFinder() {
+        if finderOverlay == nil { showResourceFinder() }
+        else { closeResourceFinder() }
+    }
+
+    private func updateFinderButton(expanded: Bool) {
+        guard let finderButton else { return }
+        finderButton.present(label: studioText("查找资源"), selected: expanded)
+        if !expanded { finderButton.contentTintColor = .labelColor }
+        finderButton.toolTip = studioText("查找资源… ⌘K")
+        finderButton.setAccessibilityHelp(finderButton.toolTip)
+        finderButton.setAccessibilityExpanded(expanded)
+    }
+
     @objc func showResourceFinder() {
         doubleShift.reset()
-        guard finderPopover == nil, let connection = workspace.connection,
-              let button = finderButton, button.window === window, window?.attachedSheet == nil else { return }
+        guard finderOverlay == nil, let connection = workspace.connection, let window,
+              let content = window.contentView, window.attachedSheet == nil else { return }
         let request = DesktopResourceFinderRequest(connection: connection, namespace: workspace.namespace)
         let finder = DesktopResourceFinder(workspace: workspace, scope: request, updateSearch: { [weak self] query in
             guard let self, workspace.resourceFinder?.id == request.id else { return }
             finderQuery = query
         }, close: { [weak self] in self?.closeResourceFinder() })
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: finder.studioLocalized())
-        finderPopover = popover
+        let overlay = DesktopResourceFinderOverlay(content: finder.studioLocalized()) { [weak self] in
+            self?.closeResourceFinder()
+        }
+        guard overlay.position(in: window, content: content) else { return }
+        lastResourceClick = nil
+        inspectorClick?.cancel()
+        if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
+            finderPreviousResponder = editor.delegate as? NSView
+        } else {
+            finderPreviousResponder = window.firstResponder as? NSView
+        }
+        window.makeFirstResponder(nil)
+        finderOverlay = overlay
         workspace.resourceFinder = request
-        button.setAccessibilityExpanded(true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        updateFinderButton(expanded: true)
+        layout?.controller.view.setAccessibilityHidden(true)
+        content.addSubview(overlay, positioned: .above, relativeTo: nil)
+        finderScreenChanges = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in self?.updateResourceFinderGeometry() }
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        guard let popover = notification.object as? NSPopover, popover === finderPopover else { return }
-        closeResourceFinder()
+    private func updateResourceFinderGeometry() {
+        guard let overlay = finderOverlay, let window, let content = window.contentView else { return }
+        if !overlay.position(in: window, content: content) { closeResourceFinder() }
     }
 
     private func closeResourceFinder() {
-        guard let popover = finderPopover else { return }
-        finderPopover = nil
+        guard let overlay = finderOverlay else { return }
+        finderOverlay = nil
+        finderScreenChanges = nil
         if let request = workspace.resourceFinder, let query = finderQuery {
             let defaults = UserDefaults.standard
             let key = DesktopResourceSearchHistory.storageKey
@@ -326,8 +364,17 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         finderQuery = nil
         workspace.resourceFinder = nil
-        finderButton?.setAccessibilityExpanded(false)
-        if popover.isShown { popover.close() }
+        updateFinderButton(expanded: false)
+        overlay.removeFromSuperview()
+        layout?.controller.view.setAccessibilityHidden(false)
+        if let window, window.isKeyWindow {
+            let previous = finderPreviousResponder
+            if previous?.window !== window || previous?.isHiddenOrHasHiddenAncestor != false ||
+                !window.makeFirstResponder(previous) {
+                window.makeFirstResponder(finderButton)
+            }
+        }
+        finderPreviousResponder = nil
     }
 
     @objc func refreshResources() {
@@ -349,6 +396,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             workspace.logFindRequest += 1
         } else if workspace.sessionTab == .activity && (workspace.sessionPaneExpanded || workspace.activitySearchFocused) {
             workspace.activityFindRequest += 1
+        } else if workspace.showingCommandHistory {
+            workspace.commandHistoryFindRequest += 1
         }
         else { workspace.findRequest += 1 }
     }
@@ -378,6 +427,50 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
 }
 
 @MainActor
+private final class DesktopResourceFinderOverlay: NSView {
+    private let panel: NSView
+    private let dismiss: () -> Void
+
+    init<Content: View>(content: Content, dismiss: @escaping () -> Void) {
+        let host = NSHostingView(rootView: content)
+        host.sizingOptions = []
+        panel = host
+        self.dismiss = dismiss
+        super.init(frame: .zero)
+        identifier = NSUserInterfaceItemIdentifier("desktopResourceFinderOverlay")
+        panel.identifier = NSUserInterfaceItemIdentifier("desktopResourceFinderPanel")
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
+        addSubview(panel)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func position(in window: NSWindow, content: NSView) -> Bool {
+        let workArea = window.contentLayoutRect
+        let workAreaOnScreen = window.convertToScreen(workArea)
+        let visible = window.screen.map { workAreaOnScreen.intersection($0.visibleFrame) } ?? workAreaOnScreen
+        let available = visible.insetBy(dx: 14, dy: 14)
+        guard !visible.isEmpty, available.width >= 300, available.height >= 260 else { return false }
+
+        frame = content.convert(workArea, from: nil)
+        let safeArea = content.convert(window.convertFromScreen(available), from: nil).offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let width = min(570, safeArea.width)
+        let height = min(453, safeArea.height)
+        panel.frame = NSRect(x: safeArea.midX - width / 2, y: safeArea.maxY - height, width: width, height: height)
+        return true
+    }
+
+    override func mouseDown(with event: NSEvent) { dismissIfOutsidePanel(event) }
+    override func rightMouseDown(with event: NSEvent) { dismissIfOutsidePanel(event) }
+    override func otherMouseDown(with event: NSEvent) { dismissIfOutsidePanel(event) }
+
+    private func dismissIfOutsidePanel(_ event: NSEvent) {
+        if !panel.frame.contains(convert(event.locationInWindow, from: nil)) { dismiss() }
+    }
+}
+
+@MainActor
 private final class DesktopSplitLayout {
     private static let inspectorMinimum: CGFloat = 380
     private static let tableMinimum: CGFloat = 250
@@ -398,16 +491,18 @@ private final class DesktopSplitLayout {
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
          openQuickCommands: @escaping () -> Void, openSettings: @escaping () -> Void,
-         configureKubectl: @escaping () -> Void, refreshResources: @escaping () -> Void) {
+         openToolsSettings: @escaping () -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace,
                                                            openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openSettings: openSettings, configureKubectl: configureKubectl))
+                                                       openSettings: openSettings, openToolsSettings: openToolsSettings))
         let inspectorHost = Self.host(DesktopInspectorPane(workspace: workspace))
-        let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance))
+        let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance,
+                                                  openAISettings: openAISettings))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
-                                                        maintenance: workspace.maintenance, expandedPane: true))
+                                                        maintenance: workspace.maintenance, openAISettings: openAISettings,
+                                                        expandedPane: true))
 
         sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = DesktopResourceSidebar.width
@@ -482,7 +577,12 @@ private final class DesktopSplitLayout {
             }
     }
 
-    func resourceRow(at location: NSPoint) -> Int? {
+    func resourceTableHasFocus(_ responder: NSResponder?) -> Bool {
+        guard let table = responder as? NSTableView else { return false }
+        return !table.isHiddenOrHasHiddenAncestor && table.isDescendant(of: resourceHost.view)
+    }
+
+    func resourceRow(at location: NSPoint) -> (index: Int, table: NSTableView)? {
         let host = resourceHost.view
         guard !host.isHiddenOrHasHiddenAncestor, let parent = host.superview else { return nil }
         var view = host.hitTest(parent.convert(location, from: nil))
@@ -491,7 +591,7 @@ private final class DesktopSplitLayout {
                 let point = table.convert(location, from: nil)
                 let row = table.row(at: point)
                 guard row >= 0, !(workspace?.batchMode == true && table.column(at: point) == 0) else { return nil }
-                return row
+                return (row, table)
             }
             view = hit.superview
         }
@@ -502,7 +602,7 @@ private final class DesktopSplitLayout {
         guard let workspace else { return }
         updateSidebar(visible: workspace.showingSidebar)
         updateInspector()
-        let logs = workspace.sessionsVisible
+        let logs = workspace.sessionsVisible && !workspace.showingCommandHistory
         let openingSessions = logs && self.logs.isCollapsed
         let fullPane = logs && workspace.sessionPaneExpanded
         if !logs && !self.logs.isCollapsed {
@@ -951,24 +1051,18 @@ private struct DesktopContextEditor: View {
 
 private final class DesktopScopeButton: DesktopToolbarButton {
     private static let valueFont = NSFont.systemFont(ofSize: 13, weight: .medium)
-    private let symbolView = NSImageView()
     private let valueView = NSTextField(labelWithString: "")
     private let iconSize: CGFloat = 16
     private let labelGap: CGFloat = 6
     private let horizontalPadding: CGFloat = 7
 
-    override init(symbol: String) {
-        super.init(symbol: symbol)
-        image = nil
-        imagePosition = .noImage
-        symbolView.image = desktopToolbarSymbol(symbol, pointSize: 13)
-        symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.setAccessibilityElement(false)
+    init(symbol: String) {
+        super.init(symbol: symbol, pointSize: 13)
+        contentTintColor = .secondaryLabelColor
         valueView.font = Self.valueFont
         valueView.lineBreakMode = .byTruncatingMiddle
         valueView.maximumNumberOfLines = 1
         valueView.setAccessibilityElement(false)
-        addSubview(symbolView)
         addSubview(valueView)
     }
 
@@ -981,11 +1075,15 @@ private final class DesktopScopeButton: DesktopToolbarButton {
         return 2 * horizontalPadding + iconSize + labelGap + labelWidth
     }
 
+    override var symbolFrame: NSRect {
+        let content = bounds.insetBy(dx: min(horizontalPadding, bounds.width / 2), dy: 0)
+        return NSRect(x: content.minX, y: bounds.midY - iconSize / 2,
+                      width: min(iconSize, content.width), height: iconSize)
+    }
+
     override func layout() {
         super.layout()
         let content = bounds.insetBy(dx: min(horizontalPadding, bounds.width / 2), dy: 0)
-        symbolView.frame = NSRect(x: content.minX, y: bounds.midY - iconSize / 2,
-                                  width: min(iconSize, content.width), height: iconSize)
         let labelX = min(content.minX + iconSize + labelGap, content.maxX)
         let height = valueView.intrinsicContentSize.height
         valueView.frame = NSRect(x: labelX, y: floor(bounds.midY - height / 2),
@@ -1001,12 +1099,7 @@ private final class DesktopScopeButton: DesktopToolbarButton {
         capsule(in: highlightBounds).fill()
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
-
     func present(value: String, help: String, placeholder: Bool = false) {
-        symbolView.contentTintColor = isEnabled ? .secondaryLabelColor : .tertiaryLabelColor
         valueView.textColor = !isEnabled ? .tertiaryLabelColor : placeholder ? .secondaryLabelColor : .labelColor
         if valueView.stringValue != value { valueView.stringValue = value }
         toolTip = help
@@ -1016,26 +1109,19 @@ private final class DesktopScopeButton: DesktopToolbarButton {
 }
 
 private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
-    private let searchGroup: DesktopToolbarGroup
-    private let paneGroup: DesktopToolbarGroup
-    private let searchGlass = NSGlassEffectView()
-    private let paneGlass = NSGlassEffectView()
-    private let glassHeight: NSLayoutConstraint
-    private let searchWidth: NSLayoutConstraint
-    private let spacing: CGFloat
-
     init(searchButton: DesktopToolbarButton, buttons: [DesktopToolbarButton], spacing: CGFloat) {
-        searchGroup = DesktopToolbarGroup(buttons: [searchButton])
-        paneGroup = DesktopToolbarGroup(buttons: buttons)
-        self.spacing = spacing
-        let height = paneGroup.intrinsicContentSize.height
-        glassHeight = paneGlass.heightAnchor.constraint(equalToConstant: height)
-        searchWidth = searchGlass.widthAnchor.constraint(equalToConstant: searchGroup.intrinsicContentSize.width)
+        let searchGroup = DesktopToolbarGroup(buttons: [searchButton])
+        let paneGroup = DesktopToolbarGroup(buttons: buttons)
+        let searchSize = searchGroup.intrinsicContentSize
+        let paneSize = paneGroup.intrinsicContentSize
+        let width = searchSize.width + paneSize.width + 2 * spacing
+        let searchGlass = NSGlassEffectView()
+        let paneGlass = NSGlassEffectView()
         super.init(nibName: nil, bundle: nil)
         layoutAttribute = .right
-        view = NSView(frame: NSRect(x: 0, y: 0, width: accessoryWidth, height: height))
+        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: paneSize.height))
         for (glass, group) in [(searchGlass, searchGroup), (paneGlass, paneGroup)] {
-            glass.cornerRadius = height / 2
+            glass.cornerRadius = group.intrinsicContentSize.height / 2
             glass.contentView = group
             glass.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(glass)
@@ -1044,46 +1130,25 @@ private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
             searchGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             searchGlass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             searchGlass.heightAnchor.constraint(equalTo: paneGlass.heightAnchor),
-            searchWidth,
+            searchGlass.widthAnchor.constraint(equalToConstant: searchSize.width),
             paneGlass.leadingAnchor.constraint(equalTo: searchGlass.trailingAnchor, constant: spacing),
             paneGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -spacing),
             paneGlass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            glassHeight,
+            paneGlass.heightAnchor.constraint(equalToConstant: paneSize.height),
         ])
     }
 
     required init?(coder: NSCoder) { nil }
-
-    private var accessoryWidth: CGFloat { searchGroup.intrinsicContentSize.width + paneGroup.intrinsicContentSize.width + 2 * spacing }
-
-    func update(compact: Bool) {
-        guard paneGroup.compact != compact else { return }
-        searchGroup.compact = compact
-        paneGroup.compact = compact
-        let height = paneGroup.intrinsicContentSize.height
-        glassHeight.constant = height
-        searchGlass.cornerRadius = height / 2
-        paneGlass.cornerRadius = height / 2
-        searchWidth.constant = searchGroup.intrinsicContentSize.width
-        // AppKit owns the height of the accessory and reads the view's width.
-        view.setFrameSize(NSSize(width: accessoryWidth, height: view.frame.height))
-    }
 }
 
 private final class DesktopToolbarGroup: NSView {
     private let buttons: [DesktopToolbarButton]
-    var compact = false {
-        didSet {
-            guard compact != oldValue else { return }
-            invalidateIntrinsicContentSize()
-            needsLayout = true
-        }
-    }
-    private var buttonWidth: CGFloat { compact ? 32 : 36 }
+    private let buttonWidth: CGFloat = 36
+    private let buttonHeight: CGFloat = 32
     private var buttonsWidth: CGFloat { buttonWidth * CGFloat(buttons.count) }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: buttonsWidth + 8, height: compact ? 32 : 36)
+        NSSize(width: buttonsWidth + 8, height: 36)
     }
 
     init(buttons: [DesktopToolbarButton]) {
@@ -1099,8 +1164,8 @@ private final class DesktopToolbarGroup: NSView {
         super.layout()
         let start = bounds.midX - buttonsWidth / 2
         for (index, button) in buttons.enumerated() {
-            button.frame = NSRect(x: start + CGFloat(index) * buttonWidth, y: bounds.midY - 14,
-                                  width: buttonWidth, height: 28)
+            button.frame = NSRect(x: start + CGFloat(index) * buttonWidth, y: bounds.midY - buttonHeight / 2,
+                                  width: buttonWidth, height: buttonHeight)
         }
     }
 }
@@ -1119,7 +1184,6 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         case .inspector: (symbol, action) = ("tablecells", #selector(DesktopWindowController.toggleInspector))
         }
         super.init(symbol: symbol)
-        setFrameSize(NSSize(width: 34, height: 32))
         target = controller
         self.action = action
         switch pane {
@@ -1147,16 +1211,16 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
     }
 
     required init?(coder: NSCoder) { nil }
-    override var intrinsicContentSize: NSSize { NSSize(width: 34, height: 32) }
 }
 
 private class DesktopToolbarButton: NSButton {
+    private let symbolView = NSImageView()
     private var selected = false
     private var hoverTracking: NSTrackingArea?
     private var hovering = false
     private(set) var menuOpen = false
 
-    init(symbol: String) {
+    init(symbol: String, pointSize: CGFloat = 16) {
         super.init(frame: .zero)
         setButtonType(.momentaryPushIn)
         if let cell = cell as? NSButtonCell {
@@ -1165,12 +1229,42 @@ private class DesktopToolbarButton: NSButton {
         }
         isBordered = false
         title = ""
-        imagePosition = .imageOnly
-        imageScaling = .scaleNone
-        image = desktopToolbarSymbol(symbol)
+        imagePosition = .noImage
+        // Center the symbol independently of the button cell's image and baseline insets.
+        symbolView.image = desktopToolbarSymbol(symbol, pointSize: pointSize)
+        symbolView.imageScaling = .scaleProportionallyDown
+        symbolView.setAccessibilityElement(false)
+        addSubview(symbolView)
+        updateSymbolTint()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override var isEnabled: Bool {
+        didSet { updateSymbolTint() }
+    }
+
+    override var contentTintColor: NSColor? {
+        didSet { updateSymbolTint() }
+    }
+
+    private func updateSymbolTint() {
+        symbolView.contentTintColor = isEnabled ? contentTintColor ?? .labelColor : .tertiaryLabelColor
+    }
+
+    var symbolFrame: NSRect {
+        let size = min(24, bounds.width, bounds.height)
+        return NSRect(x: bounds.midX - size / 2, y: bounds.midY - size / 2, width: size, height: size)
+    }
+
+    override func layout() {
+        super.layout()
+        symbolView.frame = symbolFrame
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()

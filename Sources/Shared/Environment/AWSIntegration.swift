@@ -131,8 +131,10 @@ struct AWSIntegration {
 
     private func command(_ arguments: [String], profile: String? = nil) -> Command? {
         guard let executable else { return nil }
+        let summary = arguments.first == "sts" ? "aws sts get-caller-identity" : "aws configure list-profiles"
         return Command(executable: executable, arguments: arguments + (profile.map { ["--profile", $0] } ?? []),
-                       environment: Self.overrides(profile: profile, directory: nil).applying(to: baseEnvironment))
+                       environment: Self.overrides(profile: profile, directory: nil).applying(to: baseEnvironment),
+                       history: .init(summary, category: .environment, source: .settings))
     }
 
     private static func overrides(profile: String?, directory: String?) -> CommandEnvironmentOverrides {

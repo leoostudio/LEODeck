@@ -15,7 +15,7 @@ struct MaintenanceTarget: Sendable {
     var forwardsThroughWorkload: Bool { [.deployments, .statefulsets, .daemonsets].contains(resource.kind) }
 
     func command(_ values: [String], requestTimeout: String = "12s") -> Command {
-        connection.command(values, namespace: arguments, requestTimeout: requestTimeout)
+        connection.command(values, namespace: arguments, requestTimeout: requestTimeout, historySource: .maintenance)
     }
 }
 

@@ -356,7 +356,6 @@ struct QuickActionSettings: View {
             }
             .accessibilityIdentifier("quickPreview")
         }
-        .environment(\.colorScheme, model.theme.colorScheme)
     }
 
     private func dragHandle(_ entry: QuickLayoutDrag, label: String) -> some View {

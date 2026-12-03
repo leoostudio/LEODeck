@@ -6,6 +6,7 @@ struct DesktopInspector: View {
     let connection: DesktopConnection
     let width: CGFloat
     var isListSelection = true
+    var inspectionRevision: Int? = nil
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
@@ -62,6 +63,7 @@ struct DesktopInspector: View {
         let resource: DesktopResourceReference
         let connection: DesktopConnection
         let revision: Int
+        let configurationVersion: String?
         let overviewWarning: Bool
         let lastCronSchedule: Date?
     }
@@ -82,7 +84,8 @@ struct DesktopInspector: View {
     }
 
     private var request: Request {
-        Request(tab: tab, resource: row.reference, connection: connection, revision: workspace.revision,
+        Request(tab: tab, resource: row.reference, connection: connection, revision: inspectionRevision ?? workspace.revision,
+                configurationVersion: tab.configurationVersion(for: row),
                 overviewWarning: tab == .overview && row.pod != nil && row.presentationStatus.needsAttention,
                 lastCronSchedule: tab == .overview ? row.cronTiming?.lastScheduled : nil)
     }
@@ -115,7 +118,9 @@ struct DesktopInspector: View {
         .frame(width: width, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .windowBackgroundColor))
-        .task(id: request) { await load(request) }
+        .task(id: request) {
+            await CommandHistory.$source.withValue(.inspector) { await load(request) }
+        }
         .task(id: secretReveal) {
             if let secretReveal { await loadSecretValue(secretReveal) }
         }
@@ -126,6 +131,7 @@ struct DesktopInspector: View {
         .onChange(of: workspace.sessionPaneExpanded) { _, expanded in
             if expanded { hideSecretValue() }
         }
+        .onChange(of: workspace.revision) { hideSecretValue() }
         .onChange(of: request) { previous, current in
             hideSecretValue()
             if previous.tab != current.tab || previous.resource != current.resource || previous.connection != current.connection {
@@ -141,7 +147,7 @@ struct DesktopInspector: View {
         .sheet(isPresented: $expanded) {
             VStack(alignment: .leading) {
                 HStack {
-                    Text(row.reference.name + " · " + tabTitle(tab))
+                    Text(row.reference.name + " · " + tab.title())
                         .font(.headline).lineLimit(2).truncationMode(.middle)
                     Spacer()
                     Button(studioText("完成")) { expanded = false }.keyboardShortcut(.cancelAction)
@@ -186,8 +192,18 @@ struct DesktopInspector: View {
                 .lineLimit(1).truncationMode(.middle).help(scope)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if workspace.canOpenLog(row) {
-                Button { workspace.openLog(row) } label: {
+            if workspace.canLocateFoundResource(row, in: connection) {
+                Button { workspace.locateFoundResource(row, in: connection) } label: {
+                    if width >= 600 { Label(studioText("在资源列表中打开"), systemImage: "list.bullet.rectangle") }
+                    else { Label(studioText("在资源列表中打开"), systemImage: "list.bullet.rectangle").labelStyle(.iconOnly) }
+                }
+                .controlSize(.small)
+                .help(studioText("在资源列表中打开"))
+                .accessibilityLabel(studioText("在资源列表中打开"))
+                .accessibilityIdentifier("desktopInspectorLocateFoundResource")
+            }
+            if canOpenLog {
+                Button { openLog() } label: {
                     if width >= 520 { Label(studioText("查看日志"), systemImage: "terminal") }
                     else { Label(studioText("查看日志"), systemImage: "terminal").labelStyle(.iconOnly) }
                 }
@@ -195,8 +211,27 @@ struct DesktopInspector: View {
                 .help(studioText("查看日志"))
                 .accessibilityIdentifier("desktopInspectorOpenLog")
             }
+            if workspace.canAnalyzePod(row, connection: connection) {
+                Button {
+                    workspace.analyzePod(row, connection: connection)
+                } label: {
+                    if width >= 520 { Label(studioText("AI 排查…"), systemImage: "sparkles") }
+                    else { Image(systemName: "sparkles") }
+                }
+                .controlSize(.small)
+                .help(studioText("AI 排查…"))
+                .accessibilityLabel(studioText("AI 排查…"))
+                .accessibilityIdentifier("desktopInspectorAnalyzePod")
+            }
             if isListSelection { resourceActions }
         }
+    }
+
+    private var canOpenLog: Bool { workspace.connection == connection && workspace.canOpenLog(row) }
+
+    private func openLog(container: String? = nil, previous: Bool = false) {
+        guard workspace.connection == connection else { return }
+        workspace.openLog(row, container: container, previous: previous)
     }
 
     private var resourceTitle: some View {
@@ -228,9 +263,9 @@ struct DesktopInspector: View {
                 Button(studioText("检查权限")) { workspace.openRBACSubjects(checkResource: row.reference) }
             }
             if !row.namespace.isEmpty { Button(studioText("复制命名空间")) { copy(row.namespace) } }
-            if workspace.canOpenLog(row) {
-                Button(studioText("查看日志")) { workspace.openLog(row) }
-                Button(studioText("查看上次日志")) { workspace.openLog(row, previous: true) }
+            if canOpenLog {
+                Button(studioText("查看日志")) { openLog() }
+                Button(studioText("查看上次日志")) { openLog(previous: true) }
             }
             DesktopResourceActions(workspace: workspace, row: row)
         } label: {
@@ -257,7 +292,7 @@ struct DesktopInspector: View {
             primary = [InspectorSection(tabs: [.data], title: studioText(row.reference.kind == .secrets ? "键与值" : "数据"),
                                         icon: row.reference.kind == .secrets ? "key" : "list.bullet.rectangle"),
                        related, InspectorSection(tabs: [.metadata, .yaml], title: studioText("元数据"), icon: "info.circle")]
-            extra = [events, InspectorSection(tabs: [.describe], title: "Describe", icon: "doc.text")]
+            extra = [events, InspectorSection(tabs: [.describe], title: DesktopInspectorTab.describe.title(), icon: "doc.text")]
         } else {
             primary = row.reference.kind == .pods ? [overview, events, related, raw] : [overview, related, events, raw]
             extra = row.reference.kind == .deployments
@@ -331,8 +366,6 @@ struct DesktopInspector: View {
         if !section.tabs.contains(tab) { workspace.inspectorTab = section.id }
     }
 
-    private func tabTitle(_ item: DesktopInspectorTab) -> String { StudioTranslations.lookup(item.rawValue) }
-
     private var activeContent: Content? { loaded.flatMap { $0.request == request ? $0 : nil } }
 
     private var formattedOutput: some View {
@@ -354,7 +387,7 @@ struct DesktopInspector: View {
 
     private func formatPicker(tabs: [DesktopInspectorTab], identifier: String) -> some View {
         Picker(studioText("输出格式"), selection: $workspace.inspectorTab) {
-            ForEach(tabs) { item in Text(tabTitle(item)).tag(item) }
+            ForEach(tabs) { item in Text(item.title()).tag(item) }
         }
         .pickerStyle(.segmented)
         .labelsHidden()
@@ -703,7 +736,7 @@ struct DesktopInspector: View {
             if let termination = container.termination {
                 Text(termination).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
-            if workspace.canOpenLog(row) { containerActions(container) }
+            if canOpenLog { containerActions(container) }
             DisclosureGroup(studioText("容器详情")) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(container.image).foregroundStyle(palette.configuration)
@@ -727,10 +760,10 @@ struct DesktopInspector: View {
 
     private func containerActions(_ container: PodResult.Container) -> some View {
         HStack(spacing: 10) {
-            Button(studioText("查看日志")) { workspace.openLog(row, container: container.name) }
+            Button(studioText("查看日志")) { openLog(container: container.name) }
                 .buttonStyle(.link)
             Menu {
-                Button(studioText("上次日志")) { workspace.openLog(row, container: container.name, previous: true) }
+                Button(studioText("上次日志")) { openLog(container: container.name, previous: true) }
                 if isListSelection && !workspace.readOnly {
                     Divider()
                     ForEach(DesktopContainerOperation.allCases, id: \.self) { operation in

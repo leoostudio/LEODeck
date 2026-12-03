@@ -22,7 +22,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     // The menu bar and desktop windows share tool discovery and preferences through this model.
     // Each desktop window owns its active context and namespace in DesktopWorkspace.
     private let model: WorkbenchModel
-    private let maintenance = MaintenanceSessions()
+    private let maintenance: MaintenanceSessions
     private let updates = StudioUpdateController()
     private let betaPreferences = DesktopBetaPreferences()
     private let panel = WorkbenchPanel()
@@ -41,6 +41,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     init(model: WorkbenchModel) {
         self.model = model
+        maintenance = MaintenanceSessions(workbench: model)
         super.init()
     }
 
@@ -49,6 +50,11 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CommandHistory.install(in: model.files.directory)
+        appearanceUpdates = model.$preferences
+            .map { $0.theme ?? .dark }
+            .removeDuplicates()
+            .sink { NSApp.appearance = $0.appearance }
         installMainMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
@@ -68,6 +74,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.saveYAMLFile(named: name, selection)
             },
             openSettings: { [weak self] in self?.showSettings() },
+            openToolsSettings: { [weak self] in self?.presentSettings(.tools) },
             openDesktop: { [weak self] in _ = self?.openDesktopFromMenu() },
             editQuickActions: { [weak self] in self?.presentQuickActionEditor() },
             openSessions: { [weak self] in
@@ -86,12 +93,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         panel.contentViewController = host
         panel.delegate = self
         panel.onEscape = { [weak self] in self?.closePanel() }
-        appearanceUpdates = model.$preferences
-            .map { $0.theme ?? .dark }
-            .removeDuplicates()
-            .sink { [weak self] theme in
-                self?.panel.appearance = NSAppearance(named: theme == .dark ? .darkAqua : .aqua)
-            }
         sizeUpdates = model.$resultsExpanded.removeDuplicates().sink { [weak self] expanded in
             if let self, self.panel.isVisible {
                 self.positionPanel(expanded: expanded, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -129,6 +130,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func applicationWillTerminate(_ notification: Notification) {
         desktopWindows.forEach { $0.workspace.close() }
         maintenance.stopAll()
+        model.removeKubeconfigSnapshots()
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
@@ -195,7 +197,11 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self?.showQuickCommands(from: workspace)
             },
             openSettings: { [weak self] in self?.showSettings() },
-            configureKubectl: { [weak self] in self?.presentSettings(.tools, focusKubectlPath: true) },
+            openToolsSettings: { [weak self] in
+                guard let self else { return }
+                self.presentSettings(.tools, focusKubectlPath: self.model.tools.kubectl == nil)
+            },
+            openAISettings: { [weak self] in self?.presentSettings(.aiAssistant) },
             openEnvironmentSettings: { [weak self] scope in self?.presentSettings(.environment, environment: scope) },
             didClose: { [weak self] closed in self?.desktopWindows.removeAll { $0 === closed } }
         )
@@ -393,7 +399,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
             return
         }
-        picker.appearance = panel.appearance
         NSApp.activate()
         picker.begin { [weak self] response in
             guard let self else { completion(.cancel); return }

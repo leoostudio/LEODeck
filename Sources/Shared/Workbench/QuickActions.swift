@@ -36,7 +36,7 @@ enum QuickActionCategory: CaseIterable, Identifiable {
         case .troubleshooting: studioText("排障")
         case .maintenance: studioText("发布与维护")
         case .local: studioText("本机")
-        case .aws: studioText("AWS / EKS 集成")
+        case .aws: studioText("EKS 集成")
         case .favorites: studioText("我的命令")
         }
     }

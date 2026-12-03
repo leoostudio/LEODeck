@@ -29,13 +29,30 @@ struct KubernetesConnection: Hashable, Sendable {
     let executable: String
     let environment: [String: String]
     var environmentOverrides = CommandEnvironmentOverrides()
-    var configurationRevision: Int? = nil
+    var kubeconfigSnapshot: URL? = nil
+    var readOnlyPolicyTarget: String? = nil
+
+    /// Keep the original KUBECONFIG for preferences and use the captured effective config for subprocesses.
+    var commandEnvironment: [String: String] {
+        guard let kubeconfigSnapshot else { return environment }
+        var captured = environment
+        captured["KUBECONFIG"] = kubeconfigSnapshot.path
+        return captured
+    }
 
     /// Builds kubectl arguments using the selected context and the authentication environment captured for it.
-    func command(_ arguments: [String], namespace: [String] = [], requestTimeout: String = "12s") -> Command {
-        Command(executable: executable,
-                arguments: ["--context", context.name, "--request-timeout=\(requestTimeout)"] + namespace + arguments,
-                environment: environment)
+    func command(_ arguments: [String], namespace: [String] = [], requestTimeout: String = "12s",
+                 historyScope: CommandHistory.Scope? = nil, historyResource: String? = nil,
+                 historyCategory: CommandHistory.Category? = nil,
+                 historySource: CommandHistory.Source? = nil) -> Command {
+        // Command previews can be copied without their environment, so bind the same snapshot in their arguments.
+        let binding = kubeconfigSnapshot.map { ["--kubeconfig", $0.path] } ?? []
+        let history = CommandHistory.Metadata.kubectl(arguments, context: context.name,
+            scope: historyScope ?? .from(arguments: namespace + arguments), resource: historyResource,
+            category: historyCategory, source: historySource)
+        return Command(executable: executable,
+                       arguments: ["--context", context.name, "--request-timeout=\(requestTimeout)"] + binding + namespace + arguments,
+                       environment: commandEnvironment, history: history)
     }
 
     func terminalCommand(_ arguments: [String], namespace: String) -> String {
@@ -44,7 +61,7 @@ struct KubernetesConnection: Hashable, Sendable {
 
     func terminalInvocation(_ arguments: [String]) -> String {
         var parts = ["/usr/bin/env"] + environmentOverrides.shellAssignments
-        parts.append("KUBECONFIG=" + Shell.quote(environment["KUBECONFIG"] ?? EnvironmentFiles.defaultKubeconfig))
+        parts.append("KUBECONFIG=" + Shell.quote(commandEnvironment["KUBECONFIG"] ?? EnvironmentFiles.defaultKubeconfig))
         if let path = environment["PATH"], !path.isEmpty { parts.append("PATH=" + Shell.quote(path) + ":\"$PATH\"") }
         return (parts + arguments.map(Shell.quote)).joined(separator: " ")
     }

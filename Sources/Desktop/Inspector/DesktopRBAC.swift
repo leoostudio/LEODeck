@@ -99,7 +99,9 @@ struct DesktopRBACDetails: Sendable {
         let apiVersion = "authorization.k8s.io/v1"
         let input = try JSONSerialization.data(withJSONObject: ["apiVersion": apiVersion, "kind": kind, "spec": spec])
         let path = "/apis/" + apiVersion + "/" + kind.lowercased() + "s"
-        let result = try await CommandRunner.runInMemory(connection.command(["create", "--raw", path, "-f", "-"]), input: input)
+        let command = connection.command(["create", "--raw", path, "-f", "-"],
+            historyCategory: .diagnostics, historySource: .inspector)
+        let result = try await CommandRunner.runInMemory(command, input: input)
         try Task.checkCancellation()
         guard result.succeeded, !result.truncated else { return .unknown(DesktopReadError(result: result).localizedDescription) }
         struct Review: Decodable {

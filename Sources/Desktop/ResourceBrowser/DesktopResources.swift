@@ -434,6 +434,7 @@ enum DesktopWorkloadDetails: Sendable {
 
 struct DesktopResourceRow: Identifiable, Sendable {
     let reference: DesktopResourceReference
+    let resourceVersion: String?
     let name: String
     let status: String
     let summary: String
@@ -468,15 +469,15 @@ struct DesktopResourceRow: Identifiable, Sendable {
         if kind == .secrets {
             return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
                 let values = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-                guard values.count >= 5, !values[2].isEmpty else { return nil }
-                let labels = values.dropFirst(5).reduce(into: [String: String]()) { result, label in
+                guard values.count >= 6, !values[2].isEmpty else { return nil }
+                let labels = values.dropFirst(6).reduce(into: [String: String]()) { result, label in
                     let pair = label.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                     if pair.count == 2 { result[String(pair[0])] = String(pair[1]) }
                 }
                 return Self(reference: .init(kind: kind, name: values[2], namespace: values[1],
                                              uid: values[0].isEmpty ? nil : values[0]),
                             name: values[2], status: values[3], summary: "", created: values[4],
-                            warning: false, labels: labels, annotations: [:])
+                            warning: false, labels: labels, annotations: [:], resourceVersion: values[5])
             }
         }
         guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -487,8 +488,9 @@ struct DesktopResourceRow: Identifiable, Sendable {
     }
 
     init(reference: DesktopResourceReference, name: String, status: String, summary: String,
-         created: String, warning: Bool, labels: [String: String], annotations: [String: String]) {
+         created: String, warning: Bool, labels: [String: String], annotations: [String: String], resourceVersion: String? = nil) {
         self.reference = reference
+        self.resourceVersion = resourceVersion.flatMap { $0.isEmpty || $0 == "<no value>" ? nil : $0 }
         self.name = name
         self.status = status
         self.summary = summary
@@ -513,7 +515,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
                   warning: rendered?.warning ?? fallback.warning,
                   labels: metadata["labels"] as? [String: String] ?? [:],
                   annotations: (metadata["annotations"] as? [String: String] ?? [:])
-                      .filter { $0.key != "kubectl.kubernetes.io/last-applied-configuration" })
+                      .filter { $0.key != "kubectl.kubernetes.io/last-applied-configuration" },
+                  resourceVersion: metadata["resourceVersion"] as? String)
         pod = rendered?.pod
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
@@ -688,9 +691,9 @@ struct DesktopReadError: LocalizedError {
 }
 
 enum DesktopResourceReader {
-    // Names, types and labels only. Secret values never enter the desktop inventory.
+    // Types and metadata only. The version lets the inspector discard stale Secret key and reveal state.
     private static let secretTemplate = #"""
-    {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
+    {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{.metadata.resourceVersion}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
     """#
 
     static func row(_ target: DesktopResourceReference, in connection: DesktopConnection) async throws -> DesktopResourceRow {
