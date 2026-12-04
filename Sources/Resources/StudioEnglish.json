@@ -1067,6 +1067,7 @@
   "证书必须是有效的 PEM 文件。": "Choose a valid PEM certificate.",
   "私钥必须是有效且未加密的 PEM 文件。": "Choose a valid, unencrypted PEM private key.",
   "macOS 的 OpenSSL 无法验证此 TLS 密钥算法。": "The OpenSSL version included with macOS cannot validate this TLS key algorithm.",
+  "Go TLS 不支持 DSA 私钥。请选择使用其他算法的证书和私钥。": "Go TLS does not support DSA private keys. Choose a certificate and private key that use a different algorithm.",
   "证书与私钥不匹配。请选择同一对文件。": "The certificate and private key do not match. Choose a matching pair.",
   "无法读取文件。请选择不超过 1 MiB 的 PEM 文件。": "The file could not be read. Choose a PEM file no larger than 1 MiB.",
   "证书和私钥的总大小不能超过 1 MiB。": "The certificate and private key must total no more than 1 MiB.",

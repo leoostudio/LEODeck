@@ -487,13 +487,20 @@ struct MaintenanceSmoke {
         let masked = try secret.reviewEntry(token, replacing: token.configurationKey)
         check(masked.changes.count == 1 && masked.changes[0].operation == .update
               && masked.changes[0].old == "" && masked.changes[0].new == "", "Secret replacement review carries masked markers only")
+        print("PASS focused configuration changes and Secret redaction")
+        try await verifyTLSMaterial(in: root)
+    }
 
+    private static func verifyTLSMaterial(in root: URL) async throws {
+        func openssl(_ arguments: [String]) async throws -> Data {
+            let result = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl", arguments: arguments, environment: [:]))
+            check(result.succeeded && !result.truncated, "TLS fixture generation failed in \(arguments[0]): \(result.errorText)")
+            return result.stdout
+        }
         let certificate = root.appendingPathComponent("tls-fixture.crt")
         let key = root.appendingPathComponent("tls-fixture.key")
-        let generated = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl",
-            arguments: ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "1",
-                        "-keyout", key.path, "-out", certificate.path], environment: [:]))
-        check(generated.succeeded, "create an ephemeral TLS fixture")
+        let request = ["req", "-new", "-x509", "-nodes", "-subj", "/CN=localhost", "-days", "1"]
+        _ = try await openssl(request + ["-newkey", "rsa:2048", "-keyout", key.path, "-out", certificate.path])
         let certificateBytes = try Data(contentsOf: certificate)
         let keyBytes = try Data(contentsOf: key)
         try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: keyBytes)
@@ -501,13 +508,15 @@ struct MaintenanceSmoke {
             try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: Data("invalid".utf8))
             check(false, "TLS validation refuses invalid private keys")
         } catch ConfigurationFailure.invalidTLSPrivateKey {}
-        let alternate = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl",
-            arguments: ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], environment: [:]))
-        check(alternate.succeeded, "create a second ephemeral key")
+        let alternate = try await openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
         do {
-            try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: alternate.stdout)
+            try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: alternate)
             check(false, "TLS validation refuses mismatched pairs")
         } catch ConfigurationFailure.mismatchedTLSKey {}
+        _ = try await openssl(request + ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                                         "-keyout", key.path, "-out", certificate.path])
+        try await ConfigurationTLSMaterial.validate(certificate: Data(contentsOf: certificate), key: Data(contentsOf: key))
+
         // This certificate uses an Ed25519 key derived from a deterministic test seed.
         let ed25519Certificate = Data("""
             -----BEGIN CERTIFICATE-----
@@ -522,15 +531,43 @@ struct MaintenanceSmoke {
 
             """.utf8)
         let seed = Data((0..<32).map(UInt8.init))
-        let pkcs8Header = Data([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
-                                0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
-        let ed25519Key = Data("-----BEGIN PRIVATE KEY-----\n\((pkcs8Header + seed).base64EncodedString())\n-----END PRIVATE KEY-----\n".utf8)
-        do {
-            try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate, key: ed25519Key)
-        } catch ConfigurationFailure.unsupportedTLSAlgorithm {
-            // macOS releases that ship LibreSSL may lack Ed25519 support.
+        func ed25519PEM(seed: Data) -> Data {
+            let size = UInt8(seed.count)
+            let pkcs8Header = Data([0x30, 14 + size, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b,
+                                    0x65, 0x70, 0x04, 2 + size, 0x04, size])
+            return Data("-----BEGIN PRIVATE KEY-----\n\((pkcs8Header + seed).base64EncodedString())\n-----END PRIVATE KEY-----\n".utf8)
         }
-        print("PASS focused configuration changes, Secret redaction, and TLS PEM pair validation")
+        let ed25519Key = ed25519PEM(seed: seed)
+        try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate + certificateBytes, key: ed25519Key)
+        let windowsPEM = Data(String(decoding: ed25519Key, as: UTF8.self).replacingOccurrences(of: "\n", with: "\r\n").utf8)
+        try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate, key: windowsPEM)
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate, key: ed25519PEM(seed: Data(repeating: 7, count: 32)))
+            check(false, "Ed25519 TLS validation refuses an unrelated Ed25519 key")
+        } catch ConfigurationFailure.mismatchedTLSKey {}
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: certificateBytes + ed25519Certificate, key: ed25519Key)
+            check(false, "Ed25519 TLS validation must match the first certificate in the chain")
+        } catch ConfigurationFailure.mismatchedTLSKey {}
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate, key: ed25519PEM(seed: seed.dropLast()))
+            check(false, "Ed25519 TLS validation refuses a malformed PKCS#8 seed")
+        } catch ConfigurationFailure.invalidTLSPrivateKey {}
+
+        let parameters = root.appendingPathComponent("tls-fixture.dsa-parameters")
+        _ = try await openssl(["dsaparam", "-out", parameters.path, "1024"])
+        _ = try await openssl(["gendsa", "-out", key.path, parameters.path])
+        _ = try await openssl(request + ["-key", key.path, "-out", certificate.path])
+        let dsaCertificate = try Data(contentsOf: certificate)
+        let dsaPrivateKey = try Data(contentsOf: key)
+        let dsaPKCS8 = try await openssl(["pkcs8", "-topk8", "-nocrypt", "-in", key.path])
+        for dsaKey in [dsaPrivateKey, dsaPKCS8] {
+            do {
+                try await ConfigurationTLSMaterial.validate(certificate: dsaCertificate, key: dsaKey)
+                check(false, "TLS validation rejects a matching DSA pair regardless of its key encoding")
+            } catch ConfigurationFailure.unsupportedTLSDSAKey {}
+        }
+        print("PASS TLS PEM validation for RSA, ECDSA, Ed25519, and unsupported DSA keys")
     }
 
     static func verifyUpdateChecks() async throws {

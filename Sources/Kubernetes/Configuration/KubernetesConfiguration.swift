@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Security
 
 enum ConfigurationOperation {
     case create, edit, delete
@@ -239,14 +241,69 @@ enum ConfigurationTLSMaterial {
     static let privateKey = ConfigurationKey(section: .data, name: "tls.key")
     static let maximumFileSize = 1024 * 1024
 
+    // DER contents of the Ed25519 and DSA object identifiers.
+    private static let ed25519OID: [UInt8] = [0x2b, 0x65, 0x70]
+    private static let dsaOID: [UInt8] = [0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01]
+
     static func validate(certificate: Data, key: Data) async throws {
         guard certificate.count + key.count <= maximumFileSize else { throw ConfigurationFailure.tlsMaterialTooLarge }
+        try Task.checkCancellation()
+        let privatePEM = PEMBlock.first(in: key) { $0 == "PRIVATE KEY" || $0.hasSuffix(" PRIVATE KEY") }
+        if privatePEM?.label == "DSA PRIVATE KEY" { throw ConfigurationFailure.unsupportedTLSDSAKey }
+        if let privatePEM, let pkcs8 = PKCS8Key(privatePEM.der) {
+            if pkcs8.algorithm.elementsEqual(dsaOID) { throw ConfigurationFailure.unsupportedTLSDSAKey }
+            if pkcs8.algorithm.elementsEqual(ed25519OID) {
+                try validateEd25519(certificate: certificate, key: pkcs8)
+                return
+            }
+        }
+
         async let certificatePublicKey = publicKey(arguments: ["x509", "-inform", "PEM", "-pubkey", "-noout"],
                                                    input: certificate, failure: .invalidTLSCertificate)
         async let privatePublicKey = publicKey(arguments: ["pkey", "-inform", "PEM", "-pubout", "-passin", "pass:"],
                                                input: key, failure: .invalidTLSPrivateKey)
-        let (cert, privateKey) = try await (certificatePublicKey, privatePublicKey)
-        guard cert == privateKey else { throw ConfigurationFailure.mismatchedTLSKey }
+        let exportedKey = try await privatePublicKey
+        // LibreSSL can also read DSA keys under other PEM labels.
+        if let pem = PEMBlock.first(in: exportedKey, matching: { $0 == "PUBLIC KEY" }),
+           let algorithm = publicKeyAlgorithm(pem.der), algorithm.elementsEqual(dsaOID) {
+            throw ConfigurationFailure.unsupportedTLSDSAKey
+        }
+        guard try await certificatePublicKey == exportedKey else { throw ConfigurationFailure.mismatchedTLSKey }
+    }
+
+    private static func validateEd25519(certificate: Data, key: PKCS8Key) throws {
+        // RFC 8410 wraps the 32-byte seed in a second OCTET STRING and omits algorithm parameters.
+        var privateKey = DERReader(key.privateKey)
+        guard !key.hasParameters, let seed = privateKey.read(0x04), privateKey.isEmpty, seed.count == 32,
+              let signingKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: Data(seed)) else {
+            throw ConfigurationFailure.invalidTLSPrivateKey
+        }
+        guard let leaf = PEMBlock.first(in: certificate, matching: { $0 == "CERTIFICATE" }),
+              let certificate = SecCertificateCreateWithData(nil, Data(leaf.der) as CFData) else {
+            throw ConfigurationFailure.invalidTLSCertificate
+        }
+        let algorithmField = kSecOIDX509V1SubjectPublicKeyAlgorithm as String
+        let publicKeyField = kSecOIDX509V1SubjectPublicKey as String
+        let fields = [algorithmField, publicKeyField] as CFArray
+        let value = kSecPropertyKeyValue as String
+        guard let properties = SecCertificateCopyValues(certificate, fields, nil) as? [String: [String: Any]],
+              let algorithm = properties[algorithmField]?[value] as? [[String: Any]],
+              let oid = algorithm.first?[value] as? String,
+              let publicKey = properties[publicKeyField]?[value] as? Data else {
+            throw ConfigurationFailure.invalidTLSCertificate
+        }
+        guard oid == "1.3.101.112", publicKey == signingKey.publicKey.rawRepresentation else {
+            throw ConfigurationFailure.mismatchedTLSKey
+        }
+    }
+
+    private static func publicKeyAlgorithm(_ der: ArraySlice<UInt8>) -> ArraySlice<UInt8>? {
+        var document = DERReader(der)
+        guard let sequence = document.read(0x30) else { return nil }
+        var info = DERReader(sequence)
+        guard let identifier = info.read(0x30) else { return nil }
+        var algorithm = DERReader(identifier)
+        return algorithm.read(0x06)
     }
 
     private static func publicKey(arguments: [String], input: Data, failure: ConfigurationFailure) async throws -> Data {
@@ -262,6 +319,70 @@ enum ConfigurationTLSMaterial {
         }
         guard !result.truncated, !result.stdout.isEmpty else { throw failure }
         return result.stdout
+    }
+
+    private struct PEMBlock {
+        private static let pattern = try! NSRegularExpression(
+            pattern: #"(?m)^-----BEGIN ([A-Z0-9]+(?: [A-Z0-9]+)*)-----[ \t]*\r?\n([A-Za-z0-9+/= \t\r\n]+)^-----END \1-----[ \t]*\r?$"#
+        )
+
+        let label: String
+        let der: ArraySlice<UInt8>
+
+        static func first(in data: Data, matching: (String) -> Bool) -> Self? {
+            let text = String(decoding: data, as: UTF8.self)
+            let source = text as NSString
+            for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+                let label = source.substring(with: match.range(at: 1))
+                guard matching(label), let der = Data(base64Encoded: source.substring(with: match.range(at: 2))
+                    .filter { !$0.isWhitespace }) else { continue }
+                return .init(label: label, der: Array(der)[...])
+            }
+            return nil
+        }
+    }
+
+    private struct PKCS8Key {
+        let algorithm: ArraySlice<UInt8>
+        let privateKey: ArraySlice<UInt8>
+        let hasParameters: Bool
+
+        init?(_ der: ArraySlice<UInt8>) {
+            var document = DERReader(der)
+            guard let sequence = document.read(0x30), document.isEmpty else { return nil }
+            var fields = DERReader(sequence)
+            guard let version = fields.read(0x02), version.count == 1, let value = version.first, value <= 1,
+                  let identifier = fields.read(0x30), let privateKey = fields.read(0x04) else { return nil }
+            var algorithm = DERReader(identifier)
+            guard let oid = algorithm.read(0x06) else { return nil }
+            self.algorithm = oid
+            self.privateKey = privateKey
+            hasParameters = !algorithm.isEmpty
+        }
+    }
+
+    private struct DERReader {
+        private var bytes: ArraySlice<UInt8>
+
+        init(_ bytes: ArraySlice<UInt8>) { self.bytes = bytes }
+
+        var isEmpty: Bool { bytes.isEmpty }
+
+        mutating func read(_ tag: UInt8) -> ArraySlice<UInt8>? {
+            guard bytes.popFirst() == tag, let lengthByte = bytes.popFirst() else { return nil }
+            var length = Int(lengthByte)
+            if lengthByte >= 0x80 {
+                let width = Int(lengthByte & 0x7f)
+                guard (1...4).contains(width), bytes.count >= width, bytes.first != 0 else { return nil }
+                length = bytes.prefix(width).reduce(0) { ($0 << 8) | Int($1) }
+                guard length >= 128 else { return nil }
+                bytes = bytes.dropFirst(width)
+            }
+            guard length <= bytes.count else { return nil }
+            let content = bytes.prefix(length)
+            bytes = bytes.dropFirst(length)
+            return content
+        }
     }
 }
 
@@ -322,7 +443,7 @@ enum ConfigurationFailure: LocalizedError {
     case read, conflict, alreadyExists, permission, readOnly, write, uncertainWrite
     case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
     case yamlImportKind, yamlImportNamespace, yamlDuplicateResource, yamlTooLarge
-    case invalidTLSCertificate, invalidTLSPrivateKey, unsupportedTLSAlgorithm, mismatchedTLSKey
+    case invalidTLSCertificate, invalidTLSPrivateKey, unsupportedTLSAlgorithm, unsupportedTLSDSAKey, mismatchedTLSKey
     case invalidTLSFile, tlsMaterialTooLarge, missingSecretValue
 
     var errorDescription: String? {
@@ -353,6 +474,7 @@ enum ConfigurationFailure: LocalizedError {
         case .invalidTLSCertificate: studioText("证书必须是有效的 PEM 文件。")
         case .invalidTLSPrivateKey: studioText("私钥必须是有效且未加密的 PEM 文件。")
         case .unsupportedTLSAlgorithm: studioText("macOS 的 OpenSSL 无法验证此 TLS 密钥算法。")
+        case .unsupportedTLSDSAKey: studioText("Go TLS 不支持 DSA 私钥。请选择使用其他算法的证书和私钥。")
         case .mismatchedTLSKey: studioText("证书与私钥不匹配。请选择同一对文件。")
         case .invalidTLSFile: studioText("无法读取文件。请选择不超过 1 MiB 的 PEM 文件。")
         case .tlsMaterialTooLarge: studioText("证书和私钥的总大小不能超过 1 MiB。")
