@@ -4,6 +4,7 @@ struct DesktopCronJobTiming: Sendable {
     let lastScheduled: Date?
     let suspended: Bool
     let timeZoneName: String?
+    let expression: String
     private let schedule: DesktopCronSchedule?
     private let created: Date?
 
@@ -18,7 +19,26 @@ struct DesktopCronJobTiming: Sendable {
         } else {
             timeZoneName = spec["timeZone"] as? String
         }
-        schedule = DesktopCronSchedule(expression.joined(separator: " "))
+        self.expression = expression.joined(separator: " ")
+        schedule = DesktopCronSchedule(self.expression)
+    }
+
+    var cadenceDescription: String {
+        let fields = expression.split(separator: " ")
+        guard fields.count == 5, fields.suffix(3).allSatisfy({ $0 == "*" }) else { return expression }
+        if fields[0].hasPrefix("*/"), fields[1] == "*", let minutes = Int(fields[0].dropFirst(2)),
+           (1...59).contains(minutes), 60.isMultiple(of: minutes) {
+            return studioText("每 \(minutes.formatted()) 分钟")
+        }
+        if fields[0] == "0", fields[1].hasPrefix("*/"), let hours = Int(fields[1].dropFirst(2)),
+           (1...23).contains(hours), 24.isMultiple(of: hours) {
+            return studioText("每 \(hours.formatted()) 小时")
+        }
+        if let minute = Int(fields[0]), let hour = Int(fields[1]), (0...59).contains(minute), (0...23).contains(hour) {
+            let time = String(format: "%02d:%02d", hour, minute)
+            return studioText("每天 \(time)")
+        }
+        return expression
     }
 
     var timeZone: TimeZone? {

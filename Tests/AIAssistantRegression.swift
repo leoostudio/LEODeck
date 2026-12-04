@@ -4,10 +4,16 @@ import Synchronization
 enum AIAssistantRegression {
     actor ModelFixture: AIModelClient {
         private(set) var requests: [[AIModelMessage]] = []
+        private let reply: String
+
+        init(citesLog: Bool = false) {
+            reply = citesLog ? #"{"summary":"Check the cited log line.","evidenceIDs":["L1"],"nextSteps":[],"missingInformation":null}"#
+                : AIAssistantRegression.reply
+        }
 
         func complete(_ messages: [AIModelMessage]) async throws -> String {
             requests.append(messages)
-            return AIAssistantRegression.reply
+            return reply
         }
     }
 
@@ -62,7 +68,60 @@ enum AIAssistantRegression {
         MaintenanceSmoke.check(log?.evidence.text.hasPrefix("line-21\n") == true
                                && log?.evidence.text.hasSuffix("line-120") == true && log?.evidence.truncated == true,
                                "recent log preview retains the last 100 lines and records truncation")
+        verifyLogCitations()
+        verifyLogQuestions()
         print("PASS AI model transport, evidence bounds and credential masking, and citation validation")
+    }
+
+    @MainActor
+    private static func verifyLogCitations() {
+        let logLines = (0..<110).map { "line-\($0) " + String(repeating: "x", count: 250) }
+        let text = logLines.joined(separator: "\n")
+        var indices: [Int] = []
+        let recent = AILogEvidence(text: text, container: "web", previous: false, range: .tail, sessionID: UUID(),
+                                   selected: false, bufferTruncated: false) { indices = $0; return nil }
+        let recentLines = indices.map { logLines[$0] }.joined(separator: "\n")
+        MaintenanceSmoke.check(recent?.evidence.text == recentLines && indices.last == 109
+                               && indices.count < 100 && recent?.evidence.truncated == true,
+                               "a recent-log citation starts at the first line retained by the byte limit")
+
+        let line = String(repeating: "w", count: 4095)
+        let selected = AILogEvidence(text: "\r\n" + [line, line, "unselected tail"].joined(separator: "\r\n"),
+                                     container: "web", previous: false, range: .tail, sessionID: UUID(),
+                                     selected: true, bufferTruncated: false) { indices = $0; return nil }
+        MaintenanceSmoke.check(selected?.evidence.text == line + "\n" + line + "\n" && indices == [1, 2],
+                               "a selected-log citation excludes leading blank lines and the tail cut by the byte limit")
+
+        let credentials = "ready\n-----BEGIN PRIVATE KEY-----\nfixture-material\n-----END PRIVATE KEY-----\nfinished"
+        let sanitized = AILogEvidence(text: credentials, container: "web", previous: false, range: .tail, sessionID: UUID(),
+                                      selected: true, bufferTruncated: false) { indices = $0; return nil }
+        MaintenanceSmoke.check(sanitized?.evidence.text.contains("fixture-material") == false
+                               && sanitized?.evidence.text.hasSuffix("finished") == true && indices == [0, 1, 4],
+                               "multiline credential redaction preserves the source positions of surrounding evidence")
+    }
+
+    @MainActor
+    private static func verifyLogQuestions() {
+        let assistant = DesktopAIAssistant(isEnabled: true)
+        defer { assistant.close() }
+        let context = KubernetesContext(name: "fixture", context: .init(cluster: "fixture", user: "fixture", namespace: "qa"))
+        let connection = DesktopConnection(context: context, executable: "/usr/bin/false", environment: [:])
+        let scope = AIPodScope(connection: connection, workspaceNamespace: .named("qa"),
+                               pod: .init(kind: .pods, name: "fixture", namespace: "qa", uid: "fixture"))
+        let evidence = AILogEvidence(text: "fixture output", container: "web", previous: false, range: .tail,
+                                     sessionID: UUID(), selected: true, bufferTruncated: false)
+        assistant.open(scope)
+        let podQuestion = assistant.question
+        assistant.open(scope, log: evidence)
+        let logQuestion = assistant.question
+        MaintenanceSmoke.check(!logQuestion.isEmpty && podQuestion != logQuestion,
+                               "opening logs for the same Pod replaces its initial Pod question")
+        assistant.question = ""
+        assistant.open(scope)
+        MaintenanceSmoke.check(assistant.question == podQuestion, "switching to Pod analysis fills an empty question")
+        assistant.question = "Fixture's own draft"
+        assistant.open(scope, log: evidence)
+        MaintenanceSmoke.check(assistant.question == "Fixture's own draft", "changing log evidence preserves a custom draft")
     }
 
     @MainActor

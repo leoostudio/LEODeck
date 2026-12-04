@@ -3,6 +3,11 @@ import SwiftUI
 
 /// AppKit keeps large buffers selectable and avoids recreating SwiftUI text layout on each read.
 struct ConsoleTextView: NSViewRepresentable {
+    struct Selection {
+        let text: String
+        let range: NSRange
+    }
+
     let text: String
     let search: String
     var wraps = false
@@ -11,7 +16,9 @@ struct ConsoleTextView: NSViewRepresentable {
     var nextMatch = 0
     var colorMode = PodLogColorMode.plain
     var scrollIdentifier: String? = nil
-    var selectionChanged: ((String) -> Void)? = nil
+    var selectionChanged: ((Selection?) -> Void)? = nil
+    var citationID: UUID? = nil
+    var citationRanges: [NSRange] = []
     var scrolledAway: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
 
@@ -100,11 +107,16 @@ struct ConsoleTextView: NSViewRepresentable {
             coordinator.scheme = scheme
         }
         let searchChanged = coordinator.search != search
-        if changed || searchChanged {
+        let citationChanged = coordinator.citationID != citationID
+        if changed || searchChanged || coordinator.citationRanges != citationRanges {
             coordinator.search = search
+            coordinator.citationRanges = citationRanges
             highlight(search, in: view)
         }
-        if searchChanged || coordinator.nextMatch != nextMatch {
+        coordinator.citationID = citationID
+        if citationChanged, let first = citationRanges.first {
+            view.scrollRangeToVisible(NSRange(location: first.location, length: 0))
+        } else if searchChanged || coordinator.nextMatch != nextMatch {
             coordinator.nextMatch = nextMatch
             coordinator.match = find(search, in: view, from: searchChanged ? 0 : NSMaxRange(coordinator.match))
         } else if (changed && followsTail) || coordinator.jump != jump {
@@ -156,15 +168,20 @@ struct ConsoleTextView: NSViewRepresentable {
         guard let layout = view.layoutManager else { return }
         let source = view.string as NSString
         layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: source.length))
-        guard !search.isEmpty else { return }
-        var offset = 0
-        while offset < source.length {
-            let match = source.range(of: search, options: [.caseInsensitive, .diacriticInsensitive],
-                                     range: NSRange(location: offset, length: source.length - offset))
-            guard match.location != NSNotFound else { break }
-            layout.addTemporaryAttribute(.backgroundColor, value: NSColor.selectedContentBackgroundColor.withAlphaComponent(0.32),
-                                         forCharacterRange: match)
-            offset = NSMaxRange(match)
+        if !search.isEmpty {
+            var offset = 0
+            while offset < source.length {
+                let match = source.range(of: search, options: [.caseInsensitive, .diacriticInsensitive],
+                                         range: NSRange(location: offset, length: source.length - offset))
+                guard match.location != NSNotFound else { break }
+                layout.addTemporaryAttribute(.backgroundColor, value: NSColor.selectedContentBackgroundColor.withAlphaComponent(0.32),
+                                             forCharacterRange: match)
+                offset = NSMaxRange(match)
+            }
+        }
+        for range in citationRanges where NSMaxRange(range) <= source.length {
+            layout.addTemporaryAttribute(.backgroundColor, value: NSColor.systemOrange.withAlphaComponent(0.28),
+                                         forCharacterRange: range)
         }
     }
 
@@ -177,15 +194,18 @@ struct ConsoleTextView: NSViewRepresentable {
         var jump = 0
         var nextMatch = 0
         var match = NSRange(location: 0, length: 0)
+        var citationID: UUID?
+        var citationRanges: [NSRange] = []
         var scrolledAway: (() -> Void)?
-        var selectionChanged: ((String) -> Void)?
+        var selectionChanged: ((Selection?) -> Void)?
         var observer: NSObjectProtocol?
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let view = notification.object as? NSTextView, let selectionChanged else { return }
             let range = view.selectedRange()
             let text = view.string as NSString
-            let selected = range.length > 0 && NSMaxRange(range) <= text.length ? text.substring(with: range) : ""
+            let selected = range.length > 0 && NSMaxRange(range) <= text.length
+                ? Selection(text: text.substring(with: range), range: range) : nil
             DispatchQueue.main.async { selectionChanged(selected) }
         }
 

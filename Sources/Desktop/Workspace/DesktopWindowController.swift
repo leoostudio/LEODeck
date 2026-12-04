@@ -18,6 +18,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var layout: DesktopSplitLayout?
     private var layoutUpdates: AnyCancellable?
     private var titleUpdates: AnyCancellable?
+    private var assistantToolbarUpdates: AnyCancellable?
     private var inputMonitor: Any?
     private var doubleShift = DesktopDoubleShift()
     private var lastResourceClick: DesktopResourceRow.ID?
@@ -39,7 +40,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         let size = NSSize(width: max(minimum.width, min(1210, visibleFrame.width - 44)),
                           height: max(minimum.height, min(785, visibleFrame.height - 46)))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         super.init(window: window)
         window.title = DeckBrand.name
@@ -67,9 +68,11 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         layoutUpdates = Publishers.MergeMany(
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingInspector.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$showingAssistant.map { _ in () }.eraseToAnyPublisher(),
             workspace.$sessionsVisible.map { _ in () }.eraseToAnyPublisher(),
             workspace.$sessionPaneExpanded.map { _ in () }.eraseToAnyPublisher(),
             workspace.$batchMode.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$kind.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingPulse.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingCommandHistory.map { _ in () }.eraseToAnyPublisher(),
             workspace.$auxiliaryPage.map { _ in () }.eraseToAnyPublisher(),
@@ -95,7 +98,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             self?.handleInput(event) == true ? nil : event
         }
         installToolbar()
-        window.setContentSize(size)
+        assistantToolbarUpdates = workspace.$betaFeatures.map { $0.contains(.aiAssistant) }.removeDuplicates().dropFirst()
+            .sink { [weak self] enabled in self?.installPaneAccessory(assistantEnabled: enabled) }
+        window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
         window.center()
         updateToolbarGeometry()
     }
@@ -117,9 +122,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
 
-        if let paneAccessory, let index = window.titlebarAccessoryViewControllers.firstIndex(of: paneAccessory) {
-            window.removeTitlebarAccessoryViewController(at: index)
-        }
         let search = DesktopToolbarButton(symbol: "magnifyingglass")
         search.target = self
         search.action = #selector(toggleResourceFinder)
@@ -127,7 +129,18 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         search.isEnabled = workspace.connection != nil
         finderButton = search
         updateFinderButton(expanded: false)
-        let panes = DesktopToolbarAccessory(searchButton: search, buttons: [
+        installPaneAccessory(assistantEnabled: workspace.shows(.aiAssistant))
+    }
+
+    private func installPaneAccessory(assistantEnabled: Bool) {
+        guard let window, let finderButton else { return }
+        if let paneAccessory, let index = window.titlebarAccessoryViewControllers.firstIndex(of: paneAccessory) {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
+        finderButton.removeFromSuperview()
+        var lookupButtons = [finderButton]
+        if assistantEnabled { lookupButtons.append(DesktopPaneToolbarButton(controller: self, pane: .assistant)) }
+        let panes = DesktopToolbarAccessory(lookupButtons: lookupButtons, buttons: [
             DesktopPaneToolbarButton(controller: self, pane: .sessions),
             DesktopPaneToolbarButton(controller: self, pane: .inspector),
         ], spacing: Self.toolbarItemSpacing)
@@ -171,6 +184,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     }
 
     func windowWillClose(_ notification: Notification) {
+        assistantToolbarUpdates?.cancel()
         if let inputMonitor {
             NSEvent.removeMonitor(inputMonitor)
             self.inputMonitor = nil
@@ -227,9 +241,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard event.type == .leftMouseDown, event.clickCount <= 2,
               event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers).isEmpty,
               workspace.hasResourceBrowser,
-              !(workspace.compactResourceLayout && workspace.compactInspectorOpen),
+              !workspace.usesPodGroups,
+              !(workspace.compactResourceLayout && workspace.isInspectorVisible),
               let request = workspace.request,
               let hit = layout?.resourceRow(at: event.locationInWindow) else { return }
+        if workspace.isBatchPage || workspace.kind.hasReplicaWorkbench {
+            if workspace.batchMode { window?.makeFirstResponder(hit.table) }
+            return
+        }
         let rows = workspace.visibleRows
         guard rows.indices.contains(hit.index) else { return }
         workspace.dismissRelationInspection()
@@ -240,6 +259,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         let row = rows[hit.index]
         lastResourceClick = row.id
+        if row.pod != nil, workspace.compactResourceLayout, !workspace.batchMode, workspace.selection == row.id {
+            workspace.inspectSelection()
+        }
 
         let doubleClick = event.clickCount == 2 && previousRow == row.id
         let configuration = row.reference.kind.configurationKind != nil
@@ -286,19 +308,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     @objc func toggleInspector() {
         guard workspace.canShowInspector else { return }
-        if workspace.compactResourceLayout {
-            let opening = !workspace.isInspectorVisible
-            if opening {
-                workspace.sessionPaneExpanded = false
-                workspace.showingInspector = true
-            }
-            workspace.compactInspectorOpen = opening
-        } else if workspace.sessionPaneExpanded {
-            workspace.sessionPaneExpanded = false
-            workspace.showingInspector = true
-        } else {
-            workspace.showingInspector.toggle()
-        }
+        if workspace.isInspectorVisible { workspace.closeRightPane() }
+        else { workspace.showResourceInspector() }
+    }
+
+    @objc func toggleAssistant() {
+        guard workspace.shows(.aiAssistant) else { return }
+        if workspace.isAssistantVisible { workspace.closeRightPane() }
+        else { workspace.showAssistant() }
     }
 
     @objc private func toggleResourceFinder() {
@@ -473,6 +490,7 @@ private final class DesktopResourceFinderOverlay: NSView {
 @MainActor
 private final class DesktopSplitLayout {
     private static let inspectorMinimum: CGFloat = 380
+    private static let assistantMinimum: CGFloat = 345
     private static let tableMinimum: CGFloat = 250
     private static let compactWidth: CGFloat = 670
     let controller = NSSplitViewController()
@@ -487,6 +505,10 @@ private final class DesktopSplitLayout {
     private var widthUpdates: AnyCancellable?
     private var sessionHeight: CGFloat = 285
     private var preferredResourceWidth: CGFloat = 280
+    private var preferredBatchResourceWidth: CGFloat?
+    private var preferredAssistantWidth: CGFloat = 410
+    private var showingBatchLayout = false
+    private var showingAssistantLayout = false
     private var centerWidth: CGFloat = 0
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
@@ -496,13 +518,13 @@ private final class DesktopSplitLayout {
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace,
                                                            openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openSettings: openSettings, openToolsSettings: openToolsSettings))
-        let inspectorHost = Self.host(DesktopInspectorPane(workspace: workspace))
-        let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance,
-                                                  openAISettings: openAISettings))
+                                                       openSettings: openSettings, openToolsSettings: openToolsSettings,
+                                                       openAISettings: openAISettings))
+        let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench,
+                                                               openAISettings: openAISettings))
+        let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
-                                                        maintenance: workspace.maintenance, openAISettings: openAISettings,
-                                                        expandedPane: true))
+                                                        maintenance: workspace.maintenance, expandedPane: true))
 
         sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = DesktopResourceSidebar.width
@@ -522,14 +544,9 @@ private final class DesktopSplitLayout {
         resourceSplit.isVertical = true
         resourceSplit.dividerStyle = .thin
         columns.splitView = resourceSplit
-        let table = NSSplitViewItem(viewController: resourceHost)
-        table.minimumThickness = Self.tableMinimum
-        columns.addSplitViewItem(table)
-        columns.addSplitViewItem(inspector)
-
         rows.splitView.isVertical = false
         rows.splitView.dividerStyle = .thin
-        let resources = NSSplitViewItem(viewController: columns)
+        let resources = NSSplitViewItem(viewController: resourceHost)
         resources.minimumThickness = 185
         logs = NSSplitViewItem(viewController: logHost)
         logs.minimumThickness = 235
@@ -543,12 +560,29 @@ private final class DesktopSplitLayout {
         controller.splitView.isVertical = true
         controller.splitView.dividerStyle = .thin
         controller.addSplitViewItem(sidebar)
-        // Both layouts share the workspace and sessions. Replacing the center at its existing
-        // size avoids resizing the window when AppKit collapses a vertical split item.
+        // The right column spans the resource list and the bottom console.
         let center = NSViewController()
         center.view = NSView()
+        let main = NSViewController()
+        main.view = NSView()
+        for child in [rows, expandedSessions] {
+            main.addChild(child)
+            let view = child.view
+            view.translatesAutoresizingMaskIntoConstraints = false
+            main.view.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: main.view.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: main.view.trailingAnchor),
+                view.topAnchor.constraint(equalTo: main.view.topAnchor),
+                view.bottomAnchor.constraint(equalTo: main.view.bottomAnchor),
+            ])
+        }
+        let table = NSSplitViewItem(viewController: main)
+        table.minimumThickness = Self.tableMinimum
+        columns.addSplitViewItem(table)
+        columns.addSplitViewItem(inspector)
         let status = Self.host(DesktopWindowStatusBar(workspace: workspace, workbench: workbench, refresh: refreshResources))
-        for child in [rows, expandedSessions, status] {
+        for child in [columns, status] {
             center.addChild(child)
             let view = child.view
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -559,16 +593,21 @@ private final class DesktopSplitLayout {
             ])
         }
         NSLayoutConstraint.activate([
-            rows.view.topAnchor.constraint(equalTo: center.view.topAnchor),
-            rows.view.bottomAnchor.constraint(equalTo: status.view.topAnchor),
-            expandedSessions.view.topAnchor.constraint(equalTo: center.view.topAnchor),
-            expandedSessions.view.bottomAnchor.constraint(equalTo: status.view.topAnchor),
+            columns.view.topAnchor.constraint(equalTo: center.view.topAnchor),
+            columns.view.bottomAnchor.constraint(equalTo: status.view.topAnchor),
             status.view.bottomAnchor.constraint(equalTo: center.view.bottomAnchor),
             status.view.heightAnchor.constraint(equalToConstant: DesktopWindowStatusBar.height),
         ])
         expandedSessions.view.isHidden = true
         controller.addSplitViewItem(NSSplitViewItem(viewController: center))
-        resourceSplit.didDragDivider = { [weak self] width in self?.preferredResourceWidth = width }
+        resourceSplit.didDragDivider = { [weak self] width in
+            guard let self else { return }
+            if self.workspace?.isAssistantVisible == true {
+                self.preferredAssistantWidth = self.centerWidth - self.columns.splitView.dividerThickness - width
+            }
+            else if self.workspace?.isBatchPage == true { self.preferredBatchResourceWidth = width }
+            else { self.preferredResourceWidth = width }
+        }
         center.view.postsFrameChangedNotifications = true
         widthUpdates = NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: center.view)
             .receive(on: DispatchQueue.main)
@@ -601,6 +640,7 @@ private final class DesktopSplitLayout {
     func updateVisibility() {
         guard let workspace else { return }
         updateSidebar(visible: workspace.showingSidebar)
+        if centerWidth > 0 { updateCompactMode(centerWidth) }
         updateInspector()
         let logs = workspace.sessionsVisible && !workspace.showingCommandHistory
         let openingSessions = logs && self.logs.isCollapsed
@@ -644,27 +684,39 @@ private final class DesktopSplitLayout {
     }
 
     private func updateCompactMode(_ width: CGFloat) {
-        let compact = width < Self.compactWidth
-        guard let workspace, compact != workspace.compactResourceLayout else { return }
+        guard let workspace else { return }
+        let threshold = workspace.isAssistantVisible
+            ? Self.tableMinimum + Self.assistantMinimum + columns.splitView.dividerThickness : Self.compactWidth
+        let compact = width < threshold
+        guard compact != workspace.compactResourceLayout else { return }
         workspace.compactInspectorOpen = compact && workspace.showingInspector && workspace.hasInspectorContent
         workspace.compactResourceLayout = compact
     }
 
     private func updateInspector(restoreWidth: Bool = false) {
         guard let workspace else { return }
+        let changedLayout = showingBatchLayout != workspace.isBatchPage || showingAssistantLayout != workspace.isAssistantVisible
+        showingBatchLayout = workspace.isBatchPage
+        showingAssistantLayout = workspace.isAssistantVisible
         let wasCollapsed = inspector.isCollapsed
         let split = columns.splitView
         let available = centerWidth - split.dividerThickness
-        guard workspace.isInspectorVisible, !workspace.compactResourceLayout,
-              available >= Self.tableMinimum + Self.inspectorMinimum else {
+        let minimum = showingAssistantLayout ? Self.assistantMinimum : Self.inspectorMinimum
+        guard workspace.isInspectorVisible || workspace.isAssistantVisible, !workspace.compactResourceLayout,
+              available >= Self.tableMinimum + minimum else {
             set(inspector, collapsed: true)
             return
         }
+        if minimum < inspector.minimumThickness { inspector.minimumThickness = minimum }
         inspector.maximumThickness = available - Self.tableMinimum
+        inspector.minimumThickness = minimum
         set(inspector, collapsed: false)
-        if restoreWidth || wasCollapsed {
+        if restoreWidth || wasCollapsed || changedLayout {
             split.layoutSubtreeIfNeeded()
-            let width = min(max(preferredResourceWidth, Self.tableMinimum), available - Self.inspectorMinimum)
+            let preferredWidth = if showingAssistantLayout { available - preferredAssistantWidth }
+                else if showingBatchLayout { preferredBatchResourceWidth ?? min(available * 0.52, 580) }
+                else { preferredResourceWidth }
+            let width = min(max(preferredWidth, Self.tableMinimum), available - minimum)
             split.setPosition(width, ofDividerAt: 0)
         }
     }
@@ -1109,8 +1161,8 @@ private final class DesktopScopeButton: DesktopToolbarButton {
 }
 
 private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
-    init(searchButton: DesktopToolbarButton, buttons: [DesktopToolbarButton], spacing: CGFloat) {
-        let searchGroup = DesktopToolbarGroup(buttons: [searchButton])
+    init(lookupButtons: [DesktopToolbarButton], buttons: [DesktopToolbarButton], spacing: CGFloat) {
+        let searchGroup = DesktopToolbarGroup(buttons: lookupButtons)
         let paneGroup = DesktopToolbarGroup(buttons: buttons)
         let searchSize = searchGroup.intrinsicContentSize
         let paneSize = paneGroup.intrinsicContentSize
@@ -1143,12 +1195,11 @@ private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
 
 private final class DesktopToolbarGroup: NSView {
     private let buttons: [DesktopToolbarButton]
-    private let buttonWidth: CGFloat = 36
-    private let buttonHeight: CGFloat = 32
-    private var buttonsWidth: CGFloat { buttonWidth * CGFloat(buttons.count) }
+    private let buttonSize = NSSize(width: 36, height: 32)
+    private var buttonsWidth: CGFloat { buttonSize.width * CGFloat(buttons.count) }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: buttonsWidth + 8, height: 36)
+        NSSize(width: buttonsWidth + 8, height: buttonSize.height + 4)
     }
 
     init(buttons: [DesktopToolbarButton]) {
@@ -1164,14 +1215,14 @@ private final class DesktopToolbarGroup: NSView {
         super.layout()
         let start = bounds.midX - buttonsWidth / 2
         for (index, button) in buttons.enumerated() {
-            button.frame = NSRect(x: start + CGFloat(index) * buttonWidth, y: bounds.midY - buttonHeight / 2,
-                                  width: buttonWidth, height: buttonHeight)
+            button.frame = NSRect(x: start + CGFloat(index) * buttonSize.width, y: bounds.midY - buttonSize.height / 2,
+                                  width: buttonSize.width, height: buttonSize.height)
         }
     }
 }
 
 private final class DesktopPaneToolbarButton: DesktopToolbarButton {
-    enum Pane { case sessions, inspector }
+    enum Pane { case sessions, inspector, assistant }
 
     private var updates: AnyCancellable?
 
@@ -1182,6 +1233,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         switch pane {
         case .sessions: (symbol, action) = ("rectangle.bottomthird.inset.filled", #selector(DesktopWindowController.toggleSessions))
         case .inspector: (symbol, action) = ("tablecells", #selector(DesktopWindowController.toggleInspector))
+        case .assistant: (symbol, action) = ("sparkles", #selector(DesktopWindowController.toggleAssistant))
         }
         super.init(symbol: symbol)
         target = controller
@@ -1189,6 +1241,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         switch pane {
         case .sessions: setAccessibilityIdentifier("desktopSessionsToggle")
         case .inspector: setAccessibilityIdentifier("desktopInspectorToggle")
+        case .assistant: setAccessibilityIdentifier("desktopAssistantToggle")
         }
         let update = { [weak self, weak workspace] in
             guard let self, let workspace else { return }
@@ -1196,10 +1249,15 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
             case .sessions:
                 let visible = workspace.sessionsVisible
                 present(label: visible ? studioText("隐藏底部面板") : studioText("显示底部面板"), selected: visible)
+            case .assistant:
+                let visible = workspace.isAssistantVisible
+                present(label: studioText("AI 助手"), selected: visible)
+                setAccessibilityHelp(toolTip)
+                setAccessibilityExpanded(visible)
             case .inspector:
                 isEnabled = workspace.canShowInspector
                 let visible = workspace.isInspectorVisible
-                if workspace.hasResourceBrowser && !workspace.compactResourceLayout {
+                if workspace.hasResourceBrowser && !workspace.compactResourceLayout && !workspace.isAssistantVisible {
                     present(label: visible ? studioText("切换到宽表格") : studioText("显示三栏布局"), selected: !visible)
                 } else {
                     present(label: visible ? studioText("隐藏检查器") : studioText("显示检查器"), selected: visible)

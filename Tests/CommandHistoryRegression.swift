@@ -98,6 +98,22 @@ enum CommandHistoryRegression {
                     "Count all in-range statuses in the same bucket used by the records table")
         try require(buckets.last?.contains(boundary.startedAt) == true && buckets[4].contains(boundary.startedAt) == false &&
                     buckets.last?.contains(last.startedAt) == true, "Boundary selections must match the chart")
+
+        let shortRanges: [(range: CommandHistory.Range, duration: TimeInterval, bucketDuration: TimeInterval)] = [
+            (.fifteenMinutes, 15 * 60, 3 * 60),
+            (.halfHour, 30 * 60, 5 * 60)
+        ]
+        for (range, duration, bucketDuration) in shortRanges {
+            let start = entry(at: -duration, duration: 1)
+            let beforeStart = entry(at: -duration - 1, duration: 1)
+            let buckets = CommandHistory.buckets([beforeStart, start, last], range: range, ending: now)
+            try require(buckets.first?.contains(start.startedAt) == true &&
+                        buckets.last?.contains(last.startedAt) == true &&
+                        buckets.reduce(0, { $0 + $1.count }) == 2,
+                        "Short ranges must include both endpoints and exclude older entries")
+            try require(buckets.allSatisfy { $0.interval.duration == bucketDuration },
+                        "Short ranges must use the correct minute intervals")
+        }
     }
 
     private static func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {

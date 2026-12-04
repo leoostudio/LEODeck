@@ -604,11 +604,13 @@ struct DesktopSessionPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var maintenance: MaintenanceSessions
-    let openAISettings: () -> Void
     var expandedPane = false
+    @Environment(\.colorScheme) private var scheme
     @State private var choosingTarget: DesktopSessionTargetChoice?
     @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopResourceRow)?
     @State private var launchError: String?
+
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     var body: some View {
         if workspace.sessionPaneExpanded == expandedPane {
@@ -622,24 +624,7 @@ struct DesktopSessionPane: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            HStack {
-                ViewThatFits(in: .horizontal) {
-                    sessionPicker.pickerStyle(.segmented).fixedSize()
-                    sessionPicker.pickerStyle(.menu)
-                }
-                Spacer(minLength: 0)
-                Button {
-                    workspace.sessionPaneExpanded.toggle()
-                } label: {
-                    Image(systemName: workspace.sessionPaneExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                }
-                .accessibilityLabel(workspace.sessionPaneExpanded ? studioText("还原会话区") : studioText("展开会话区"))
-                Button(action: workspace.hideSessions) {
-                    Image(systemName: "xmark")
-                }
-                .accessibilityLabel(studioText("收起会话区"))
-            }
-            .controlSize(.small).padding(.horizontal, 12).padding(.vertical, 8)
+            sessionBar
             Divider()
             switch workspace.sessionTab {
             case .terminal:
@@ -647,9 +632,6 @@ struct DesktopSessionPane: View {
                 DesktopContainerPane(workspace: workspace)
             case .localTerminal:
                 DesktopLocalTerminalPane(workspace: workspace)
-            case .aiAssistant:
-                DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
-                                       openSettings: openAISettings)
             case .logs:
                 if workspace.logs.isEmpty {
                     ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
@@ -660,22 +642,10 @@ struct DesktopSessionPane: View {
             case .forwards:
                 launchBar([.forward])
                 DesktopForwardPresets(workspace: workspace, workbench: workbench)
-                if maintenance.forwards.isEmpty {
-                    ContentUnavailableView(studioText("暂无转发会话"), systemImage: "arrow.left.arrow.right")
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(maintenance.forwards) { session in
-                                ForwardSessionRow(session: session, retryIssue: workspace.sessionLaunchIssue(for: session.target),
-                                                  retry: { workspace.retryForwardSession(session) },
-                                                  remove: { maintenance.remove(session) })
-                                Divider()
-                            }
-                        }
-                    }
-                }
+                DesktopForwardSessionList(workspace: workspace, maintenance: maintenance)
             case .activity:
                 MaintenanceActivity(maintenance: maintenance, findRequest: workspace.activityFindRequest,
+                                    requestedDetail: requestedActivityDetail,
                                     searchFocusChanged: { workspace.activitySearchFocused = $0 })
             }
         }
@@ -691,15 +661,93 @@ struct DesktopSessionPane: View {
         }
     }
 
-    private var sessionPicker: some View {
-        Picker(studioText("会话"), selection: $workspace.sessionTab) {
+    private var requestedActivityDetail: MaintenanceRecord.ID? {
+        guard case .activity(let id)? = workspace.sessionIssueDetail else { return nil }
+        return id
+    }
+
+    private var sessionBar: some View {
+        HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                sessionTabs(showAllTitles: true).frame(minWidth: 650, alignment: .leading).fixedSize()
+                sessionTabs(showAllTitles: false)
+            }
+            Spacer(minLength: 0)
+            let expandTitle = expandedPane ? studioText("还原会话区") : studioText("展开会话区")
+            Button { workspace.sessionPaneExpanded.toggle() } label: {
+                Label(expandTitle, systemImage: expandedPane ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .labelStyle(.iconOnly)
+            }
+            .help(expandTitle)
+            Button(action: workspace.hideSessions) {
+                Label(studioText("收起会话区"), systemImage: "chevron.down").labelStyle(.iconOnly)
+            }
+            .help(studioText("收起会话区"))
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(palette.surface)
+        .accessibilityIdentifier("desktopSessionBar")
+    }
+
+    private func sessionTabs(showAllTitles: Bool) -> some View {
+        let failedCount = maintenance.failedForwards.count
+        let failedRecords = maintenance.records.count(where: \.failed)
+        return HStack(spacing: 2) {
             ForEach(DesktopSessionTab.allCases) { tab in
-                let title = StudioTranslations.lookup(tab.rawValue)
-                Text(tab == .forwards && maintenance.activeCount > 0 ? title + " (\(maintenance.activeCount))" : title)
-                    .tag(tab)
+                let selected = workspace.sessionTab == tab
+                let showsTitle = showAllTitles || selected
+                Button { workspace.sessionTab = tab } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: tab.symbol)
+                            .foregroundStyle(tab.tint(in: palette))
+                            .accessibilityLabel(tab.title)
+                            .accessibilityHidden(showsTitle)
+                        if showsTitle { Text(tab.shortTitle).accessibilityLabel(tab.title) }
+                        if tab == .logs, let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
+                            DesktopLogConnectionMark(session: log, compact: true)
+                        }
+                        if tab == .terminal,
+                           let terminal = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
+                            DesktopTerminalTabMark(session: terminal, status: { $0.presentationStatus })
+                        }
+                        if tab == .localTerminal, let terminal = workspace.localTerminal {
+                            DesktopTerminalTabMark(session: terminal, status: { $0.scopeWarning ?? $0.presentationStatus })
+                        }
+                        if tab == .forwards {
+                            if maintenance.activeCount > 0 {
+                                DesktopSessionStatusMark(title: studioText("活动转发（\(maintenance.activeCount)）"),
+                                                         tint: palette.reference, count: maintenance.activeCount, compact: true)
+                            }
+                            if failedCount > 0 { DesktopForwardFailureMark(count: failedCount) }
+                        }
+                        if tab == .activity, failedRecords > 0 {
+                            DesktopSessionStatusMark(title: studioText("失败记录（\(failedRecords)）"), tint: palette.critical,
+                                                     symbol: "exclamationmark.octagon.fill", count: failedRecords, compact: true)
+                        }
+                    }
+                    .foregroundStyle(selected ? palette.ink : palette.muted)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, showAllTitles ? 7 : 5)
+                    .frame(minWidth: 26, minHeight: 27)
+                    .contentShape(Rectangle())
+                    .background(selected ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 5))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 5)
+                            .strokeBorder(selected ? palette.reference.opacity(0.38) : .clear)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .help(tab.title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("desktopSessionTab.\(tab.symbol)")
             }
         }
-        .labelsHidden()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(studioText("会话"))
     }
 
     private func launchBar(_ launches: [DesktopSessionLaunch]) -> some View {
@@ -740,22 +788,342 @@ struct DesktopSessionPane: View {
     }
 }
 
+private extension DesktopSessionTab {
+    var title: String { self == .terminal ? studioText("容器终端") : StudioTranslations.lookup(rawValue) }
+
+    var shortTitle: String {
+        switch self {
+        case .logs: studioText("日志")
+        case .forwards: studioText("转发")
+        case .activity: studioText("记录")
+        default: title
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .logs: "doc.text"
+        case .terminal: "terminal"
+        case .localTerminal: "macwindow"
+        case .forwards: "arrow.left.arrow.right"
+        case .activity: "clock.arrow.circlepath"
+        }
+    }
+
+    func tint(in palette: WorkbenchPalette) -> Color {
+        switch self {
+        case .logs: palette.reference
+        case .forwards: palette.network
+        default: palette.muted
+        }
+    }
+}
+
+struct DesktopCollapsedSessionIssues: View {
+    let workspace: DesktopWorkspace
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focusedBadge: DesktopSessionTab?
+    @State private var issues: [DesktopSessionIssue] = []
+    @State private var showingTab: DesktopSessionTab?
+    @State private var badgeToRestore: DesktopSessionTab?
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(DesktopSessionTab.allCases) { tab in
+                let group = issues.filter { $0.target.tab == tab }
+                if let first = group.first {
+                    let title = studioText("查看\(tab.title)异常（\(group.count)）")
+                    let palette = WorkbenchPalette(scheme: scheme)
+                    let tint = palette.color(for: first.severity)
+                    Button { open(tab) } label: {
+                        HStack(spacing: 2) {
+                            DesktopSessionStatusMark(title: title, tint: tint, symbol: tab.symbol, count: group.count, compact: true)
+                            if group.count > 1 {
+                                Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold))
+                                    .foregroundStyle(tint).accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.horizontal, 3)
+                        .frame(height: 24)
+                        .contentShape(Rectangle())
+                        .overlay {
+                            if focusedBadge == tab, showingTab == nil {
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(palette.reference)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .focusable()
+                    .focusEffectDisabled()
+                    .focused($focusedBadge, equals: tab)
+                    .onKeyPress(.return) {
+                        open(tab)
+                        return .handled
+                    }
+                    .help(title)
+                    .accessibilityLabel(title)
+                    .accessibilityHint(studioText(group.count > 1 ? "打开异常列表" : "定位并展开原因"))
+                    .accessibilityIdentifier(tab == .forwards ? "desktopForwardFailure" : "desktopSessionIssues.\(tab.symbol)")
+                    .popover(isPresented: listPresented(for: tab), arrowEdge: .top) {
+                        DesktopSessionIssueList(tab: tab, issues: group, select: select) {
+                            badgeToRestore = tab
+                            showingTab = nil
+                        }
+                    }
+                }
+            }
+        }
+        .fixedSize()
+        .onReceive(workspace.sessionIssueUpdates, perform: update)
+    }
+
+    private func listPresented(for tab: DesktopSessionTab) -> Binding<Bool> {
+        Binding(get: { showingTab == tab }, set: { presented in
+            guard !presented else { return }
+            if showingTab == tab { showingTab = nil }
+            restoreFocus(afterClosing: tab)
+        })
+    }
+
+    private func open(_ tab: DesktopSessionTab) {
+        if showingTab == tab {
+            showingTab = nil
+            return
+        }
+        let latest = workspace.sessionIssues
+        update(latest)
+        let group = latest.filter { $0.target.tab == tab }
+        if group.count == 1, let issue = group.first { select(issue) }
+        else if group.count > 1 {
+            focusedBadge = tab
+            showingTab = tab
+        }
+    }
+
+    private func restoreFocus(afterClosing tab: DesktopSessionTab) {
+        guard badgeToRestore == tab else { return }
+        badgeToRestore = nil
+        focusedBadge = nil
+        // SwiftUI reports the native dismissal through the presentation binding.
+        DispatchQueue.main.async {
+            guard showingTab == nil, issues.contains(where: { $0.target.tab == tab }) else { return }
+            focusedBadge = tab
+        }
+    }
+
+    private func select(_ issue: DesktopSessionIssue) {
+        if workspace.showSessionIssue(issue.target) { showingTab = nil }
+        else { update(workspace.sessionIssues) }
+    }
+
+    private func update(_ latest: [DesktopSessionIssue]) {
+        issues = latest
+        if let showingTab, !latest.contains(where: { $0.target.tab == showingTab }) {
+            self.showingTab = nil
+        }
+    }
+}
+
+private struct DesktopSessionIssueList: View {
+    let tab: DesktopSessionTab
+    let issues: [DesktopSessionIssue]
+    let select: (DesktopSessionIssue) -> Void
+    let dismiss: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focusedIssue: DesktopSessionIssue.ID?
+    @State private var hoveredIssue: DesktopSessionIssue.ID?
+
+    private let rowHeight: CGFloat = 64
+
+    var body: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let ordinals = DesktopSessionIssue.duplicateOrdinals(in: issues)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Label(studioText("\(tab.title)异常"), systemImage: tab.symbol)
+                    .font(.callout.weight(.semibold))
+                Spacer(minLength: 0)
+                Text(issues.count, format: .number).monospacedDigit().foregroundStyle(palette.muted)
+                    .accessibilityLabel(studioText("\(issues.count) 条异常"))
+            }
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            Divider()
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(issues) { issue in
+                            issueButton(issue, ordinal: ordinals[issue.id], palette: palette).id(issue.id)
+                        }
+                    }
+                    .padding(4)
+                }
+                .frame(height: min(CGFloat(issues.count), 4.25) * rowHeight + 8)
+                .defaultScrollAnchor(.top)
+                .onChange(of: focusedIssue) { _, id in
+                    if let id { scroll.scrollTo(id) }
+                }
+                .onChange(of: issues.map(\.id), initial: true) { _, ids in
+                    if let focusedIssue, ids.contains(focusedIssue) { return }
+                    focusedIssue = ids.first
+                }
+            }
+        }
+        .frame(width: 360)
+        .background(palette.surface)
+        .onExitCommand(perform: dismiss)
+        .accessibilityIdentifier("desktopSessionIssueList")
+    }
+
+    private func issueButton(_ issue: DesktopSessionIssue, ordinal: Int?, palette: WorkbenchPalette) -> some View {
+        let tint = palette.color(for: issue.severity)
+        let severityTitle = studioText(issue.severity == .failure ? "失败" : "需要关注")
+        let date = issue.date.map { date in
+            let time = Date.FormatStyle().hour().minute().second()
+            return date.formatted(Calendar.current.isDateInToday(date) ? time : time.month().day())
+        }
+        let ordinalLabel = ordinal.map { studioText("同秒重复异常第 \($0) 条") }
+        let label = [severityTitle, issue.title, issue.scope, issue.reason, date, ordinalLabel]
+            .compactMap { $0 }.joined(separator: " · ")
+        let emphasized = hoveredIssue == issue.id || focusedIssue == issue.id
+        return Button { select(issue) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: issue.severity == .failure ? "exclamationmark.octagon" : "exclamationmark.triangle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(tint)
+                    .frame(width: 20).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(issue.title).font(.callout.weight(.medium)).truncationMode(.middle)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let date {
+                            Text(date).font(.caption2.monospacedDigit()).lineLimit(1)
+                                .foregroundStyle(palette.muted).fixedSize()
+                        }
+                        if let ordinal {
+                            Text("#" + ordinal.formatted()).font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.muted)
+                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                .background(palette.well, in: .rect(cornerRadius: 3))
+                                .fixedSize()
+                        }
+                    }
+                    if let scope = issue.scope {
+                        Text(scope).font(.caption).foregroundStyle(palette.muted).truncationMode(.middle).lineLimit(1)
+                    }
+                    Text(issue.reason).font(.caption).foregroundStyle(tint).lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 7)
+            .frame(height: rowHeight)
+            .background(emphasized ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 5))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(palette.reference.opacity(focusedIssue == issue.id ? 0.55 : 0))
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(palette.ink)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focusedIssue, equals: issue.id)
+        .onHover { hoveredIssue = $0 ? issue.id : (hoveredIssue == issue.id ? nil : hoveredIssue) }
+        .onKeyPress(.upArrow) { moveFocus(from: issue.id, by: -1) }
+        .onKeyPress(.downArrow) { moveFocus(from: issue.id, by: 1) }
+        .onKeyPress(.return) {
+            select(issue)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            dismiss()
+            return .handled
+        }
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private func moveFocus(from id: DesktopSessionIssue.ID, by offset: Int) -> KeyPress.Result {
+        if let index = issues.firstIndex(where: { $0.id == id }) {
+            let next = min(max(index + offset, 0), issues.count - 1)
+            focusedIssue = issues[next].id
+        }
+        return .handled
+    }
+}
+
+private struct DesktopForwardFailureMark: View {
+    let count: Int
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        DesktopSessionStatusMark(title: studioText("转发失败（\(count)）"), tint: WorkbenchPalette(scheme: scheme).critical,
+                                 symbol: "exclamationmark.octagon.fill", compact: true)
+    }
+}
+
+private struct DesktopForwardSessionList: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var maintenance: MaintenanceSessions
+    @State private var scrollPosition = ScrollPosition(idType: ForwardSession.ID.self)
+
+    private var visibleDetailID: ForwardSession.ID? {
+        workspace.sessionsVisible && !workspace.showingCommandHistory ? workspace.forwardDetailID : nil
+    }
+
+    var body: some View {
+        if maintenance.forwards.isEmpty {
+            ContentUnavailableView(studioText("暂无转发会话"), systemImage: "arrow.left.arrow.right")
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(maintenance.forwards) { session in
+                        ForwardSessionRow(
+                            session: session,
+                            retryIssue: workspace.sessionLaunchIssue(for: session.target),
+                            showingDetails: workspace.forwardDetailID == session.id,
+                            toggleDetails: {
+                                workspace.forwardDetailID = workspace.forwardDetailID == session.id ? nil : session.id
+                            },
+                            retry: { workspace.retryForwardSession(session) },
+                            remove: { maintenance.remove(session) }
+                        )
+                        .id(session.id)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollPosition($scrollPosition)
+            .onChange(of: visibleDetailID, initial: true) { _, id in
+                if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
+            }
+            .accessibilityIdentifier("desktopForwardSessionList")
+        }
+    }
+}
+
 private struct ForwardSessionRow: View {
     @ObservedObject var session: ForwardSession
     let retryIssue: String?
+    let showingDetails: Bool
+    let toggleDetails: () -> Void
     let retry: () -> Void
     let remove: () -> Void
-    @State private var showingDetails = false
+    @Environment(\.colorScheme) private var scheme
 
-    private var status: StudioStatus {
-        let severity: StudioStatusSeverity
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+    private var status: (symbol: String, tint: Color) {
         switch session.state {
-        case .starting, .stopping: severity = .attention
-        case .listening: severity = .healthy
-        case .stopped: severity = .neutral
-        case .bindingFailed, .failed: severity = .failure
+        case .starting: ("circle.dotted", palette.reference)
+        case .listening: ("checkmark.circle", palette.positive)
+        case .stopping: ("clock", palette.reference)
+        case .stopped where session.stopReason != nil: ("exclamationmark.triangle", palette.warning)
+        case .stopped: ("stop.circle", palette.muted)
+        case .bindingFailed, .failed: ("exclamationmark.octagon", palette.critical)
         }
-        return StudioStatus(title: session.statusText, severity: severity)
     }
 
     private var mapping: String {
@@ -768,83 +1136,208 @@ private struct ForwardSessionRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(session.target.title).font(.callout.bold()).textSelection(.enabled)
-                Text(mapping).font(.caption.monospaced()).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                let status = status
+                DesktopSessionStatusMark(title: session.statusText, tint: status.tint, symbol: status.symbol)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        target.frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+                        portMapping.fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        target
+                        portMapping
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                actions
             }
-            Spacer()
-            StudioStatusLabel(status).font(.caption)
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .frame(minHeight: 42)
+            if showingDetails {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(session.statusText).font(.callout.weight(.medium)).foregroundStyle(status.tint)
+                    if !session.diagnostics.isEmpty {
+                        let diagnostics = Text(session.diagnostics).font(.caption.monospaced()).foregroundStyle(palette.ink)
+                        ViewThatFits(in: .vertical) {
+                            diagnostics.fixedSize(horizontal: false, vertical: true)
+                            ScrollView { diagnostics.frame(maxWidth: .infinity, alignment: .leading) }
+                        }
+                        .frame(maxHeight: 132)
+                    }
+                }
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
+                .accessibilityIdentifier("desktopForwardDetails")
+            }
+            Divider()
+        }
+        .background(session.state.failed ? palette.critical.opacity(0.05) : .clear)
+    }
+
+    private var target: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(session.target.argument).font(.callout.weight(.semibold)).foregroundStyle(palette.ink)
+            Text([session.target.connection.context.name, session.target.resource.namespace]
+                .filter { !$0.isEmpty }.joined(separator: " / "))
+                .font(.caption).foregroundStyle(palette.muted)
+        }
+        .lineLimit(1)
+        .truncationMode(.middle)
+        .textSelection(.enabled)
+        .help(session.target.title)
+    }
+
+    private var portMapping: some View {
+        Text(mapping).font(.caption.monospaced()).foregroundStyle(palette.ink)
+            .textSelection(.enabled)
+            .help(mapping)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 3) {
             if session.state == .listening, let address = session.address {
-                Button(studioText("复制地址")) {
+                action(studioText("复制地址"), symbol: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(address, forType: .string)
                 }
             }
-            if !session.diagnostics.isEmpty {
-                Button(studioText("详情")) { showingDetails.toggle() }
-                    .popover(isPresented: $showingDetails) {
-                        ScrollView {
-                            Text(session.diagnostics).font(.caption.monospaced()).textSelection(.enabled).padding()
-                        }
-                        .frame(minWidth: 380, maxHeight: 260)
-                    }
-            }
+            action(showingDetails ? studioText("收起转发详情") : studioText("查看详情"),
+                   symbol: showingDetails ? "chevron.up" : "info.circle", perform: toggleDetails)
             if session.active {
-                Button(studioText("停止"), role: .destructive) { session.stop() }.disabled(session.state == .stopping)
+                action(studioText("停止"), symbol: "stop.fill", role: .destructive) { session.stop() }
+                    .disabled(session.state == .stopping)
             } else {
                 if session.state.failed {
-                    Button(studioText("重试"), action: retry)
+                    action(studioText("重试"), symbol: "arrow.clockwise", hint: retryIssue, perform: retry)
                         .disabled(retryIssue != nil)
-                        .help(retryIssue ?? studioText("重试"))
                 }
-                Button(studioText("移除"), action: remove)
+                action(studioText("移除"), symbol: "xmark", perform: remove)
             }
         }
-        .controlSize(.small).padding(.horizontal, 12).padding(.vertical, 8)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .fixedSize()
+    }
+
+    private func action(_ title: String, symbol: String, role: ButtonRole? = nil,
+                        hint: String? = nil, perform: @escaping () -> Void) -> some View {
+        Button(role: role, action: perform) {
+            Label(title, systemImage: symbol)
+                .labelStyle(.iconOnly)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .help(hint ?? title)
+        .accessibilityHint(hint ?? "")
     }
 }
 
 private struct MaintenanceActivity: View {
     @ObservedObject var maintenance: MaintenanceSessions
     let findRequest: Int
+    let requestedDetail: MaintenanceRecord.ID?
     let searchFocusChanged: (Bool) -> Void
     @FocusState private var searchFocused: Bool
     @State private var query = ""
+    @State private var expandedRecordID: MaintenanceRecord.ID?
+    @State private var scrollPosition = ScrollPosition(idType: MaintenanceRecord.ID.self)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let term = query.trimmed
+        let filtered = maintenance.records.filter { item in
+            term.isEmpty || [item.action, item.target, item.detail].contains { $0.localizedStandardContains(term) }
+        }
+        VStack(alignment: .leading, spacing: 5) {
             TextField(studioText("搜索操作、Context、资源或结果"), text: $query)
                 .textFieldStyle(.roundedBorder).focused($searchFocused)
                 .accessibilityIdentifier("desktopMaintenanceSearch")
-            let filtered = maintenance.records.filter { item in
-                query.trimmed.isEmpty || [item.action, item.target, item.detail].contains { $0.localizedStandardContains(query.trimmed) }
-            }
+                .padding(.horizontal, 12).padding(.top, 6)
             if filtered.isEmpty {
                 ContentUnavailableView(studioText("暂无匹配记录"), systemImage: "clock.arrow.circlepath")
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(filtered) { item in
-                            HStack(alignment: .firstTextBaseline) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.action + " · " + item.target).font(.callout.bold())
-                                    StudioStatusLabel(StudioStatus(title: item.detail, severity: item.failed ? .failure : .neutral),
-                                                      icon: item.failed ? nil : "clock")
-                                        .font(.caption).textSelection(.enabled)
-                                }
-                                Spacer()
-                                Text(item.date, style: .time).font(.caption).foregroundStyle(.secondary)
+                            MaintenanceActivityRow(item: item, expanded: expandedRecordID == item.id) {
+                                expandedRecordID = expandedRecordID == item.id ? nil : item.id
                             }
-                            Divider()
+                            .id(item.id)
                         }
                     }
+                    .scrollTargetLayout()
+                }
+                .scrollPosition($scrollPosition)
+                .onChange(of: expandedRecordID, initial: true) { _, id in
+                    if let id { scrollPosition.scrollTo(id: id, anchor: .center) }
                 }
             }
         }
-        .padding(10)
         .onChange(of: findRequest) { searchFocused = true }
+        .onChange(of: requestedDetail, initial: true) { _, id in
+            if let id {
+                query = ""
+                expandedRecordID = id
+            }
+        }
         .onChange(of: searchFocused) { searchFocusChanged(searchFocused) }
         .onDisappear { searchFocusChanged(false) }
+    }
+}
+
+private struct MaintenanceActivityRow: View {
+    let item: MaintenanceRecord
+    let expanded: Bool
+    let toggleDetails: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let (title, symbol, tint) = appearance(in: palette)
+        let disclosure = expanded ? studioText("收起操作详情") : studioText("查看详情")
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button(action: toggleDetails) {
+                    DesktopSessionStatusMark(title: title + " · " + disclosure, tint: tint, symbol: symbol)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(title)
+                .accessibilityHint(disclosure)
+                .accessibilityIdentifier("desktopActivityStatus")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.action).font(.callout.weight(.semibold)).foregroundStyle(palette.ink)
+                    Text(item.target).font(.caption.monospaced()).foregroundStyle(palette.muted)
+                        .lineLimit(1).truncationMode(.middle).help(item.target)
+                }
+                .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Text(item.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .frame(minHeight: 42)
+            if expanded {
+                Text(item.detail).font(.callout).foregroundStyle(tint)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
+                    .accessibilityIdentifier("desktopActivityDetail")
+            }
+            Divider()
+        }
+        .background(item.outcome == .failed || item.outcome == .attention ? tint.opacity(0.05) : .clear)
+    }
+
+    private func appearance(in palette: WorkbenchPalette) -> (String, String, Color) {
+        switch item.outcome {
+        case .succeeded: (studioText("成功"), "checkmark.circle", palette.positive)
+        case .inProgress: (studioText("进行中"), "circle.dotted", palette.reference)
+        case .stopped: (studioText("已停止"), "stop.circle", palette.muted)
+        case .attention: (studioText("需要关注"), "exclamationmark.triangle", palette.warning)
+        case .failed: (studioText("失败"), "exclamationmark.octagon", palette.critical)
+        }
     }
 }

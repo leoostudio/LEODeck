@@ -27,12 +27,17 @@ struct ForwardPorts: Equatable, Sendable {
 }
 
 struct MaintenanceRecord: Identifiable {
+    enum Outcome: Equatable {
+        case succeeded, inProgress, stopped, attention, failed
+    }
+
     let id = UUID()
     let date = Date()
     let action: String
     let target: String
     let detail: String
-    let failed: Bool
+    let outcome: Outcome
+    var failed: Bool { outcome == .failed }
 }
 
 @MainActor
@@ -40,6 +45,7 @@ final class MaintenanceSessions: ObservableObject {
     @Published private(set) var forwards: [ForwardSession] = []
     @Published private(set) var records: [MaintenanceRecord] = []
     @Published private(set) var activeCount = 0
+    var failedForwards: [ForwardSession] { forwards.filter { $0.state.failed } }
     let workloadChanged = PassthroughSubject<MaintenanceTarget, Never>()
     private var forwardPolicy = Preferences()
     private var policyUpdates: AnyCancellable?
@@ -64,7 +70,13 @@ final class MaintenanceSessions: ObservableObject {
         }) { [weak self] session in
             guard let self else { return }
             self.activeCount = self.forwards.count(where: \.active)
-            self.record(studioText("端口转发"), target: session.target, detail: session.statusText, failed: session.state.failed)
+            let outcome: MaintenanceRecord.Outcome = switch session.state {
+            case .starting, .stopping: .inProgress
+            case .listening: .succeeded
+            case .stopped: session.stopReason == nil ? .stopped : .attention
+            case .bindingFailed, .failed: .failed
+            }
+            self.record(studioText("端口转发"), target: session.target, detail: session.statusText, outcome: outcome)
         }
         forwards.insert(session, at: 0)
         session.start()
@@ -95,7 +107,11 @@ final class MaintenanceSessions: ObservableObject {
     }
 
     func record(_ action: String, target: MaintenanceTarget, detail: String, failed: Bool) {
-        records.insert(MaintenanceRecord(action: action, target: target.title, detail: detail, failed: failed), at: 0)
+        record(action, target: target, detail: detail, outcome: failed ? .failed : .succeeded)
+    }
+
+    func record(_ action: String, target: MaintenanceTarget, detail: String, outcome: MaintenanceRecord.Outcome) {
+        records.insert(MaintenanceRecord(action: action, target: target.title, detail: detail, outcome: outcome), at: 0)
         if records.count > 200 { records.removeLast(records.count - 200) }
     }
 }
@@ -130,6 +146,7 @@ final class ForwardSession: ObservableObject, Identifiable {
     }
 
     let id = UUID()
+    let startedAt = Date()
     let target: MaintenanceTarget
     let ports: ForwardPorts
     @Published private(set) var state = State.stopped
@@ -147,7 +164,7 @@ final class ForwardSession: ObservableObject, Identifiable {
     private var onStartup: ((ForwardSession) -> Void)?
     private var process: CommandLogProcess?
     private var task: Task<Void, Never>?
-    private var stopReason: String?
+    private(set) var stopReason: String?
 
     fileprivate init(target: MaintenanceTarget, uid: String, ports: ForwardPorts, onStartup: ((ForwardSession) -> Void)?,
                      validate: @escaping () throws -> Void, changed: @escaping (ForwardSession) -> Void) {

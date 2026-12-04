@@ -35,6 +35,8 @@ struct PodResult: Sendable {
     let containers: [Container]
     var defaultContainer: String? = nil
     var health: PodHealth? = nil
+    var phase: String? = nil
+    var schedulingBlocked = false
 
     var presentationStatus: StudioStatus { health?.status ?? .resource(reason, warning: false) }
 
@@ -294,6 +296,10 @@ enum RenderedCommandResult: Sendable {
         let owner = objects(metadata["ownerReferences"]).first { $0["controller"] as? Bool == true }
         let controller = [owner?["kind"] as? String, owner?["name"] as? String].compactMap { $0 }.joined(separator: "/")
         let conditions = objects(status["conditions"])
+        let schedulingBlocked = conditions.contains {
+            $0["type"] as? String == "PodScheduled" && $0["status"] as? String == "False"
+                && $0["reason"] as? String == "Unschedulable"
+        }
         let health = PodHealth(phase: deleting ? "Terminating" : phase, reason: status["reason"] as? String,
                                readyCondition: conditions.first { $0["type"] as? String == "Ready" }?["status"] as? String,
                                applicationReady: observedApplicationReadiness == appCount && appCount > 0 ? ready == appCount : nil,
@@ -314,7 +320,7 @@ enum RenderedCommandResult: Sendable {
             ?? objects(spec["containers"]).first?["name"] as? String
         return PodResult(name: name, uid: uid, restartCount: restartCount,
                          ready: "\(ready)/\(appCount)", reason: health.status.title, fields: fields, containers: containers,
-                         defaultContainer: defaultContainer, health: health)
+                         defaultContainer: defaultContainer, health: health, phase: phase, schedulingBlocked: schedulingBlocked)
     }
 
     private static func dictionary(_ object: Any?) -> [String: Any] { object as? [String: Any] ?? [:] }

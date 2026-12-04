@@ -22,12 +22,22 @@ enum DesktopRelationCategory {
 struct DesktopResourceRelations: Sendable {
     var links: [DesktopResourceRelation] = []
     var issue: String?
+    var workloadChildren: [DesktopResourceRow] = []
     static let endpointSlice = DesktopResourceKind.discovered(.init(name: "endpointslices",
         kind: "EndpointSlice", group: "discovery.k8s.io", version: "v1", namespaced: true))
 
     struct CronJobRunHistory: Sendable {
+        let runs: [DesktopResourceRow]
         let lastStarted: Date?
         let lastManuallyTriggered: Date?
+
+        init(runs: [DesktopResourceRow]) {
+            self.runs = DesktopBatchOutline.recentFirst(runs)
+            lastStarted = runs.compactMap { $0.jobRun?.started }.max()
+            lastManuallyTriggered = runs.lazy
+                .filter { $0.annotations["cronjob.kubernetes.io/instantiate"] == "manual" }
+                .compactMap { DesktopCronJobTiming.timestamp($0.created) }.max()
+        }
     }
 
     struct EndpointReadiness: Equatable, Sendable {
@@ -61,6 +71,7 @@ struct DesktopResourceRelations: Sendable {
         }
         links += row.configurationReferences.map { .init(label: "引用的配置", target: $0) }
         var issues: [String] = []
+        var workloadChildren: [DesktopResourceRow] = []
         if source.kind == .serviceaccounts && !tree {
             let access = try await DesktopRBACDetails.relations(for: row, in: connection)
             links += access.links
@@ -112,7 +123,12 @@ struct DesktopResourceRelations: Sendable {
                 targets = try await usedBy(source, in: connection)
                 label = "引用此配置的 Pod"
             case .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs:
-                targets = try await children(of: source, in: connection)
+                if source.kind.hasReplicaWorkbench {
+                    workloadChildren = try await Self.workloadChildren(of: source, in: connection)
+                    targets = workloadChildren.map(\.reference)
+                } else {
+                    targets = try await children(of: source, in: connection)
+                }
                 label = "下级资源"
             default:
                 targets = []
@@ -124,7 +140,8 @@ struct DesktopResourceRelations: Sendable {
         } catch {
             issues.append(error.localizedDescription)
         }
-        return .init(links: sorted(links), issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"))
+        return .init(links: sorted(links), issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"),
+                     workloadChildren: workloadChildren)
     }
 
     static func usedBy(_ source: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceReference] {
@@ -168,24 +185,29 @@ struct DesktopResourceRelations: Sendable {
     }
 
     static func cronJobRunHistory(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> CronJobRunHistory {
-        let jobs = try await jobsOwned(by: owner, in: connection).lazy
-        let lastStarted = jobs.compactMap { DesktopCronJobTiming.timestamp($0.tableField("status.startTime")) }.max()
-        let lastManuallyTriggered = jobs
-            .filter { $0.annotations["cronjob.kubernetes.io/instantiate"] == "manual" }
-            .compactMap { DesktopCronJobTiming.timestamp($0.created) }.max()
-        return .init(lastStarted: lastStarted, lastManuallyTriggered: lastManuallyTriggered)
+        guard owner.kind == .cronjobs else { return .init(runs: []) }
+        return .init(runs: try await owned(.jobs, by: owner, in: connection))
     }
 
-    private static func jobsOwned(by owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
-        guard owner.kind == .cronjobs else { return [] }
-        return try await owned(.jobs, by: owner, in: connection)
+    static func jobPods(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
+        guard owner.kind == .jobs else { return [] }
+        return try await owned(.pods, by: owner, in: connection).sorted { $0.name < $1.name }
+    }
+
+    static func workloadChildren(of owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
+        guard owner.kind.hasReplicaWorkbench, owner.uid?.isEmpty == false,
+              KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
+        let kind: DesktopResourceKind = owner.kind == .deployments ? .replicasets : .pods
+        return try await DesktopResourceReader.list(kind, in: connection, namespace: .named(owner.namespace))
+            .filter { $0.namespace == owner.namespace && $0.controllerOwner == owner }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private static func owned(_ kind: DesktopResourceKind, by owner: DesktopResourceReference, in connection: DesktopConnection)
         async throws -> [DesktopResourceRow] {
-        guard let uid = owner.uid, KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
+        guard owner.uid?.isEmpty == false, KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
         return try await DesktopResourceReader.list(kind, in: connection, namespace: .named(owner.namespace))
-            .filter { $0.owner?.uid == uid && $0.owner?.kind == owner.kind && $0.owner?.name == owner.name }
+            .filter { (owner.kind == .cronjobs ? $0.cronJobOwner : $0.owner) == owner }
     }
 
     private struct EndpointSlice: Decodable {

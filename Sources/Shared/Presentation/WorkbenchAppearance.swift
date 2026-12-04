@@ -143,6 +143,153 @@ struct WorkbenchPalette {
     }
 }
 
+struct DesktopPodStatusMark: View {
+    let state: DesktopPodState
+    var detail: String? = nil
+    var count: Int? = nil
+    var showsLabel = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let (symbol, color): (String, Color) = switch state {
+        case .ready: ("checkmark.circle", palette.positive)
+        case .waiting: ("clock", palette.reference)
+        case .unready: ("exclamationmark.triangle", palette.warning)
+        case .failure: ("exclamationmark.octagon", palette.critical)
+        case .completed: ("flag", palette.configuration)
+        case .terminating: ("minus.circle", palette.muted)
+        case .unknown: ("questionmark.circle", palette.muted)
+        }
+        let label = detail.flatMap { $0.isEmpty || $0 == state.title ? nil : state.title + " · " + $0 } ?? state.title
+        let description = count.map { label + " · " + $0.formatted() } ?? label
+        HStack(spacing: 3) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            if let count { Text(count.formatted()).monospacedDigit() }
+            if showsLabel { Text(detail ?? state.title).lineLimit(1).truncationMode(.middle) }
+        }
+        .foregroundStyle(color)
+        .help(description)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(description)
+    }
+}
+
+extension DesktopWorkloadStatus {
+    var symbol: String {
+        switch self {
+        case .healthy: "checkmark.circle"
+        case .rolling: "arrow.trianglehead.clockwise.rotate.90"
+        case .adjusting: "arrow.up.arrow.down"
+        case .paused: "pause.circle"
+        case .attention: "exclamationmark.triangle"
+        case .failed: "xmark.octagon"
+        case .idle: "minus.circle"
+        case .unknown: "questionmark.circle"
+        }
+    }
+
+    func color(_ palette: WorkbenchPalette) -> Color {
+        switch self {
+        case .rolling, .adjusting: palette.reference
+        case .paused: palette.warning
+        default: palette.color(for: severity)
+        }
+    }
+}
+
+struct DesktopWorkloadStatusMark: View {
+    let status: DesktopWorkloadStatus
+    var reason: String? = nil
+    var showsTitle = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let tint = status.color(.init(scheme: scheme))
+        let description = [status.title, reason].compactMap { $0 }.joined(separator: " · ")
+        HStack(spacing: 4) {
+            Image(systemName: status.symbol)
+            if showsTitle { Text(status.title).lineLimit(1) }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(tint)
+        .padding(.horizontal, showsTitle ? 6 : 0)
+        .frame(minWidth: 24, minHeight: 24)
+        .background(tint.opacity(0.12), in: .rect(cornerRadius: 6))
+        .help(description)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(description)
+    }
+}
+
+struct DesktopWorkloadReadinessTrack: View {
+    let progress: DesktopWorkloadProgress
+    var height: CGFloat = 4
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        GeometryReader { geometry in
+            if let segments = progress.readinessSegments {
+                HStack(spacing: 0) {
+                    palette.positive.frame(width: geometry.size.width * segments.available)
+                    palette.reference.frame(width: geometry.size.width * segments.readyOnly)
+                }
+            }
+        }
+        .frame(height: height)
+        .background(palette.muted.opacity(progress.readinessSegments == nil ? 0.12 : 0.23))
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
+    }
+}
+
+extension DesktopBatchStatus {
+    var symbol: String {
+        switch self {
+        case .enabled: "calendar.badge.checkmark"
+        case .paused, .suspended: "pause.fill"
+        case .running: "waveform.path"
+        case .succeeded: "checkmark.circle"
+        case .failed: "xmark.octagon"
+        case .waiting: "hourglass"
+        case .finishing: "timer"
+        }
+    }
+
+    func color(_ palette: WorkbenchPalette) -> Color {
+        switch self {
+        case .enabled: palette.configuration
+        case .paused, .suspended, .finishing: palette.warning
+        case .running: palette.reference
+        case .succeeded: palette.positive
+        case .failed: palette.critical
+        case .waiting: palette.muted
+        }
+    }
+}
+
+struct DesktopBatchStatusGlyph: View {
+    let status: DesktopBatchStatus
+    var showsTitle = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let tint = status.color(.init(scheme: scheme))
+        HStack(spacing: 5) {
+            Image(systemName: status.symbol).accessibilityHidden(true)
+            if showsTitle { Text(status.title) }
+        }
+        .font(.caption.weight(.semibold)).foregroundStyle(tint)
+        .padding(.horizontal, showsTitle ? 7 : 0)
+        .frame(minWidth: 25, minHeight: 25)
+        .background(tint.opacity(0.12), in: .rect(cornerRadius: 6))
+        .help(status.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.title)
+    }
+}
+
 struct StudioStatusLabel: View {
     let status: StudioStatus
     let prominent: Bool
@@ -177,6 +324,87 @@ struct StudioStatusLabel: View {
         .padding(.horizontal, prominent ? 0 : 5)
         .padding(.vertical, prominent ? 0 : 2)
         .background(color.opacity(prominent ? 0 : 0.09), in: RoundedRectangle(cornerRadius: 4))
+    }
+}
+
+struct DesktopSessionStatusMark: View {
+    let title: String
+    let tint: Color
+    var symbol: String?
+    var count: Int?
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if let symbol { Image(systemName: symbol) }
+            if let count { Text(count, format: .number).monospacedDigit() }
+        }
+        .font(.system(size: compact ? 10 : 13, weight: .semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, count == nil ? 2 : 5)
+        .frame(minWidth: compact ? 16 : 24, minHeight: compact ? 16 : 24)
+        .background(tint.opacity(0.12), in: .rect(cornerRadius: 5))
+        .fixedSize()
+        .help(title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+    }
+}
+
+struct DesktopSessionStatusNotice: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+    var detail: String?
+    @State private var showingDetails = false
+
+    var body: some View {
+        Button { showingDetails.toggle() } label: {
+            DesktopSessionStatusMark(title: title, tint: tint, symbol: symbol)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(title)
+        .accessibilityHint(studioText("查看详情"))
+        .popover(isPresented: $showingDetails, arrowEdge: .bottom) {
+            DesktopSessionIssueDetails(title: title, detail: detail, tint: tint, maxDetailHeight: 220)
+                .frame(width: 360, alignment: .leading)
+                .padding(12)
+        }
+    }
+}
+
+struct DesktopSessionIssueDetails: View {
+    let title: String
+    let detail: String?
+    let tint: Color
+    var maxDetailHeight: CGFloat = 70
+    var dismiss: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top) {
+                Text(title).font(.callout.weight(.semibold)).foregroundStyle(tint).textSelection(.enabled)
+                Spacer(minLength: 0)
+                if let dismiss {
+                    Button(action: dismiss) {
+                        Label(studioText("收起异常详情"), systemImage: "xmark").labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(studioText("收起异常详情"))
+                }
+            }
+            if let detail, !detail.isEmpty, detail != title {
+                let output = Text(detail).font(.caption.monospaced()).textSelection(.enabled)
+                ViewThatFits(in: .vertical) {
+                    output.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { output.frame(maxWidth: .infinity, alignment: .leading) }
+                }
+                .frame(maxHeight: maxDetailHeight)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("desktopSessionIssueDetails")
     }
 }
 

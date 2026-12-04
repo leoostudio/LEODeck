@@ -8,16 +8,16 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 
 - **Browse resources.** Switch contexts and namespaces, and explore built-in and discovered API resources in a wide table or a three-column view. Pin frequently used resources and open related objects directly in the inspector. Press `⌘N` to open another workspace window.
 - **Find resources across namespaces.** Open **Find Resources** from the toolbar or press `⌘K`. Filter supported resource types by name and labels, reopen a recent search for the current context, and open a result in the inspector.
-- **Troubleshoot Pods.** Stream container logs, view logs from previous container instances and Pod details, open an interactive container terminal, and manage local port forwards for eligible Pods and Services.
+- **Troubleshoot Pods.** Open **View Troubleshooting Steps** in the inspector for a Pod that needs attention. Follow the built-in guide to check events, container details, or previous logs and confirm recovery. You can also stream logs, open a container terminal, and manage local port forwards for eligible Pods and Services.
 - **Manage workloads and YAML.** Check rollouts, restart, scale, or roll back supported workloads. Inspect CronJob run history and estimated next runs, and trigger Jobs where permitted. Review or edit YAML and compare local snapshots for supported resources.
 - **Inspect Helm, access, and metrics.** Browse Helm releases, revisions, manifests, and values in read-only mode. Inspect RBAC bindings and check permissions. View Pod and node metrics when the cluster exposes the metrics API.
 - **Use menu bar shortcuts.** Open frequently used actions from the menu bar. Choose English, Simplified Chinese, or the system language under **Settings → General**.
 
-**Settings → General → Beta Features** lets you show Cluster, RBAC, More Resources, and Tools independently in the desktop workspace. All four are hidden by default.
+**Settings → General → Beta Features** lets you enable Cluster, RBAC, More Resources, Tools, and AI Assistant independently. Beta features are off by default. The built-in Pod troubleshooting steps are available with AI Assistant off.
 
 ## Install
 
-LEO Deck 0.2.5 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.5/LEO-Deck-0.2.5-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.5) · [Build from source](#build-and-launch)
+LEO Deck 0.2.6 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.6/LEO-Deck-0.2.6-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.6) · [Build from source](#build-and-launch)
 
 Install `kubectl` separately for Kubernetes features and choose a version supported by your cluster. [Install kubectl on macOS](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [Version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 

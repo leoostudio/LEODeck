@@ -5,6 +5,13 @@ struct DesktopCommandHistory: View {
     private typealias Entry = CommandHistory.Entry
     private typealias Status = CommandHistory.Status
 
+    private enum Typography {
+        static let sectionTitle = Font.headline.weight(.semibold)
+        static let content = Font.callout
+        static let code = Font.system(.callout, design: .monospaced)
+        static let metadata = Font.caption
+    }
+
     let findRequest: Int
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -17,7 +24,7 @@ struct DesktopCommandHistory: View {
     @State private var category: CommandHistory.Category?
     @State private var status: Status?
     @State private var context: String?
-    @State private var includeBackground = false
+    @State private var includeBackground = true
     @State private var search = ""
     @FocusState private var searchFocused: Bool
     @State private var selectedBucket: Int?
@@ -35,40 +42,32 @@ struct DesktopCommandHistory: View {
         }.sorted(using: order)
         let selected = selection.flatMap { id in detail.first { $0.id == id } }
 
-        VStack(alignment: .leading, spacing: 9) {
-            header
-            filters
-            if storageIssue {
-                Label(studioText("部分命令记录无法读取或保存。"), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(palette.warning)
-            }
-            summary(filtered)
-            charts(buckets)
-            HStack {
-                Text(studioText("执行明细")).font(.headline)
-                Text(detail.count.formatted()).foregroundStyle(.secondary).monospacedDigit()
-                Spacer(minLength: 4)
-                if let bucket {
-                    Button {
-                        selectedBucket = nil
-                    } label: {
-                        Label(intervalLabel(bucket.interval), systemImage: "xmark.circle")
+        GeometryReader { page in
+            let compactHeight = page.size.height < 480
+            let sectionSpacing: CGFloat = compactHeight ? 9 : 14
+            let horizontalPadding: CGFloat = 16
+            VStack(alignment: .leading, spacing: sectionSpacing) {
+                VStack(alignment: .leading, spacing: compactHeight ? 6 : 8) {
+                    header
+                    filters(width: page.size.width - 2 * horizontalPadding)
+                }
+                if storageIssue {
+                    Label(studioText("部分命令记录无法读取或保存。"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(palette.warning)
+                }
+                summary(filtered, compact: compactHeight)
+                GeometryReader { available in
+                    VStack(alignment: .leading, spacing: sectionSpacing) {
+                        charts(buckets, height: chartHeight(available.size.height, compact: compactHeight))
+                        results(detail, selected: selected, bucket: bucket,
+                                width: available.size.width, compact: compactHeight)
                     }
-                    .font(.caption)
-                    .accessibilityLabel(studioText("清除时段筛选"))
-                    .accessibilityIdentifier("desktopCommandHistoryClearBucket")
                 }
             }
-            HStack(alignment: .top, spacing: 0) {
-                records(detail)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if let selected {
-                    Divider().padding(.leading, 8)
-                    inspector(selected)
-                }
-            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, compactHeight ? 8 : 14)
         }
-        .padding(12)
+        .font(Typography.content)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("desktopCommandHistoryPage")
@@ -101,6 +100,7 @@ struct DesktopCommandHistory: View {
     private var header: some View {
         HStack(spacing: 8) {
             Text(studioText("命令执行记录")).font(.title2.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
             Picker(studioText("时间范围"), selection: $range) {
                 ForEach(CommandHistory.Range.allCases) { Text($0.title).tag($0) }
@@ -112,63 +112,112 @@ struct DesktopCommandHistory: View {
         }
     }
 
-    private var filters: some View {
+    private func filters(width: CGFloat) -> some View {
         let contexts = Set(entries.compactMap(\.metadata.context)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let searchWidth = min(300, max(180, width / 3))
+        let searchLabel = studioText("搜索命令或命名空间")
+        let searchPrompt = searchWidth < 230 ? studioText("命令或命名空间") : searchLabel
         return HStack(spacing: 7) {
-            TextField(studioText("搜索命令或命名空间"), text: $search)
+            TextField(searchLabel, text: $search, prompt: Text(searchPrompt))
+                .frame(width: searchWidth)
                 .focused($searchFocused)
                 .accessibilityIdentifier("desktopCommandHistorySearch")
-            Picker("Context", selection: $context) {
-                Text(studioText("全部 Context")).tag(nil as String?)
-                Text(studioText("本机")).tag(Optional(""))
-                ForEach(contexts, id: \.self) { Text($0).tag(Optional($0)) }
-                if let context, !context.isEmpty, !contexts.contains(context) { Text(context).tag(Optional(context)) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) {
+                    contextFilter(contexts).labelsHidden()
+                    categoryFilter.labelsHidden()
+                    statusFilter.labelsHidden()
+                    backgroundFilter
+                }
+                .fixedSize()
+
+                HStack(spacing: 7) {
+                    contextFilter(contexts).labelsHidden()
+                    Menu(studioText("更多筛选")) {
+                        categoryFilter
+                        statusFilter
+                        backgroundFilter
+                    }
+                }
+                .fixedSize()
+
+                Menu(studioText("更多筛选")) {
+                    contextFilter(contexts)
+                    categoryFilter
+                    statusFilter
+                    backgroundFilter
+                }
+                .fixedSize()
             }
-            .labelsHidden()
-            Picker(studioText("分类"), selection: $category) {
-                Text(studioText("全部分类")).tag(nil as CommandHistory.Category?)
-                ForEach(CommandHistory.Category.allCases) { Text($0.title).tag(Optional($0)) }
-            }
-            .labelsHidden()
-            Picker(studioText("状态"), selection: $status) {
-                Text(studioText("全部状态")).tag(nil as Status?)
-                ForEach(Status.allCases) { Text($0.title).tag(Optional($0)) }
-            }
-            .labelsHidden()
-            Toggle(studioText("含后台"), isOn: $includeBackground).fixedSize()
-                .accessibilityIdentifier("desktopCommandHistoryIncludeBackground")
         }
     }
 
-    private func summary(_ entries: [Entry]) -> some View {
+    private func contextFilter(_ contexts: [String]) -> some View {
+        Picker("Context", selection: $context) {
+            Text(studioText("全部 Context")).tag(nil as String?)
+            Text(studioText("本机")).tag(Optional(""))
+            ForEach(contexts, id: \.self) { Text($0).tag(Optional($0)) }
+            if let context, !context.isEmpty, !contexts.contains(context) { Text(context).tag(Optional(context)) }
+        }
+    }
+
+    private var categoryFilter: some View {
+        Picker(studioText("分类"), selection: $category) {
+            Text(studioText("全部分类")).tag(nil as CommandHistory.Category?)
+            ForEach(CommandHistory.Category.allCases) { Text($0.title).tag(Optional($0)) }
+        }
+    }
+
+    private var statusFilter: some View {
+        Picker(studioText("状态"), selection: $status) {
+            Text(studioText("全部状态")).tag(nil as Status?)
+            ForEach(Status.allCases) { Text($0.title).tag(Optional($0)) }
+        }
+    }
+
+    private var backgroundFilter: some View {
+        Toggle(studioText("含后台"), isOn: $includeBackground)
+            .accessibilityIdentifier("desktopCommandHistoryIncludeBackground")
+    }
+
+    private func summary(_ entries: [Entry], compact: Bool) -> some View {
         let errors = entries.count { [.failed, .launchFailed, .timeout].contains($0.status) }
         let successes = entries.filter { $0.status == .success }.map(\.duration)
         return HStack(spacing: 0) {
-            metric(studioText("命令总数"), value: entries.count.formatted())
-            Divider().frame(height: 28)
+            metric(studioText("命令总数"), value: entries.count.formatted(), compact: compact)
+            Divider().frame(height: compact ? 16 : 28)
             metric(studioText("失败与超时"), value: errors.formatted(),
-                   tint: errors == 0 ? .primary : palette.critical)
-            Divider().frame(height: 28)
-            metric(studioText("P95 执行耗时"), value: CommandHistory.p95(successes).map(durationText) ?? "—")
+                   tint: errors == 0 ? .primary : palette.critical, compact: compact)
+            Divider().frame(height: compact ? 16 : 28)
+            metric(studioText("P95 执行耗时"), value: CommandHistory.p95(successes).map(durationText) ?? "—", compact: compact)
         }
-        .padding(.vertical, 4)
-        .background(palette.well.opacity(0.6), in: .rect(cornerRadius: 6))
+        .padding(.vertical, compact ? 4 : 7)
+        .background(palette.well.opacity(0.6), in: .rect(cornerRadius: 8))
     }
 
-    private func metric(_ label: String, value: String, tint: Color = .primary) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title3.weight(.medium)).foregroundStyle(tint).monospacedDigit()
+    private func metric(_ label: String, value: String, tint: Color = .primary, compact: Bool) -> some View {
+        let layout = compact ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+        return layout {
+            Text(label).font(Typography.metadata).foregroundStyle(.secondary)
+            Text(value).font((compact ? Typography.content : .title3).weight(.semibold))
+                .foregroundStyle(tint).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
         .accessibilityElement(children: .combine)
     }
 
-    private func charts(_ buckets: [CommandHistory.Bucket]) -> some View {
-        HStack(alignment: .top, spacing: 13) {
+    private func chartHeight(_ availableHeight: CGFloat, compact: Bool) -> CGFloat {
+        let minimumResultsHeight: CGFloat = 185
+        // Allow for the chart titles, the two-line legend and the gap above the results.
+        let labelsAndSpacing: CGFloat = compact ? 65 : 74
+        return min(176, max(compact ? 76 : 94, availableHeight - minimumResultsHeight - labelsAndSpacing))
+    }
+
+    private func charts(_ buckets: [CommandHistory.Bucket], height: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 16) {
             chartPanel(studioText("执行量与状态"), unit: studioText("次")) {
-                makeChart(buckets, kind: .volume)
+                makeChart(buckets, kind: .volume).frame(height: height)
                 ViewThatFits(in: .horizontal) {
                     legend(Status.allCases)
                     VStack(alignment: .leading, spacing: 3) {
@@ -176,11 +225,12 @@ struct DesktopCommandHistory: View {
                         legend(Array(Status.allCases.dropFirst(3)))
                     }
                 }
-                .font(.caption2).foregroundStyle(.secondary)
+                .font(Typography.metadata).foregroundStyle(.secondary)
             }
             chartPanel(studioText("P95 耗时趋势"), unit: studioText("秒")) {
-                makeChart(buckets, kind: .latency)
-                Text(studioText("每时段至少 20 次成功")).font(.caption2).foregroundStyle(.secondary)
+                makeChart(buckets, kind: .latency).frame(height: height)
+                Text(studioText("每时段至少 20 次成功"))
+                    .font(Typography.metadata).foregroundStyle(.secondary)
             }
         }
     }
@@ -199,15 +249,19 @@ struct DesktopCommandHistory: View {
 
     private func chartPanel<Content: View>(_ title: String, unit: String,
                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text(title).font(.subheadline.weight(.semibold))
+                sectionTitle(title)
                 Spacer()
-                Text(unit).font(.caption).foregroundStyle(.secondary)
+                Text(unit).font(Typography.metadata).foregroundStyle(.secondary)
             }
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(Typography.sectionTitle).accessibilityAddTraits(.isHeader)
     }
 
     private enum ChartKind { case volume, latency }
@@ -285,7 +339,7 @@ struct DesktopCommandHistory: View {
                     AxisValueLabel(anchor: .top) {
                         Text(range == .week ? start.formatted(.dateTime.month(.twoDigits).day(.twoDigits).locale(locale))
                              : start.formatted(.dateTime.hour().minute().locale(locale)))
-                        .font(.caption2)
+                            .font(Typography.metadata).monospacedDigit()
                     }
                 }
             }
@@ -295,7 +349,8 @@ struct DesktopCommandHistory: View {
                 if let number = value.as(Double.self), kind == .latency || number.rounded() == number {
                     AxisGridLine()
                     AxisValueLabel(anchor: .trailing) {
-                        Text(number.formatted(.number.precision(.fractionLength(0...2)))).font(.caption2)
+                        Text(number.formatted(.number.precision(.fractionLength(0...2))))
+                            .font(Typography.metadata).monospacedDigit()
                     }
                 }
             }
@@ -325,7 +380,6 @@ struct DesktopCommandHistory: View {
                 }
             }
         }
-        .frame(height: 94)
     }
 
     private func bucketLabel(_ bucket: CommandHistory.Bucket, kind: ChartKind) -> String {
@@ -338,77 +392,242 @@ struct DesktopCommandHistory: View {
         return intervalLabel(bucket.interval) + " · " + detail
     }
 
-    private func records(_ entries: [Entry]) -> some View {
-        Table(entries, selection: $selection, sortOrder: $order) {
-            TableColumn(studioText("开始时间"), value: \.startedAt) { entry in
-                Text(entry.startedAt.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().locale(locale)))
-                    .font(.caption).monospacedDigit()
-            }
-            .width(min: 72, ideal: 106)
-            TableColumn(studioText("命令")) { entry in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(entry.metadata.summary).font(.system(.callout, design: .monospaced)).lineLimit(1)
-                    Text(target(entry)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                .help(entry.metadata.summary + "\n" + target(entry))
-            }
-            .width(min: 100, ideal: 280)
-            TableColumn(studioText("分类")) { entry in Text(entry.metadata.category.title).lineLimit(1) }
-                .width(min: 56, ideal: 90)
-            TableColumn(studioText("执行耗时"), value: \.duration) { entry in
-                Text(durationText(entry.duration)).monospacedDigit()
-            }
-            .width(min: 59, ideal: 78)
-            TableColumn(studioText("状态")) { entry in statusLabel(entry.status) }
-                .width(min: 59, ideal: 92)
+    private func results(_ entries: [Entry], selected: Entry?, bucket: CommandHistory.Bucket?,
+                         width: CGFloat, compact: Bool) -> some View {
+        let border = RoundedRectangle(cornerRadius: 8)
+        return VStack(spacing: 0) {
+            resultsHeader(count: entries.count, bucket: bucket)
+                .padding(.horizontal, 12)
+                .padding(.vertical, compact ? 5 : 8)
+                .background(palette.well.opacity(0.6))
+            Divider().accessibilityHidden(true)
+            ResultsLayout(width: width, selected: selected, records: { records(entries, width: $0) }, inspector: inspector)
         }
+        .clipShape(border)
+        .overlay {
+            border.strokeBorder(palette.border, lineWidth: 1)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
+    private func resultsHeader(count: Int, bucket: CommandHistory.Bucket?) -> some View {
+        HStack(spacing: 8) {
+            sectionTitle(studioText("执行明细"))
+            Text(count.formatted()).font(Typography.metadata).foregroundStyle(.secondary).monospacedDigit()
+            Spacer(minLength: 0)
+            if let bucket {
+                let interval = intervalLabel(bucket.interval)
+                let clearTitle = studioText("清除时段筛选")
+                Button {
+                    selectedBucket = nil
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(interval).monospacedDigit().lineLimit(1)
+                        Image(systemName: "xmark").accessibilityHidden(true)
+                    }
+                    .font(Typography.metadata)
+                    .foregroundStyle(palette.reference)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(palette.reference.opacity(0.12), in: .rect(cornerRadius: 4))
+                    .contentShape(.rect(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help(clearTitle)
+                .accessibilityLabel(clearTitle)
+                .accessibilityValue(interval)
+                .accessibilityIdentifier("desktopCommandHistoryClearBucket")
+            }
+        }
+        .frame(minHeight: 20)
+    }
+
+    private struct ResultsLayout<Records: View, Inspector: View>: View {
+        let width: CGFloat
+        let selected: Entry?
+        let records: (CGFloat) -> Records
+        let inspector: (Entry, Bool) -> Inspector
+
+        @AppStorage("desktop.commandHistoryDetailWidth") private var preferredDetailWidth = 280.0
+        @GestureState private var detailDragOffset: CGFloat = 0
+
+        private let minimumTableWidth: CGFloat = 500
+        private let minimumDetailWidth: CGFloat = 220
+        private let maximumDetailWidth: CGFloat = 480
+        private let dividerWidth: CGFloat = 8
+
+        var body: some View {
+            let detailLimit = min(maximumDetailWidth, width - minimumTableWidth - dividerWidth)
+            let compactDetail = selected != nil && detailLimit < minimumDetailWidth
+            let preferredWidth = clampedDetailWidth(preferredDetailWidth, limit: detailLimit)
+            let displayedWidth = clampedDetailWidth(preferredWidth - detailDragOffset, limit: detailLimit)
+            let tableWidth = selected == nil || compactDetail ? width : width - displayedWidth - dividerWidth
+
+            return HStack(alignment: .top, spacing: 0) {
+                records(tableWidth)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(width: compactDetail ? 0 : nil)
+                    .opacity(compactDetail ? 0 : 1)
+                    .accessibilityHidden(compactDetail)
+                    .allowsHitTesting(!compactDetail)
+                if let selected {
+                    if !compactDetail {
+                        detailDivider(width: preferredWidth, limit: detailLimit)
+                    }
+                    inspector(selected, compactDetail)
+                        .frame(width: compactDetail ? width : displayedWidth)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+
+        private func clampedDetailWidth(_ width: CGFloat, limit: CGFloat) -> CGFloat {
+            max(minimumDetailWidth, min(width, limit))
+        }
+
+        private func detailDivider(width: CGFloat, limit: CGFloat) -> some View {
+            Color.clear
+                .frame(width: dividerWidth)
+                .frame(maxHeight: .infinity)
+                .overlay {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor))
+                        .frame(width: 1)
+                        .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+                .pointerStyle(.columnResize)
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .updating($detailDragOffset) { value, offset, _ in
+                            offset = value.translation.width
+                        }
+                        .onEnded { value in
+                            saveDetailWidth(width - value.translation.width, previous: width, limit: limit)
+                        }
+                )
+                .accessibilityElement()
+                .accessibilityLabel(studioText("命令详情宽度"))
+                .accessibilityValue(Int(width.rounded()).formatted())
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: saveDetailWidth(width + 20, previous: width, limit: limit)
+                    case .decrement: saveDetailWidth(width - 20, previous: width, limit: limit)
+                    @unknown default: break
+                    }
+                }
+        }
+
+        private func saveDetailWidth(_ width: CGFloat, previous: CGFloat, limit: CGFloat) {
+            let adjustedWidth = clampedDetailWidth(width, limit: limit)
+            if adjustedWidth != previous { preferredDetailWidth = adjustedWidth }
+        }
+    }
+
+    private func records(_ entries: [Entry], width: CGFloat) -> some View {
+        let compact = width < 760
+        let timeWidth: CGFloat = compact ? 88 : 112
+        let categoryWidth: CGFloat = compact ? 60 : 90
+        let durationWidth: CGFloat = compact ? 62 : 84
+        let statusWidth: CGFloat = compact ? 94 : 110
+        // Leave room for the inset table's cell margins across all five columns.
+        let columnMargins: CGFloat = 84
+        let availableCommandWidth = width - columnMargins - timeWidth - categoryWidth - durationWidth - statusWidth
+        let commandWidth = min(280, max(110, availableCommandWidth))
+
+        return Table(entries, selection: $selection, sortOrder: $order) {
+            TableColumn(studioText("开始时间"), value: \.startedAt) { entry in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.startedAt.formatted(.dateTime.hour().minute().second().locale(locale)))
+                        .font(Typography.content)
+                    Text(entry.startedAt.formatted(.dateTime.month(.twoDigits).day(.twoDigits).locale(locale)))
+                        .font(Typography.metadata).foregroundStyle(.secondary)
+                }
+                .monospacedDigit()
+                .lineLimit(1)
+                .padding(.vertical, 3)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(timestamp(entry.startedAt))
+                .help(timestamp(entry.startedAt))
+            }
+            .width(min: 88, ideal: timeWidth)
+            TableColumn(studioText("命令")) { entry in
+                let destination = target(entry)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.metadata.summary).font(Typography.code)
+                    Text(destination).font(Typography.metadata).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .padding(.vertical, 3)
+                .help(entry.metadata.summary + "\n" + destination)
+            }
+            .width(min: 110, ideal: commandWidth)
+            TableColumn(studioText("分类")) { entry in
+                Text(entry.metadata.category.title).font(Typography.content).lineLimit(1)
+                    .help(entry.metadata.category.title)
+            }
+            .width(min: 60, ideal: categoryWidth)
+            TableColumn(studioText("执行耗时"), value: \.duration) { entry in
+                Text(durationText(entry.duration)).font(Typography.content).monospacedDigit().lineLimit(1)
+            }
+            .width(min: 62, ideal: durationWidth)
+            TableColumn(studioText("状态")) { entry in
+                statusLabel(entry.status).help(entry.status.title)
+            }
+            .width(min: 94, ideal: statusWidth)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: !entries.isEmpty))
         .accessibilityIdentifier("desktopCommandHistoryTable")
         .overlay {
             if loading {
                 ProgressView().controlSize(.small).allowsHitTesting(false)
             } else if entries.isEmpty {
-                Text(studioText("没有符合条件的命令记录")).foregroundStyle(.secondary).allowsHitTesting(false)
+                Text(studioText("没有符合条件的命令记录"))
+                    .font(Typography.content).foregroundStyle(.secondary).allowsHitTesting(false)
             }
         }
     }
 
-    private func inspector(_ entry: Entry) -> some View {
+    private func inspector(_ entry: Entry, compact: Bool) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(studioText("命令详情")).font(.headline)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    sectionTitle(studioText("命令详情"))
                     Spacer()
-                    Button { selection = nil } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(studioText("关闭"))
+                    if compact {
+                        Button(studioText("返回列表")) { selection = nil }
+                    } else {
+                        Button { selection = nil } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(studioText("关闭"))
+                    }
                 }
-                Text(entry.metadata.summary)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                statusLabel(entry.status)
-                let timestamp = Date.FormatStyle().year().month().day().hour().minute().second().timeZone().locale(locale)
-                field(studioText("开始时间"), entry.startedAt.formatted(timestamp))
-                field(studioText("执行耗时"), durationText(entry.duration))
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(entry.metadata.summary).font(Typography.code).textSelection(.enabled)
+                    statusLabel(entry.status)
+                }
+                Divider()
+                field(studioText("开始时间"), timestamp(entry.startedAt), numeric: true)
+                field(studioText("执行耗时"), durationText(entry.duration), numeric: true)
                 field(studioText("执行目标"), target(entry))
                 field(studioText("分类"), entry.metadata.category.title)
                 field(studioText("来源"), entry.source.title)
-                field(studioText("退出码"), entry.exitCode.map { String($0) } ?? "—")
+                field(studioText("退出码"), entry.exitCode.map { String($0) } ?? "—", numeric: true)
                 Divider()
-                Text(entry.diagnosis.title).font(.caption).textSelection(.enabled)
+                Text(entry.diagnosis.title).font(Typography.content).textSelection(.enabled)
             }
-            .padding(.leading, 8)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: 200)
         .accessibilityIdentifier("desktopCommandHistoryDetail")
     }
 
-    private func field(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label).foregroundStyle(.secondary)
-            Text(value).textSelection(.enabled)
+    private func field(_ label: String, _ value: String, numeric: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(Typography.metadata).foregroundStyle(.secondary)
+            Text(value).font(numeric ? Typography.content.monospacedDigit() : Typography.content)
+                .textSelection(.enabled)
         }
-        .font(.caption)
     }
 
     private func statusLabel(_ status: Status) -> some View {
@@ -420,7 +639,7 @@ struct DesktopCommandHistory: View {
         case .launchFailed: "exclamationmark.circle"
         }
         return Label(status.title, systemImage: symbol)
-            .font(.caption)
+            .font(Typography.content)
             .foregroundStyle(color(status))
             .lineLimit(1)
     }
@@ -439,6 +658,10 @@ struct DesktopCommandHistory: View {
 
     private func target(_ entry: Entry) -> String {
         [entry.metadata.context, entry.metadata.scope.title].compactMap { $0 }.joined(separator: " / ")
+    }
+
+    private func timestamp(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month().day().hour().minute().second().timeZone().locale(locale))
     }
 
     private func durationText(_ duration: TimeInterval) -> String {

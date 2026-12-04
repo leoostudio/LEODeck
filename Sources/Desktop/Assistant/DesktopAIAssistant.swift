@@ -21,16 +21,42 @@ enum AIEvidenceText {
     ].map { try! NSRegularExpression(pattern: $0) }
 
     static func redact(_ input: String) -> String {
-        let clean = patterns[0].stringByReplacingMatches(in: input, range: NSRange(input.startIndex..., in: input),
+        redact(input, preservingLogLines: false)
+    }
+
+    static func redact(_ input: String, preservingLogLines: Bool) -> String {
+        let source = preservingLogLines
+            ? input.replacingOccurrences(of: #"\R"#, with: "\n", options: .regularExpression)
+            : input
+        let clean = patterns[0].stringByReplacingMatches(in: source, range: NSRange(source.startIndex..., in: source),
                                                          withTemplate: "")
         var text = String(clean.unicodeScalars.filter {
             $0 == "\n" || $0 == "\t" || $0 == "\r" || !CharacterSet.controlCharacters.contains($0)
         })
         for pattern in patterns.dropFirst() {
-            text = pattern.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
-                                                    withTemplate: "[REDACTED]")
+            let range = NSRange(text.startIndex..., in: text)
+            if preservingLogLines {
+                text = redactLogMatches(pattern.matches(in: text, range: range), in: text)
+            } else {
+                text = pattern.stringByReplacingMatches(in: text, range: range, withTemplate: "[REDACTED]")
+            }
         }
         return text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    private static func redactLogMatches(_ matches: [NSTextCheckingResult], in text: String) -> String {
+        guard !matches.isEmpty else { return text }
+        let original = text as NSString
+        var redacted = ""
+        var cursor = 0
+        for match in matches {
+            redacted += original.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            let breaks = original.substring(with: match.range).lazy.filter(\.isNewline).count
+            redacted += "[REDACTED]" + String(repeating: "\n", count: breaks)
+            cursor = NSMaxRange(match.range)
+        }
+        redacted += original.substring(from: cursor)
+        return redacted
     }
 
     static func clip(_ text: String, bytes: Int) -> String {
@@ -70,13 +96,16 @@ struct AILogEvidence: Sendable {
     let container: String
     let previous: Bool
     let sessionID: UUID
+    let anchor: DesktopLogAnchor?
 
     init?(text: String, container: String, previous: Bool, range: PodLogRange, sessionID: UUID,
-          selected: Bool, bufferTruncated: Bool) {
-        let redacted = AIEvidenceText.redact(text).trimmed
-        guard !redacted.isEmpty else { return nil }
-        let lines = redacted.split(separator: "\n", omittingEmptySubsequences: false)
-        let limited = (selected ? Array(lines.prefix(100)) : Array(lines.suffix(100))).joined(separator: "\n")
+          selected: Bool, bufferTruncated: Bool, anchorForLines: ([Int]) -> DesktopLogAnchor? = { _ in nil }) {
+        let redacted = AIEvidenceText.redact(text, preservingLogLines: true)
+        let content = redacted.trimmed
+        guard !content.isEmpty else { return nil }
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+        let includedLines = selected ? lines.prefix(100) : lines.suffix(100)
+        let limited = includedLines.joined(separator: "\n")
         let logLimit = 8 * 1024
         let excerpt: String
         if !selected, limited.utf8.count > logLimit {
@@ -98,6 +127,15 @@ struct AILogEvidence: Sendable {
         self.container = container
         self.previous = previous
         self.sessionID = sessionID
+
+        // Account for lines omitted by trimming, the line limit, and the recent-log byte limit.
+        let leadingLines = redacted.prefix(while: \.isWhitespace).lazy.filter(\.isNewline).count
+        let clippedLines = selected ? 0
+            : limited.lazy.filter(\.isNewline).count - excerpt.lazy.filter(\.isNewline).count
+        let firstLine = leadingLines + includedLines.startIndex + clippedLines
+        let sourceLines = excerpt.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
+            .compactMap { index, line in line.allSatisfy(\.isWhitespace) ? nil : firstLine + index }
+        anchor = anchorForLines(sourceLines)
     }
 }
 
@@ -105,6 +143,11 @@ struct AIPodSnapshot: Sendable {
     let capturedAt: Date
     let evidence: [AIEvidence]
     let notices: [String]
+    let status: StudioStatus
+    let ready: String
+    let restarts: Int
+    let warningCount: Int?
+    let eventTimes: [AIEvidence.ID: Date]
 
     static func read(_ scope: AIPodScope, log: AILogEvidence?) async throws -> Self {
         let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
@@ -112,9 +155,16 @@ struct AIPodSnapshot: Sendable {
         let capturedAt = Date()
         var evidence = [status(row, pod: pod)]
         var notices: [String] = []
+        var warningCount: Int?
+        var eventTimes: [AIEvidence.ID: Date] = [:]
         do {
             let warnings = try await DesktopResourceReader.events(for: scope.pod, in: scope.connection).filter(\.warning)
-            evidence += warnings.prefix(15).enumerated().map { index, row in event(row, index: index + 1) }
+            warningCount = warnings.count
+            for (index, row) in warnings.prefix(15).enumerated() {
+                let item = event(row, index: index + 1)
+                evidence.append(item)
+                eventTimes[item.id] = row.eventDetail?.lastObserved
+            }
             if warnings.isEmpty { notices.append(studioText("没有 Warning 事件。")) }
             if warnings.count > 15 { notices.append(studioText("仅包含最近 15 条 Warning 事件。")) }
         } catch {
@@ -132,7 +182,8 @@ struct AIPodSnapshot: Sendable {
             evidence.append(log.evidence)
         }
         try Task.checkCancellation()
-        return .init(capturedAt: capturedAt, evidence: evidence, notices: notices)
+        return .init(capturedAt: capturedAt, evidence: evidence, notices: notices, status: row.presentationStatus,
+                     ready: pod.ready, restarts: pod.restartCount, warningCount: warningCount, eventTimes: eventTimes)
     }
 
     private static func status(_ row: DesktopResourceRow, pod: PodResult) -> AIEvidence {
@@ -232,11 +283,17 @@ struct AIDiagnosisTurn: Identifiable, Sendable {
     let configuration: AIProviderConfiguration
     let input: AIDiagnosisInput
     let diagnosis: AIDiagnosis
+    let log: AILogEvidence?
 }
 
 @MainActor
 final class DesktopAIAssistant: ObservableObject {
     enum Phase { case idle, collecting, sending }
+    enum Page: CaseIterable, Identifiable {
+        case overview, conversation
+
+        var id: Self { self }
+    }
 
     @Published private(set) var scope: AIPodScope?
     @Published private(set) var log: AILogEvidence?
@@ -245,6 +302,7 @@ final class DesktopAIAssistant: ObservableObject {
     @Published private(set) var turns: [AIDiagnosisTurn] = []
     @Published private(set) var expired = false
     @Published private(set) var issue: String?
+    @Published var page = Page.overview
     @Published var question = ""
     @Published var excluded: Set<AIEvidence.Kind> = []
     @Published var includeHistory = true
@@ -252,26 +310,48 @@ final class DesktopAIAssistant: ObservableObject {
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var sendingConfiguration: AIProviderConfiguration?
+    private var isEnabled: Bool
+
+    init(isEnabled: Bool) { self.isEnabled = isEnabled }
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != isEnabled else { return }
+        isEnabled = enabled
+        if !enabled { close() }
+    }
 
     var questionTooLong: Bool { question.utf8.count > 2048 }
     var questionPreview: String { questionTooLong ? "" : AIEvidenceText.redact(question).trimmed }
     var evidence: [AIEvidence] { snapshot?.evidence.filter { !excluded.contains($0.kind) } ?? [] }
 
     func open(_ scope: AIPodScope, log: AILogEvidence? = nil) {
-        if self.scope == scope, !expired, self.log == nil, log == nil {
-            if snapshot == nil && phase == .idle { refresh() }
+        guard isEnabled else { return }
+        if self.scope == scope, !expired {
+            if self.log?.capturedAt != log?.capturedAt {
+                cancel()
+                if question.trimmed.isEmpty || question == defaultQuestion(for: self.log) {
+                    question = defaultQuestion(for: log)
+                }
+                self.log = log
+                excluded.remove(.log)
+                refresh()
+            } else if snapshot == nil && phase == .idle { refresh() }
             return
         }
         close()
         self.scope = scope
         self.log = log
-        question = log == nil ? studioText("这个 Pod 当前是什么状态？下一步先检查什么？")
-            : studioText("这段容器日志说明了什么？下一步先检查什么？")
+        question = defaultQuestion(for: log)
         refresh()
     }
 
+    private func defaultQuestion(for log: AILogEvidence?) -> String {
+        log == nil ? studioText("这个 Pod 当前是什么状态？下一步先检查什么？")
+            : studioText("这段容器日志说明了什么？下一步先检查什么？")
+    }
+
     func refresh() {
-        guard let scope, !expired, phase == .idle else { return }
+        guard isEnabled, let scope, !expired, phase == .idle else { return }
         issue = nil
         snapshot = nil
         let generation = UUID()
@@ -294,10 +374,14 @@ final class DesktopAIAssistant: ObservableObject {
 
     func history(for configuration: AIProviderConfiguration, honoringPreference: Bool = true) -> [AIDiagnosisTurn] {
         guard !honoringPreference || includeHistory, let snapshot else { return [] }
-        return turns.filter { $0.configuration == configuration && $0.input.capturedAt == snapshot.capturedAt && $0.input.evidence == evidence }
+        let evidence = self.evidence
+        return Array(turns.lazy.filter {
+            $0.configuration == configuration && $0.input.capturedAt == snapshot.capturedAt && $0.input.evidence == evidence
+        }.suffix(2))
     }
 
     func send(configuration: AIProviderConfiguration) {
+        guard isEnabled else { return }
         do {
             send(configuration: configuration, client: try configuration.makeClient())
         } catch {
@@ -306,7 +390,7 @@ final class DesktopAIAssistant: ObservableObject {
     }
 
     func send(configuration: AIProviderConfiguration, client: any AIModelClient) {
-        guard let scope, let snapshot, !expired, phase == .idle, !questionPreview.isEmpty,
+        guard isEnabled, let scope, let snapshot, !expired, phase == .idle, !questionPreview.isEmpty,
               !questionTooLong, !evidence.isEmpty else { return }
         let input = AIDiagnosisInput(
             question: questionPreview, namespace: scope.pod.namespace, pod: scope.pod.name,
@@ -314,10 +398,12 @@ final class DesktopAIAssistant: ObservableObject {
             evidence: evidence, notices: excluded.contains(.event) ? [] : snapshot.notices
         )
         let history = history(for: configuration)
+        let sourceLog = input.logCapturedAt == nil ? nil : log
         let generation = UUID()
         self.generation = generation
         sendingConfiguration = configuration
         issue = nil
+        page = .conversation
         phase = .sending
         task = Task { [weak self] in
             do {
@@ -328,7 +414,8 @@ final class DesktopAIAssistant: ObservableObject {
                 let response = try await client.complete(messages)
                 let diagnosis = try AIDiagnosis.decode(response, allowedIDs: Set(input.evidence.map(\.id)))
                 guard let self, self.generation == generation, !Task.isCancelled else { return }
-                self.turns = Array((self.turns + [.init(configuration: configuration, input: input, diagnosis: diagnosis)]).suffix(2))
+                let turn = AIDiagnosisTurn(configuration: configuration, input: input, diagnosis: diagnosis, log: sourceLog)
+                self.turns = Array((self.turns + [turn]).suffix(40))
                 self.question = ""
                 self.finish()
             } catch {
@@ -362,6 +449,7 @@ final class DesktopAIAssistant: ObservableObject {
         log = nil
         snapshot = nil
         turns = []
+        page = .overview
         expired = false
         issue = nil
         question = ""

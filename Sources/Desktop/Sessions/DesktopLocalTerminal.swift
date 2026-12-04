@@ -181,13 +181,21 @@ final class DesktopLocalTerminalSession: ObservableObject {
     @Published private(set) var display = DesktopTerminalScreen().display
     @Published private(set) var running = false
     @Published private(set) var stopping = false
-    @Published private(set) var status = StudioStatus(title: studioText("本地终端"), severity: .neutral)
+    @Published private(set) var status = DesktopTerminalStatus(phase: .idle, title: studioText("本地终端"))
     @Published private(set) var scopeIssue: String?
 
     private var shell: DesktopLocalShell?
     private var process: DesktopPTY?
     private var screen = DesktopTerminalScreen()
     private var size = (columns: 80, rows: 24)
+
+    var presentationStatus: DesktopTerminalStatus {
+        stopping ? .init(phase: .stopping, title: studioText("正在停止")) : status
+    }
+
+    var scopeWarning: DesktopTerminalStatus? {
+        scopeIssue.map { _ in .init(phase: .interrupted, title: studioText("Kubernetes 同步失败")) }
+    }
 
     func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) {
         guard process == nil else { return }
@@ -205,10 +213,10 @@ final class DesktopLocalTerminalSession: ObservableObject {
             }
             process?.resize(columns: size.columns, rows: size.rows)
             running = true
-            status = StudioStatus(title: studioText("终端会话已启动"), severity: .healthy)
+            status = .init(phase: .running, title: studioText("终端会话已启动"))
         } catch {
             closeScope()
-            status = StudioStatus(title: error.localizedDescription, severity: .failure)
+            status = .init(phase: .failed, title: error.localizedDescription)
         }
     }
 
@@ -250,11 +258,9 @@ final class DesktopLocalTerminalSession: ObservableObject {
         process = nil
         closeScope()
         running = false
-        let title: String
-        if stopping { title = studioText("终端会话已停止") }
-        else if code == 0 { title = studioText("终端会话已结束") }
-        else { title = studioText("终端会话已退出（\(code)）") }
-        status = StudioStatus(title: title, severity: stopping || code == 0 ? .neutral : .failure)
+        if stopping { status = .init(phase: .stopped, title: studioText("终端会话已停止")) }
+        else if code == 0 { status = .init(phase: .exited, title: studioText("终端会话已结束")) }
+        else { status = .init(phase: .failed, title: studioText("终端会话已退出（\(code)）")) }
         stopping = false
     }
 

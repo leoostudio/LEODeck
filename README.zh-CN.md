@@ -8,16 +8,16 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 - **浏览集群资源。** 切换上下文和命名空间，通过宽表格或三栏布局浏览内置资源及集群 API 发现的资源。可固定常用资源入口，并直接在检查器中打开关联对象。按 `⌘N` 可打开新的工作台窗口。
 - **跨命名空间查找资源。** 点击右上角的**查找资源**，或按 `⌘K`。按名称和标签筛选支持的资源类型，恢复当前 Context 的最近搜索，并在检查器中打开结果。
-- **排查 Pod 问题。** 实时查看容器日志、上一次容器实例的日志和 Pod 详情，打开交互式容器终端，并为支持的 Pod 和 Service 管理本地端口转发。
+- **排查 Pod 问题。** 在异常 Pod 的检查器中打开**查看排查步骤**，按引导检查事件、容器详情或上次日志，并确认恢复。也可以实时查看日志、打开交互式容器终端，并为支持的 Pod 和 Service 管理本地端口转发。
 - **维护工作负载和 YAML。** 查看发布状态，对支持的工作负载执行重启、扩缩容和回滚。查看 CronJob 执行记录和下次预计调度时间，并在权限允许时手动触发 Job。可查看或编辑支持的资源 YAML，并在本地保存和对比快照。
 - **查看 Helm、权限和指标。** 以只读方式浏览 Helm Release、修订历史、清单和 values。可查看 RBAC 绑定、检查权限，并在集群提供指标 API 时查看 Pod 和节点指标。
 - **菜单栏快操作。** 从菜单栏访问常用操作。在**设置 → 通用**中可选择简体中文、英文或跟随系统。
 
-桌面工作台的集群、RBAC、更多资源和工具默认隐藏，可在**设置 → 通用 → Beta 功能**中分别开启。
+集群、RBAC、更多资源、工具和 AI 助手默认关闭，可在**设置 → 通用 → Beta 功能**中分别开启。AI 助手关闭时仍可使用内置的 Pod 排查步骤。
 
 ## 安装
 
-LEO Deck 0.2.5 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.5/LEO-Deck-0.2.5-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.5) · [从源码构建](#构建和运行)
+LEO Deck 0.2.6 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.6/LEO-Deck-0.2.6-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.6) · [从源码构建](#构建和运行)
 
 Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 

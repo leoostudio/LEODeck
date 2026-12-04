@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 enum DesktopBetaFeature: String, CaseIterable, Identifiable {
-    case cluster, rbac, moreResources, tools
+    case cluster, rbac, moreResources, tools, aiAssistant
 
     var id: Self { self }
     var defaultsKey: String { "desktop.betaFeatures." + rawValue }
@@ -13,6 +13,7 @@ enum DesktopBetaFeature: String, CaseIterable, Identifiable {
         case .rbac: "RBAC"
         case .moreResources: studioText("更多资源")
         case .tools: studioText("工具")
+        case .aiAssistant: studioText("AI 助手")
         }
     }
 }
@@ -278,6 +279,7 @@ struct DesktopListRequest: Equatable, Sendable {
     let kind: DesktopResourceKind
     let selector: String
     let owner: DesktopResourceReference?
+    var includesBatchResources = false
 }
 
 struct DesktopResourceReference: Hashable, Sendable {
@@ -285,6 +287,88 @@ struct DesktopResourceReference: Hashable, Sendable {
     let name: String
     let namespace: String
     let uid: String?
+}
+
+enum DesktopBatchStatus: String, CaseIterable, Identifiable, Sendable {
+    case enabled, paused, running, succeeded, failed, waiting, suspended, finishing
+
+    var id: Self { self }
+    static let schedules: [Self] = [.enabled, .paused]
+    static let primaryExecutions: [Self] = [.running, .succeeded, .failed, .waiting]
+
+    var title: String {
+        switch self {
+        case .enabled: studioText("调度启用")
+        case .paused: studioText("调度已暂停")
+        case .running: studioText("运行中")
+        case .succeeded: studioText("成功")
+        case .failed: studioText("失败")
+        case .waiting: studioText("等待中")
+        case .suspended: studioText("已挂起")
+        case .finishing: studioText("收尾中")
+        }
+    }
+
+    init?(kind: DesktopResourceKind, spec: [String: Any], status: [String: Any]) {
+        let suspended = spec["suspend"] as? Bool == true
+        switch kind {
+        case .cronjobs:
+            self = suspended ? .paused : .enabled
+        case .jobs:
+            let conditions = Set((status["conditions"] as? [[String: Any]] ?? []).compactMap {
+                $0["status"] as? String == "True" ? $0["type"] as? String : nil
+            })
+            if conditions.contains("Failed") { self = .failed }
+            else if conditions.contains("Complete") { self = .succeeded }
+            else if suspended || conditions.contains("Suspended") { self = .suspended }
+            else if !conditions.isDisjoint(with: ["FailureTarget", "SuccessCriteriaMet"]) { self = .finishing }
+            else if (status["active"] as? Int ?? 0) > 0 { self = .running }
+            else { self = .waiting }
+        default:
+            return nil
+        }
+    }
+}
+
+struct DesktopBatchOutline {
+    struct Plan: Identifiable {
+        let row: DesktopResourceRow
+        let runs: [DesktopResourceRow]
+        var id: DesktopResourceRow.ID { row.id }
+    }
+
+    let plans: [Plan]
+    let standalone: [DesktopResourceRow]
+    let ungrouped: [DesktopResourceRow]
+
+    init(inventory: [DesktopResourceRow], matches: [DesktopResourceRow]) {
+        let availablePlans = inventory.filter { $0.reference.kind == .cronjobs }
+        let owners = Set(availablePlans.lazy.filter { $0.reference.uid != nil }.map(\.reference))
+        let matchingPlans = Set(matches.lazy.filter { $0.reference.kind == .cronjobs }.map(\.reference))
+        var children: [DesktopResourceReference: [DesktopResourceRow]] = [:]
+        var standalone: [DesktopResourceRow] = []
+        var ungrouped: [DesktopResourceRow] = []
+        for job in matches where job.reference.kind == .jobs {
+            if let owner = job.cronJobOwner {
+                if owners.contains(owner) { children[owner, default: []].append(job) }
+                else { ungrouped.append(job) }
+            } else {
+                standalone.append(job)
+            }
+        }
+        plans = availablePlans.compactMap { plan in
+            let runs = children[plan.reference] ?? []
+            guard matchingPlans.contains(plan.reference) || !runs.isEmpty else { return nil }
+            return Plan(row: plan, runs: Self.recentFirst(runs))
+        }
+        self.standalone = standalone
+        self.ungrouped = ungrouped
+    }
+
+    static func recentFirst(_ jobs: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        jobs.map { ($0, $0.jobRun?.started ?? DesktopCronJobTiming.timestamp($0.created) ?? .distantPast) }
+            .sorted { ($0.1, $0.0.id) > ($1.1, $1.0.id) }.map(\.0)
+    }
 }
 
 struct DesktopEventDetail: Sendable {
@@ -329,14 +413,32 @@ struct DesktopWorkloadProgress: Sendable {
     let available: Int?
     let currentGeneration: Bool?
 
+    var readiness: String { "\(ready?.formatted() ?? "—")/\(desired?.formatted() ?? "—")" }
+
+    var readinessSegments: (available: Double, readyOnly: Double)? {
+        guard let desired, desired > 0, let ready, let available, currentGeneration != false else { return nil }
+        let readyFraction = Double(min(max(ready, 0), desired)) / Double(desired)
+        let availableFraction = min(readyFraction, Double(max(available, 0)) / Double(desired))
+        return (availableFraction, readyFraction - availableFraction)
+    }
+
     init?(kind: DesktopResourceKind, metadata: [String: Any], spec: [String: Any], state: [String: Any]) {
+        if let generation = metadata["generation"] as? Int {
+            currentGeneration = (state["observedGeneration"] as? Int).map { $0 >= generation } ?? (kind.hasReplicaWorkbench ? false : nil)
+        } else {
+            currentGeneration = nil
+        }
+        // These optional counters are omitted by the API when zero. Before the controller
+        // observes the spec, an omitted counter has no confirmed value.
+        let observed = currentGeneration == true || (currentGeneration == nil && state["replicas"] is Int)
+        let zero: Int? = kind.hasReplicaWorkbench && observed ? 0 : nil
         switch kind {
         case .deployments, .replicasets, .statefulsets:
-            desired = spec["replicas"] as? Int
-            current = state["replicas"] as? Int
-            updated = state["updatedReplicas"] as? Int
-            ready = state["readyReplicas"] as? Int
-            available = state["availableReplicas"] as? Int
+            desired = (spec["replicas"] as? Int) ?? (kind.hasReplicaWorkbench ? 1 : nil)
+            current = (state["replicas"] as? Int) ?? zero
+            updated = (state["updatedReplicas"] as? Int) ?? (kind == .deployments ? zero : nil)
+            ready = (state["readyReplicas"] as? Int) ?? zero
+            available = (state["availableReplicas"] as? Int) ?? zero
         case .daemonsets:
             desired = state["desiredNumberScheduled"] as? Int
             current = state["currentNumberScheduled"] as? Int
@@ -346,11 +448,124 @@ struct DesktopWorkloadProgress: Sendable {
         default:
             return nil
         }
-        if let generation = metadata["generation"] as? Int, let observed = state["observedGeneration"] as? Int {
-            currentGeneration = observed >= generation
-        } else {
-            currentGeneration = nil
+    }
+}
+
+extension DesktopResourceKind {
+    var hasReplicaWorkbench: Bool { self == .deployments || self == .replicasets }
+}
+
+enum DesktopWorkloadStatus: String, CaseIterable, Identifiable, Sendable {
+    case healthy, rolling, adjusting, paused, attention, failed, idle, unknown
+
+    var id: Self { self }
+
+    static func states(for kind: DesktopResourceKind) -> [Self] {
+        kind == .deployments ? [.healthy, .rolling, .paused, .attention, .failed, .idle, .unknown]
+            : [.healthy, .adjusting, .attention, .failed, .idle, .unknown]
+    }
+
+    var title: String {
+        switch self {
+        case .healthy: studioText("正常")
+        case .rolling: studioText("发布中")
+        case .adjusting: studioText("副本调整中")
+        case .paused: studioText("已暂停")
+        case .attention: studioText("可用性不足")
+        case .failed: studioText("失败")
+        case .idle: studioText("已缩至零")
+        case .unknown: studioText("状态待确认")
         }
+    }
+
+    var severity: StudioStatusSeverity {
+        switch self {
+        case .healthy: .healthy
+        case .attention: .attention
+        case .failed: .failure
+        default: .neutral
+        }
+    }
+}
+
+struct DesktopWorkloadHealth: Sendable {
+    let status: DesktopWorkloadStatus
+    var reason: String? = nil
+    var message: String? = nil
+
+    static func read(kind: DesktopResourceKind, progress: DesktopWorkloadProgress, spec: [String: Any], state: [String: Any])
+        -> Self {
+        let deployment = kind == .deployments
+        guard progress.currentGeneration != false else { return .init(status: .unknown) }
+        let conditions = state["conditions"] as? [[String: Any]] ?? []
+        func condition(_ type: String, _ value: String) -> [String: Any]? {
+            conditions.first { $0["type"] as? String == type && $0["status"] as? String == value }
+        }
+        func health(_ status: DesktopWorkloadStatus, _ condition: [String: Any]) -> Self {
+            .init(status: status, reason: condition["reason"] as? String, message: condition["message"] as? String)
+        }
+        if deployment, let blocked = condition("Progressing", "False"),
+           blocked["reason"] as? String == "ProgressDeadlineExceeded" { return health(.failed, blocked) }
+        if let failure = condition("ReplicaFailure", "True") { return health(.failed, failure) }
+        if deployment, spec["paused"] as? Bool == true { return .init(status: .paused) }
+        guard let desired = progress.desired, let current = progress.current else { return .init(status: .unknown) }
+        if desired == 0, current == 0 { return .init(status: .idle) }
+        if deployment, let unavailable = condition("Available", "False") { return health(.attention, unavailable) }
+        guard let available = progress.available, let ready = progress.ready else { return .init(status: .unknown) }
+        if deployment {
+            if let updated = progress.updated, updated != desired || current != updated { return .init(status: .rolling) }
+            if let progressing = condition("Progressing", "True"),
+               ["NewReplicaSetCreated", "FoundNewReplicaSet", "ReplicaSetUpdated"].contains(progressing["reason"] as? String ?? ""),
+               available < desired { return .init(status: .rolling) }
+            return .init(status: available >= desired && ready >= desired ? .healthy : .attention)
+        }
+        if current != desired { return .init(status: .adjusting) }
+        return .init(status: available >= desired && ready >= desired ? .healthy : .attention)
+    }
+}
+
+enum DesktopReplicaOwnership: String, CaseIterable, Identifiable {
+    case managed, independent, unavailable, other
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .managed: studioText("由 Deployment 管理")
+        case .independent: studioText("独立 ReplicaSet")
+        case .unavailable: studioText("上级不可见")
+        case .other: studioText("其他控制器")
+        }
+    }
+}
+
+struct DesktopDeploymentRevisions {
+    let active: [DesktopResourceRow]
+    let history: [DesktopResourceRow]
+
+    init(deployment: DesktopResourceRow, replicas: [DesktopResourceRow]) {
+        let revisions = replicas.sorted {
+            if ($0.workloadRevision ?? 0) != ($1.workloadRevision ?? 0) {
+                return ($0.workloadRevision ?? 0) > ($1.workloadRevision ?? 0)
+            }
+            return ($0.created, $0.name) > ($1.created, $1.name)
+        }
+        let historical = revisions.filter { replica in
+            guard let revision = replica.workloadRevision, let current = deployment.workloadRevision,
+                  revision < current, let progress = replica.workloadProgress else { return false }
+            return progress.currentGeneration != false && progress.desired == 0 && progress.current == 0
+        }
+        let archived = Set(historical.map(\.id))
+        active = revisions.filter { !archived.contains($0.id) }
+        history = historical
+    }
+
+    static func role(of replica: DesktopResourceRow, in deployment: DesktopResourceRow) -> String? {
+        guard let revision = replica.workloadRevision, let current = deployment.workloadRevision else { return nil }
+        if revision == current {
+            return studioText(deployment.workloadStatus == .rolling ? "新修订" : "当前修订")
+        }
+        return revision < current ? studioText("旧修订") : nil
     }
 }
 
@@ -376,12 +591,21 @@ enum DesktopWorkloadDetails: Sendable {
         let started: Date?
         let finished: Date?
         let images: [String]
+        let failureReason: String?
+        let failureMessage: String?
+
+        var completion: String {
+            let count = (succeeded ?? 0).formatted()
+            return completions.map { count + "/" + $0.formatted() } ?? count
+        }
     }
 
     struct Schedule: Sendable {
         let active: Int?
         let concurrencyPolicy: String?
         let lastSuccessful: Date?
+        let successfulHistoryLimit: Int
+        let failedHistoryLimit: Int
     }
 
     case deployment(Rollout)
@@ -408,14 +632,21 @@ enum DesktopWorkloadDetails: Sendable {
             }
             self = .replicaSet(.init(selectors: terms, images: Self.images(in: spec)))
         case .jobs:
+            let conditions = (status["conditions"] as? [[String: Any]] ?? []).filter { $0["status"] as? String == "True" }
+            let failure = conditions.first { $0["type"] as? String == "Failed" }
+                ?? conditions.first { $0["type"] as? String == "FailureTarget" }
+            let terminalFailure = conditions.first { $0["type"] as? String == "Failed" }
             self = .job(.init(completions: spec["completions"] as? Int,
                 succeeded: status["succeeded"] as? Int, active: status["active"] as? Int, failed: status["failed"] as? Int,
                 started: DesktopCronJobTiming.timestamp(status["startTime"] as? String),
-                finished: DesktopCronJobTiming.timestamp(status["completionTime"] as? String), images: Self.images(in: spec)))
+                finished: DesktopCronJobTiming.timestamp(status["completionTime"] as? String ?? terminalFailure?["lastTransitionTime"] as? String),
+                images: Self.images(in: spec), failureReason: failure?["reason"] as? String, failureMessage: failure?["message"] as? String))
         case .cronjobs:
             self = .cronJob(.init(active: (status["active"] as? [[String: Any]])?.count,
                 concurrencyPolicy: spec["concurrencyPolicy"] as? String,
-                lastSuccessful: DesktopCronJobTiming.timestamp(status["lastSuccessfulTime"] as? String)))
+                lastSuccessful: DesktopCronJobTiming.timestamp(status["lastSuccessfulTime"] as? String),
+                successfulHistoryLimit: spec["successfulJobsHistoryLimit"] as? Int ?? 3,
+                failedHistoryLimit: spec["failedJobsHistoryLimit"] as? Int ?? 1))
         default:
             return nil
         }
@@ -444,6 +675,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
     let annotations: [String: String]
     var pod: PodResult? = nil
     var owner: DesktopResourceReference? = nil
+    var controllerOwner: DesktopResourceReference? = nil
+    private(set) var hasUnresolvedController = false
     var access: DesktopRBACDetails? = nil
     var configurationReferences: Set<DesktopResourceReference> = []
     var serviceSelector: [String: String] = [:]
@@ -456,13 +689,37 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var eventDetail: DesktopEventDetail?
     var workloadProgress: DesktopWorkloadProgress?
     var workloadDetails: DesktopWorkloadDetails?
+    private(set) var workloadHealth: DesktopWorkloadHealth?
+    private(set) var batchStatus: DesktopBatchStatus?
     private var reportedStatus: StudioStatus?
 
-    var id: String { reference.uid ?? "\(namespace)/\(reference.name)" }
+    var id: String {
+        let prefix = [.jobs, .cronjobs].contains(reference.kind) ? reference.kind.rawValue + "/" : ""
+        return reference.uid ?? "\(prefix)\(namespace)/\(reference.name)"
+    }
     var namespace: String { reference.namespace }
     var cronSuspended: Bool { cronTiming?.suspended == true }
+    var batchCadence: String? { cronTiming?.cadenceDescription }
+    var jobRun: DesktopWorkloadDetails.JobRun? {
+        if case .job(let run) = workloadDetails { return run }
+        return nil
+    }
+    var cronJobOwner: DesktopResourceReference? { controllerOwner?.kind == .cronjobs ? controllerOwner : nil }
+    var jobSource: String {
+        if annotations["cronjob.kubernetes.io/instantiate"] == "manual" { return studioText("手动触发") }
+        return studioText(cronJobOwner == nil ? "独立 Job" : "定时调度")
+    }
     var presentationStatus: StudioStatus {
         pod?.presentationStatus ?? reportedStatus ?? .resource(status, warning: warning)
+    }
+
+    var workloadStatus: DesktopWorkloadStatus { workloadHealth?.status ?? .unknown }
+
+    var workloadRevision: Int? { annotations["deployment.kubernetes.io/revision"].flatMap(Int.init) }
+
+    var deploymentController: DesktopResourceReference? {
+        guard reference.kind == .replicasets, controllerOwner?.kind == .deployments else { return nil }
+        return controllerOwner
     }
 
     static func decode(_ data: Data, kind: DesktopResourceKind) throws -> [Self] {
@@ -521,7 +778,11 @@ struct DesktopResourceRow: Identifiable, Sendable {
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
         workloadProgress = .init(kind: kind, metadata: metadata, spec: spec, state: state)
+        if kind.hasReplicaWorkbench, let workloadProgress {
+            workloadHealth = .read(kind: kind, progress: workloadProgress, spec: spec, state: state)
+        }
         workloadDetails = .init(kind: kind, spec: spec, status: state, annotations: annotations)
+        batchStatus = DesktopBatchStatus(kind: kind, spec: spec, status: state)
         ready = pod?.ready ?? ""
         restarts = pod?.restartCount ?? 0
         node = kind == .pods ? spec["nodeName"] as? String : nil
@@ -557,16 +818,21 @@ struct DesktopResourceRow: Identifiable, Sendable {
            let template = jobSpec["template"] as? [String: Any], let podSpec = template["spec"] as? [String: Any] {
             configurationReferences = Self.configurationReferences(in: podSpec, namespace: namespace)
         }
-        if let references = metadata["ownerReferences"] as? [[String: Any]],
-           let value = references.first(where: { $0["controller"] as? Bool == true }) ?? references.first,
-           let spelling = value["kind"] as? String, let kind = DesktopResourceKind(spelling: spelling),
-           (value["apiVersion"] as? String).map({ apiVersion in
-               apiVersion.split(separator: "/").count == 2 ? apiVersion.hasPrefix(kind.apiGroup + "/") : kind.apiGroup.isEmpty
-           }) ?? true,
-           let name = value["name"] as? String {
-            owner = DesktopResourceReference(kind: kind, name: name,
-                                            namespace: kind.clusterScoped ? "" : namespace, uid: value["uid"] as? String)
+        if let references = metadata["ownerReferences"] as? [[String: Any]] {
+            let controller = references.first { $0["controller"] as? Bool == true }
+            controllerOwner = controller.flatMap { Self.ownerReference($0, namespace: namespace) }
+            hasUnresolvedController = controller != nil && controllerOwner == nil
+            owner = (controller ?? references.first).flatMap { Self.ownerReference($0, namespace: namespace) }
         }
+    }
+
+    private static func ownerReference(_ value: [String: Any], namespace: String) -> DesktopResourceReference? {
+        guard let spelling = value["kind"] as? String, let kind = DesktopResourceKind(spelling: spelling),
+              (value["apiVersion"] as? String).map({ apiVersion in
+                  apiVersion.split(separator: "/").count == 2 ? apiVersion.hasPrefix(kind.apiGroup + "/") : kind.apiGroup.isEmpty
+              }) ?? true,
+              let name = value["name"] as? String else { return nil }
+        return .init(kind: kind, name: name, namespace: kind.clusterScoped ? "" : namespace, uid: value["uid"] as? String)
     }
 
     func tableField(_ path: String) -> String? {
@@ -690,6 +956,96 @@ struct DesktopReadError: LocalizedError {
     }
 }
 
+enum DesktopPodState: CaseIterable, Hashable {
+    case ready, waiting, unready, failure, completed, terminating, unknown
+
+    init(_ row: DesktopResourceRow) {
+        let phase = row.pod?.health?.phase ?? row.pod?.phase
+        if phase == "Succeeded" { self = .completed }
+        else if phase == "Terminating" { self = .terminating }
+        else if row.presentationStatus.severity == .failure { self = .failure }
+        else if row.presentationStatus.severity == .healthy { self = .ready }
+        else if phase == "Pending" { self = .waiting }
+        else if row.presentationStatus.severity == .attention { self = .unready }
+        else { self = .unknown }
+    }
+
+    var title: String {
+        switch self {
+        case .ready: studioText("就绪")
+        case .waiting: studioText("等待")
+        case .unready: studioText("未就绪")
+        case .failure: studioText("故障")
+        case .completed: studioText("已完成")
+        case .terminating: studioText("终止中")
+        case .unknown: studioText("未知")
+        }
+    }
+}
+
+struct DesktopPodGroup: Identifiable {
+    let owner: DesktopResourceReference
+    let pods: [DesktopResourceRow]
+    let totalCount: Int
+
+    var id: DesktopResourceReference { owner }
+
+    var states: [DesktopPodState: Int] {
+        pods.reduce(into: [:]) { $0[DesktopPodState($1), default: 0] += 1 }
+    }
+
+    var prioritizedPods: [DesktopResourceRow] {
+        pods.filter { DesktopPodState($0) == .failure } + pods.filter { DesktopPodState($0) != .failure }
+    }
+
+    enum Section: Identifiable {
+        case group(DesktopPodGroup), pod(DesktopResourceRow)
+
+        enum ID: Hashable { case group(DesktopResourceReference), pod(DesktopResourceRow.ID) }
+
+        var id: ID {
+            switch self {
+            case .group(let group): .group(group.id)
+            case .pod(let pod): .pod(pod.id)
+            }
+        }
+    }
+
+    static func deploymentOwners(_ replicas: [DesktopResourceRow]) -> [DesktopResourceReference: DesktopResourceReference] {
+        replicas.reduce(into: [:]) { owners, replica in
+            guard replica.reference.kind == .replicasets, replica.reference.uid?.isEmpty == false,
+                  let deployment = replica.controllerOwner, deployment.kind == .deployments,
+                  deployment.uid?.isEmpty == false, deployment.namespace == replica.namespace else { return }
+            owners[replica.reference] = deployment
+        }
+    }
+
+    static func owner(for pod: DesktopResourceRow, deployments: [DesktopResourceReference: DesktopResourceReference])
+        -> DesktopResourceReference? {
+        guard let owner = pod.controllerOwner, owner.uid?.isEmpty == false, owner.namespace == pod.namespace else { return nil }
+        return deployments[owner] ?? owner
+    }
+
+    static func sections(visible: [DesktopResourceRow], all: [DesktopResourceRow],
+                         deployments: [DesktopResourceReference: DesktopResourceReference]) -> [Section] {
+        let totals = all.reduce(into: [DesktopResourceReference: Int]()) { counts, pod in
+            if let owner = owner(for: pod, deployments: deployments) { counts[owner, default: 0] += 1 }
+        }
+        var members: [DesktopResourceReference: [DesktopResourceRow]] = [:]
+        let keyed = visible.map { pod in
+            let owner = owner(for: pod, deployments: deployments)
+            if let owner { members[owner, default: []].append(pod) }
+            return (pod, owner)
+        }
+        var visited: Set<DesktopResourceReference> = []
+        return keyed.compactMap { pod, owner in
+            guard let owner, let count = totals[owner], count > 1, let pods = members[owner] else { return .pod(pod) }
+            guard visited.insert(owner).inserted else { return nil }
+            return .group(.init(owner: owner, pods: pods, totalCount: count))
+        }
+    }
+}
+
 enum DesktopResourceReader {
     // Types and metadata only. The version lets the inspector discard stale Secret key and reveal state.
     private static let secretTemplate = #"""
@@ -738,6 +1094,22 @@ enum DesktopResourceReader {
     static func text(_ arguments: [String], in connection: DesktopConnection,
                      namespace: [String] = []) async throws -> String {
         String(decoding: try await read(connection.command(arguments, namespace: namespace)), as: UTF8.self).trimmed
+    }
+
+    static func podYAML(_ resource: DesktopResourceReference, in connection: DesktopConnection) async throws -> String {
+        guard resource.kind == .pods, let uid = resource.uid, !uid.isEmpty,
+              KubernetesResourceKind.validName(resource.name), KubernetesResourceKind.validNamespace(resource.namespace)
+        else { throw ResourceMutationFailure.targetChanged }
+        let namespace = DesktopNamespace.named(resource.namespace).listArguments
+        let command = connection.command(["get", resource.qualifiedName, "-o", "json"], namespace: namespace)
+        let data = try await read(command)
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["kind"] as? String == "Pod", var metadata = object["metadata"] as? [String: Any],
+              metadata["uid"] as? String == uid, metadata["name"] as? String == resource.name,
+              metadata["namespace"] as? String == resource.namespace else { throw ResourceMutationFailure.targetChanged }
+        metadata.removeValue(forKey: "managedFields")
+        object["metadata"] = metadata
+        return try await ConfigurationYAMLParser.renderResource(JSONSerialization.data(withJSONObject: object))
     }
 
     static func secretKeys(for resource: DesktopResourceReference, in connection: DesktopConnection) async throws -> [String] {

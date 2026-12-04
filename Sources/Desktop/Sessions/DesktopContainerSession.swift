@@ -1,6 +1,23 @@
 import Combine
 import Foundation
 
+struct DesktopTerminalStatus: Equatable {
+    enum Phase: Equatable {
+        case idle, connecting, running, stopping, stopped, exited, interrupted, failed
+    }
+
+    let phase: Phase
+    let title: String
+
+    var issueSeverity: StudioStatusSeverity? {
+        switch phase {
+        case .failed: .failure
+        case .interrupted: .attention
+        default: nil
+        }
+    }
+}
+
 struct DesktopContainerRequest: Identifiable {
     let id = UUID()
     let action: DesktopContainerOperation
@@ -13,6 +30,7 @@ struct DesktopContainerRequest: Identifiable {
 @MainActor
 final class DesktopContainerSession: ObservableObject, Identifiable {
     let id = UUID()
+    let startedAt = Date()
     let request: DesktopContainerRequest
     let container: String
 
@@ -25,7 +43,7 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     private let maintenance: MaintenanceSessions
     private var process: DesktopPTY?
     private var screen = DesktopTerminalScreen()
-    private var stopped: String?
+    private var stopPhase: DesktopTerminalStatus.Phase?
     private var receivedOutput = false
 
     init(request: DesktopContainerRequest, container: String, maintenance: MaintenanceSessions) {
@@ -36,12 +54,13 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
 
     var title: String { request.target.title + " / " + container }
 
-    var presentationStatus: StudioStatus {
-        let severity: StudioStatusSeverity
-        if failed { severity = .failure }
-        else if !running { severity = .neutral }
-        else { severity = receivedOutput ? .healthy : .attention }
-        return StudioStatus(title: status, severity: severity)
+    var presentationStatus: DesktopTerminalStatus {
+        let phase: DesktopTerminalStatus.Phase
+        if let stopPhase { phase = stopPhase }
+        else if failed { phase = .failed }
+        else if !running { phase = .exited }
+        else { phase = receivedOutput ? .running : .connecting }
+        return .init(phase: phase, title: status)
     }
 
     func start(in selected: PodResult.Container) throws {
@@ -62,13 +81,14 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         process?.resize(columns: columns, rows: rows)
     }
 
-    func stop(_ reason: String = studioText("终端会话已停止")) {
+    func stop(_ reason: String? = nil) {
         guard running else { return }
-        stopped = reason
+        let message = reason ?? studioText("终端会话已停止")
+        stopPhase = reason == nil ? .stopped : .interrupted
         running = false
-        status = reason
+        status = message
         process?.stop()
-        record(reason, failed: false)
+        record(message, outcome: .stopped)
     }
 
     private func receive(_ data: Data) {
@@ -79,14 +99,14 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         if !receivedOutput, !display.text.trimmed.isEmpty {
             receivedOutput = true
             status = studioText("终端收到输出")
-            record(status, failed: false)
+            record(status, outcome: .succeeded)
         }
     }
 
     private func finished(_ exit: Int32) {
         running = false
         process = nil
-        if stopped != nil { return }
+        if stopPhase != nil { return }
         failed = exit != 0
         let diagnostic = display.text.lowercased()
         if exit == 0 { status = studioText("终端会话已结束") }
@@ -100,10 +120,10 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         } else if diagnostic.contains("unable to upgrade") || diagnostic.contains("error dialing backend") {
             status = studioText("无法建立容器连接，请查看终端输出。")
         } else { status = studioText("终端会话已退出（\(exit)）") }
-        record(status, failed: failed)
+        record(status, outcome: failed ? .failed : .succeeded)
     }
 
-    private func record(_ message: String, failed: Bool) {
-        maintenance.record(request.action.title, target: request.target, detail: container + " · " + message, failed: failed)
+    private func record(_ message: String, outcome: MaintenanceRecord.Outcome) {
+        maintenance.record(request.action.title, target: request.target, detail: container + " · " + message, outcome: outcome)
     }
 }

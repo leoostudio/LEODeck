@@ -3,12 +3,25 @@ import Foundation
 import SwiftUI
 
 struct DesktopConfigurationEdit: Identifiable {
+    enum Action {
+        case editResource(startsInYAML: Bool)
+        case addKey
+        case changeKey(ConfigurationKey)
+        case createTLS
+    }
+
+    let id = UUID()
+    let connection: DesktopConnection
+    let reference: DesktopResourceReference?
+    let workspaceNamespace: DesktopNamespace
+    let action: Action
+}
+
+struct DesktopConfigurationFocus {
     let id = UUID()
     let connection: DesktopConnection
     let reference: DesktopResourceReference
-    let workspaceNamespace: DesktopNamespace
-    let resource: KubernetesResource
-    let startsInYAML: Bool
+    let key: ConfigurationKey
 }
 
 struct DesktopTerminalAction: Identifiable {
@@ -22,6 +35,8 @@ struct DesktopTerminalAction: Identifiable {
 
 enum DesktopInspectorTab: String, CaseIterable, Identifiable {
     case overview = "概览"
+    case containers = "容器"
+    case logs = "日志"
     case data = "数据"
     case metadata = "元数据"
     case events = "事件"
@@ -64,19 +79,72 @@ enum DesktopInspectionSource: Equatable {
 
 enum DesktopSessionTab: String, CaseIterable, Identifiable {
     case logs = "容器日志"
-    case forwards = "端口转发"
-    case activity = "操作记录"
     case terminal = "终端会话"
     case localTerminal = "本地终端"
-    case aiAssistant = "AI 助手"
+    case forwards = "端口转发"
+    case activity = "操作记录"
 
     var id: Self { self }
+}
+
+enum DesktopSessionIssueTarget: Hashable {
+    case log(UUID, DesktopLogSession.Issue)
+    case container(UUID)
+    case localTerminal, localScope
+    case forward(UUID)
+    case activity(UUID)
+
+    var tab: DesktopSessionTab {
+        switch self {
+        case .log: .logs
+        case .container: .terminal
+        case .localTerminal, .localScope: .localTerminal
+        case .forward: .forwards
+        case .activity: .activity
+        }
+    }
+}
+
+struct DesktopSessionIssue: Identifiable, Equatable {
+    let target: DesktopSessionIssueTarget
+    let title: String
+    var scope: String? = nil
+    let reason: String
+    let severity: StudioStatusSeverity
+    var date: Date? = nil
+    var id: DesktopSessionIssueTarget { target }
+
+    private struct DuplicateKey: Hashable {
+        let tab: DesktopSessionTab
+        let title: String
+        let scope: String?
+        let reason: String
+        let severity: StudioStatusSeverity
+        let second: TimeInterval
+    }
+
+    private var duplicateKey: DuplicateKey? {
+        guard let date else { return nil }
+        return .init(tab: target.tab, title: title, scope: scope, reason: reason, severity: severity,
+                     second: floor(date.timeIntervalSinceReferenceDate))
+    }
+
+    static func duplicateOrdinals(in issues: [Self]) -> [ID: Int] {
+        let groups = Dictionary(grouping: issues, by: \.duplicateKey)
+        var ordinals: [ID: Int] = [:]
+        for (key, matches) in groups where key != nil && matches.count > 1 {
+            for (index, issue) in matches.enumerated() {
+                ordinals[issue.id] = index + 1
+            }
+        }
+        return ordinals
+    }
 }
 
 @MainActor
 final class DesktopWorkspace: ObservableObject {
     let maintenance: MaintenanceSessions
-    let aiAssistant = DesktopAIAssistant()
+    let aiAssistant: DesktopAIAssistant
     @Published private(set) var betaFeatures: Set<DesktopBetaFeature>
     @Published private(set) var connection: DesktopConnection?
     @Published private(set) var contextName: String?
@@ -86,11 +154,22 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var namespaces: [String] = []
     @Published private(set) var namespaceError: String?
     @Published private(set) var rows: [DesktopResourceRow] = []
+    @Published private(set) var batchStatusFilter: DesktopBatchStatus?
+    @Published private(set) var workloadStatusFilters: [DesktopResourceKind: DesktopWorkloadStatus] = [:]
+    @Published private(set) var replicaOwnershipFilter: DesktopReplicaOwnership?
+    @Published private(set) var expandedDeployments: Set<DesktopResourceReference> = []
+    @Published private(set) var workloadRelationsIssue: String?
+    @Published private(set) var hasCheckedReplicaOwnership = false
+    @Published private var replicasByDeployment: [DesktopResourceReference: [DesktopResourceRow]] = [:]
+    @Published private var visibleDeploymentReferences: Set<DesktopResourceReference> = []
+    @Published private(set) var batchExpandedPlans: Set<DesktopResourceRow.ID> = []
+    @Published private(set) var batchCollapsedMatches: Set<DesktopResourceRow.ID> = []
     @Published private(set) var listError: String?
     @Published private(set) var updatedAt: Date?
     @Published private(set) var watching = false
     @Published private(set) var watchIssue: String?
     @Published private(set) var podMetrics: [String: DesktopPodMetric] = [:]
+    @Published private(set) var podDeploymentOwners: [DesktopResourceReference: DesktopResourceReference] = [:]
     @Published private(set) var metricsIssue: String?
     @Published private(set) var loading = false
     @Published private(set) var logs: [DesktopLogSession] = []
@@ -121,12 +200,13 @@ final class DesktopWorkspace: ObservableObject {
     @Published var searchMode = DesktopSearchMode.contains
     @Published var invertSearch = false
     @Published var warningsOnly = false
+    @Published var groupPodsByWorkload = true
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
             if oldValue != selection, foundInspection == nil, xrayRequest == nil {
                 dismissRelationInspection()
-                if oldValue == nil || selection == nil { inspectorTab = .overview }
+                if kind == .pods || kind.hasReplicaWorkbench || oldValue == nil || selection == nil { inspectorTab = .overview }
             }
             if selection == nil, foundInspection == nil, xrayRequest == nil { compactInspectorOpen = false }
         }
@@ -135,6 +215,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var activeLog: DesktopLogSession.ID?
     @Published var sessionsVisible = false
     @Published var showingInspector = true
+    @Published private(set) var showingAssistant = false
     @Published var compactResourceLayout = false
     @Published var compactInspectorOpen = false
     @Published var showingSidebar = true
@@ -152,13 +233,20 @@ final class DesktopWorkspace: ObservableObject {
     @Published var nodeMaintenance: NodeMaintenanceRequest?
     @Published var resourceMutation: ResourceMutationRequest?
     @Published var configurationEdit: DesktopConfigurationEdit?
+    @Published private(set) var configurationFocus: DesktopConfigurationFocus?
     @Published var terminalAction: DesktopTerminalAction?
     @Published private(set) var localTerminal: DesktopLocalTerminalSession?
     @Published var containerRequest: DesktopContainerRequest?
     @Published private(set) var containerSessions: [DesktopContainerSession] = []
     @Published var activeContainerSession: UUID?
     @Published var maintenanceRequest: MaintenanceRequest?
-    @Published var sessionTab = DesktopSessionTab.logs
+    @Published var sessionTab = DesktopSessionTab.logs {
+        didSet {
+            if let sessionIssueDetail, sessionIssueDetail.tab != sessionTab { dismissSessionIssue() }
+        }
+    }
+    @Published var forwardDetailID: ForwardSession.ID?
+    @Published private(set) var sessionIssueDetail: DesktopSessionIssueTarget?
     var logSearchFocused = false
     var activitySearchFocused = false
     var resourceSearchActive = false
@@ -166,6 +254,7 @@ final class DesktopWorkspace: ObservableObject {
     private var namespaceScope: DesktopContextKey?
     private var namespacesByContext: [DesktopContextKey: DesktopNamespace] = [:]
     private var filledRequest: DesktopListRequest?
+    private var loadedBatchKinds: Set<DesktopResourceKind> = []
     private var pendingSelection: DesktopResourceReference?
     private var pendingMenuLog: (item: MenuDesktopLogSelection, connection: DesktopConnection)?
     private var closed = false
@@ -199,6 +288,9 @@ final class DesktopWorkspace: ObservableObject {
         let searchMode: DesktopSearchMode
         let invertSearch: Bool
         let warningsOnly: Bool
+        let batchStatus: DesktopBatchStatus?
+        let workloadStatus: DesktopWorkloadStatus?
+        let replicaOwnership: DesktopReplicaOwnership?
         let sortOrder: [DesktopTableSort]
         let tab: DesktopInspectorTab
     }
@@ -206,6 +298,7 @@ final class DesktopWorkspace: ObservableObject {
     init(maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences) {
         self.maintenance = maintenance
         betaFeatures = betaPreferences.enabled
+        aiAssistant = DesktopAIAssistant(isEnabled: betaPreferences.enabled.contains(.aiAssistant))
         betaUpdates = betaPreferences.$enabled.sink { [weak self] in self?.updateBetaFeatures($0) }
     }
 
@@ -222,6 +315,8 @@ final class DesktopWorkspace: ObservableObject {
         let disabled = betaFeatures.subtracting(enabled)
         betaFeatures = enabled
 
+        aiAssistant.setEnabled(enabled.contains(.aiAssistant))
+        if disabled.contains(.aiAssistant) { showingAssistant = false }
         if disabled.contains(.tools) {
             showingPulse = false
             closeAuxiliary()
@@ -257,9 +352,16 @@ final class DesktopWorkspace: ObservableObject {
 
     var request: DesktopListRequest? {
         connection.map {
-            .init(connection: $0, namespace: namespace, kind: kind, selector: labelSelector, owner: relatedOwner)
+            .init(connection: $0, namespace: namespace, kind: kind, selector: labelSelector, owner: relatedOwner,
+                  includesBatchResources: isBatchPage)
         }
     }
+
+    var isBatchPage: Bool { kind == .cronjobs }
+
+    var workloadStatusFilter: DesktopWorkloadStatus? { workloadStatusFilters[kind] }
+
+    var resourceTitle: String { isBatchPage ? studioText("批处理") : kind.title }
 
     var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
 
@@ -281,17 +383,36 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var isInspectorVisible: Bool {
-        showingInspector && !sessionPaneExpanded && canShowInspector && (!compactResourceLayout || compactInspectorOpen)
+        showingInspector && !showingAssistant && !sessionPaneExpanded && canShowInspector
+            && (!compactResourceLayout || compactInspectorOpen)
     }
 
-    var usesResourceList: Bool { hasResourceBrowser && !batchMode && !compactResourceLayout && isInspectorVisible }
+    var isAssistantVisible: Bool { shows(.aiAssistant) && showingAssistant && !sessionPaneExpanded && !showingCommandHistory }
+
+    var usesResourceList: Bool {
+        hasResourceBrowser && !batchMode && !compactResourceLayout && (isInspectorVisible || isAssistantVisible)
+    }
+
+    var usesPodGroups: Bool { kind == .pods && groupPodsByWorkload && !batchMode }
 
     func inspectSelection(tab: DesktopInspectorTab? = nil) {
         dismissRelationInspection()
         dismissFoundResource()
         if let tab { inspectorTab = tab }
+        showResourceInspector()
+    }
+
+    func showResourceInspector() {
+        showingAssistant = false
         showingInspector = true
         compactInspectorOpen = compactResourceLayout
+        sessionPaneExpanded = false
+    }
+
+    func closeRightPane() {
+        showingAssistant = false
+        compactInspectorOpen = false
+        if !compactResourceLayout { showingInspector = false }
     }
 
     @discardableResult
@@ -305,8 +426,7 @@ final class DesktopWorkspace: ObservableObject {
         if sessionPaneExpanded { sessionPaneExpanded = false }
         foundInspection = .init(target: row.reference, connection: connection, row: row, loadedRevision: revision)
         inspectorTab = .overview
-        showingInspector = true
-        compactInspectorOpen = compactResourceLayout
+        showResourceInspector()
         return true
     }
 
@@ -349,9 +469,7 @@ final class DesktopWorkspace: ObservableObject {
         relationHistory.append(.init(source: source, inspection: relationInspection, tab: inspectorTab, filters: filters))
         relationInspection = .init(target: target, connection: connection)
         inspectorTab = .overview
-        sessionPaneExpanded = false
-        showingInspector = true
-        compactInspectorOpen = compactResourceLayout
+        showResourceInspector()
     }
 
     func loadInspection(_ inspection: DesktopResourceInspection, from source: DesktopInspectionSource, revision: Int) async {
@@ -419,16 +537,94 @@ final class DesktopWorkspace: ObservableObject {
     private var filteredRows: [DesktopResourceRow] {
         let search = resourceSearch
         return rows.filter { row in
-            let abnormal = row.presentationStatus.needsAttention || row.warning || row.restarts > 0
+            let abnormal = row.reference.kind.hasReplicaWorkbench ? row.workloadStatus.severity.rawValue >= StudioStatusSeverity.attention.rawValue
+                : row.presentationStatus.needsAttention || row.warning || row.restarts > 0
             return (!warningsOnly || abnormal)
                 && search.matches(kind == .events ? [row.name, row.summary] : [row.name])
         }
     }
 
-    var visibleResourceCount: Int { filteredRows.count }
+    var visibleResourceCount: Int { isBatchPage ? matchingBatchRows.count : matchingWorkloadRows.count }
+
+    private var workloadInventory: [DesktopResourceRow] {
+        guard kind == .replicasets, let replicaOwnershipFilter else { return filteredRows }
+        return filteredRows.filter { replicaOwnership(of: $0) == replicaOwnershipFilter }
+    }
+
+    private var matchingWorkloadRows: [DesktopResourceRow] {
+        guard let workloadStatusFilter else { return workloadInventory }
+        return workloadInventory.filter { $0.workloadStatus == workloadStatusFilter }
+    }
+
+    var workloadStatusCounts: [DesktopWorkloadStatus: Int] {
+        workloadInventory.reduce(into: [:]) { $0[$1.workloadStatus, default: 0] += 1 }
+    }
+
+    var workloadResourceCount: String {
+        let total = filteredRows.count.formatted()
+        let matched = visibleResourceCount.formatted()
+        return total == matched ? studioText("\(total) 个资源") : studioText("显示 \(matched) / \(total) 个资源")
+    }
+
+    func replicaOwnership(of row: DesktopResourceRow) -> DesktopReplicaOwnership {
+        guard let controller = row.controllerOwner else { return row.hasUnresolvedController ? .other : .independent }
+        guard controller.kind == .deployments else { return .other }
+        return visibleDeploymentReferences.contains(controller) ? .managed : .unavailable
+    }
+
+    func filterWorkloadStatus(_ status: DesktopWorkloadStatus?) {
+        guard kind.hasReplicaWorkbench else { return }
+        workloadStatusFilters[kind] = status == workloadStatusFilter ? nil : status
+        reconcileWorkloadSelection(replacingInspection: true)
+    }
+
+    func filterReplicaOwnership(_ ownership: DesktopReplicaOwnership?) {
+        guard kind == .replicasets else { return }
+        replicaOwnershipFilter = ownership
+        reconcileWorkloadSelection(replacingInspection: true)
+    }
+
+    private func reconcileWorkloadSelection(replacingInspection: Bool = false) {
+        guard kind.hasReplicaWorkbench, !batchMode, pendingSelection == nil,
+              replacingInspection || (relationInspection == nil && foundInspection == nil) else { return }
+        let matches = visibleRows
+        if !matches.contains(where: { $0.id == selection }) {
+            dismissFoundResource()
+            dismissRelationInspection()
+            selection = matches.first?.id
+        }
+    }
+
+    func revisions(for deployment: DesktopResourceRow) -> DesktopDeploymentRevisions {
+        .init(deployment: deployment, replicas: replicasByDeployment[deployment.reference] ?? [])
+    }
+
+    func toggleDeployment(_ deployment: DesktopResourceReference) {
+        if expandedDeployments.remove(deployment) == nil { expandedDeployments.insert(deployment) }
+    }
+
+    func inspectReplica(_ replica: DesktopResourceRow, in deployment: DesktopResourceRow) {
+        guard kind == .deployments, !batchMode, let connection,
+              replica.deploymentController == deployment.reference,
+              visibleRows.contains(where: { $0.reference == deployment.reference }) else { return }
+        if relationInspection?.target == replica.reference { return }
+        dismissFoundResource()
+        dismissRelationInspection()
+        selection = deployment.id
+        inspectRelation(replica.reference, from: deployment.reference, in: connection)
+    }
 
     var visibleRows: [DesktopResourceRow] {
-        filteredRows.sorted { lhs, rhs in
+        if isBatchPage {
+            let outline = batchOutline
+            return outline.plans.flatMap { [$0.row] + (isBatchPlanExpanded($0.id) ? $0.runs : []) }
+                + outline.standalone + outline.ungrouped
+        }
+        return sortedRows(matchingWorkloadRows)
+    }
+
+    private func sortedRows(_ rows: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        rows.sorted { lhs, rhs in
             for comparator in sortOrder {
                 let isMetric = comparator.column?.kind == .cpu || comparator.column?.kind == .memory
                 let result = comparator.compare(lhs, rhs,
@@ -438,6 +634,112 @@ final class DesktopWorkspace: ObservableObject {
             }
             return false
         }
+    }
+
+    var batchStatusCounts: [DesktopBatchStatus: Int] {
+        filteredRows.reduce(into: [:]) { counts, row in
+            if let status = row.batchStatus { counts[status, default: 0] += 1 }
+        }
+    }
+
+    private var matchingBatchRows: [DesktopResourceRow] {
+        guard let batchStatusFilter else { return filteredRows }
+        return filteredRows.filter { $0.batchStatus == batchStatusFilter }
+    }
+
+    var batchOutline: DesktopBatchOutline {
+        .init(inventory: sortedRows(rows.filter { $0.reference.kind == .cronjobs }), matches: sortedRows(matchingBatchRows))
+    }
+
+    var batchResourceCount: String {
+        let matches = matchingBatchRows
+        let plans = matches.filter { $0.reference.kind == .cronjobs }.count
+        let jobs = matches.count - plans
+        if let batchStatusFilter {
+            return DesktopBatchStatus.schedules.contains(batchStatusFilter)
+                ? studioText("\(plans.formatted()) 个计划") : studioText("\(jobs.formatted()) 个 Job")
+        }
+        return [studioText("\(plans.formatted()) 个计划"), studioText("\(jobs.formatted()) 个 Job")].joined(separator: " · ")
+    }
+
+    private var expandsMatchingJobs: Bool {
+        batchStatusFilter.map { !DesktopBatchStatus.schedules.contains($0) } ?? !search.trimmed.isEmpty
+    }
+
+    func isBatchPlanExpanded(_ id: DesktopResourceRow.ID) -> Bool {
+        expandsMatchingJobs ? !batchCollapsedMatches.contains(id) : batchExpandedPlans.contains(id)
+    }
+
+    func toggleBatchPlan(_ id: DesktopResourceRow.ID) {
+        if expandsMatchingJobs {
+            if batchCollapsedMatches.remove(id) == nil { batchCollapsedMatches.insert(id) }
+        } else if batchExpandedPlans.remove(id) == nil {
+            batchExpandedPlans.insert(id)
+        }
+    }
+
+    func filterBatchStatus(_ status: DesktopBatchStatus?) {
+        guard isBatchPage else { return }
+        batchStatusFilter = status == batchStatusFilter ? nil : status
+        batchCollapsedMatches.removeAll()
+        if let row = selectedRow, matchingBatchRows.contains(where: { $0.id == row.id }) { revealBatchOwner(of: row) }
+        else { selectBatchRow(firstBatchMatch?.id) }
+    }
+
+    var firstBatchMatch: DesktopResourceRow? {
+        let ids = Set(matchingBatchRows.map(\.id))
+        return visibleRows.first { ids.contains($0.id) }
+    }
+
+    func selectBatchRow(_ id: DesktopResourceRow.ID?) {
+        guard id != selection || relationInspection != nil || foundInspection != nil else { return }
+        dismissRelationInspection()
+        dismissFoundResource()
+        selection = id
+        inspectorTab = .overview
+    }
+
+    func inspectBatchRelation(_ target: DesktopResourceReference, from source: DesktopResourceReference, in connection: DesktopConnection) {
+        guard !closed, self.connection == connection, inspectedResource == source else { return }
+        if isBatchPage, hasResourceBrowser, relationInspection == nil, foundInspection == nil,
+           let row = rows.first(where: { $0.reference == target }) {
+            if filterHidesBatchRow(row) {
+                batchStatusFilter = nil
+                batchCollapsedMatches.removeAll()
+            }
+            if !filteredRows.contains(where: { $0.id == row.id }) && !batchOutline.plans.contains(where: { $0.id == row.id }) {
+                search = ""
+                warningsOnly = false
+                invertSearch = false
+            }
+            revealBatchOwner(of: row)
+            selectBatchRow(row.id)
+            inspectSelection()
+        } else {
+            inspectRelation(target, from: source, in: connection)
+        }
+    }
+
+    private func filterHidesBatchRow(_ row: DesktopResourceRow) -> Bool {
+        if batchStatusFilter == nil || row.batchStatus == batchStatusFilter { return false }
+        return !batchOutline.plans.contains { $0.id == row.id }
+    }
+
+    private func revealBatchOwner(of row: DesktopResourceRow) {
+        guard let owner = row.cronJobOwner, let uid = owner.uid else { return }
+        batchExpandedPlans.insert(uid)
+        batchCollapsedMatches.remove(uid)
+    }
+
+    func hasBatchRuns(for plan: DesktopResourceReference, in connection: DesktopConnection) -> Bool {
+        isBatchPage && filledRequest == request && self.connection == connection && labelSelector.isEmpty
+            && loadedBatchKinds.contains(.jobs) && plan.kind == .cronjobs && plan.uid != nil
+            && (namespace == .all || namespace == .named(plan.namespace))
+    }
+
+    func batchRuns(for plan: DesktopResourceReference, in connection: DesktopConnection) -> [DesktopResourceRow]? {
+        guard hasBatchRuns(for: plan, in: connection) else { return nil }
+        return rows.filter { $0.cronJobOwner == plan }
     }
 
     func synchronize(with workbench: WorkbenchModel) {
@@ -492,6 +794,7 @@ final class DesktopWorkspace: ObservableObject {
         connectionGeneration = UUID()
         revision &+= 1
         connection = updated
+        expandedDeployments = []
         resetDiscovery()
         setBatchMode(false)
         relatedOwner = nil
@@ -503,6 +806,7 @@ final class DesktopWorkspace: ObservableObject {
         nodeMaintenance = nil
         resourceMutation = nil
         configurationEdit = nil
+        configurationFocus = nil
         maintenanceRequest = nil
         containerRequest = nil
         terminalAction = nil
@@ -532,6 +836,8 @@ final class DesktopWorkspace: ObservableObject {
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
         namespace = value
+        configurationFocus = nil
+        expandedDeployments = []
         navigationIssue = nil
         relatedOwner = nil
         pendingSelection = nil
@@ -562,6 +868,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func changeKind(_ value: DesktopResourceKind, preservingPage: Bool = false) {
+        let value: DesktopResourceKind = value == .jobs ? .cronjobs : value
         guard value != kind || relatedOwner != nil else { return }
         if value != kind, showsResource(kind) {
             previousKinds.removeAll { $0 == kind }
@@ -569,6 +876,7 @@ final class DesktopWorkspace: ObservableObject {
         }
         setBatchMode(false)
         kind = value
+        configurationFocus = nil
         navigationIssue = nil
         relatedOwner = nil
         pendingSelection = nil
@@ -578,6 +886,7 @@ final class DesktopWorkspace: ObservableObject {
         searchMode = .contains
         invertSearch = false
         warningsOnly = false
+        batchStatusFilter = nil
         sortOrder = [.init()]
         clearResult(preservingPage: preservingPage)
     }
@@ -596,8 +905,96 @@ final class DesktopWorkspace: ObservableObject {
         sessionsVisible = true
     }
 
+    var sessionIssues: [DesktopSessionIssue] {
+        var issues: [DesktopSessionIssue] = []
+        for log in logs.reversed() {
+            for kind in DesktopLogSession.Issue.allCases {
+                if let issue = log.issue(kind) {
+                    let container = log.container.isEmpty ? studioText("所有容器") : log.container
+                    let instance = log.previous ? studioText("上次") : studioText("当前")
+                    let scope = [log.connection.context.name, log.target.namespace, container, instance].joined(separator: " / ")
+                    issues.append(.init(target: .log(log.id, kind), title: log.target.name, scope: scope,
+                                        reason: issue.status.title, severity: issue.status.severity))
+                }
+            }
+        }
+        for terminal in containerSessions.reversed() {
+            let status = terminal.presentationStatus
+            if let severity = status.issueSeverity {
+                let target = terminal.request.target
+                let scope = [target.connection.context.name, target.resource.namespace, terminal.request.action.title].joined(separator: " / ")
+                issues.append(.init(target: .container(terminal.id), title: target.resource.name + " / " + terminal.container,
+                                    scope: scope, reason: status.title, severity: severity, date: terminal.startedAt))
+            }
+        }
+        if let terminal = localTerminal {
+            let status = terminal.presentationStatus
+            if let severity = status.issueSeverity {
+                issues.append(.init(target: .localTerminal, title: studioText("本地终端"), reason: status.title, severity: severity))
+            }
+            if let warning = terminal.scopeWarning {
+                issues.append(.init(target: .localScope, title: studioText("本地终端"), reason: warning.title, severity: .attention))
+            }
+        }
+        for forward in maintenance.failedForwards {
+            let target = forward.target
+            let local = forward.address ?? forward.ports.local.map { "127.0.0.1:\($0)" } ?? studioText("自动端口")
+            let scope = [target.connection.context.name, target.resource.namespace, local + " → " + forward.ports.remote].joined(separator: " / ")
+            issues.append(.init(target: .forward(forward.id), title: target.argument, scope: scope,
+                                reason: forward.statusText, severity: .failure, date: forward.startedAt))
+        }
+        for record in maintenance.records where record.failed || record.outcome == .attention {
+            issues.append(.init(target: .activity(record.id), title: record.action, scope: record.target,
+                                reason: record.detail, severity: record.failed ? .failure : .attention, date: record.date))
+        }
+        // Swift's stable sort preserves the newest-first order within each category and severity.
+        return issues.sorted { $0.severity.rawValue > $1.severity.rawValue }
+    }
+
+    lazy var sessionIssueUpdates: AnyPublisher<[DesktopSessionIssue], Never> = {
+        let sessionUpdates = $logs.combineLatest($containerSessions, $localTerminal)
+            .map { logs, containers, local -> AnyPublisher<Void, Never> in
+                var updates = logs.map(\.issueUpdates)
+                updates += containers.map { terminal in
+                    terminal.$status.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher()
+                }
+                if let local {
+                    updates.append(local.$status.combineLatest(local.$scopeIssue).dropFirst().map { _ in () }.eraseToAnyPublisher())
+                }
+                return Publishers.MergeMany(updates).prepend(()).eraseToAnyPublisher()
+            }
+            .switchToLatest().eraseToAnyPublisher()
+        return Publishers.MergeMany(
+            sessionUpdates,
+            maintenance.$forwards.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            maintenance.$records.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        // @Published emits before its property changes. Read the combined snapshot on the next run loop turn.
+        .receive(on: DispatchQueue.main)
+        .map { [weak self] _ in self?.sessionIssues ?? [] }
+        .removeDuplicates()
+        .eraseToAnyPublisher()
+    }()
+
+    @discardableResult
+    func showSessionIssue(_ target: DesktopSessionIssueTarget) -> Bool {
+        guard !closed, sessionIssues.contains(where: { $0.target == target }) else { return false }
+        closeCommandHistory()
+        switch target {
+        case .log(let id, _): activeLog = id
+        case .container(let id): activeContainerSession = id
+        case .forward(let id): forwardDetailID = id
+        default: break
+        }
+        sessionIssueDetail = target
+        showSessions(target.tab)
+        return true
+    }
+
+    func dismissSessionIssue() { sessionIssueDetail = nil }
+
     private func aiScope(for pod: DesktopResourceReference, connection: DesktopConnection) -> AIPodScope? {
-        guard !closed, connection == self.connection, pod.kind == .pods, pod.uid?.isEmpty == false,
+        guard shows(.aiAssistant), !closed, connection == self.connection, pod.kind == .pods, pod.uid?.isEmpty == false,
               KubernetesResourceKind.validName(pod.name), Self.validNamespace(pod.namespace),
               namespace == .all || namespace == .named(pod.namespace) else { return nil }
         return .init(connection: connection, workspaceNamespace: namespace, pod: pod)
@@ -610,17 +1007,34 @@ final class DesktopWorkspace: ObservableObject {
     func analyzePod(_ row: DesktopResourceRow, connection: DesktopConnection) {
         guard canAnalyzePod(row, connection: connection), let scope = aiScope(for: row.reference, connection: connection) else { return }
         aiAssistant.open(scope)
-        showSessions(.aiAssistant)
+        showAssistant()
     }
 
-    func analyzeLog(_ session: DesktopLogSession, text: String, selected: Bool) {
+    func analyzeLog(_ session: DesktopLogSession, text: String, selectedLines: [Int]?) {
         guard logs.contains(where: { $0 === session }), session.isInScope,
               let scope = aiScope(for: session.target, connection: session.connection),
-              let log = AILogEvidence(text: text, container: session.container, previous: session.previous,
-                                      range: session.range, sessionID: session.id, selected: selected,
-                                      bufferTruncated: session.truncated) else { return }
+              let log = session.aiEvidence(text: text, selectedLines: selectedLines) else { return }
         aiAssistant.open(scope, log: log)
-        showSessions(.aiAssistant)
+        activeLog = session.id
+        showSessions(.logs)
+        showAssistant()
+    }
+
+    func showAssistant() {
+        guard shows(.aiAssistant), !closed else { return }
+        closeCommandHistory()
+        sessionPaneExpanded = false
+        showingAssistant = true
+    }
+
+    func analyzeInspectedPod() {
+        guard let connection, let row = relationInspection?.row ?? foundInspection?.row ?? xrayRow ?? selectedRow else { return }
+        analyzePod(row, connection: connection)
+    }
+
+    var canAnalyzeInspectedPod: Bool {
+        guard let connection, let row = relationInspection?.row ?? foundInspection?.row ?? xrayRow ?? selectedRow else { return false }
+        return canAnalyzePod(row, connection: connection)
     }
 
     func canRevealAIScope(_ scope: AIPodScope) -> Bool {
@@ -636,23 +1050,21 @@ final class DesktopWorkspace: ObservableObject {
             guard inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.workspaceNamespace) else { return false }
         }
         inspectorTab = tab
-        showingInspector = true
-        compactInspectorOpen = compactResourceLayout
-        sessionPaneExpanded = false
+        showResourceInspector()
         return true
     }
 
-    func canRevealAILog(_ log: AILogEvidence, scope: AIPodScope) -> Bool {
-        canRevealAIScope(scope) && logs.contains {
+    @discardableResult
+    func revealAILog(_ log: AILogEvidence, scope: AIPodScope) -> Bool {
+        guard canRevealAIScope(scope), let session = logs.first(where: {
             $0.id == log.sessionID && $0.connection == scope.connection && $0.target == scope.pod
                 && $0.isInScope && $0.container == log.container && $0.previous == log.previous
-        }
-    }
-
-    func revealAILog(_ log: AILogEvidence, scope: AIPodScope) {
-        guard canRevealAILog(log, scope: scope) else { return }
-        activeLog = log.sessionID
+        }), let anchor = log.anchor, session.reveal(anchor) else { return false }
+        closeCommandHistory()
+        sessionPaneExpanded = false
+        activeLog = session.id
         showSessions(.logs)
+        return true
     }
 
     func toggleSessions() {
@@ -666,6 +1078,8 @@ final class DesktopWorkspace: ObservableObject {
     func hideSessions() {
         sessionsVisible = false
         sessionPaneExpanded = false
+        forwardDetailID = nil
+        dismissSessionIssue()
     }
 
     func sessionLaunchIssue(for target: MaintenanceTarget? = nil) -> String? {
@@ -745,17 +1159,46 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentConfiguration(_ row: DesktopResourceRow, startsInYAML: Bool = false) {
+        presentConfiguration(row, action: .editResource(startsInYAML: startsInYAML))
+    }
+
+    func presentConfiguration(_ row: DesktopResourceRow, action: DesktopConfigurationEdit.Action) {
         guard !readOnly, let connection, filledRequest == request, row.reference.uid != nil,
-              let kind = row.reference.kind.configurationKind, Self.validNamespace(row.namespace),
+              row.reference.kind.configurationKind != nil, Self.validNamespace(row.namespace),
               namespace == .all || namespace == .named(row.namespace),
               rows.contains(where: { $0.id == row.id }) else { return }
         configurationEdit = .init(connection: connection, reference: row.reference, workspaceNamespace: namespace,
-                                  resource: .init(kind: kind, name: row.reference.name), startsInYAML: startsInYAML)
+                                  action: action)
+    }
+
+    func presentTLSSecretCreation() {
+        guard !closed, !readOnly, let connection, kind == .secrets, hasResourceBrowser else { return }
+        configurationEdit = .init(connection: connection, reference: nil, workspaceNamespace: namespace, action: .createTLS)
     }
 
     func configurationIsCurrent(_ edit: DesktopConfigurationEdit) -> Bool {
         !closed && connection == edit.connection && namespace == edit.workspaceNamespace
-            && configurationEdit?.id == edit.id
+            && kind == (edit.reference?.kind ?? .secrets) && configurationEdit?.id == edit.id
+    }
+
+    func completeConfiguration(_ edit: DesktopConfigurationEdit, reference: DesktopResourceReference, key: ConfigurationKey?) {
+        guard configurationIsCurrent(edit) else { return }
+        configurationEdit = nil
+        if edit.reference == nil { navigate(to: reference, awaitingRefresh: true) }
+        if let key {
+            inspectorTab = .data
+            configurationFocus = .init(connection: edit.connection, reference: reference, key: key)
+        }
+        let target = MaintenanceTarget(connection: edit.connection, resource: reference)
+        maintenance.record(studioText(edit.reference == nil ? "新建 TLS Secret" : "编辑配置"), target: target,
+                           detail: studioText("已保存"), failed: false)
+        maintenance.workloadChanged.send(target)
+    }
+
+    func takeConfigurationFocus(for reference: DesktopResourceReference, in connection: DesktopConnection) -> ConfigurationKey? {
+        guard let focus = configurationFocus, reference == focus.reference, connection == focus.connection else { return nil }
+        configurationFocus = nil
+        return focus.key
     }
 
     func matches(_ target: DesktopConnection, workbench: WorkbenchModel) -> Bool {
@@ -798,7 +1241,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var batchSelection: BatchResourceSelection {
-        .init(marks: batchMarks, visibleRows: filteredRows)
+        .init(marks: batchMarks, visibleRows: isBatchPage || kind.hasReplicaWorkbench ? visibleRows : filteredRows)
     }
 
     func presentBatch(_ action: BatchAction) {
@@ -886,11 +1329,13 @@ final class DesktopWorkspace: ObservableObject {
         localTerminal?.synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
     }
 
-    func navigate(to resource: DesktopResourceReference, remember: Bool = false) {
+    func navigate(to resource: DesktopResourceReference, remember: Bool = false, awaitingRefresh: Bool = false) {
         guard showsResource(resource.kind) else { return }
         if remember, let request, let selected = selectedRow?.reference {
             history.append(.init(request: request, resource: selected, search: search, searchMode: searchMode, invertSearch: invertSearch,
-                                 warningsOnly: warningsOnly, sortOrder: sortOrder, tab: inspectorTab))
+                                 warningsOnly: warningsOnly, batchStatus: batchStatusFilter, workloadStatus: workloadStatusFilter,
+                                 replicaOwnership: kind == .replicasets ? replicaOwnershipFilter : nil,
+                                 sortOrder: sortOrder, tab: inspectorTab))
             canNavigateBack = true
         }
         restoringTab = nil
@@ -901,10 +1346,13 @@ final class DesktopWorkspace: ObservableObject {
         }
         search = ""
         warningsOnly = false
+        batchStatusFilter = nil
+        workloadStatusFilters[kind] = nil
+        if kind == .replicasets { replicaOwnershipFilter = nil }
         applyLabels("")
         pendingSelection = resource
         inspectSelection()
-        selectPending(reportMissing: filledRequest == request)
+        selectPending(reportMissing: !awaitingRefresh && filledRequest == request)
     }
 
     func navigateBack() {
@@ -921,6 +1369,9 @@ final class DesktopWorkspace: ObservableObject {
         searchMode = step.searchMode
         invertSearch = step.invertSearch
         warningsOnly = step.warningsOnly
+        batchStatusFilter = step.batchStatus
+        workloadStatusFilters[kind] = step.workloadStatus
+        if kind == .replicasets { replicaOwnershipFilter = step.replicaOwnership }
         sortOrder = step.sortOrder
         navigationIssue = nil
         restoringTab = step.tab
@@ -987,6 +1438,7 @@ final class DesktopWorkspace: ObservableObject {
         xraySelection = row.reference
         xrayRow = row
         xrayIssue = nil
+        showingAssistant = false
         showingInspector = true
         compactInspectorOpen = false
         inspectorTab = .overview
@@ -1107,6 +1559,10 @@ final class DesktopWorkspace: ObservableObject {
         watching = false
         loading = true
         defer { if current(request, revision: revision) { loading = false } }
+        if request.includesBatchResources {
+            await loadBatchResources(request, revision: revision)
+            return
+        }
         do {
             let result = try await Self.fetch(request)
             guard current(request, revision: revision) else { return }
@@ -1115,6 +1571,45 @@ final class DesktopWorkspace: ObservableObject {
             guard current(request, revision: revision) else { return }
             if filledRequest != request { rows = [] }
             listError = error.localizedDescription
+        }
+    }
+
+    private func loadBatchResources(_ request: DesktopListRequest, revision: Int) async {
+        async let planList = Self.readBatchResources(.cronjobs, request: request)
+        async let jobList = Self.readBatchResources(.jobs, request: request)
+        let (plans, jobs) = await (planList, jobList)
+        guard current(request, revision: revision) else { return }
+        let issue = [plans.issue, jobs.issue].compactMap { $0 }.joined(separator: "\n")
+        loadedBatchKinds.removeAll()
+        if plans.issue == nil { loadedBatchKinds.insert(.cronjobs) }
+        if jobs.issue == nil { loadedBatchKinds.insert(.jobs) }
+        if loadedBatchKinds.isEmpty {
+            listError = issue
+            return
+        }
+        let firstLoad = filledRequest != request
+        let result = plans.rows + jobs.rows
+        apply(result, request: request, issue: issue.isEmpty ? nil : issue)
+        if firstLoad, batchExpandedPlans.isEmpty,
+           let plan = batchOutline.plans.first(where: { !$0.runs.isEmpty }) {
+            batchExpandedPlans.insert(plan.id)
+        }
+        if !batchMode, pendingSelection == nil {
+            if let row = selectedRow, filterHidesBatchRow(row) {
+                selectBatchRow(firstBatchMatch?.id)
+            } else if selection == nil {
+                selectBatchRow(firstBatchMatch?.id)
+            }
+        }
+    }
+
+    private nonisolated static func readBatchResources(_ kind: DesktopResourceKind, request: DesktopListRequest) async
+        -> (rows: [DesktopResourceRow], issue: String?) {
+        do {
+            return (try await DesktopResourceReader.list(kind, in: request.connection, namespace: request.namespace,
+                                                         selector: request.selector), nil)
+        } catch {
+            return ([], kind.title + " · " + error.localizedDescription)
         }
     }
 
@@ -1129,6 +1624,46 @@ final class DesktopWorkspace: ObservableObject {
             guard current(request, revision: revision) else { return }
             podMetrics = [:]
             metricsIssue = error.localizedDescription
+        }
+    }
+
+    func loadPodDeploymentOwners(_ request: DesktopListRequest, revision: Int) async {
+        guard current(request, revision: revision), request.kind == .pods else { return }
+        // Listing can be denied independently of Pods. Direct controller references still support grouping.
+        let replicas = try? await DesktopResourceReader.list(.replicasets, in: request.connection, namespace: request.namespace)
+        guard current(request, revision: revision) else { return }
+        let owners = DesktopPodGroup.deploymentOwners(replicas ?? [])
+        if podDeploymentOwners != owners { podDeploymentOwners = owners }
+    }
+
+    func loadWorkloadRelations(_ request: DesktopListRequest, revision: Int) async {
+        guard current(request, revision: revision), request.kind.hasReplicaWorkbench else { return }
+        let counterpart: DesktopResourceKind = request.kind == .deployments ? .replicasets : .deployments
+        do {
+            let inventory = try await DesktopResourceReader.list(counterpart, in: request.connection, namespace: request.namespace)
+            guard current(request, revision: revision) else { return }
+            if request.kind == .deployments {
+                var grouped: [DesktopResourceReference: [DesktopResourceRow]] = [:]
+                for replica in inventory {
+                    guard let owner = replica.deploymentController, owner.uid?.isEmpty == false,
+                          owner.namespace == replica.namespace else { continue }
+                    grouped[owner, default: []].append(replica)
+                }
+                replicasByDeployment = grouped
+            } else {
+                visibleDeploymentReferences = Set(inventory.map(\.reference).filter { $0.uid?.isEmpty == false })
+                hasCheckedReplicaOwnership = true
+                reconcileWorkloadSelection()
+            }
+            workloadRelationsIssue = nil
+        } catch {
+            guard current(request, revision: revision) else { return }
+            if request.kind == .replicasets {
+                visibleDeploymentReferences.removeAll()
+                hasCheckedReplicaOwnership = true
+                reconcileWorkloadSelection()
+            }
+            workloadRelationsIssue = error.localizedDescription
         }
     }
 
@@ -1184,14 +1719,21 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    private func apply(_ result: [DesktopResourceRow], request: DesktopListRequest) {
+    private func apply(_ result: [DesktopResourceRow], request: DesktopListRequest, issue: String? = nil) {
+        let firstLoad = filledRequest != request
+        let hadSelection = selection != nil
         rows = result
         if !batchMarks.isEmpty { batchMarks.formIntersection(result.map(\.id)) }
         filledRequest = request
-        listError = nil
+        listError = issue
         updatedAt = Date()
         if let selection, !result.contains(where: { $0.id == selection }) { self.selection = nil }
-        selectPending(reportMissing: true)
+        if pendingSelection != nil {
+            selectPending(reportMissing: true, refreshedBatch: request.includesBatchResources)
+        } else if kind.hasReplicaWorkbench, firstLoad || hadSelection || workloadStatusFilter != nil
+            || (kind == .replicasets && replicaOwnershipFilter != nil) {
+            reconcileWorkloadSelection()
+        }
     }
 
     func canOpenLog(_ row: DesktopResourceRow) -> Bool {
@@ -1257,6 +1799,9 @@ final class DesktopWorkspace: ObservableObject {
         closeXRay()
         updateLogScopes()
         clearBatchMarks()
+        batchExpandedPlans.removeAll()
+        batchCollapsedMatches.removeAll()
+        loadedBatchKinds.removeAll()
         rows = []
         filledRequest = nil
         listError = nil
@@ -1264,6 +1809,11 @@ final class DesktopWorkspace: ObservableObject {
         watching = false
         watchIssue = nil
         podMetrics = [:]
+        podDeploymentOwners = [:]
+        replicasByDeployment = [:]
+        visibleDeploymentReferences = []
+        workloadRelationsIssue = nil
+        hasCheckedReplicaOwnership = false
         metricsIssue = nil
         loading = false
         selection = nil
@@ -1288,16 +1838,23 @@ final class DesktopWorkspace: ObservableObject {
         !closed && !Task.isCancelled && request == pending && self.revision == revision
     }
 
-    private func selectPending(reportMissing: Bool) {
+    private func selectPending(reportMissing: Bool, refreshedBatch: Bool = false) {
         guard let pendingSelection else { return }
         guard let row = rows.first(where: { row in
             row.reference.kind == pendingSelection.kind && row.reference.name == pendingSelection.name
                 && row.namespace == pendingSelection.namespace
                 && (pendingSelection.uid == nil || row.reference.uid == pendingSelection.uid)
         }) else {
-            if reportMissing { navigationIssue = studioText("关联资源不存在、已被替换或当前不可见。") }
+            if reportMissing, !isBatchPage || loadedBatchKinds.contains(pendingSelection.kind) {
+                navigationIssue = studioText("关联资源不存在、已被替换或当前不可见。")
+                if refreshedBatch {
+                    self.pendingSelection = nil
+                    restoringTab = nil
+                }
+            }
             return
         }
+        if isBatchPage { revealBatchOwner(of: row) }
         selection = row.id
         if let restoringTab { inspectorTab = restoringTab }
         restoringTab = nil

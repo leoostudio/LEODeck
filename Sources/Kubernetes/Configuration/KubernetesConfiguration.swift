@@ -21,6 +21,11 @@ enum ConfigurationSection: String, CaseIterable, Hashable {
     case data, binaryData
 }
 
+struct ConfigurationKey: Hashable {
+    let section: ConfigurationSection
+    let name: String
+}
+
 enum ConfigurationFormat: String, Hashable {
     case text = "文本"
     case base64 = "Base64"
@@ -32,6 +37,8 @@ struct ConfigurationEntry: Identifiable {
     let format: ConfigurationFormat
     var key: String
     var value: String
+
+    var configurationKey: ConfigurationKey { .init(section: section, name: key) }
 }
 
 struct ConfigurationChange: Identifiable {
@@ -172,6 +179,39 @@ struct KubernetesConfiguration: Decodable {
         return maps
     }
 
+    func reviewEntry(_ entry: ConfigurationEntry, replacing key: ConfigurationKey?) throws -> ConfigurationReview {
+        guard !metadata.uid.isEmpty, !metadata.resourceVersion.isEmpty else { throw ConfigurationFailure.conflict }
+        guard immutable != true else { throw ConfigurationFailure.immutable }
+        guard !isSecret || entry.section == .data else { throw ConfigurationFailure.invalidKey }
+        if let key {
+            guard key == entry.configurationKey, values(in: key.section)[key.name] != nil else {
+                throw ConfigurationFailure.conflict
+            }
+        } else if data?[entry.key] != nil || binaryData?[entry.key] != nil {
+            throw ConfigurationFailure.duplicateKey
+        }
+        let newValue = try encodedData([entry])[entry.section]?[entry.key]
+        guard let newValue else { throw ConfigurationFailure.invalidKey }
+        let oldValue = values(in: entry.section)[entry.key]
+        if let oldValue, oldValue.utf8.elementsEqual(newValue.utf8) { throw ConfigurationFailure.unchanged }
+
+        let sectionPath = "/" + entry.section.rawValue
+        let sectionExists = entry.section == .data ? data != nil : binaryData != nil
+        let change = sectionExists
+            ? PatchOperation(op: key == nil ? "add" : "replace", path: sectionPath + "/" + entry.key, value: .string(newValue))
+            : PatchOperation(op: "add", path: sectionPath, value: .map([entry.key: newValue]))
+        let operations = [
+            PatchOperation(op: "test", path: "/metadata/uid", value: .string(metadata.uid)),
+            PatchOperation(op: "test", path: "/metadata/resourceVersion", value: .string(metadata.resourceVersion)),
+            change
+        ]
+        // Preserve the operation in the review while keeping Secret values out of the diff.
+        let diff = ConfigurationChange(section: entry.section, key: entry.key,
+                                       old: isSecret ? oldValue.map { _ in "" } : oldValue, new: isSecret ? "" : newValue)
+        return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
+                                   name: metadata.name, namespace: metadata.namespace, input: try JSONEncoder().encode(operations))
+    }
+
     private func values(in section: ConfigurationSection) -> [String: String] {
         (section == .data ? data : binaryData) ?? [:]
     }
@@ -185,6 +225,44 @@ struct ConfigurationReview {
     fileprivate let name: String
     fileprivate let namespace: String
     fileprivate let input: Data
+
+    func hidingSecretValues() -> Self {
+        .init(changes: changes.map {
+            .init(section: $0.section, key: $0.key, old: $0.old.map { _ in "" }, new: $0.new.map { _ in "" })
+        }, operation: operation, secretType: secretType, kind: kind, name: name, namespace: namespace, input: input)
+    }
+}
+
+enum ConfigurationTLSMaterial {
+    static let type = "kubernetes.io/tls"
+    static let certificate = ConfigurationKey(section: .data, name: "tls.crt")
+    static let privateKey = ConfigurationKey(section: .data, name: "tls.key")
+    static let maximumFileSize = 1024 * 1024
+
+    static func validate(certificate: Data, key: Data) async throws {
+        guard certificate.count + key.count <= maximumFileSize else { throw ConfigurationFailure.tlsMaterialTooLarge }
+        async let certificatePublicKey = publicKey(arguments: ["x509", "-inform", "PEM", "-pubkey", "-noout"],
+                                                   input: certificate, failure: .invalidTLSCertificate)
+        async let privatePublicKey = publicKey(arguments: ["pkey", "-inform", "PEM", "-pubout", "-passin", "pass:"],
+                                               input: key, failure: .invalidTLSPrivateKey)
+        let (cert, privateKey) = try await (certificatePublicKey, privatePublicKey)
+        guard cert == privateKey else { throw ConfigurationFailure.mismatchedTLSKey }
+    }
+
+    private static func publicKey(arguments: [String], input: Data, failure: ConfigurationFailure) async throws -> Data {
+        let command = Command(executable: "/usr/bin/openssl", arguments: arguments, environment: [:])
+        let result = try await CommandRunner.runInMemory(command, input: input, timeout: 5, outputLimit: 16 * 1024)
+        if !result.succeeded {
+            let detail = result.errorText.lowercased()
+            if ["unsupported algorithm", "unsupported public key algorithm", "unsupported private key algorithm"]
+                .contains(where: detail.contains) {
+                throw ConfigurationFailure.unsupportedTLSAlgorithm
+            }
+            throw failure
+        }
+        guard !result.truncated, !result.stdout.isEmpty else { throw failure }
+        return result.stdout
+    }
 }
 
 private struct ConfigurationManifest: Encodable {
@@ -244,6 +322,8 @@ enum ConfigurationFailure: LocalizedError {
     case read, conflict, alreadyExists, permission, readOnly, write, uncertainWrite
     case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
     case yamlImportKind, yamlImportNamespace, yamlDuplicateResource, yamlTooLarge
+    case invalidTLSCertificate, invalidTLSPrivateKey, unsupportedTLSAlgorithm, mismatchedTLSKey
+    case invalidTLSFile, tlsMaterialTooLarge, missingSecretValue
 
     var errorDescription: String? {
         switch self {
@@ -270,6 +350,13 @@ enum ConfigurationFailure: LocalizedError {
         case .yamlImportNamespace: studioText("YAML 中的 Namespace 与当前 Namespace 不一致。")
         case .yamlDuplicateResource: studioText("清单中同一个资源出现多次。请合并后重新导入。")
         case .yamlTooLarge: studioText("YAML 超过 16 MB。请分批导入或导出。")
+        case .invalidTLSCertificate: studioText("证书必须是有效的 PEM 文件。")
+        case .invalidTLSPrivateKey: studioText("私钥必须是有效且未加密的 PEM 文件。")
+        case .unsupportedTLSAlgorithm: studioText("macOS 的 OpenSSL 无法验证此 TLS 密钥算法。")
+        case .mismatchedTLSKey: studioText("证书与私钥不匹配。请选择同一对文件。")
+        case .invalidTLSFile: studioText("无法读取文件。请选择不超过 1 MiB 的 PEM 文件。")
+        case .tlsMaterialTooLarge: studioText("证书和私钥的总大小不能超过 1 MiB。")
+        case .missingSecretValue: studioText("请输入 Secret 值，或选择保存为空值。")
         }
     }
 }

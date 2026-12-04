@@ -36,6 +36,18 @@ struct DesktopResourceColumn: Codable, Identifiable, Hashable, Sendable {
         case .summary: 140
         }
     }
+
+    func preferredWidth(for resource: DesktopResourceKind) -> CGFloat {
+        if resource.hasReplicaWorkbench {
+            switch kind {
+            case .status: return 50
+            case .ready, .summary: return 79
+            case .created: return 65
+            default: break
+            }
+        }
+        return kind == .status && resource == .pods ? 58 : preferredWidth
+    }
 }
 
 struct DesktopColumnLayout: Codable, Equatable, Sendable {
@@ -45,6 +57,10 @@ struct DesktopColumnLayout: Codable, Equatable, Sendable {
 
     static func defaults(_ kind: DesktopResourceKind, status: Bool = true, details: Bool = true, age: Bool = true)
         -> [DesktopResourceColumn] {
+        if kind.hasReplicaWorkbench {
+            return [.init(kind: .status, visible: status), .init(kind: .ready, visible: details),
+                    .init(kind: .created, visible: age), .init(kind: .namespace, visible: false)]
+        }
         let resourceFields: [DesktopResourceColumn.Kind] = kind == .pods ? [.ready, .restarts, .node, .cpu, .memory] : [.summary]
         return ([.namespace, .status] + resourceFields + [.created]).map { kind in
             .init(kind: kind, visible: kind == .namespace || (kind == .status ? status : kind == .created ? age : details))
@@ -58,21 +74,24 @@ struct DesktopColumnLayout: Codable, Equatable, Sendable {
 
     static let minimumNameWidth: CGFloat = 142
     static let batchColumnWidth: CGFloat = 40
+    // The native table adds space between cells and at the edges of the header.
+    static let nativeColumnSpacing: CGFloat = 18
+    static let nativeHorizontalInset: CGFloat = 12
 
-    static func fitting(_ columns: [DesktopResourceColumn], width: CGFloat, batchMode: Bool)
+    static func fitting(_ columns: [DesktopResourceColumn], width: CGFloat, batchMode: Bool,
+                        resource: DesktopResourceKind? = nil)
         -> (columns: [DesktopResourceColumn], nameWidth: CGFloat) {
-        let priorities: [DesktopResourceColumn.Kind] = [.namespace, .status, .ready, .restarts]
-        // The native table adds space between cells and at the edges of the header.
-        let columnSpacing: CGFloat = 18
-        let batchWidth = batchMode ? batchColumnWidth + columnSpacing : 0
-        let nameAndDataWidth = width - 12 - columnSpacing - batchWidth
+        let priorities: [DesktopResourceColumn.Kind] = resource?.hasReplicaWorkbench == true
+            ? [.status, .ready, .summary, .created, .namespace] : [.namespace, .status, .ready, .restarts]
+        let batchWidth = batchMode ? batchColumnWidth + nativeColumnSpacing : 0
+        let nameAndDataWidth = width - nativeHorizontalInset - nativeColumnSpacing - batchWidth
         let reservedNameWidth = width < 420 ? minimumNameWidth : 180
         var remaining = nameAndDataWidth - reservedNameWidth
         var included: Set<DesktopResourceColumn.ID> = []
         let ordered = priorities.flatMap { kind in columns.filter { $0.kind == kind } }
             + columns.filter { !priorities.contains($0.kind) }
         for column in ordered {
-            let cost = column.preferredWidth + columnSpacing
+            let cost = (resource.map { column.preferredWidth(for: $0) } ?? column.preferredWidth) + nativeColumnSpacing
             guard remaining >= cost else { continue }
             included.insert(column.id)
             remaining -= cost
@@ -95,8 +114,12 @@ struct DesktopTableSort: SortComparator {
         switch column?.kind {
         case nil: result = lhs.name.localizedStandardCompare(rhs.name)
         case .namespace: result = lhs.namespace.localizedStandardCompare(rhs.namespace)
-        case .status: result = lhs.presentationStatus.title.localizedStandardCompare(rhs.presentationStatus.title)
-        case .ready: result = lhs.ready.localizedStandardCompare(rhs.ready)
+        case .status:
+            let workload = lhs.reference.kind.hasReplicaWorkbench && rhs.reference.kind.hasReplicaWorkbench
+            result = workload ? lhs.workloadStatus.title.localizedStandardCompare(rhs.workloadStatus.title)
+                : lhs.presentationStatus.title.localizedStandardCompare(rhs.presentationStatus.title)
+        case .ready:
+            result = (lhs.workloadProgress?.readiness ?? lhs.ready).localizedStandardCompare(rhs.workloadProgress?.readiness ?? rhs.ready)
         case .restarts: result = lhs.restarts == rhs.restarts ? .orderedSame : lhs.restarts < rhs.restarts ? .orderedAscending : .orderedDescending
         case .node: result = (lhs.node ?? "").localizedStandardCompare(rhs.node ?? "")
         case .summary: result = lhs.summary.localizedStandardCompare(rhs.summary)

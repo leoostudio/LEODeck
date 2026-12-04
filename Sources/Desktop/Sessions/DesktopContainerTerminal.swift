@@ -138,6 +138,8 @@ struct DesktopContainerPane: View {
                 DesktopContainerConsole(session: session,
                                         isVisible: workspace.sessionsVisible,
                                         retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
+                                        revealsIssue: workspace.sessionIssueDetail == .container(session.id),
+                                        dismissIssue: workspace.dismissSessionIssue,
                                         retry: { workspace.retryContainerSession(session) },
                                         close: { workspace.removeContainerSession(session) })
                     .id(session.id)
@@ -154,13 +156,16 @@ private struct DesktopContainerConsole: View {
     @ObservedObject var session: DesktopContainerSession
     let isVisible: Bool
     let retryIssue: String?
+    let revealsIssue: Bool
+    let dismissIssue: () -> Void
     let retry: () -> Void
     let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                StudioStatusLabel(session.presentationStatus).accessibilityIdentifier("desktopTerminalStatus")
+                DesktopTerminalStatusMark(status: session.presentationStatus)
+                    .accessibilityIdentifier("desktopTerminalStatus")
                 Spacer()
                 if session.running {
                     Button(studioText("停止")) { session.stop() }.accessibilityIdentifier("desktopTerminalStop")
@@ -174,6 +179,9 @@ private struct DesktopContainerConsole: View {
                 }
             }
             .font(.caption)
+            if revealsIssue {
+                DesktopTerminalIssueDetails(status: session.presentationStatus, dismiss: dismissIssue)
+            }
             DesktopTerminalSurface(display: session.display, running: session.running, interactive: session.interactive,
                                    isVisible: isVisible, send: session.send, resize: session.resize)
         }
@@ -187,10 +195,12 @@ struct DesktopLocalTerminalPane: View {
     var body: some View {
         if let session = workspace.localTerminal {
             DesktopLocalTerminalConsole(session: session, isVisible: workspace.sessionsVisible,
+                                        revealedIssue: workspace.sessionIssueDetail, dismissIssue: workspace.dismissSessionIssue,
                                         start: workspace.startLocalTerminal)
         } else {
-            ProgressView().controlSize(.small)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            DesktopTerminalStatusMark(status: .init(phase: .connecting, title: studioText("正在启动本地终端…")))
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .task { workspace.startLocalTerminal() }
         }
     }
@@ -199,12 +209,19 @@ struct DesktopLocalTerminalPane: View {
 private struct DesktopLocalTerminalConsole: View {
     @ObservedObject var session: DesktopLocalTerminalSession
     let isVisible: Bool
+    let revealedIssue: DesktopSessionIssueTarget?
+    let dismissIssue: () -> Void
     let start: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                StudioStatusLabel(session.status)
+            HStack(spacing: 6) {
+                DesktopTerminalStatusMark(status: session.presentationStatus)
+                    .accessibilityIdentifier("desktopLocalTerminalStatus")
+                if let warning = session.scopeWarning {
+                    DesktopTerminalStatusMark(status: warning, detail: session.scopeIssue)
+                        .accessibilityIdentifier("desktopLocalTerminalScopeIssue")
+                }
                 Spacer()
                 if session.running {
                     Button(studioText("停止"), action: session.stop).disabled(session.stopping)
@@ -213,8 +230,10 @@ private struct DesktopLocalTerminalConsole: View {
                 }
             }
             .font(.caption)
-            if let issue = session.scopeIssue {
-                Text(issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+            if revealedIssue == .localTerminal {
+                DesktopTerminalIssueDetails(status: session.presentationStatus, dismiss: dismissIssue)
+            } else if revealedIssue == .localScope, let warning = session.scopeWarning {
+                DesktopTerminalIssueDetails(status: warning, detail: session.scopeIssue, dismiss: dismissIssue)
             }
             DesktopTerminalSurface(display: session.display, running: session.running && !session.stopping,
                                    interactive: true, isVisible: isVisible, send: session.send, resize: session.resize)
@@ -222,6 +241,60 @@ private struct DesktopLocalTerminalConsole: View {
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("desktopLocalTerminalPane")
+    }
+}
+
+private struct DesktopTerminalIssueDetails: View {
+    let status: DesktopTerminalStatus
+    var detail: String?
+    let dismiss: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let severity = status.issueSeverity {
+            let tint = WorkbenchPalette(scheme: scheme).color(for: severity)
+            DesktopSessionIssueDetails(title: status.title, detail: detail, tint: tint, dismiss: dismiss)
+                .padding(7)
+                .background(tint.opacity(0.08), in: .rect(cornerRadius: 5))
+        }
+    }
+}
+
+struct DesktopTerminalTabMark<Session: ObservableObject>: View {
+    @ObservedObject var session: Session
+    let status: (Session) -> DesktopTerminalStatus
+
+    var body: some View {
+        DesktopTerminalStatusMark(status: status(session), compact: true)
+    }
+}
+
+private struct DesktopTerminalStatusMark: View {
+    let status: DesktopTerminalStatus
+    var detail: String?
+    var compact = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let (symbol, tint) = appearance(in: WorkbenchPalette(scheme: scheme))
+        if !compact && (status.phase == .failed || status.phase == .interrupted) {
+            DesktopSessionStatusNotice(title: status.title, symbol: symbol, tint: tint, detail: detail)
+        } else {
+            DesktopSessionStatusMark(title: status.title, tint: tint, symbol: symbol, compact: compact)
+        }
+    }
+
+    private func appearance(in palette: WorkbenchPalette) -> (String, Color) {
+        switch status.phase {
+        case .idle: ("clock", palette.muted)
+        case .connecting: ("circle.dotted", palette.reference)
+        case .running: ("play.circle", palette.positive)
+        case .stopping: ("clock", palette.reference)
+        case .stopped: ("stop.circle", palette.muted)
+        case .exited: ("checkmark.circle", palette.positive)
+        case .interrupted: ("exclamationmark.triangle", palette.warning)
+        case .failed: ("exclamationmark.octagon", palette.critical)
+        }
     }
 }
 

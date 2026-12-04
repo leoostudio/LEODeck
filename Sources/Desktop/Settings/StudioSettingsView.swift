@@ -247,7 +247,7 @@ struct StudioSettingsView: View {
             awsSection.task(id: model.preferences.awsSettings.executable) {
                 await CommandHistory.$source.withValue(.backgroundRefresh) { await model.refreshAWSProfiles() }
             }
-        case .aiAssistant: StudioAISettingsView(workbench: model)
+        case .aiAssistant: StudioAISettingsView(workbench: model, betaPreferences: betaPreferences)
         }
     }
 

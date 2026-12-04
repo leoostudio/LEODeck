@@ -25,12 +25,14 @@ struct MaintenanceSmoke {
         try await AIAssistantRegression.verifyTransport()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         verifyLogLevels()
+        verifySessionIssueOrdinals()
         verifyPodDescribe()
         verifyDescribeLabel()
         verifyResourceSearch()
         try verifyResourceSearchHistory()
         try verifyResourceDiscovery()
         try await verifyYAMLEditing()
+        try await verifyFocusedConfiguration(in: root)
         try await verifyResourceMutations(in: root)
         try await verifyP2(in: root)
         try await verifyOperationsP2Regression(in: root)
@@ -168,6 +170,8 @@ struct MaintenanceSmoke {
         check(registry.activeCount == 1 && session.address == "127.0.0.1:52643", "forward state")
         check(session.binding == .init(local: 52643, remote: 8080) && startupStates == [.listening],
               "session reports the actual local and resolved remote port on startup")
+        check(registry.records.prefix(2).map(\.outcome) == [.succeeded, .inProgress],
+              "activity distinguishes a listening forward from its startup")
         check(ForwardSession.advertisedBinding(in: "Forwarding from 127.0.0.1:52643 -> 8") == nil,
               "partial subprocess output cannot truncate the reported remote port")
         let fixed = ForwardPorts(local: "52643", remote: "8080", namedPorts: [])!
@@ -175,6 +179,7 @@ struct MaintenanceSmoke {
         let processId = try String(contentsOf: root.appendingPathComponent("stream.pid"), encoding: .utf8)
         session.stop()
         try await wait { session.state == .stopped && registry.activeCount == 0 }
+        check(registry.records.first?.outcome == .stopped, "activity distinguishes a deliberate stop from success")
         check(startupStates == [.listening], "startup completion is delivered once")
         check(kill(Int32(processId)!, 0) == -1 && errno == ESRCH, "stop terminates kubectl")
         registry.remove(session)
@@ -239,6 +244,65 @@ struct MaintenanceSmoke {
         terminal.send("hello\n")
         try await wait { terminalExit != nil }
         check(terminalExit == 0 && terminalOutput.contains("fixture-received:hello"), "Shell reads and writes via the PTY")
+        func containerSession(for target: MaintenanceTarget) -> DesktopContainerSession {
+            let request = DesktopContainerRequest(action: .shell, target: target, namespace: .named(target.resource.namespace),
+                                                  containers: [interactive.name], initialContainer: interactive.name)
+            return DesktopContainerSession(request: request, container: interactive.name, maintenance: registry)
+        }
+        let console = containerSession(for: pod)
+        defer { console.stop() }
+        check(console.presentationStatus.phase == .connecting, "container status starts at connecting")
+        try console.start(in: interactive)
+        try await wait { console.presentationStatus.phase == .running }
+        console.send("status-check\n")
+        try await wait { !console.running }
+        check(console.presentationStatus.phase == .exited && console.display.text.contains("fixture-received:status-check"),
+              "container status reports a clean exit and retains the PTY output")
+
+        let blockedConsole = containerSession(for: pod)
+        defer { blockedConsole.stop() }
+        try blockedConsole.start(in: interactive)
+        try await wait { blockedConsole.presentationStatus.phase == .running }
+        let scopeReason = studioText("环境已切换，终端会话已停止")
+        blockedConsole.stop(scopeReason)
+        check(blockedConsole.presentationStatus == .init(phase: .interrupted, title: scopeReason),
+              "scope changes retain a terminal interruption reason")
+
+        let failingTarget = MaintenanceTarget(connection: .init(context: pod.connection.context, executable: "/usr/bin/false",
+                                                                environment: pod.connection.environment), resource: pod.resource)
+        let failingConsole = containerSession(for: failingTarget)
+        let sessionsWorkspace = DesktopWorkspace(maintenance: registry, betaPreferences: .init())
+        sessionsWorkspace.addContainerSession(failingConsole)
+        sessionsWorkspace.addContainerSession(console)
+        sessionsWorkspace.hideSessions()
+        var issues: [DesktopSessionIssue] = []
+        let issueUpdates = sessionsWorkspace.sessionIssueUpdates.sink { issues = $0 }
+        defer { issueUpdates.cancel() }
+        defer { failingConsole.stop() }
+        try failingConsole.start(in: interactive)
+        try await wait { !failingConsole.running }
+        check(failingConsole.presentationStatus == .init(phase: .failed, title: studioText("终端会话已退出（\(1)）")),
+              "a nonzero container exit retains its exit code for details")
+        let terminalIssue = DesktopSessionIssueTarget.container(failingConsole.id)
+        try await wait { issues.contains { $0.target == terminalIssue } }
+        sessionsWorkspace.showSessionIssue(terminalIssue)
+        check(sessionsWorkspace.sessionsVisible && sessionsWorkspace.activeContainerSession == failingConsole.id
+              && sessionsWorkspace.sessionIssueDetail == terminalIssue, "the collapsed terminal badge selects the failed session")
+        sessionsWorkspace.removeContainerSession(failingConsole)
+        try await wait { !issues.contains { $0.target == terminalIssue } }
+        sessionsWorkspace.hideSessions()
+        check(!sessionsWorkspace.showSessionIssue(terminalIssue) && !sessionsWorkspace.sessionsVisible,
+              "a stale choice leaves the tool pane collapsed")
+        if let record = registry.records.first(where: \.failed) {
+            registry.record(record.action, target: pod, detail: "another failure on the same resource", failed: true)
+            let activity = sessionsWorkspace.sessionIssues.filter { $0.target.tab == .activity }
+            check(activity.count >= 2 && activity.contains { $0.target == .activity(record.id) && $0.reason == record.detail && $0.date == record.date },
+                  "the issue list carries separate reasons and times for repeated operations")
+            check(sessionsWorkspace.showSessionIssue(.activity(record.id)) && sessionsWorkspace.sessionTab == .activity
+                  && sessionsWorkspace.sessionIssueDetail == .activity(record.id), "a choice can open an older matching record")
+        } else {
+            check(false, "a failed terminal produces an activity record")
+        }
         var outputOnly = interactive
         outputOnly.stdin = false
         let attach = DesktopContainerOperation.attach.command(for: pod, container: outputOnly)
@@ -256,7 +320,20 @@ struct MaintenanceSmoke {
         try registry.start(pod, uid: pod.resource.uid!, ports: fixed) { startupStates.append($0.state) }
         try await wait { registry.forwards.first?.state.failed == true }
         check(registry.forwards[0].state.text == "无法绑定本机端口", "external port conflict")
+        check(registry.records.first?.failed == true && registry.records.first?.detail == "无法绑定本机端口",
+              "failed activity retains the reason shown in its details")
         check(startupStates == [.listening, .bindingFailed], "external port conflict is delivered to the open form")
+        let conflicted = registry.forwards[0]
+        sessionsWorkspace.hideSessions()
+        sessionsWorkspace.toggleCommandHistory()
+        sessionsWorkspace.showSessionIssue(.forward(conflicted.id))
+        check(sessionsWorkspace.sessionsVisible && sessionsWorkspace.sessionTab == .forwards
+              && sessionsWorkspace.forwardDetailID == conflicted.id && !sessionsWorkspace.showingCommandHistory,
+              "the collapsed failure shortcut opens and targets the first failed forward")
+        sessionsWorkspace.hideSessions()
+        check(sessionsWorkspace.forwardDetailID == nil, "collapsing clears the forwarding detail selection")
+        registry.remove(conflicted)
+        check(!registry.failedForwards.contains { $0.id == conflicted.id }, "removed failures leave the badge count")
         try configure(["no_running_pod": true])
         try registry.start(service, uid: svcPreview.uid, ports: auto)
         try await wait { registry.forwards.first?.state.failed == true }
@@ -383,6 +460,77 @@ struct MaintenanceSmoke {
 
     static func check(_ condition: @autoclosure () -> Bool, _ label: String) {
         if !condition() { fatalError(label) }
+    }
+
+    static func verifyFocusedConfiguration(in root: URL) async throws {
+        let metadata = KubernetesConfiguration.Metadata(name: "test", namespace: "qa", uid: "fixture", resourceVersion: "4")
+        let config = KubernetesConfiguration(kind: "ConfigMap", metadata: metadata, type: nil,
+                                             data: ["level": "info", "keep": "value"], binaryData: nil, immutable: nil)
+        let edit = ConfigurationEntry(section: .data, format: .text, key: "level", value: "debug")
+        let review = try config.reviewEntry(edit, replacing: edit.configurationKey)
+        check(review.changes.count == 1 && review.changes[0].old == "info" && review.changes[0].new == "debug",
+              "single-key review leaves unrelated keys out of the diff")
+        let add = ConfigurationEntry(section: .binaryData, format: .base64, key: "new", value: "AA==")
+        let added = try config.reviewEntry(add, replacing: nil)
+        check(added.changes.count == 1 && added.changes[0].operation == .add, "single key can create a missing binaryData section")
+        do {
+            _ = try config.reviewEntry(.init(section: .binaryData, format: .base64, key: "level", value: "AA=="), replacing: nil)
+            check(false, "add refuses a duplicate in the other section")
+        } catch ConfigurationFailure.duplicateKey {}
+        do {
+            _ = try config.reviewEntry(edit, replacing: .init(section: .data, name: "missing"))
+            check(false, "replacement refuses a mismatched key")
+        } catch ConfigurationFailure.conflict {}
+        let secret = KubernetesConfiguration(kind: "Secret", metadata: metadata, type: "Opaque",
+                                             data: ["token": "b2xk", "keep": "a2VlcA=="], binaryData: nil, immutable: nil)
+        let token = ConfigurationEntry(section: .data, format: .text, key: "token", value: "new")
+        let masked = try secret.reviewEntry(token, replacing: token.configurationKey)
+        check(masked.changes.count == 1 && masked.changes[0].operation == .update
+              && masked.changes[0].old == "" && masked.changes[0].new == "", "Secret replacement review carries masked markers only")
+
+        let certificate = root.appendingPathComponent("tls-fixture.crt")
+        let key = root.appendingPathComponent("tls-fixture.key")
+        let generated = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl",
+            arguments: ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "1",
+                        "-keyout", key.path, "-out", certificate.path], environment: [:]))
+        check(generated.succeeded, "create an ephemeral TLS fixture")
+        let certificateBytes = try Data(contentsOf: certificate)
+        let keyBytes = try Data(contentsOf: key)
+        try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: keyBytes)
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: Data("invalid".utf8))
+            check(false, "TLS validation refuses invalid private keys")
+        } catch ConfigurationFailure.invalidTLSPrivateKey {}
+        let alternate = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl",
+            arguments: ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], environment: [:]))
+        check(alternate.succeeded, "create a second ephemeral key")
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: certificateBytes, key: alternate.stdout)
+            check(false, "TLS validation refuses mismatched pairs")
+        } catch ConfigurationFailure.mismatchedTLSKey {}
+        // This certificate uses an Ed25519 key derived from a deterministic test seed.
+        let ed25519Certificate = Data("""
+            -----BEGIN CERTIFICATE-----
+            MIIBRzCB+qADAgECAgEBMAUGAytlcDAjMSEwHwYDVQQDDBhMRU9EZWNrIFRMUyBU
+            ZXN0IEZpeHR1cmUwHhcNMjYxMjA0MDAyNTU2WhcNMjYxMjA1MDAyNTU2WjAjMSEw
+            HwYDVQQDDBhMRU9EZWNrIFRMUyBUZXN0IEZpeHR1cmUwKjAFBgMrZXADIQADoQe/
+            884Qvh1w3RjnS8CZZ+TWMJulDV8d3IZkElUxuKNTMFEwHQYDVR0OBBYEFP2Bpttk
+            1vr39wLAeXGoLCXB3DyQMB8GA1UdIwQYMBaAFP2Bpttk1vr39wLAeXGoLCXB3DyQ
+            MA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAvJ9NNbKDsAqw9Ql0l3BL0OsP+AEc
+            IlU2gp0nPrIC2KE6Fi4uuapq0pidbYisLSbv1lwRJCPsUAf70F2BVuUBCQ==
+            -----END CERTIFICATE-----
+
+            """.utf8)
+        let seed = Data((0..<32).map(UInt8.init))
+        let pkcs8Header = Data([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+                                0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
+        let ed25519Key = Data("-----BEGIN PRIVATE KEY-----\n\((pkcs8Header + seed).base64EncodedString())\n-----END PRIVATE KEY-----\n".utf8)
+        do {
+            try await ConfigurationTLSMaterial.validate(certificate: ed25519Certificate, key: ed25519Key)
+        } catch ConfigurationFailure.unsupportedTLSAlgorithm {
+            // macOS releases that ship LibreSSL may lack Ed25519 support.
+        }
+        print("PASS focused configuration changes, Secret redaction, and TLS PEM pair validation")
     }
 
     static func verifyUpdateChecks() async throws {
@@ -1056,12 +1204,27 @@ struct MaintenanceSmoke {
         }
     }
 
+    static func verifySessionIssueOrdinals() {
+        let second = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func issue(at date: Date?, reason: String = "Test failure", scope: String = "fixture / payments",
+                   target: DesktopSessionIssueTarget = .activity(UUID())) -> DesktopSessionIssue {
+            .init(target: target, title: "Restart", scope: scope, reason: reason, severity: .failure, date: date)
+        }
+        let first = issue(at: second.addingTimeInterval(0.9))
+        let secondMatch = issue(at: second.addingTimeInterval(0.2))
+        let issues = [first, issue(at: second, reason: "Other failure"), secondMatch,
+                      issue(at: second.addingTimeInterval(1)), issue(at: second, scope: "other namespace"),
+                      issue(at: second, target: .container(UUID())), issue(at: nil), issue(at: nil)]
+        check(DesktopSessionIssue.duplicateOrdinals(in: issues) == [first.id: 1, secondMatch.id: 2],
+              "only same-second identical issues are numbered in display order, preserving each target")
+    }
+
     static func verifyDesktopBetaPreferences() {
         let suite = "LEODeck.BetaFeatures." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = DesktopBetaPreferences(defaults: defaults)
-        check(preferences.enabled.isEmpty, "all four desktop Beta features are hidden by default")
+        check(preferences.enabled.isEmpty, "all desktop Beta features are hidden by default")
         for feature in DesktopBetaFeature.allCases {
             preferences.setEnabled(true, for: feature)
             check(preferences.enabled == [feature], "enabling \(feature) does not enable other groups")

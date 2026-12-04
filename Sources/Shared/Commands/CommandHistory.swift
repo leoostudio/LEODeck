@@ -229,18 +229,21 @@ enum CommandHistory {
     }
 
     enum Range: Int, CaseIterable, Identifiable, Sendable {
-        case sixHours = 6, day = 24, week = 168
+        case fifteenMinutes = 15, halfHour = 30, sixHours = 360, day = 1_440, week = 10_080
         var id: Self { self }
-        var seconds: TimeInterval { Double(rawValue) * 3600 }
+        var seconds: TimeInterval { TimeInterval(rawValue) * 60 }
         var bucketCount: Int {
             switch self {
-            case .sixHours: 6
+            case .fifteenMinutes: 5
+            case .halfHour, .sixHours: 6
             case .day: 8
             case .week: 7
             }
         }
         var title: String {
             switch self {
+            case .fifteenMinutes: studioText("最近 15 分钟")
+            case .halfHour: studioText("最近半小时")
             case .sixHours: studioText("最近 6 小时")
             case .day: studioText("最近 24 小时")
             case .week: studioText("最近 7 天")

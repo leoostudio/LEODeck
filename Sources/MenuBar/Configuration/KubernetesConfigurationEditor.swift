@@ -237,6 +237,7 @@ struct KubernetesConfigurationEditor: View {
         }
     }
 
+
     @ViewBuilder
     private func yamlFields(_ document: KubernetesConfiguration, locked: Bool) -> some View {
         if isSecret && !yamlVisible {
@@ -503,6 +504,7 @@ struct ConfigurationDiffView: View {
     let document: KubernetesConfiguration
     let review: ConfigurationReview
     let submitting: Bool
+    var masksAllSecretValues = false
 
     @Environment(\.colorScheme) private var scheme
     @State private var revealedChanges: Set<String> = []
@@ -526,17 +528,24 @@ struct ConfigurationDiffView: View {
                             Text(change.key)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             Spacer()
-                            Text(StudioTranslations.lookup(change.operation.rawValue))
+                            Text(document.isSecret && masksAllSecretValues && change.operation == .update
+                                 ? studioText("替换") : StudioTranslations.lookup(change.operation.rawValue))
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(change.operation == .remove ? palette.warning : palette.positive)
-                            if document.isSecret {
+                                .foregroundStyle(change.operation == .remove ? palette.warning
+                                    : change.operation == .update ? palette.reference : palette.positive)
+                            if document.isSecret && !masksAllSecretValues {
                                 configurationRevealButton(revealedChanges.contains(change.id), key: change.key) {
                                     if revealedChanges.remove(change.id) == nil { revealedChanges.insert(change.id) }
                                 }
                             }
                         }
-                        if let old = change.old { diffValue(studioText("原值"), value: old, change: change, document: document) }
-                        if let new = change.new { diffValue(studioText("新值"), value: new, change: change, document: document) }
+                        if document.isSecret && masksAllSecretValues {
+                            Label(studioText("值已隐藏"), systemImage: "lock")
+                                .font(.caption).foregroundStyle(palette.configuration)
+                        } else {
+                            if let old = change.old { diffValue(studioText("原值"), value: old, change: change, document: document) }
+                            if let new = change.new { diffValue(studioText("新值"), value: new, change: change, document: document) }
+                        }
                     }
                     .padding(9)
                 }

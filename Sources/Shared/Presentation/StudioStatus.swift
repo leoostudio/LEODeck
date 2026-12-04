@@ -67,10 +67,12 @@ struct PodContainerStatus: Sendable {
 }
 
 struct PodHealth: Sendable {
+    let phase: String
     let status: StudioStatus
     let blockingContainer: String?
 
     init(phase: String, reason: String?, readyCondition: String?, applicationReady: Bool?, containers: [PodContainerStatus]) {
+        self.phase = phase
         let reason = reason.flatMap { $0.isEmpty ? nil : $0 }
         if phase == "Succeeded" || phase == "Terminating" || phase == "Failed" {
             status = .init(title: phase == "Failed" ? reason ?? phase : phase,

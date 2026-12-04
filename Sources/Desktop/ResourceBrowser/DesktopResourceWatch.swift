@@ -5,7 +5,7 @@ struct DesktopWatchSource: Sendable {
 
     init?(_ request: DesktopListRequest) {
         // The metadata-only Secret reader and owner-filtered lists keep their existing polling.
-        guard request.kind != .secrets, request.owner == nil else { return nil }
+        guard request.kind != .secrets, request.owner == nil, !request.includesBatchResources else { return nil }
         self.request = request
     }
 

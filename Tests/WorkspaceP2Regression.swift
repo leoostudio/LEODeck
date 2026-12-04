@@ -10,12 +10,17 @@ enum WorkspaceP2Regression {
     static func run(in root: URL) async throws {
         let fixture = try Fixture(in: root)
         defer { fixture.close() }
-        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        let betaPreferences = DesktopBetaPreferences(defaults: fixture.defaults)
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: betaPreferences)
         defer { workspace.close() }
         try await verifyConnectionChange(workspace, fixture: fixture)
         try await verifyInspections(workspace, fixture: fixture)
         try verifyConfigurationVersions(in: require(workspace.connection, "workspace connection"))
-        try await verifyAIAssistant(workspace, fixture: fixture)
+        try await verifyBatchWorkloads(workspace, fixture: fixture)
+        try verifyPodTroubleshooting()
+        try await verifyAIAssistant(workspace, fixture: fixture, betaPreferences: betaPreferences)
+        try await verifyPodPage(workspace, fixture: fixture)
+        try await verifyDeploymentWorkbench(workspace, fixture: fixture)
         print("PASS workspace connection replacement, versioned configuration, and Finder and relation refresh")
     }
 
@@ -146,6 +151,97 @@ enum WorkspaceP2Regression {
                   "Secret metadata carries a version and labels without reading its values")
     }
 
+    private static func verifyBatchWorkloads(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
+        let connection = try require(workspace.connection, "batch workspace connection")
+        let plan: ([String: Any]) -> [String: Any] = { metadata in
+            ["apiVersion": "batch/v1", "kind": "CronJob", "metadata": metadata,
+             "spec": ["schedule": "0 2 * * *", "suspend": metadata["namespace"] as? String == "qa"]]
+        }
+        func job(_ name: String, owner: String? = nil, controller: Bool = true, status: [String: Any]) -> [String: Any] {
+            var metadata: [String: Any] = ["name": name, "namespace": "qa", "uid": name]
+            if let owner {
+                metadata["ownerReferences"] = [["kind": "CronJob", "apiVersion": "batch/v1", "name": "nightly",
+                                                "uid": owner, "controller": controller]]
+            }
+            return ["apiVersion": "batch/v1", "kind": "Job", "metadata": metadata, "spec": ["completions": 2], "status": status]
+        }
+        try fixture.writeBatch(plans: [plan(["name": "nightly", "namespace": "qa", "uid": "qa-plan"]),
+                                       plan(["name": "nightly", "namespace": "ops", "uid": "ops-plan"])], jobs: [
+            job("failed-run", owner: "qa-plan", status: ["failed": 3, "conditions": [["type": "Failed", "status": "True",
+                "reason": "BackoffLimitExceeded", "lastTransitionTime": "2026-11-26T02:02:00Z"]]]),
+            job("active-run", owner: "qa-plan", status: ["active": 1]),
+            job("previous-owner", owner: "old-uid", status: [:]),
+            job("wrong-namespace", owner: "ops-plan", status: [:]),
+            job("uncontrolled", owner: "qa-plan", controller: false, status: [:]),
+            job("completed", status: ["failed": 2, "succeeded": 2, "conditions": [["type": "Complete", "status": "True"]]])
+        ])
+        try check(workspace.setNamespace(.all), "select all batch namespaces")
+        workspace.setKind(.jobs)
+        let request = try require(workspace.request, "combined batch request")
+        try check(workspace.isBatchPage && request.includesBatchResources && DesktopWatchSource(request) == nil,
+                  "Job navigation uses the combined snapshot page")
+        await workspace.load(request, revision: workspace.revision)
+        let outline = workspace.batchOutline
+        try check(outline.plans.count == 2 && outline.plans.first(where: { $0.id == "ops-plan" })?.runs.isEmpty == true
+                  && outline.ungrouped.map(\.id) == ["previous-owner", "wrong-namespace"]
+                  && outline.standalone.map(\.id) == ["completed", "uncontrolled"]
+                  && outline.standalone.first?.batchStatus == .succeeded,
+                  "group by controller UID and namespace and distinguish failed Pods from a failed Job")
+
+        workspace.filterBatchStatus(.failed)
+        let failed = try require(workspace.selectedRow, "selected failure")
+        try check(workspace.visibleRows.map(\.id) == ["qa-plan", "failed-run"] && workspace.visibleResourceCount == 1
+                  && failed.jobRun?.failureReason == "BackoffLimitExceeded" && failed.jobRun?.finished != nil,
+                  "the failure filter expands the owning plan and selects the failed execution")
+        workspace.toggleBatchPlan("qa-plan")
+        await workspace.load(request, revision: workspace.revision)
+        try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.id == failed.id,
+                  "refresh preserves the filter, disclosure and inspector selection")
+        let parent = try require(failed.cronJobOwner, "failed Job parent")
+        let history = try await DesktopResourceRelations.cronJobRunHistory(for: parent, in: connection)
+        try check(Set(history.runs.map(\.id)) == ["active-run", "failed-run"],
+                  "CronJob history includes only Jobs it controls")
+        workspace.inspectBatchRelation(parent, from: failed.reference, in: connection)
+        try check(workspace.selection == "qa-plan" && workspace.batchStatusFilter == .failed && workspace.relationInspection == nil,
+                  "parent navigation updates the list and inspector together")
+        let run = try require(workspace.batchRuns(for: parent, in: connection)?.first { $0.id == "active-run" }, "related active Job")
+        workspace.inspectBatchRelation(run.reference, from: parent, in: connection)
+        try check(workspace.selection == run.id && workspace.batchStatusFilter == nil,
+                  "opening a filtered-out execution clears the status filter and reveals the Job")
+        workspace.filterBatchStatus(.paused)
+        try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.batchStatus == .paused,
+                  "schedule filters select plans independently of Job execution state")
+        workspace.filterBatchStatus(.paused)
+        try check(workspace.batchStatusFilter == nil, "clicking the selected filter clears it")
+
+        workspace.search = "failed-run"
+        try check(workspace.visibleRows.map(\.id) == ["qa-plan", "failed-run"]
+                  && workspace.firstBatchMatch?.id == "failed-run",
+                  "submitting a Job search skips the nonmatching CronJob heading")
+        workspace.search = ""
+        try fixture.denyPlanList()
+        await workspace.load(request, revision: workspace.revision)
+        try check(workspace.listError?.contains("fixture plans denied") == true && workspace.rows.count == 6
+                  && workspace.batchOutline.ungrouped.count == 4,
+                  "a forbidden CronJob list keeps visible Jobs available")
+        let replacedJob = DesktopResourceReference(kind: .jobs, name: "failed-run", namespace: "qa", uid: "previous-failed-run")
+        workspace.navigate(to: replacedJob, awaitingRefresh: true)
+        let namespaceRequest = try require(workspace.request, "batch navigation request")
+        await workspace.load(namespaceRequest, revision: workspace.revision)
+        try check(workspace.navigationIssue != nil && workspace.selection == "completed",
+                  "the successful Job list reports the replaced Job and selects a visible resource")
+        workspace.selectBatchRow("failed-run")
+        await workspace.load(namespaceRequest, revision: workspace.revision)
+        try check(workspace.selection == "failed-run", "a confirmed missing target leaves later selections intact")
+        workspace.navigate(to: parent)
+        try check(workspace.navigationIssue == nil, "partial cached results cannot confirm that the unread CronJob is missing")
+        await workspace.load(namespaceRequest, revision: workspace.revision)
+        try check(workspace.navigationIssue == nil, "a failed CronJob list cannot confirm that a CronJob is missing")
+        workspace.setKind(.pods)
+        try check(workspace.setNamespace(.named("qa")), "restore the test namespace")
+        print("PASS combined batch listing, owner identity, state filters, detail navigation and partial permissions")
+    }
+
     private static func pod(_ name: String, uid: String, version: String, phase: String, owner: String? = nil) -> [String: Any] {
         var metadata: [String: Any] = ["name": name, "namespace": "qa", "uid": uid, "resourceVersion": version]
         if let owner {
@@ -155,26 +251,260 @@ enum WorkspaceP2Regression {
                 "spec": ["containers": [["name": "web"]]], "status": ["phase": phase]]
     }
 
+    private static func verifyDeploymentWorkbench(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
+        func owner(_ kind: String, _ name: String, _ uid: String, controller: Bool = true) -> [String: Any] {
+            ["apiVersion": "apps/v1", "kind": kind, "name": name, "uid": uid, "controller": controller]
+        }
+        func workload(_ name: String, _ kind: String, _ desired: Int, _ status: [String: Any],
+                      revision: Int, namespace: String = "qa", ownedBy: [String: Any]? = nil) -> [String: Any] {
+            var metadata: [String: Any] = ["name": name, "uid": name + "-id", "namespace": namespace, "generation": 3,
+                "annotations": ["deployment.kubernetes.io/revision": String(revision)]]
+            if let ownedBy { metadata["ownerReferences"] = [ownedBy] }
+            return ["apiVersion": "apps/v1", "kind": kind, "metadata": metadata, "spec": ["replicas": desired], "status": status]
+        }
+        let parent = owner("Deployment", "checkout", "checkout-id")
+        let otherUID = owner("Deployment", "checkout", "removed-id")
+        let zero = ["observedGeneration": 3]
+        let available = ["observedGeneration": 3, "replicas": 2, "readyReplicas": 2, "availableReplicas": 2]
+        let checkout = workload("checkout", "Deployment", 6,
+            ["observedGeneration": 3, "replicas": 7, "updatedReplicas": 4, "readyReplicas": 6, "availableReplicas": 5],
+            revision: 12)
+        let failed = workload("billing", "Deployment", 4,
+            ["observedGeneration": 3, "conditions": [["type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"]]],
+            revision: 4)
+        let current = workload("checkout-now", "ReplicaSet", 4, available, revision: 12, ownedBy: parent)
+        let old = workload("checkout-old", "ReplicaSet", 2, available, revision: 11, ownedBy: parent)
+        let archived = workload("checkout-history", "ReplicaSet", 0, zero, revision: 10, ownedBy: parent)
+        let independent = workload("standalone", "ReplicaSet", 2, available, revision: 1)
+        let invisibleParent = workload("unavailable", "ReplicaSet", 3, ["observedGeneration": 2], revision: 1, ownedBy: otherUID)
+        let differentNamespace = workload("checkout-ops", "ReplicaSet", 2, available, revision: 12, namespace: "ops", ownedBy: parent)
+        let podOwner = owner("ReplicaSet", "checkout-now", "checkout-now-id")
+        let genericOwner = owner("ReplicaSet", "checkout-now", "checkout-now-id", controller: false)
+        func member(_ name: String, controller: [String: Any]) -> [String: Any] {
+            ["apiVersion": "v1", "kind": "Pod", "metadata": ["name": name, "uid": name + "-id", "namespace": "qa",
+                "ownerReferences": [controller]], "spec": ["containers": [["name": "web"]]], "status": ["phase": "Running"]]
+        }
+        try fixture.writeDeployments([checkout, failed])
+        try fixture.writeReplicaSets([current, old, archived, independent, invisibleParent, differentNamespace])
+        try fixture.writePods([member("checkout-pod", controller: podOwner), member("unowned-pod", controller: genericOwner)])
+        workspace.setKind(.deployments)
+        _ = workspace.setNamespace(.all)
+        let request = try require(workspace.request, "Deployment request")
+        await workspace.load(request, revision: workspace.revision)
+        await workspace.loadWorkloadRelations(request, revision: workspace.revision)
+        let deployment = try require(workspace.rows.first { $0.name == "checkout" }, "Deployment fixture")
+        let revisions = workspace.revisions(for: deployment)
+        try check(deployment.workloadStatus == .rolling && deployment.workloadProgress?.readiness == "6/6",
+                  "fully ready Deployment still shows a rolling revision")
+        try check(revisions.active.map(\.name) == ["checkout-now", "checkout-old"]
+                  && revisions.history.map(\.name) == ["checkout-history"], "revision grouping uses controller UID and namespace")
+        try check(revisions.history.first?.workloadStatus == .idle && revisions.history.first?.workloadProgress?.readiness == "0/0",
+                  "observed zero replicas use the scaled-to-zero state")
+        workspace.filterWorkloadStatus(.failed)
+        try check(workspace.visibleRows.map(\.name) == ["billing"] && workspace.selectedRow?.name == "billing"
+                  && workspace.workloadStatusCounts[.rolling] == 1, "Deployment counts and selection only use parent rows")
+        workspace.filterWorkloadStatus(.rolling)
+        let replica = try require(revisions.active.first, "active ReplicaSet")
+        workspace.inspectReplica(replica, in: deployment)
+        let relation = try require(workspace.relationInspection, "ReplicaSet inspection")
+        await workspace.loadInspection(relation, from: .relation, revision: workspace.revision)
+        let related = try require(workspace.relationInspection?.row, "loaded ReplicaSet inspection")
+        let content = try await DesktopResourceRelations.load(for: related, in: request.connection)
+        let pod = try require(content.workloadChildren.first, "owned Pod")
+        try check(content.workloadChildren.map(\.name) == ["checkout-pod"], "ReplicaSet descendants include only controlled Pods")
+        workspace.inspectRelation(pod.reference, from: related.reference, in: request.connection)
+        try check(workspace.relationPath == [deployment.reference, related.reference] && workspace.kind == .deployments,
+                  "Pod drill-down keeps the Deployment page and back path")
+        workspace.navigateBackInInspector()
+        try check(workspace.relationInspection?.row?.reference == related.reference, "inspector returns to the ReplicaSet")
+
+        workspace.setKind(.replicasets)
+        let inventory = try require(workspace.request, "ReplicaSet inventory request")
+        await workspace.load(inventory, revision: workspace.revision)
+        await workspace.loadWorkloadRelations(inventory, revision: workspace.revision)
+        workspace.filterReplicaOwnership(.independent)
+        try check(workspace.visibleRows.map(\.name) == ["standalone"], "standalone ReplicaSets are independently discoverable")
+        workspace.filterReplicaOwnership(.unavailable)
+        workspace.filterWorkloadStatus(.unknown)
+        try check(workspace.visibleRows.map(\.name) == ["unavailable"] && workspace.selectedRow?.workloadProgress?.readiness == "—/3",
+                  "unavailable owners and unobserved replica counts remain visible through both filters")
+        workspace.filterWorkloadStatus(nil)
+        workspace.filterReplicaOwnership(.managed)
+        try check(workspace.visibleRows.contains { $0.name == "checkout-now" }, "a verified Deployment is available to its ReplicaSets")
+        try fixture.denyDeploymentList()
+        await workspace.loadWorkloadRelations(inventory, revision: workspace.revision)
+        try check(workspace.visibleRows.isEmpty && workspace.workloadRelationsIssue?.contains("fixture deployments denied") == true,
+                  "ReplicaSet ownership filters discard stale Deployment visibility after list access is lost")
+        workspace.setKind(.deployments)
+        try check(workspace.workloadStatusFilter == .rolling, "status filters are independent for each workload page")
+        print("PASS Deployment workbench filtering, revision history, ownership and Pod drill-down")
+    }
+
+    private static func verifyPodPage(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
+        func owner(_ kind: String, _ name: String, _ uid: String, controller: Bool = true) -> [String: Any] {
+            ["kind": kind, "name": name, "uid": uid, "controller": controller]
+        }
+        func replica(_ name: String, uid: String, namespace: String = "qa") -> [String: Any] {
+            ["apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": ["name": name, "uid": uid, "namespace": namespace,
+                "ownerReferences": [owner("Deployment", "checkout", "workload-" + namespace)]]]
+        }
+        func member(_ name: String, owner: [String: Any], reason: String? = nil, namespace: String = "qa") -> [String: Any] {
+            let state: [String: Any] = reason.map { ["waiting": ["reason": $0]] } ?? ["running": [:]]
+            return ["apiVersion": "v1", "kind": "Pod", "metadata": ["name": name, "uid": name + "-uid", "namespace": namespace,
+                        "ownerReferences": [owner]], "spec": ["containers": [["name": "web", "image": "fixture/web:1"]]],
+                    "status": ["phase": "Running", "containerStatuses": [["name": "web", "state": state,
+                        "ready": reason == nil, "restartCount": reason == nil ? 0 : 3]]]]
+        }
+        workspace.setKind(.pods)
+        _ = workspace.setNamespace(.all)
+        workspace.search = ""
+        workspace.warningsOnly = false
+        let request = try require(workspace.request, "Pods request")
+        let ready = member("web-old", owner: owner("ReplicaSet", "checkout-old", "replica-old"))
+        let failing = member("web-failing", owner: owner("ReplicaSet", "checkout-new", "replica-new"), reason: "CrashLoopBackOff")
+        let independent = member("web-unmanaged", owner: owner("ReplicaSet", "checkout-new", "replica-new", controller: false))
+        let otherNamespace = member("web-other", owner: owner("ReplicaSet", "checkout-new", "replica-new"), namespace: "ops")
+        try fixture.writePods([ready, failing, independent, otherNamespace])
+        try fixture.writeReplicaSets([replica("checkout-old", uid: "replica-old"), replica("checkout-new", uid: "replica-new"),
+                                     replica("checkout-new", uid: "replica-new", namespace: "ops")])
+        await workspace.load(request, revision: workspace.revision)
+        await workspace.loadPodDeploymentOwners(request, revision: workspace.revision)
+        let sections = DesktopPodGroup.sections(visible: workspace.visibleRows, all: workspace.rows, deployments: workspace.podDeploymentOwners)
+        let groups = sections.compactMap { section -> DesktopPodGroup? in
+            if case .group(let group) = section { return group }
+            return nil
+        }
+        let group = try require(groups.first, "Deployment group")
+        try check(groups.count == 1 && sections.count == 3 && group.owner.uid == "workload-qa"
+                  && group.prioritizedPods.map(\.name) == ["web-failing", "web-old"]
+                  && group.states == [.ready: 1, .failure: 1], "group revisions by verified Deployment and namespace and rank failures first")
+        workspace.warningsOnly = true
+        let filtered = DesktopPodGroup.sections(visible: workspace.visibleRows, all: workspace.rows, deployments: workspace.podDeploymentOwners)
+        guard case .group(let filteredGroup)? = filtered.first else { throw Failure(message: "Missing filtered Pod group") }
+        try check(filtered.count == 1 && filteredGroup.totalCount == 2 && filteredGroup.pods.count == 1,
+                  "warning filter keeps the group's full Pod count")
+        let target = filteredGroup.pods[0].reference
+        let yaml = try await DesktopResourceReader.podYAML(target, in: request.connection)
+        try check(yaml.contains("fixture/web:1") && yaml.contains("web-failing-uid"), "Pod YAML represents the selected resource")
+        let wrongUID = DesktopResourceReference(kind: .pods, name: target.name, namespace: target.namespace, uid: "replacement")
+        do {
+            _ = try await DesktopResourceReader.podYAML(wrongUID, in: request.connection)
+            throw Failure(message: "Replaced Pod YAML was returned")
+        } catch ResourceMutationFailure.targetChanged {}
+        let logs = DesktopLogSession(connection: request.connection, target: target, containers: ["web"], container: "web", previous: false)
+        defer { logs.stop() }
+        logs.start()
+        try await MaintenanceSmoke.wait { logs.output.contains("fixture-current") }
+        logs.change(container: "web", previous: true)
+        try await MaintenanceSmoke.wait { logs.output.contains("fixture-previous") }
+        try check(!logs.output.contains("fixture-current"), "switching log instances clears the prior output")
+        print("PASS Pod workload grouping, filtered counts, identity-checked YAML, and current and previous logs")
+    }
+
     @MainActor
-    private static func verifyAIAssistant(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
+    private static func verifyPodTroubleshooting() throws {
+        func guide(phase: String, state: [String: Any] = [:], lastExit: String? = nil, ready: Bool = false,
+                   nodeAssigned: Bool = false, schedulingBlocked: Bool = false,
+                   warning: DesktopResourceRow? = nil) -> DesktopPodTroubleshooting? {
+            var object = pod("guide", uid: "guide-uid", version: "1", phase: phase)
+            var container: [String: Any] = ["name": "web", "state": state, "ready": ready, "restartCount": lastExit == nil ? 0 : 3]
+            if let lastExit { container["lastState"] = ["terminated": ["reason": lastExit]] }
+            var conditions = [["type": "Ready", "status": ready ? "True" : "False"]]
+            if schedulingBlocked { conditions.append(["type": "PodScheduled", "status": "False", "reason": "Unschedulable"]) }
+            object["status"] = ["phase": phase, "conditions": conditions, "containerStatuses": [container]]
+            guard let pod = RenderedCommandResult.row(for: .pods, object: object)?.pod else { return nil }
+            return .init(pod: pod, nodeAssigned: nodeAssigned, recentWarning: warning)
+        }
+
+        let restarting = ["waiting": ["reason": "CrashLoopBackOff"]]
+        let crash = guide(phase: "Running", state: restarting, lastExit: "Error")
+        try check(crash?.issue == .restartLoop && crash?.check == .previousLog("web"), "restart loops point to the affected container's previous logs")
+        let memory = guide(phase: "Running", state: restarting, lastExit: "OOMKilled")
+        try check(memory?.issue == .memory && memory?.check == .containers("web"), "previous OOM termination explains a restart loop")
+        try check(guide(phase: "Pending", state: ["waiting": ["reason": "ImagePullBackOff"]])?.issue == .imagePull,
+                  "image pull errors take precedence over the Pending phase")
+        try check(guide(phase: "Pending", schedulingBlocked: true)?.issue == .scheduling,
+                  "the PodScheduled condition identifies a scheduling failure without event access")
+        try check(guide(phase: "Pending")?.issue == .pending, "ordinary Pending does not assert a scheduling failure")
+
+        let running: [String: Any] = ["running": [:]]
+        for (probe, issue) in [("Readiness", DesktopPodTroubleshooting.Issue.readinessProbe), ("Liveness", .livenessProbe), ("Startup", .startupProbe)] {
+            let warning = DesktopResourceRow(kind: .events, object: [
+                "metadata": ["name": "probe-event", "namespace": "qa"], "type": "Warning",
+                "reason": "Unhealthy", "message": "\(probe) probe failed: timeout"
+            ])
+            try check(guide(phase: "Running", state: running, warning: warning)?.issue == issue, "probe evidence identifies the specific failed check")
+        }
+        try check(guide(phase: "Running", state: running)?.issue == .notReady, "an unready Pod without an event leaves the cause open")
+        try check(guide(phase: "Running", state: running, lastExit: "OOMKilled", ready: true) == nil,
+                  "a healthy Pod with a historical OOM gets no current troubleshooting warning")
+        print("PASS built-in Pod troubleshooting for restarts, memory, image pull, scheduling, probes and missing evidence")
+    }
+
+    @MainActor
+    private final class DeferredDiagnosis: AIModelClient {
+        private var continuation: CheckedContinuation<String, Never>?
+        private(set) var returned = false
+        var waiting: Bool { continuation != nil }
+
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            let result = await withCheckedContinuation { continuation = $0 }
+            returned = true
+            return result
+        }
+
+        func finish() {
+            continuation?.resume(returning: #"{"summary":"Late answer","evidenceIDs":["S1"],"nextSteps":[],"missingInformation":null}"#)
+            continuation = nil
+        }
+    }
+
+    private static func verifyAIAssistant(_ workspace: DesktopWorkspace, fixture: Fixture,
+                                          betaPreferences: DesktopBetaPreferences) async throws {
         let connection = try require(workspace.connection, "AI workspace connection")
         let target = DesktopResourceReference(kind: .pods, name: "diagnose", namespace: "qa", uid: "diagnosis-pod")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "1", phase: "Pending")])
         let row = try await DesktopResourceReader.row(target, in: connection)
         try check(workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace), "open diagnostic Pod in Finder")
+        workspace.showAssistant()
+        workspace.analyzePod(row, connection: connection)
+        try check(!workspace.shows(.aiAssistant) && !workspace.isAssistantVisible && workspace.aiAssistant.scope == nil
+                  && !workspace.canAnalyzePod(row, connection: connection), "AI entry points are disabled by default")
+        betaPreferences.setEnabled(true, for: .aiAssistant)
         try check(workspace.canAnalyzePod(row, connection: connection), "AI uses the inspected Pod")
         let assistant = workspace.aiAssistant
         let configuration = try AIProviderConfiguration.api(.init(address: "https://model.example.invalid/v1/chat/completions",
                                                                   model: "fixture-model"))
         let client = AIAssistantRegression.ModelFixture()
+        workspace.openLog(row, container: "web")
+        let logSession = try require(workspace.logs.first(where: { $0.target == target }), "diagnostic log session")
+        try await MaintenanceSmoke.wait { logSession.output.contains("fixture-end") }
+        workspace.hideSessions()
+        logSession.regularExpression = true
+        logSession.search = "["
+        let logIssue = DesktopSessionIssueTarget.log(logSession.id, .search)
+        try check(workspace.sessionIssues.contains { $0.target == logIssue && $0.severity == .attention },
+                  "collapsed logs report an invalid regular expression")
+        workspace.showSessionIssue(logIssue)
+        try check(workspace.sessionsVisible && workspace.activeLog == logSession.id && workspace.sessionIssueDetail == logIssue,
+                  "the log badge selects the corresponding session and detail")
+        logSession.search = ""
+        logSession.regularExpression = false
+        workspace.dismissSessionIssue()
+        try check(!workspace.sessionIssues.contains { $0.target == logIssue }, "correcting the search clears its warning")
         workspace.analyzePod(row, connection: connection)
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
-        try check(workspace.sessionTab == .aiAssistant && assistant.scope?.pod == target, "AI opened the correct resource")
+        try check(workspace.isAssistantVisible && !workspace.isInspectorVisible && assistant.scope?.pod == target,
+                  "AI opened in the inspector's column")
+        try check(workspace.sessionTab == .logs && workspace.sessionsVisible && workspace.activeLog == logSession.id,
+                  "AI leaves the active bottom console visible")
         try check(assistant.snapshot?.notices.contains(studioText("没有读取 Warning 事件的权限。")) == true,
                   "an event permission error is visible without exposing stderr")
         try fixture.writeAIWarning(for: target)
         assistant.refresh()
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
+        try check(assistant.snapshot?.warningCount == 1 && assistant.snapshot?.status.title == row.presentationStatus.title,
+                  "diagnosis overview uses status and Warning events from the captured Pod")
         let preview = try require(assistant.snapshot?.evidence.first, "Pod status preview")
         try check(assistant.snapshot?.evidence.contains(where: { $0.kind == .event }) == true,
                   "a Warning event is available for preview")
@@ -191,29 +521,94 @@ enum WorkspaceP2Regression {
                   "the model receives only the redacted question and approved evidence")
         try check(assistant.turns.first?.diagnosis.evidenceIDs == [preview.id], "diagnosis cites the captured evidence")
         let scope = try require(assistant.scope, "AI scope")
+        assistant.question = "Follow-up draft"
         let opened = await workspace.revealAIPod(scope, tab: .events)
-        try check(opened && workspace.inspectorTab == .events, "citation opens the scoped Pod inspector tab")
-        workspace.analyzePod(row, connection: connection)
-        try check(assistant.turns.count == 1, "reopening the same Pod keeps the active Pod diagnosis")
+        try check(opened && workspace.isInspectorVisible && !workspace.isAssistantVisible && workspace.inspectorTab == .events,
+                  "event citation switches the shared column to the scoped Pod inspector")
+        workspace.showAssistant()
+        try check(assistant.turns.count == 1 && assistant.question == "Follow-up draft" && assistant.page == .conversation,
+                  "switching back to AI keeps the conversation, its page and the unsent draft")
+        assistant.send(configuration: configuration, client: client)
+        try await MaintenanceSmoke.wait { assistant.phase == .idle }
+        assistant.question = "Another follow-up"
+        assistant.send(configuration: configuration, client: client)
+        try await MaintenanceSmoke.wait { assistant.phase == .idle }
+        let conversation = await client.requests
+        try check(assistant.turns.count == 3 && conversation.last?.filter { $0.role == "assistant" }.count == 2,
+                  "conversation keeps earlier turns and uses the latest matching answers for model context")
 
         assistant.question = "Follow-up"
         try fixture.writePods([pod(target.name, uid: "replacement-pod", version: "2", phase: "Running")])
         assistant.send(configuration: configuration, client: client)
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         let afterReplacement = await client.requests
-        try check(afterReplacement.count == 1 && assistant.issue != nil,
+        try check(afterReplacement.count == 3 && assistant.issue != nil,
                   "a Pod replaced after preview cannot send evidence to the model")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "3", phase: "Running")])
-        let log = try require(AILogEvidence(text: "fixture-log-line", container: "web", previous: false,
-                                            range: .tail, sessionID: UUID(), selected: true, bufferTruncated: false), "log excerpt")
-        assistant.open(scope, log: log)
+        logSession.showTimestamps = false
+        workspace.analyzeLog(logSession, text: "fixture-repeat", selectedLines: [2])
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         try check(assistant.evidence.contains(where: { $0.kind == .log }), "log diagnosis carries the selected lines")
+        let logClient = AIAssistantRegression.ModelFixture(citesLog: true)
+        assistant.send(configuration: configuration, client: logClient)
+        try await MaintenanceSmoke.wait { assistant.phase == .idle }
+        let savedLog = try require(assistant.turns.last?.log, "saved log citation")
+        logSession.search = "fixture-end"
+        logSession.matchingLinesOnly = true
+        try check(workspace.revealAILog(savedLog, scope: scope), "citation locates the captured log session")
+        let original = logSession.output as NSString
+        let originalLine = original.lineRange(for: original.range(of: "fixture-repeat", options: .backwards))
+        let highlighted = try require(logSession.citationRanges?.first, "highlighted log range")
+        try check(highlighted.location == originalLine.location && original.substring(with: highlighted).hasSuffix("fixture-repeat"),
+                  "citation highlights the original occurrence, including its hidden timestamp")
+        try check(workspace.isAssistantVisible && workspace.sessionsVisible && workspace.sessionTab == .logs
+                  && !logSession.followTail && logSession.search == "fixture-end" && !logSession.showTimestamps,
+                  "citation leaves AI and the logs visible and preserves the session's filters")
         workspace.analyzePod(row, connection: connection)
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         try check(assistant.log == nil && !assistant.evidence.contains(where: { $0.kind == .log }),
                   "reopening from the Pod inspector clears the preceding log excerpt")
+        try check(assistant.turns.last?.log?.capturedAt == savedLog.capturedAt && workspace.revealAILog(savedLog, scope: scope),
+                  "earlier conversation turns keep their source after changing the current attachment")
+        workspace.closeLog(logSession)
+        try check(!workspace.revealAILog(savedLog, scope: scope) && savedLog.evidence.text == "fixture-repeat",
+                  "unavailable original logs still have a captured evidence preview")
+        workspace.closeRightPane()
         try check(workspace.setNamespace(.named("ops")) && assistant.expired, "changing namespaces expires the session")
+
+        let secondary = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: betaPreferences)
+        defer { secondary.close() }
+        secondary.synchronize(with: fixture.model)
+        let secondaryConnection = try require(secondary.connection, "second AI workspace connection")
+        _ = secondary.setNamespace(.named(target.namespace))
+        _ = secondary.inspectFoundResource(row, in: secondaryConnection, workspaceNamespace: secondary.namespace)
+        secondary.analyzePod(row, connection: secondaryConnection)
+        try await MaintenanceSmoke.wait { secondary.aiAssistant.snapshot != nil }
+        let delayed = DeferredDiagnosis()
+        defer { delayed.finish() }
+        secondary.aiAssistant.send(configuration: configuration, client: delayed)
+        try await MaintenanceSmoke.wait { delayed.waiting }
+        workspace.showAssistant()
+        try check(workspace.isAssistantVisible && secondary.isAssistantVisible, "both live workspaces show the enabled assistant")
+        betaPreferences.setEnabled(false, for: .aiAssistant)
+        for window in [workspace, secondary] {
+            let assistant = window.aiAssistant
+            try check(!window.isAssistantVisible && !window.shows(.aiAssistant), "switching off hides AI in every workspace synchronously")
+            try check(assistant.phase == .idle && assistant.scope == nil && assistant.snapshot == nil,
+                      "switching off cancels activity and clears its evidence")
+            try check(assistant.turns.isEmpty && assistant.question.isEmpty, "switching off clears answers and drafts")
+        }
+        secondary.analyzePod(row, connection: secondaryConnection)
+        delayed.finish()
+        try await MaintenanceSmoke.wait { delayed.returned }
+        try check(secondary.aiAssistant.turns.isEmpty && secondary.aiAssistant.scope == nil,
+                  "a late model response cannot reopen or repopulate AI after disabling")
+        betaPreferences.setEnabled(true, for: .aiAssistant)
+        try check(secondary.canAnalyzePod(row, connection: secondaryConnection) && !secondary.isAssistantVisible,
+                  "re-enabling restores the entry point without reopening the cleared session")
+        betaPreferences.setEnabled(false, for: .aiAssistant)
+        print("PASS AI overview, shared right pane, conversation and drafts, log source identity and expired citations")
+        print("PASS AI Beta defaults, live multi-window disable, late response rejection and re-enable")
     }
 
     @MainActor
@@ -233,7 +628,7 @@ enum WorkspaceP2Regression {
                 #!/bin/sh
                 if [ "$1 $2" = 'config view' ]; then exec /bin/cat "$KUBECONFIG"; fi
                 while [ "$#" -gt 0 ]; do
-                    if [ "$1" = 'get' ]; then shift; break; fi
+                    if [ "$1" = 'get' ] || [ "$1" = 'logs' ]; then command=$1; shift; break; fi
                     shift
                 done
                 case "$1" in
@@ -246,7 +641,35 @@ enum WorkspaceP2Regression {
                         else
                             exec /bin/cat "${0%/*}/inventory.json"
                         fi ;;
-                    pod/*|pods/*) exec /bin/cat "${0%/*}/${1#*/}.json" ;;
+                    pod/*|pods/*)
+                        if [ "$command" = 'logs' ]; then
+                            if [ "$1" = 'pod/diagnose' ]; then
+                                printf '%s\n' '2026-01-01T12:00:00Z fixture-repeat' '2026-01-01T12:00:01Z 早期输出' \
+                                    '2026-01-01T12:00:02Z fixture-repeat' '2026-01-01T12:00:03Z fixture-end'
+                                exit 0
+                            fi
+                            case "$*" in
+                                *--previous=true*) printf '%s\n' 'fixture-previous' ;;
+                                *) printf '%s\n' 'fixture-current' ;;
+                            esac
+                        elif [ "$3" = 'jsonpath={.metadata.uid}' ]; then
+                            exec python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["uid"])' "${0%/*}/${1#*/}.json"
+                        else
+                            exec /bin/cat "${0%/*}/${1#*/}.json"
+                        fi ;;
+                    deployments)
+                        if [ -f "${0%/*}/deny-deployments" ]; then
+                            printf '%s\n' 'Error from server (Forbidden): fixture deployments denied' >&2; exit 1
+                        fi
+                        exec /bin/cat "${0%/*}/deployments.json" ;;
+                    replicasets) exec /bin/cat "${0%/*}/replicasets.json" ;;
+                    replicaset/*|replicasets/*|replicasets.apps/*) exec /bin/cat "${0%/*}/${1#*/}.json" ;;
+                    cronjobs)
+                        if [ -f "${0%/*}/deny-plans" ]; then
+                            printf '%s\n' 'Error from server (Forbidden): fixture plans denied' >&2; exit 1
+                        fi
+                        exec /bin/cat "${0%/*}/cronjobs.json" ;;
+                    jobs) exec /bin/cat "${0%/*}/jobs.json" ;;
                     events)
                         if [ -f "${0%/*}/events.json" ]; then exec /bin/cat "${0%/*}/events.json"; fi
                         printf '%s\n' 'Error from server (Forbidden): fixture events denied' >&2; exit 1 ;;
@@ -285,6 +708,32 @@ enum WorkspaceP2Regression {
                 let name = try require(metadata?["name"] as? String, "fixture Pod name")
                 try write(pod, to: name + ".json")
             }
+        }
+
+        func writeReplicaSets(_ replicas: [[String: Any]]) throws {
+            try write(["items": replicas], to: "replicasets.json")
+            for replica in replicas {
+                let metadata = replica["metadata"] as? [String: Any]
+                let name = try require(metadata?["name"] as? String, "fixture ReplicaSet name")
+                try write(replica, to: name + ".json")
+            }
+        }
+
+        func writeDeployments(_ deployments: [[String: Any]]) throws {
+            try write(["items": deployments], to: "deployments.json")
+        }
+
+        func denyDeploymentList() throws {
+            try Data().write(to: directory.appendingPathComponent("deny-deployments"))
+        }
+
+        func writeBatch(plans: [[String: Any]], jobs: [[String: Any]]) throws {
+            try write(["items": plans], to: "cronjobs.json")
+            try write(["items": jobs], to: "jobs.json")
+        }
+
+        func denyPlanList() throws {
+            try Data().write(to: directory.appendingPathComponent("deny-plans"))
         }
 
         func delayNextList() throws {

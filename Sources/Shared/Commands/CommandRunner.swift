@@ -319,6 +319,7 @@ enum CommandRunner {
 final class CommandLogProcess: @unchecked Sendable {
     struct Snapshot: Equatable, Sendable {
         var stdout = ""
+        var stdoutOffset = 0
         var stderr = ""
         var truncated = false
         var status: Int32?
@@ -328,6 +329,7 @@ final class CommandLogProcess: @unchecked Sendable {
         let limit: Int
         var bytes = Data()
         var truncated = false
+        var discardedBytes = 0
 
         mutating func append(_ chunk: Data) {
             bytes.append(chunk)
@@ -337,6 +339,7 @@ final class CommandLogProcess: @unchecked Sendable {
             // Drop complete old lines where possible. Keep a suffix for oversized lines.
             let search = bytes[boundary...].prefix(4096)
             let start = search.firstIndex(of: 10).map { bytes.index(after: $0) } ?? boundary
+            discardedBytes += bytes.distance(from: bytes.startIndex, to: start)
             bytes = Data(bytes[start...])
             truncated = true
         }
@@ -404,6 +407,7 @@ final class CommandLogProcess: @unchecked Sendable {
         }
         guard let (revision, stdout, stderr, status) = state else { return nil }
         return (revision, Snapshot(stdout: String(decoding: stdout.bytes, as: UTF8.self),
+                                   stdoutOffset: stdout.discardedBytes,
                                    stderr: String(decoding: stderr.bytes, as: UTF8.self),
                                    truncated: stdout.truncated || stderr.truncated, status: status))
     }

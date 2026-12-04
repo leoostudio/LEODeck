@@ -1,8 +1,43 @@
 import Combine
 import Foundation
 
+struct DesktopLogAnchor: Sendable {
+    struct Line: Sendable {
+        let bytes: Range<Int>
+        let fingerprint: Int
+    }
+
+    let bufferID: UUID
+    let lines: [Line]
+
+    func ranges(in output: String, bufferID: UUID, offset: Int) -> [NSRange]? {
+        guard self.bufferID == bufferID, !lines.isEmpty else { return nil }
+        let bytes = output.utf8
+        var ranges: [NSRange] = []
+        for line in lines {
+            let start = line.bytes.lowerBound - offset
+            let end = line.bytes.upperBound - offset
+            guard start >= 0, end <= bytes.count,
+                  let lower = String.Index(bytes.index(bytes.startIndex, offsetBy: start), within: output),
+                  let upper = String.Index(bytes.index(bytes.startIndex, offsetBy: end), within: output),
+                  String(output[lower..<upper]).hashValue == line.fingerprint else { return nil }
+            ranges.append(NSRange(lower..<upper, in: output))
+        }
+        return ranges
+    }
+}
+
 @MainActor
 final class DesktopLogSession: ObservableObject, Identifiable {
+    enum Issue: CaseIterable {
+        case connection, export, search, buffer
+    }
+
+    struct Citation {
+        let id = UUID()
+        let anchor: DesktopLogAnchor
+    }
+
     let id = UUID()
     let connection: DesktopConnection
     let target: DesktopResourceReference
@@ -11,7 +46,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     @Published private(set) var previous: Bool
     @Published private(set) var range: PodLogRange
     @Published private(set) var output = ""
-    @Published private var state = PodLogConnectionState.waiting
+    @Published private(set) var state = PodLogConnectionState.waiting
     @Published private(set) var diagnostics: String?
     @Published private(set) var truncated = false
     @Published var search = ""
@@ -21,11 +56,15 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     @Published var matchingLinesOnly = false
     @Published var regularExpression = false
     @Published var invertMatches = false
+    @Published var exportError: String?
     @Published private(set) var isInScope = true
+    @Published private(set) var citation: Citation?
 
     private var task: Task<Void, Never>?
     private var process: CommandLogProcess?
     private var generation = UUID()
+    private var outputID = UUID()
+    private var outputOffset = 0
 
     init(connection: DesktopConnection, target: DesktopResourceReference, containers: [String],
          container: String?, previous: Bool, range: PodLogRange = .tail) {
@@ -42,6 +81,44 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     var presentationStatus: StudioStatus { state.presentation }
     var status: String { presentationStatus.title }
 
+    var searchPattern: Result<NSRegularExpression, Error>? {
+        let term = search.trimmed
+        guard regularExpression, !term.isEmpty else { return nil }
+        return Result { try NSRegularExpression(pattern: term) }
+    }
+
+    var connectionIssue: StudioStatus? {
+        switch state {
+        case .readFailed, .permissionDenied, .interrupted: presentationStatus
+        case .previousUnavailable, .scopeChanged: .init(title: status, severity: .attention)
+        default: nil
+        }
+    }
+
+    func issue(_ kind: Issue) -> (status: StudioStatus, detail: String?)? {
+        switch kind {
+        case .connection:
+            return connectionIssue.map { ($0, diagnostics) }
+        case .export:
+            return exportError.map { (.init(title: studioText("保存失败"), severity: .failure), $0) }
+        case .search:
+            guard case .failure(let error)? = searchPattern else { return nil }
+            return (.init(title: studioText("无效的正则表达式"), severity: .attention), error.localizedDescription)
+        case .buffer:
+            guard truncated else { return nil }
+            return (.init(title: studioText("较早输出已从缓冲区移除"), severity: .attention), nil)
+        }
+    }
+
+    var issueUpdates: AnyPublisher<Void, Never> {
+        Publishers.MergeMany(
+            $state.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $truncated.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $exportError.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $search.combineLatest($regularExpression).dropFirst().map { _ in () }.eraseToAnyPublisher()
+        ).eraseToAnyPublisher()
+    }
+
     var scopeTitle: String {
         [connection.context.name, target.namespace, target.name, container.isEmpty ? studioText("所有容器") : container]
             .joined(separator: " / ")
@@ -53,6 +130,43 @@ final class DesktopLogSession: ObservableObject, Identifiable {
             of: #"(?m)^((?:\[[^\r\n]+?\] )?)\d{4}-\d{2}-\d{2}T\S+ "#,
             with: "$1", options: .regularExpression
         )
+    }
+
+    var citationRanges: [NSRange]? {
+        citation?.anchor.ranges(in: output, bufferID: outputID, offset: outputOffset)
+    }
+
+    func reveal(_ anchor: DesktopLogAnchor) -> Bool {
+        guard anchor.ranges(in: output, bufferID: outputID, offset: outputOffset) != nil else { return false }
+        followTail = false
+        citation = .init(anchor: anchor)
+        return true
+    }
+
+    func clearCitation() {
+        if citation != nil { citation = nil }
+    }
+
+    func aiEvidence(text: String, selectedLines: [Int]?) -> AILogEvidence? {
+        AILogEvidence(text: text, container: container, previous: previous, range: range, sessionID: id,
+                      selected: selectedLines != nil, bufferTruncated: truncated) { indices in
+            let sourceIndices = selectedLines.map { selection in
+                indices.compactMap { selection.indices.contains($0) ? selection[$0] : nil }
+            } ?? indices
+            return makeAnchor(for: sourceIndices)
+        }
+    }
+
+    private func makeAnchor(for indices: [Int]) -> DesktopLogAnchor? {
+        let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let bytes = output.utf8
+        let positions = indices.compactMap { index -> DesktopLogAnchor.Line? in
+            guard lines.indices.contains(index), !lines[index].isEmpty else { return nil }
+            let line = lines[index]
+            let start = outputOffset + bytes.distance(from: bytes.startIndex, to: line.startIndex)
+            return .init(bytes: start..<(start + line.utf8.count), fingerprint: String(line).hashValue)
+        }
+        return positions.isEmpty ? nil : DesktopLogAnchor(bufferID: outputID, lines: positions)
     }
 
     func change(container: String, previous: Bool, range: PodLogRange? = nil) {
@@ -78,7 +192,14 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         let saved = keepingOutput ? output : ""
         let resumeTime = keepingOutput && !previous ? Self.lastTimestamp(in: saved) : nil
         let existing = resumeTime == nil ? "" : saved
-        if !keepingOutput || previous { output = ""; truncated = false }
+        if resumeTime == nil {
+            clearCitation()
+            outputID = UUID()
+            outputOffset = 0
+            output = ""
+            truncated = false
+        }
+        let startOffset = outputOffset
         diagnostics = nil
         state = previous ? .readingPrevious : .connecting
         let capturedConnection = connection
@@ -109,7 +230,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                 while !Task.isCancelled, self?.generation == identifier {
                     if let (next, snapshot) = stream.snapshot(after: revision) {
                         revision = next
-                        self?.receive(snapshot, previousOutput: existing)
+                        self?.receive(snapshot, previousOutput: existing, startOffset: startOffset)
                         if snapshot.status != nil { return }
                     }
                     try await Task.sleep(for: .milliseconds(160))
@@ -131,6 +252,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         guard isInScope != value else { return }
         isInScope = value
         if !value {
+            clearCitation()
             cancel()
             state = .scopeChanged
         }
@@ -144,12 +266,15 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         process = nil
     }
 
-    private func receive(_ snapshot: CommandLogProcess.Snapshot, previousOutput: String) {
+    private func receive(_ snapshot: CommandLogProcess.Snapshot, previousOutput: String, startOffset: Int) {
         if !snapshot.stdout.isEmpty {
-            let data = previousOutput + snapshot.stdout
+            let data = snapshot.stdoutOffset == 0 ? previousOutput + snapshot.stdout : snapshot.stdout
+            outputOffset = startOffset
+            if snapshot.stdoutOffset > 0 { outputOffset += previousOutput.utf8.count + snapshot.stdoutOffset }
             if data.utf8.count > 512 * 1024 {
                 let bytes = data.utf8.suffix(512 * 1024)
                 let boundary = bytes.prefix(4096).firstIndex(of: 10).map { bytes.index(after: $0) } ?? bytes.startIndex
+                outputOffset += data.utf8.distance(from: data.utf8.startIndex, to: boundary)
                 output = String(decoding: bytes[boundary...], as: UTF8.self)
                 truncated = true
             } else {
