@@ -96,6 +96,12 @@ struct DesktopInventoryCache<Key: Hashable, Value: Sendable> {
     let maxEntries: Int
     let maxCost: Int
 
+    init(maxAge: Duration, maxEntries: Int, maxCost: Int) {
+        self.maxAge = maxAge
+        self.maxEntries = maxEntries
+        self.maxCost = maxCost
+    }
+
     subscript(key: Key) -> DesktopInventorySnapshot<Value>? {
         guard let entry = entries[key], entry.snapshot.isRecent(within: maxAge) else { return nil }
         return entry.snapshot
@@ -165,7 +171,7 @@ final class DesktopResourceReads<Key: Hashable & Sendable, Value: Sendable> {
                     }
                     guard let self, let entry = pending[key], entry.id == id else { return }
                     pending[key] = nil
-                if case .success(let response) = result { publish?(response) }
+                    if case .success(let response) = result { publish?(response) }
                     for continuation in entry.waiters.values { continuation.resume(with: result) }
                 }
                 pending[key] = Pending(id: id, task: task, waiters: [waiter: continuation])
