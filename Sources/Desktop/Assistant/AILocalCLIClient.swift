@@ -34,14 +34,19 @@ struct AILocalCLIConfiguration: Codable, Equatable, Sendable {
     }
 
     static func regularFile(_ path: String) -> URL? {
+        guard let physical = physicalPath(path) else { return nil }
+        let file = URL(fileURLWithPath: physical, isDirectory: false)
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
+        return file
+    }
+
+    static func physicalPath(_ path: String) -> String? {
         let path = path.trimmed
         guard path.hasPrefix("/"), path.rangeOfCharacter(from: .controlCharacters) == nil,
               let canonicalPath = realpath(path, nil) else { return nil }
         defer { free(canonicalPath) }
         // The kernel matches literal sandbox rules against the physical path, including /private.
-        let file = URL(fileURLWithPath: String(cString: canonicalPath), isDirectory: false)
-        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
-        return file
+        return String(cString: canonicalPath)
     }
 
     private static func header(_ file: URL) -> Data? {

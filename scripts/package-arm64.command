@@ -3,8 +3,14 @@ set -euo pipefail
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 app_name="LEO Deck"
-output_dir="$project_root/.build/Distribution"
+output_dir="${LEODECK_DMG_OUTPUT_DIR:-$project_root/.build/Distribution}"
+dmg_builder="$project_root/.build/dmg-tools/bin/dmgbuild"
+if [[ ! -x "$dmg_builder" ]]; then
+    printf '请先在项目根目录运行 python3 -m venv .build/dmg-tools，然后运行 .build/dmg-tools/bin/python -m pip install dmgbuild==1.6.5。\n' >&2
+    exit 1
+fi
 mkdir -p "$output_dir"
+output_dir="$(cd -- "$output_dir" && pwd -P)"
 work_dir="$(mktemp -d "$output_dir/.package.XXXXXX")"
 trap 'rm -rf -- "$work_dir"' EXIT
 trap 'exit 130' INT
@@ -40,12 +46,20 @@ mkdir "$stage"
 /usr/bin/ditto "$app" "$stage/$app_name.app"
 /usr/bin/codesign --verify --strict "$stage/$app_name.app"
 /bin/cp "$project_root/LICENSE" "$project_root/NOTICE" "$stage/"
-ln -s /Applications "$stage/Applications"
+
+artwork="$work_dir/artwork"
+mkdir "$artwork"
+/usr/bin/xcrun swift -module-cache-path "$work_dir/SwiftModuleCache" \
+    "$project_root/scripts/dmg/render-artwork.swift" \
+    "$version" "$stage/$app_name.app/Contents/Resources/AppIcon.icns" "$artwork"
 
 image="$work_dir/$app_name.dmg"
-/usr/bin/hdiutil create -volname "$app_name" -srcfolder "$stage" -fs HFS+ -format UDZO "$image"
+"$dmg_builder" -s "$project_root/scripts/dmg/layout.py" \
+    -D "stage=$stage" -D "artwork=$artwork" "$app_name" "$image"
 /usr/bin/hdiutil verify "$image"
 
-output="$output_dir/$app_name-$version-arm64.dmg"
-mv -f "$image" "$output"
-printf '打包完成\n%s\n' "$output"
+output="$output_dir/$app_name-$version-arm64"
+mv -f "$image" "$output.dmg"
+mv -f "$artwork/preview.png" "$output-preview.png"
+mv -f "$artwork/wave-background.svg" "$output-wave-background.svg"
+printf '打包完成\n%s\n%s\n%s\n' "$output.dmg" "$output-preview.png" "$output-wave-background.svg"

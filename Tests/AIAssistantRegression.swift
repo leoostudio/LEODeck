@@ -174,6 +174,70 @@ enum AIAssistantRegression {
         print("PASS AI mode persistence, local CLI stdin/stdout and citation validation, and file, process and network isolation")
     }
 
+    @MainActor
+    static func verifyAgentCLI(in root: URL) async throws {
+        let files = FileManager.default
+        let home = root.appendingPathComponent("agent-home", isDirectory: true).resolvingSymlinksInPath()
+        let applications = root.appendingPathComponent("fixture-applications", isDirectory: true)
+        let fixture = root.appendingPathComponent("ai-agent-cli")
+        let codex = applications.appendingPathComponent(AIAgentCLI.codex.bundledPaths[0])
+        let claude = home.appendingPathComponent(".local/bin/claude")
+        for binary in [codex, claude] {
+            let parent = binary.deletingLastPathComponent()
+            try files.createDirectory(at: parent, withIntermediateDirectories: true)
+            try files.copyItem(at: fixture, to: binary)
+            try Data("fixture private data".utf8).write(to: parent.appendingPathComponent("private.txt"))
+        }
+        let alias = home.appendingPathComponent(".local/bin/codex")
+        try files.createSymbolicLink(at: alias, withDestinationURL: codex)
+        let candidates = AIAgentCLIInstallation.discover(path: "/usr/bin:/bin:relative-path", home: home, applications: [applications])
+        guard let physicalRoot = AILocalCLIConfiguration.physicalPath(root.path) else { throw CocoaError(.fileNoSuchFile) }
+        let discovered = candidates.filter { $0.executable.path.hasPrefix(physicalRoot + "/") }
+        MaintenanceSmoke.check(discovered.map(\.tool) == [.codex, .claude] && discovered.allSatisfy(\.canConnect),
+                               "Finder-style PATH finds bundled Codex and user-local Claude, deduplicating aliases")
+        let configurations = try discovered.map(AIAgentCLIConfiguration.init(installation:))
+        MaintenanceSmoke.check(configurations.allSatisfy { !$0.hasOfficialSignature }, "unsigned CLIs cannot receive a real login or evidence")
+        let environment = EnvironmentFiles(directory: root.appendingPathComponent("agent-settings"))
+        let workbench = WorkbenchModel(files: environment)
+        let preset = AIAPIPreset.deepSeek
+        let api = try AIModelConfiguration(address: preset.endpoint, model: preset.model, credentialID: UUID())
+        MaintenanceSmoke.check(AIAPIPreset.allCases.allSatisfy { (try? AIModelConfiguration(address: $0.endpoint, model: $0.model)) != nil }
+                               && AIProviderConfiguration.api(api).brand == .deepSeek, "API presets preserve valid endpoints and provider marks")
+        MaintenanceSmoke.check(workbench.saveAIProvider(.api(api)), "save an API before choosing the online CLI")
+        MaintenanceSmoke.check(workbench.saveAIProvider(.agentCLI(configurations[0])), "activate the tested CLI configuration")
+        let stored = try environment.load()
+        MaintenanceSmoke.check(stored.aiProvider == .agentCLI(configurations[0]) && stored.aiModel == api,
+                               "CLI activation preserves the saved API configuration")
+
+        let probe = Command(executable: "/usr/bin/sandbox-exec",
+                            arguments: ["-p", "(version 3) (allow default)", "/usr/bin/true"], environment: [:])
+        let sandbox = try await CommandRunner.runInMemory(probe)
+        if !sandbox.succeeded && sandbox.errorText.contains("sandbox_apply: Operation not permitted")
+            && ProcessInfo.processInfo.environment["LEODECK_CLI_SANDBOX_REQUIRED"] != "1" {
+            print("SKIP AI online CLI process isolation: the outer development sandbox does not allow nested sandbox-exec")
+        } else {
+            MaintenanceSmoke.check(sandbox.succeeded, "macOS CLI sandbox loads")
+            for (index, configuration) in configurations.enumerated() {
+                let path = index == 0 ? ".codex/auth.json" : ".claude/.credentials.json"
+                let credential = home.appendingPathComponent(path)
+                try files.createDirectory(at: credential.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("fixture credential".utf8).write(to: credential)
+                let client = AIAgentCLIClient(configuration: configuration, home: home, isTrusted: { _ in true })
+                try await client.verify()
+                let output = try await client.complete([.init(role: "user", content: "synthetic-status-marker")])
+                let diagnosis = try AIDiagnosis.decode(output, allowedIDs: ["S1"])
+                MaintenanceSmoke.check(diagnosis.evidenceIDs == ["S1"], "sandboxed provider receives stdin and returns validated diagnosis")
+            }
+        }
+        let toolOutput = Data(#"{"type":"item.completed","item":{"type":"command_execution"}}"#.utf8)
+        MaintenanceSmoke.check((try? AIAgentCLIClient.decode(toolOutput, tool: .codex)) == nil,
+                               "Codex tool output is rejected")
+        try files.removeItem(at: alias)
+        try files.createSymbolicLink(at: alias, withDestinationURL: claude)
+        MaintenanceSmoke.check((try? configurations[0].validate()) == nil, "a replaced installation requires testing again")
+        print("PASS Finder-style AI CLI discovery, configuration activation, API presets, and provider output guards")
+    }
+
     private final class ModelProtocol: URLProtocol, @unchecked Sendable {
         static let fixture = Mutex((status: 200, validRequest: false))
 

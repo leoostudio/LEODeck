@@ -40,6 +40,15 @@ struct PodResult: Sendable {
 
     var presentationStatus: StudioStatus { health?.status ?? .resource(reason, warning: false) }
 
+    var applicationContainers: [Container] {
+        containers.filter { $0.health?.participatesInReadiness == true && $0.health?.isInitialization == false }
+    }
+
+    var primaryApplicationContainer: Container? {
+        let applications = applicationContainers
+        return applications.first { $0.name == defaultContainer } ?? applications.first
+    }
+
     struct Container: Identifiable, Sendable {
         let name: String
         let role: String
@@ -53,8 +62,50 @@ struct PodResult: Sendable {
         var stdin = false
         var tty = false
         var health: PodContainerStatus? = nil
+        var imageID: String? = nil
         var id: String { name }
+        var declaredImage: PodImageReference? { .init(image) }
         var presentationStatus: StudioStatus { health?.presentationStatus ?? .resource(state, warning: false) }
+    }
+}
+
+struct PodImageReference: Hashable, Sendable {
+    let fullName: String
+    let repository: String
+    let tag: String?
+    let digest: String?
+
+    init?(_ value: String) {
+        let value = value.trimmed
+        guard !value.isEmpty, value != "–", value != "—" else { return nil }
+        let parts = value.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let taggedName = parts.first, let imageName = taggedName.split(separator: "/").last else { return nil }
+        fullName = value
+        if let separator = imageName.lastIndex(of: ":") {
+            let version = imageName[imageName.index(after: separator)...]
+            repository = String(taggedName[..<separator])
+            tag = version.isEmpty ? nil : String(version)
+        } else {
+            repository = String(taggedName)
+            tag = nil
+        }
+        digest = parts.count == 2 && !parts[1].isEmpty ? String(parts[1]) : nil
+    }
+
+    var compactName: String {
+        let name = repository.split(separator: "/").last.map(String.init) ?? repository
+        return name + (tag.map { ":" + $0 } ?? "") + (shortDigest.map { "@" + $0 } ?? "")
+    }
+
+    var compactVersion: String {
+        if let shortDigest { return tag.map { $0 + "@" + shortDigest } ?? shortDigest }
+        return tag ?? studioText("未指定镜像标签")
+    }
+
+    private var shortDigest: String? {
+        guard let digest, let separator = digest.firstIndex(of: ":") else { return digest }
+        let hash = digest[digest.index(after: separator)...]
+        return hash.count > 10 ? String(digest[...separator]) + hash.prefix(10) + "…" : digest
     }
 }
 
@@ -284,11 +335,12 @@ enum RenderedCommandResult: Sendable {
                      value["finishedAt"] as? String, value["message"] as? String]
                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                 }
+                let imageID = (entry["imageID"] as? String).flatMap { $0.trimmed.isEmpty ? nil : $0 }
                 containers.append(.init(name: container, role: role, image: definition["image"] as? String ?? "–",
                                         state: health.presentationStatus.title, restarts: restarts, termination: termination,
                                         terminationReason: exited?["reason"] as? String, terminationExitCode: exited?["exitCode"] as? Int,
                                         isRunning: state["running"] != nil, stdin: definition["stdin"] as? Bool == true,
-                                        tty: definition["tty"] as? Bool == true, health: health))
+                                        tty: definition["tty"] as? Bool == true, health: health, imageID: imageID))
             }
         }
         let phase = status["phase"] as? String ?? "Unknown"

@@ -421,8 +421,9 @@ final class WorkbenchModel: ObservableObject {
         preferences.awsSettings.contexts[.init(context, kubeconfig: tools.kubeconfig)] ?? .init()
     }
 
-    func awsLoginCommand(for context: KubernetesContext?) -> String {
-        awsIntegration.loginShellCommand(for: context.flatMap(awsAuthentication))
+    func awsLoginCommand(for context: KubernetesContext?) -> String? {
+        guard preferences.awsSettings.isEnabled else { return nil }
+        return awsIntegration.loginShellCommand(for: context.flatMap(awsAuthentication))
     }
 
     var namespaceChoices: [String] {
@@ -550,7 +551,7 @@ final class WorkbenchModel: ObservableObject {
         let request = UUID()
         awsProfilesRequestID = request
         awsProfilesIssue = nil
-        guard let command = awsIntegration.profilesCommand else {
+        guard preferences.awsSettings.isEnabled, let command = awsIntegration.profilesCommand else {
             profiles = []
             loadingAWSProfiles = false
             return
@@ -570,19 +571,25 @@ final class WorkbenchModel: ObservableObject {
     }
 
     @discardableResult
-    func saveAWSIntegration(executable: String, defaultProfile: String) -> Bool {
+    func saveAWSIntegration(executable: String, defaultProfile: String,
+                            contextChanges: [AWSPreferences.ContextKey: AWSPreferences.ContextSettings] = [:]) -> Bool {
         var settings = preferences.awsSettings
-        let previousExecutable = settings.executable
         settings.executable = executable.trimmed
         settings.defaultProfile = defaultProfile.trimmed.isEmpty ? nil : defaultProfile.trimmed
-        guard persistAWSSettings(settings) else { return false }
-        if previousExecutable != settings.executable {
-            awsProfilesRequestID = UUID()
-            loadingAWSProfiles = false
-            profiles = []
-            awsProfilesIssue = nil
+        let currentKeys = Set(contexts.map { AWSPreferences.ContextKey($0, kubeconfig: tools.kubeconfig) })
+        guard contextChanges.keys.allSatisfy(currentKeys.contains) else { return false }
+        for (key, value) in contextChanges {
+            settings.contexts[key] = value == .init() ? nil : value
         }
-        return true
+        return persistAWSSettings(settings)
+    }
+
+    @discardableResult
+    func setAWSIntegrationEnabled(_ enabled: Bool) -> Bool {
+        var settings = preferences.awsSettings
+        guard settings.isEnabled != enabled else { return true }
+        settings.enabled = enabled
+        return persistAWSSettings(settings)
     }
 
     @discardableResult
@@ -602,10 +609,18 @@ final class WorkbenchModel: ObservableObject {
     }
 
     private func persistAWSSettings(_ settings: AWSPreferences) -> Bool {
+        let previous = preferences.awsSettings
         let previousConnection = activeContext.flatMap(connection)
         var next = preferences
         next.awsSettings = settings
         guard persistWithTerminalSelection(next) else { return false }
+        if previous.executable != settings.executable || previous.isEnabled != settings.isEnabled {
+            awsProfilesRequestID = UUID()
+            loadingAWSProfiles = false
+            profiles = []
+            awsProfilesIssue = nil
+        }
+        if !settings.isEnabled, output?.query == .identity { dismissOutput() }
         if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
         return true
     }
@@ -669,12 +684,17 @@ final class WorkbenchModel: ObservableObject {
         preferences.contextAlias(for: contextScope(for: context))
     }
 
-    func saveContextSettings(displayName: String?, readOnly: Bool?, for scope: DesktopContextKey) -> Bool {
-        guard contexts.contains(where: { contextScope(for: $0) == scope }) else { return false }
+    func saveContextSettings(displayName: String?, readOnly: Bool?, appearance: DesktopScopeAppearance? = nil,
+                             defaultNamespace: DesktopDefaultNamespaceUpdate = .unchanged,
+                             namespaceChanges: [String: DesktopNamespaceSettingsChange] = [:],
+                             for scope: DesktopContextKey) -> Bool {
+        guard contexts.contains(where: { contextScope(for: $0) == scope }),
+              namespaceChanges.keys.allSatisfy(KubernetesResourceKind.validNamespace) else { return false }
         var next = preferences
         var settings = next.contextSettings ?? [:]
         var scoped = settings[scope] ?? DesktopContextSettings()
         if let displayName { scoped.displayName = displayName.trimmed }
+        if let appearance { scoped.appearance = appearance.isEmpty ? nil : appearance }
         if let readOnly {
             scoped.readOnly = readOnly
             if let policyTarget = discoveredKubeconfigTargets[scope.context] {
@@ -683,21 +703,40 @@ final class WorkbenchModel: ObservableObject {
                 next.kubeconfigReadOnlyTargets = policies
             }
         }
+        if case .set(let name) = defaultNamespace {
+            guard name.map(KubernetesResourceKind.validNamespace) ?? true else { return false }
+            scoped.defaultNamespace = name
+        }
+        var aliases = next.namespaceAliases ?? []
+        var appearances = scoped.namespaceAppearances ?? [:]
+        var configured = scoped.configuredNamespaces ?? []
+        for (name, change) in namespaceChanges {
+            if let displayName = change.displayName {
+                aliases.removeAll { $0.scope == scope && $0.namespace == name }
+                let label = displayName.trimmed
+                if !label.isEmpty {
+                    aliases.append(.init(scope: scope, namespace: name, displayName: label))
+                }
+            }
+            if change.appearance != nil {
+                let appearance = change.appearance(over: appearances[name] ?? .init())
+                appearances[name] = appearance.isEmpty ? nil : appearance
+            }
+            if change.includeInSettings { configured.insert(name) }
+        }
+        if !namespaceChanges.isEmpty {
+            next.namespaceAliases = aliases.isEmpty ? nil : aliases
+            scoped.namespaceAppearances = appearances.isEmpty ? nil : appearances
+            scoped.configuredNamespaces = configured.isEmpty ? nil : configured
+        }
         settings[scope] = scoped
         next.contextSettings = settings
+        if case .set = defaultNamespace { return persistWithTerminalSelection(next) }
         return persist(next)
     }
 
     func saveDefaultNamespace(_ name: String?, for scope: DesktopContextKey) -> Bool {
-        guard contexts.contains(where: { contextScope(for: $0) == scope }),
-              name.map(KubernetesResourceKind.validNamespace) ?? true else { return false }
-        var next = preferences
-        var settings = next.contextSettings ?? [:]
-        var scoped = settings[scope] ?? DesktopContextSettings()
-        scoped.defaultNamespace = name
-        settings[scope] = scoped
-        next.contextSettings = settings
-        return persistWithTerminalSelection(next)
+        saveContextSettings(displayName: nil, readOnly: nil, defaultNamespace: .set(name), for: scope)
     }
 
     func namespaceDisplayNames(in scope: DesktopContextKey) -> [String: String] {
@@ -708,18 +747,10 @@ final class WorkbenchModel: ObservableObject {
         return names
     }
 
-    func saveNamespaceDisplayName(_ displayName: String, for namespace: String, in scope: DesktopContextKey) -> Bool {
-        guard KubernetesResourceKind.validNamespace(namespace),
-              contexts.contains(where: { contextScope(for: $0) == scope }) else { return false }
-        var next = preferences
-        var aliases = next.namespaceAliases ?? []
-        aliases.removeAll { $0.scope == scope && $0.namespace == namespace }
-        let name = displayName.trimmed
-        if !name.isEmpty {
-            aliases.append(DesktopNamespaceAlias(scope: scope, namespace: namespace, displayName: name))
-        }
-        next.namespaceAliases = aliases.isEmpty ? nil : aliases
-        return persist(next)
+    func saveNamespaceSettings(displayName: String?, appearance: DesktopScopeAppearance?,
+                               for namespace: String, in scope: DesktopContextKey) -> Bool {
+        saveContextSettings(displayName: nil, readOnly: nil,
+                            namespaceChanges: [namespace: .init(displayName: displayName, appearance: appearance)], for: scope)
     }
 
     func saveToolPaths(kubectl: String, kubeconfig: String) -> Bool {
@@ -865,6 +896,7 @@ final class WorkbenchModel: ObservableObject {
 
         switch query {
         case .identity:
+            guard preferences.awsSettings.isEnabled else { return nil }
             return awsIntegration.identityCommand(for: activeAWSAuthentication)
         case .containers:
             guard let docker = tools.docker else { return nil }
@@ -922,7 +954,8 @@ final class WorkbenchModel: ObservableObject {
 
     func refreshOutput() {
         guard let result = output, result.environment == nil || result.environment == kubernetesLookupScope else { return }
-        run(result)
+        if result.query == .identity { run(.identity) }
+        else { run(result) }
     }
 
     func refreshOutputAfterScopeChange() {
@@ -1045,12 +1078,21 @@ final class WorkbenchModel: ObservableObject {
         return persist(next)
     }
 
+    func setDesktopRefreshInterval(_ seconds: Int, for source: DesktopRefreshIntervals.Source) {
+        var next = preferences
+        var intervals = next.desktopRefreshIntervals ?? .init()
+        intervals[source] = seconds
+        next.desktopRefreshIntervals = intervals
+        persist(next)
+    }
+
     @discardableResult
     func saveAIProvider(_ configuration: AIProviderConfiguration, activate: Bool = true) -> Bool {
         var next = preferences
         switch configuration {
         case .api(let api): next.aiModel = api
         case .cli(let cli): next.aiLocalCLI = cli
+        case .agentCLI(let cli): next.aiAgentCLI = cli
         }
         if activate { next.aiConnectionMode = configuration.mode }
         return persist(next)

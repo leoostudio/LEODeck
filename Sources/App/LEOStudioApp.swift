@@ -155,13 +155,15 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             )
         }
         guard let settingsWindow else { return }
-        if section == .environment { settingsWindow.navigation.environmentSelection = environment }
-        if let section { settingsWindow.navigation.section = section }
+        if section == .environment {
+            settingsWindow.navigation.request(.environment(environment))
+        } else if let section {
+            settingsWindow.navigation.request(.section(section, focusKubectl: focusKubectlPath))
+        }
         settingsWindow.updateLocalizedLabels()
         NSApp.activate()
         settingsWindow.showWindow(nil)
         settingsWindow.window?.makeKeyAndOrderFront(nil)
-        if focusKubectlPath { settingsWindow.navigation.kubectlPathFocusRequest = UUID() }
     }
 
     private func presentQuickActionEditor() {
@@ -318,7 +320,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func desktopRefresh() { activeDesktop?.refreshResources() }
     @objc private func desktopFind() { activeDesktop?.findInWorkspace() }
     @objc private func desktopSidebar() { activeDesktop?.toggleSidebar() }
-    @objc private func desktopInspector() { activeDesktop?.toggleInspector() }
+    @objc private func desktopInspector() { activeDesktop?.workspace.toggleInspector() }
     @objc private func desktopOpenLocalTerminal() { activeDesktop?.workspace.openLocalTerminal() }
 
     @objc func togglePanel() {

@@ -32,6 +32,7 @@ enum CommandRunnerRegression {
         try await verifySuccessWithOpenDescendantPipe()
         try await verifyCancellationWithOpenDescendantPipe(directory: directory)
         try await verifyWatchCancellationWithOpenDescendantPipe(directory: directory)
+        try await verifyWatchEmitsWhileProcessRuns(directory: directory)
         print("PASS command exit status, cancellation before and after launch, process cleanup, descendant pipes and timeouts")
     }
 
@@ -142,6 +143,28 @@ enum CommandRunnerRegression {
         let firstEvent = try await iterator.next()
         try require(firstEvent == nil, "stopping Watch closes the event stream")
         print("PASS Watch cancellation terminates descendant processes after group leader exit")
+    }
+
+    private static func verifyWatchEmitsWhileProcessRuns(directory: URL) async throws {
+        let fixture = directory.appendingPathComponent("watch-streaming")
+        let script = #"""
+        #!/bin/sh
+        printf '%s\n' '{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"42"}}}'
+        exec /bin/sleep 8
+        """# + "\n"
+        try Data(script.utf8).write(to: fixture)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let context = KubernetesContext(name: "watch-streaming", context: .init(cluster: "fixture", user: "fixture"))
+        let connection = KubernetesConnection(context: context, executable: fixture.path, environment: [:])
+        let source = DesktopWatchSource(.init(connection: connection, namespace: .named("fixture"),
+                                               kind: .pods, selector: "", owner: nil))!
+        let subscription = try source.subscribe(version: "41", deadline: .seconds(3))
+        defer { subscription.stop() }
+        var events = subscription.events.makeAsyncIterator()
+        guard let line = try await events.next() else { throw Failure(message: "Watch closed before delivering a small event") }
+        let event = try source.event(line)
+        try require(event.version == "42", "Watch must deliver a single line before stdout closes")
+        print("PASS Watch delivers individual events before the subprocess exits")
     }
 
     private static func hasExited(_ pid: pid_t) -> Bool {

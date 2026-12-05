@@ -140,6 +140,73 @@ struct DesktopResourceSearchHistory: Codable, Equatable {
     }
 }
 
+struct DesktopFinderInventoryPart: Sendable {
+    let rows: [DesktopResourceRow]
+    let ticket: DesktopInventoryAccess.Ticket
+    let receivedAt: ContinuousClock.Instant?
+
+    init(rows: [DesktopResourceRow], ticket: DesktopInventoryAccess.Ticket, receivedAt: ContinuousClock.Instant? = nil) {
+        self.rows = rows
+        self.ticket = ticket
+        self.receivedAt = receivedAt
+    }
+
+    func isVisible(in scope: DesktopInventoryAccess.Scope, access: DesktopInventoryAccess) -> Bool {
+        access.allows(scope) && access.ticket(for: scope) == ticket
+    }
+}
+
+struct DesktopFinderInventoryCoverage {
+    private(set) var parts: [DesktopInventoryAccess.Scope: DesktopFinderInventoryPart] = [:]
+    private var confirmed: Set<DesktopInventoryAccess.Scope> = []
+
+    mutating func retainAuthorized(in scopes: Set<DesktopInventoryAccess.Scope>, access: DesktopInventoryAccess) {
+        parts = parts.filter { scopes.contains($0.key) && $0.value.isVisible(in: $0.key, access: access) }
+        confirmed.formIntersection(parts.keys)
+    }
+
+    mutating func seed(_ part: DesktopFinderInventoryPart, for scope: DesktopInventoryAccess.Scope) {
+        if parts[scope] == nil { parts[scope] = part }
+    }
+
+    mutating func confirm(_ part: DesktopFinderInventoryPart, for scope: DesktopInventoryAccess.Scope) {
+        parts[scope] = part
+        confirmed.insert(scope)
+    }
+
+    mutating func fail(_ scope: DesktopInventoryAccess.Scope, accessDenied: Bool) {
+        confirmed.remove(scope)
+        if accessDenied { parts[scope] = nil }
+    }
+
+    func covers(_ scopes: Set<DesktopInventoryAccess.Scope>, access: DesktopInventoryAccess) -> Bool {
+        scopes.allSatisfy { confirmed.contains($0) && parts[$0]?.isVisible(in: $0, access: access) == true }
+    }
+
+    func hasSameRows(as other: Self) -> Bool {
+        parts.count == other.parts.count && parts.allSatisfy { scope, part in
+            guard let receivedAt = part.receivedAt, let previous = other.parts[scope] else { return false }
+            return receivedAt == previous.receivedAt && part.ticket == previous.ticket
+        }
+    }
+}
+
+struct DesktopFinderResultPresentation: Equatable {
+    let query: DesktopResourceSearchHistory.Query
+    let matchCount: Int
+    let hasFullCoverage: Bool
+    let revalidating: Bool
+
+    func showsMatchCount(preserving emptyQuery: DesktopResourceSearchHistory.Query?) -> Bool {
+        query.isSearch && hasFullCoverage && (matchCount > 0 || !revalidating || emptyQuery == query)
+    }
+
+    func confirmedEmptyQuery(preserving previous: DesktopResourceSearchHistory.Query?) -> DesktopResourceSearchHistory.Query? {
+        guard query.isSearch, matchCount == 0, hasFullCoverage, !revalidating || previous == query else { return nil }
+        return query
+    }
+}
+
 struct DesktopResourceSearchInventory: Sendable {
     static let supportedKinds: [DesktopResourceKind] = [.pods, .deployments, .services]
 

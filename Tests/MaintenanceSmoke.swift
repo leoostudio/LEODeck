@@ -24,6 +24,7 @@ struct MaintenanceSmoke {
         try await verifyUpdateChecks()
         try await AIAssistantRegression.verifyTransport()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
+        try await AIAssistantRegression.verifyAgentCLI(in: root)
         verifyLogLevels()
         verifySessionIssueOrdinals()
         verifyPodDescribe()
@@ -840,12 +841,14 @@ struct MaintenanceSmoke {
         check(firstSearchDirectory == awsDirectory.resolvingSymlinksInPath().path,
               "AWS CLI lookup directory is scoped to AWS connections")
         check(model.connection(for: local) == localConnection, "changing an AWS profile leaves the ordinary connection intact")
-        let login = Command(executable: "/bin/zsh", arguments: ["-f", "-c", model.awsLoginCommand(for: pinned)], environment: [:])
+        let loginCommand = model.awsLoginCommand(for: pinned)
+        check(loginCommand != nil, "AWS SSO login is available when the integration is enabled")
+        let login = Command(executable: "/bin/zsh", arguments: ["-f", "-c", loginCommand ?? ""], environment: [:])
         let loginResult = try await CommandRunner.runInMemory(login)
         check(loginResult.succeeded && String(decoding: loginResult.stdout, as: UTF8.self) == "pinned",
               "the external SSO command uses the configured CLI and kubeconfig's pinned profile")
         model.selectContext(eks)
-        check(model.awsLoginCommand(for: eks).hasSuffix("sso login --profile dev")
+        check(model.awsLoginCommand(for: eks)?.hasSuffix("sso login --profile dev") == true
               && model.command(for: .identity)?.arguments.suffix(2) == ["--profile", "dev"],
               "SSO and STS use the selected context profile")
         func terminalProfiles(managed: Bool = false) async throws -> String {
@@ -876,6 +879,34 @@ struct MaintenanceSmoke {
         check(reloaded.awsAuthentication(for: wrapper)?.profile == "wrapper profile"
               && reloaded.awsAuthentication(for: eks)?.selection == .credentialChain,
               "per-context profile and custom integration settings persist")
+        let freshFiles = EnvironmentFiles(directory: root.appendingPathComponent("aws-switch-fresh"))
+        check(!WorkbenchModel(files: freshFiles).preferences.awsSettings.isEnabled,
+              "a fresh installation starts with AWS authentication disabled")
+        model.selectContext(eks)
+        model.run(.identity)
+        check(model.output?.query == .identity, "the enabled AWS integration offers the identity quick action")
+        check(model.setAWSIntegrationEnabled(false) && model.awsAuthentication(for: eks) == nil
+              && model.awsAuthentication(for: pinned) == nil && model.awsAuthentication(for: wrapper) == nil
+              && model.connection(for: eks)?.environmentOverrides == .init()
+              && model.preferences.terminalEnvironment == nil && model.output == nil
+              && model.command(for: .identity) == nil
+              && model.terminalCommand(.login, resource: "", container: "", number: "") == nil,
+              "turning AWS authentication off clears identity output and disables the identity and SSO quick actions")
+        let disabled = WorkbenchModel(files: files)
+        await disabled.refresh()
+        check(!disabled.preferences.awsSettings.isEnabled && disabled.awsAuthentication(for: wrapper) == nil,
+              "the AWS switch persists across launches")
+        let wrapperKey = AWSPreferences.ContextKey(wrapper, kubeconfig: model.tools.kubeconfig)
+        check(model.setAWSIntegrationEnabled(true)
+              && model.awsAuthentication(for: pinned)?.pinnedProfile == "pinned"
+              && model.awsAuthentication(for: wrapper)?.profile == "wrapper profile"
+              && model.awsAuthentication(for: local) == nil,
+              "re-enabling restores configured profiles and continues to exclude non-AWS contexts")
+        check(model.saveAWSIntegration(executable: aws.path, defaultProfile: "new-default",
+                                       contextChanges: [wrapperKey: .init(explicitlyEnabled: true, profile: .integrationDefault)])
+              && model.awsAuthentication(for: wrapper)?.profile == "new-default"
+              && model.awsAuthentication(for: pinned)?.profile == "pinned",
+              "a settings save applies both the integration default and the context selection while respecting pinned Profile")
         func failure(_ message: String) -> CommandResult {
             CommandResult(status: 1, stdout: Data(), stderr: Data(message.utf8), timedOut: false, truncated: false)
         }
@@ -1365,7 +1396,7 @@ struct MaintenanceSmoke {
         defer { subscription.stop() }
         var changes: [String] = []
         for try await line in subscription.events {
-            switch try source.event(line) {
+            switch try source.event(line).change {
             case .upsert(let row): changes.append(row.name + "=" + row.status)
             case .delete(let row): changes.append("delete:" + row.name)
             case .bookmark: break

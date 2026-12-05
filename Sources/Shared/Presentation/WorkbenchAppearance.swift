@@ -1,6 +1,57 @@
 import AppKit
 import SwiftUI
 
+extension DesktopScopeColor {
+    var tint: NSColor {
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let rgb: UInt32 = switch self {
+            case .red: dark ? 0xFF7885 : 0xB31C37
+            case .green: dark ? 0x73C89A : 0x21694A
+            case .amber: dark ? 0xF0BE6D : 0x8C5007
+            case .blue: dark ? 0x8FBBFF : 0x245CA8
+            case .purple: dark ? 0xC9ADFF : 0x6943A0
+            }
+            return NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        }
+    }
+
+    var foreground: Color { Color(nsColor: tint) }
+}
+
+extension NSMenuItem {
+    func setScopeAppearance(_ appearance: DesktopScopeAppearance, defaultIcon: DesktopScopeIcon) {
+        let symbol = (appearance.icon ?? defaultIcon).rawValue
+        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let style = appearance.color.map { configuration.applying(NSImage.SymbolConfiguration(paletteColors: [$0.tint])) } ?? configuration
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: appearance.color?.title)?.withSymbolConfiguration(style)
+        image?.isTemplate = appearance.color == nil
+        #if compiler(>=6.4)
+        if #available(macOS 27, *) { preferredImageVisibility = .visible }
+        #endif
+    }
+}
+
+struct DesktopScopeLabel: View {
+    let title: String
+    let appearance: DesktopScopeAppearance
+    let defaultIcon: DesktopScopeIcon
+
+    var body: some View {
+        Label {
+            Text(verbatim: title)
+        } icon: {
+            Image(systemName: (appearance.icon ?? defaultIcon).rawValue)
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(appearance.color?.foreground ?? .secondary)
+                .accessibilityHidden(true)
+        }
+        .accessibilityHint(appearance.color?.title ?? "")
+    }
+}
+
 extension NSMenu {
     func addNamespaceHeader(_ current: NamespacePresentation, hasRealName: Bool = true) {
         if let source = current.source { addItem(Self.namespaceHeaderRow(source.menuTitle)) }
@@ -143,6 +194,31 @@ struct WorkbenchPalette {
     }
 }
 
+extension DesktopPodState {
+    var symbol: String {
+        switch self {
+        case .ready: "checkmark.circle"
+        case .waiting: "clock"
+        case .unready: "exclamationmark.triangle"
+        case .failure: "exclamationmark.octagon"
+        case .completed: "flag"
+        case .terminating: "minus.circle"
+        case .unknown: "questionmark.circle"
+        }
+    }
+
+    func color(_ palette: WorkbenchPalette) -> Color {
+        switch self {
+        case .ready: palette.positive
+        case .waiting: palette.reference
+        case .unready: palette.warning
+        case .failure: palette.critical
+        case .completed: palette.configuration
+        case .terminating, .unknown: palette.muted
+        }
+    }
+}
+
 struct DesktopPodStatusMark: View {
     let state: DesktopPodState
     var detail: String? = nil
@@ -152,23 +228,14 @@ struct DesktopPodStatusMark: View {
 
     var body: some View {
         let palette = WorkbenchPalette(scheme: scheme)
-        let (symbol, color): (String, Color) = switch state {
-        case .ready: ("checkmark.circle", palette.positive)
-        case .waiting: ("clock", palette.reference)
-        case .unready: ("exclamationmark.triangle", palette.warning)
-        case .failure: ("exclamationmark.octagon", palette.critical)
-        case .completed: ("flag", palette.configuration)
-        case .terminating: ("minus.circle", palette.muted)
-        case .unknown: ("questionmark.circle", palette.muted)
-        }
         let label = detail.flatMap { $0.isEmpty || $0 == state.title ? nil : state.title + " · " + $0 } ?? state.title
         let description = count.map { label + " · " + $0.formatted() } ?? label
         HStack(spacing: 3) {
-            Image(systemName: symbol).accessibilityHidden(true)
-            if let count { Text(count.formatted()).monospacedDigit() }
+            Image(systemName: state.symbol).accessibilityHidden(true)
+            if let count { Text(count.formatted()).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7) }
             if showsLabel { Text(detail ?? state.title).lineLimit(1).truncationMode(.middle) }
         }
-        .foregroundStyle(color)
+        .foregroundStyle(state.color(palette))
         .help(description)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(description)

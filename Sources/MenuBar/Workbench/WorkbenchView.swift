@@ -335,7 +335,7 @@ struct WorkbenchView: View {
     private func shortcutAvailable(_ action: QuickAction) -> Bool {
         switch action {
         case .query(let query): model.command(for: query) != nil
-        case .preset(.login): true
+        case .preset(.login): model.awsLoginCommand(for: model.activeContext) != nil
         case .preset(let preset):
             model.kubernetesLookupScope != nil
                 && (!model.isReadOnly(model.activeContext?.name) || preset.runsInApp || preset == .k9s)
@@ -738,20 +738,26 @@ extension WorkbenchModel {
         guard let context = activeContext, let current = menuBarNamespacePresentation else { return menu }
         menu.addNamespaceHeader(current)
         let scope = contextScope(for: context)
-        let target = menuBarDefaultNamespace.flatMap { name in
+        let defaultName = menuBarDefaultNamespace
+        let target = defaultName.flatMap { name in
             let alias = preferences.namespaceAlias(for: name, in: scope)
             return name == current.name ? nil : NamespacePresentation(name: name, alias: alias, source: nil).title
         }
-        menu.addItem(NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
+        let reset = NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
             self.selectNamespace(nil)
             onSelection()
-        })
+        }
+        reset.setScopeAppearance(preferences.namespaceAppearance(for: defaultName, in: scope), defaultIcon: .grid)
+        menu.addItem(reset)
         menu.addItem(.separator())
-        for name in namespaceChoices {
-            menu.addItem(NativeMenuActionItem(name, checked: current.name == name) {
+        let choices = Set(namespaceChoices).union(preferences.styledNamespaceNames(in: scope))
+        for name in choices.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+            let item = NativeMenuActionItem(name, checked: current.name == name) {
                 self.selectNamespace(name)
                 onSelection()
-            })
+            }
+            item.setScopeAppearance(preferences.namespaceAppearance(for: name, in: scope), defaultIcon: .grid)
+            menu.addItem(item)
         }
         return menu
     }

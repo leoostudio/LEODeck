@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct DesktopWatchSource: Sendable {
@@ -28,7 +29,10 @@ struct DesktopWatchSource: Sendable {
             query += [.init(name: "watch", value: "true"), .init(name: "resourceVersion", value: resourceVersion),
                       .init(name: "allowWatchBookmarks", value: "true"), .init(name: "timeoutSeconds", value: "45")]
         }
-        if !query.isEmpty { components.queryItems = query }
+        if !query.isEmpty {
+            components.queryItems = query
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components.string ?? components.path
     }
 
@@ -37,45 +41,92 @@ struct DesktopWatchSource: Sendable {
         let command = request.connection.command(["get", "--raw", path()], requestTimeout: "30s",
             historyScope: scope, historyResource: request.kind.rawValue)
         let data = try await DesktopResourceReader.read(command, timeout: 35, outputLimit: 64 * 1024 * 1024)
-        guard let document = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let metadata = document["metadata"] as? [String: Any],
-              let version = metadata["resourceVersion"] as? String, !version.isEmpty else {
+        let list = try DesktopResourceRow.decodeList(data, kind: request.kind)
+        guard let version = list.version else {
             throw DesktopReadError(studioText("集群返回了无法识别的资源列表。"))
         }
-        let rows = try DesktopResourceRow.decode(data, kind: request.kind)
-        guard rows.allSatisfy(matchesNamespace) else { throw ResourceMutationFailure.changedScope }
-        return (rows, version)
+        guard list.rows.allSatisfy(matchesNamespace) else { throw ResourceMutationFailure.changedScope }
+        return (list.rows, version)
     }
 
-    enum Event {
-        case upsert(DesktopResourceRow), delete(DesktopResourceRow), bookmark
+    struct Event {
+        enum Change {
+            case upsert(DesktopResourceRow), delete(DesktopResourceRow), bookmark
+        }
+
+        let change: Change
+        let version: String
     }
 
     func event(_ line: Data) throws -> Event {
-        guard let event = try JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let object = event["object"] as? [String: Any], let type = event["type"] as? String else {
+        guard let event = try JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             throw DesktopReadError(studioText("无法读取 Watch 事件。"))
         }
-        if type == "ERROR" {
-            throw DesktopReadError(object["message"] as? String ?? studioText("Watch 连接已中断。"))
+        if event["kind"] as? String == "Status" { throw DesktopWatchFailure.status(event) }
+        guard let object = event["object"] as? [String: Any], let type = event["type"] as? String else {
+            throw DesktopReadError(studioText("无法读取 Watch 事件。"))
         }
-        if type == "BOOKMARK" { return .bookmark }
+        if type == "ERROR" { throw DesktopWatchFailure.status(object) }
+        guard let version = Self.resourceVersion(in: object) else {
+            throw DesktopReadError(studioText("无法读取 Watch 事件。"))
+        }
+        if type == "BOOKMARK" { return Event(change: .bookmark, version: version) }
         guard ["ADDED", "MODIFIED", "DELETED"].contains(type),
               let row = DesktopResourceRow(kind: request.kind, object: object), row.reference.uid != nil,
               matchesNamespace(row) else { throw DesktopReadError(studioText("无法读取 Watch 事件。")) }
-        return type == "DELETED" ? .delete(row) : .upsert(row)
+        return Event(change: type == "DELETED" ? .delete(row) : .upsert(row), version: version)
     }
 
-    func subscribe(version: String) throws -> DesktopWatchSubscription {
-        // Start from the list snapshot so the watch can deliver changes between the two requests.
+    func subscribe(version: String, deadline: Duration = .seconds(60)) throws -> DesktopWatchSubscription {
         let command = request.connection.command(["get", "--raw", path(resourceVersion: version)], requestTimeout: "55s")
-        return try WatchProcess.lines(command)
+        return try WatchProcess.lines(command, deadline: deadline)
+    }
+
+    private static func resourceVersion(in object: [String: Any]) -> String? {
+        guard let metadata = object["metadata"] as? [String: Any], let version = metadata["resourceVersion"] as? String,
+              !version.isEmpty, version != "0" else { return nil }
+        return version
     }
 
     private func matchesNamespace(_ row: DesktopResourceRow) -> Bool {
         if request.kind.clusterScoped { return row.namespace.isEmpty }
         if case .named(let expected) = request.namespace { return row.namespace == expected }
         return KubernetesResourceKind.validNamespace(row.namespace)
+    }
+}
+
+enum DesktopWatchFailure: LocalizedError {
+    case expired(String), disconnected(String), unavailable(String), accessDenied(DesktopAccessDenial, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .expired(let message), .disconnected(let message), .unavailable(let message), .accessDenied(_, let message): message
+        }
+    }
+
+    static func status(_ status: [String: Any]) -> Self {
+        let message = status["message"] as? String ?? studioText("Watch 连接已中断。")
+        let code = status["code"] as? Int
+        let reason = status["reason"] as? String
+        if code == 410 || reason == "Expired" || reason == "Gone" { return .expired(message) }
+        if code == 401 || reason == "Unauthorized" { return .accessDenied(.unauthorized, message) }
+        if code == 403 || reason == "Forbidden" { return .accessDenied(.forbidden, message) }
+        if code == 504 || reason == "Timeout" || reason == "ServerTimeout" { return .disconnected(message) }
+        return .unavailable(message)
+    }
+
+    static func command(_ message: String) -> Self {
+        // kubectl renders an HTTP failure before the stream opens as a diagnostic on stderr.
+        let lower = message.lowercased()
+        if ["error from server (gone)", "error from server (expired)", "410 gone", "410 (gone)", "http 410",
+            "status code 410", "too old resource version"]
+            .contains(where: lower.contains) { return .expired(message) }
+        if let denial = DesktopAccessDenial(diagnostic: message) { return .accessDenied(denial, message) }
+        if lower == "eof" || lower.hasSuffix(": eof") ||
+            ["unexpected eof", "connection reset", "connection refused", "broken pipe", "connection lost", "i/o timeout",
+             "context deadline exceeded", "client.timeout exceeded", "transport is closing", "stream error:"]
+            .contains(where: lower.contains) { return .disconnected(message) }
+        return .unavailable(message.isEmpty ? studioText("Watch 连接已中断。") : message)
     }
 }
 
@@ -94,7 +145,7 @@ final class DesktopWatchSubscription: Sendable {
 }
 
 private enum WatchProcess {
-    static func lines(_ command: Command) throws -> DesktopWatchSubscription {
+    static func lines(_ command: Command, deadline: Duration) throws -> DesktopWatchSubscription {
         let pipe = Pipe()
         let errors = Pipe()
         let process = CommandRunner.makeProcess(command)
@@ -104,7 +155,14 @@ private enum WatchProcess {
         let lifetime = CommandRunner.ProcessLifetime()
         try lifetime.start(process)
         let (events, output) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
-        output.onTermination = { _ in lifetime.cancel() }
+        let timeout = Task.detached {
+            do { try await Task.sleep(for: deadline) } catch { return }
+            output.finish(throwing: DesktopWatchFailure.disconnected(studioText("Watch 连接已中断。")))
+        }
+        output.onTermination = { _ in
+            timeout.cancel()
+            lifetime.cancel()
+        }
         let diagnostic = Task.detached {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
@@ -120,21 +178,23 @@ private enum WatchProcess {
         }
         DispatchQueue.global(qos: .utility).async {
             do {
-                try readLines(pipe.fileHandleForReading, output: output)
+                let remainder = try readLines(pipe.fileHandleForReading, output: output)
                 process.waitUntilExit()
                 if process.terminationStatus != 0 {
                     // The leader may have exited while a descendant still holds stderr open.
                     lifetime.cancel()
                     Task {
                         let message = await diagnostic.value
-                        output.finish(throwing: DesktopReadError(message.isEmpty ? studioText("Watch 连接已中断。") : message))
+                        output.finish(throwing: DesktopWatchFailure.command(message))
                         lifetime.finish()
                     }
                 } else {
+                    if !remainder.isEmpty { try send(remainder, to: output) }
                     output.finish()
                     lifetime.finish()
                 }
             } catch {
+                lifetime.cancel()
                 output.finish(throwing: error)
                 process.waitUntilExit()
                 lifetime.finish()
@@ -146,11 +206,20 @@ private enum WatchProcess {
         }
     }
 
-    private static func readLines(_ handle: FileHandle, output: AsyncThrowingStream<Data, Error>.Continuation) throws {
+    private static func readLines(_ handle: FileHandle, output: AsyncThrowingStream<Data, Error>.Continuation) throws -> Data {
         let limit = 8 * 1024 * 1024
         var buffer = Data()
-        while let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
-            buffer.append(chunk)
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            // One pipe read delivers available bytes while the Watch still has stdout open.
+            let count = chunk.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress, $0.count) }
+            if count == 0 { return buffer }
+            if count < 0 {
+                let error = errno
+                if error == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+            }
+            buffer.append(contentsOf: chunk.prefix(count))
             while let end = buffer.firstIndex(of: 10) {
                 guard buffer.distance(from: buffer.startIndex, to: end) <= limit else {
                     throw DesktopReadError(studioText("集群响应过大"))
@@ -161,7 +230,6 @@ private enum WatchProcess {
             }
             guard buffer.count <= limit else { throw DesktopReadError(studioText("集群响应过大")) }
         }
-        if !buffer.isEmpty { try send(buffer, to: output) }
     }
 
     private static func send(_ line: Data, to output: AsyncThrowingStream<Data, Error>.Continuation) throws {

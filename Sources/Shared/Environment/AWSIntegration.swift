@@ -1,9 +1,13 @@
 import Foundation
 
 struct AWSPreferences: Codable, Equatable, Sendable {
+    // Settings saved before the integration switch was introduced kept AWS detection enabled.
+    var enabled: Bool?
     var executable = ""
     var defaultProfile: String?
     var contexts: [ContextKey: ContextSettings] = [:]
+
+    var isEnabled: Bool { enabled ?? true }
 
     struct ContextKey: Codable, Hashable, Sendable {
         let kubeconfig: String
@@ -75,6 +79,7 @@ struct AWSIntegration {
 
     static func authentication(for context: KubernetesContext, config: KubernetesConfig, kubeconfig: String?,
                                preferences: AWSPreferences, inherited: [String: String]) -> AWSContextAuthentication? {
+        guard preferences.isEnabled else { return nil }
         let plugin = config.credentialPlugin(for: context)
         let settings = preferences.contexts[.init(context, kubeconfig: kubeconfig)] ?? .init()
         guard automaticallyDetected(plugin) || settings.explicitlyEnabled else { return nil }

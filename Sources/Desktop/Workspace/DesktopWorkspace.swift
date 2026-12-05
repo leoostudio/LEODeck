@@ -31,6 +31,7 @@ struct DesktopTerminalAction: Identifiable {
     let namespace: String
     let resource: KubernetesResource
     let containers: [String]
+    var reference: DesktopResourceReference? = nil
 }
 
 enum DesktopInspectorTab: String, CaseIterable, Identifiable {
@@ -154,8 +155,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var namespaces: [String] = []
     @Published private(set) var namespaceError: String?
     @Published private(set) var rows: [DesktopResourceRow] = []
-    @Published private(set) var batchStatusFilter: DesktopBatchStatus?
-    @Published private(set) var workloadStatusFilters: [DesktopResourceKind: DesktopWorkloadStatus] = [:]
+    @Published private(set) var batchStatusFilters: Set<DesktopBatchStatus> = []
+    @Published private var workloadStatusesByKind: [DesktopResourceKind: Set<DesktopWorkloadStatus>] = [:]
     @Published private(set) var replicaOwnershipFilter: DesktopReplicaOwnership?
     @Published private(set) var expandedDeployments: Set<DesktopResourceReference> = []
     @Published private(set) var workloadRelationsIssue: String?
@@ -168,6 +169,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var updatedAt: Date?
     @Published private(set) var watching = false
     @Published private(set) var watchIssue: String?
+    @Published private(set) var watchFailureSince: ContinuousClock.Instant?
+    @Published private(set) var inventoryAccess = DesktopInventoryAccess()
     @Published private(set) var podMetrics: [String: DesktopPodMetric] = [:]
     @Published private(set) var podDeploymentOwners: [DesktopResourceReference: DesktopResourceReference] = [:]
     @Published private(set) var metricsIssue: String?
@@ -176,6 +179,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var labelSelector = ""
     @Published private(set) var relatedOwner: DesktopResourceReference?
     @Published private(set) var revision = 0
+    @Published private(set) var listScopeGeneration = UUID()
+    @Published private(set) var refreshIntervals = DesktopRefreshIntervals()
     @Published private(set) var discovered: [DesktopAPIResource] = []
     @Published private(set) var discoveryIssue: String?
     @Published private(set) var discovering = false
@@ -200,6 +205,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var searchMode = DesktopSearchMode.contains
     @Published var invertSearch = false
     @Published var warningsOnly = false
+    @Published private(set) var podStatusFilters: Set<DesktopPodState> = []
     @Published var groupPodsByWorkload = true
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
@@ -216,6 +222,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published var sessionsVisible = false
     @Published var showingInspector = true
     @Published private(set) var showingAssistant = false
+    @Published private(set) var assistantTabSelected = false
+    @Published private(set) var compactSessionLayout = false
     @Published var compactResourceLayout = false
     @Published var compactInspectorOpen = false
     @Published var showingSidebar = true
@@ -242,6 +250,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var maintenanceRequest: MaintenanceRequest?
     @Published var sessionTab = DesktopSessionTab.logs {
         didSet {
+            if assistantTabSelected { assistantTabSelected = false }
             if let sessionIssueDetail, sessionIssueDetail.tab != sessionTab { dismissSessionIssue() }
         }
     }
@@ -254,18 +263,72 @@ final class DesktopWorkspace: ObservableObject {
     private var namespaceScope: DesktopContextKey?
     private var namespacesByContext: [DesktopContextKey: DesktopNamespace] = [:]
     private var filledRequest: DesktopListRequest?
+    private var displayedRequest: DesktopListRequest?
+    private let listReads = DesktopResourceReads<DesktopListRequest, DesktopResourceList>()
+    private let metricReads = DesktopResourceReads<MetricScope, [String: DesktopPodMetric]>()
+    private var listSnapshots: [DesktopListRequest: ListSnapshot] = [:]
+    private var sharedLists = DesktopInventoryCache<DesktopListRequest, [DesktopResourceRow]>(
+        maxAge: .seconds(60), maxEntries: 24, maxCost: 6_000)
+    private var sharedMetrics = DesktopInventoryCache<MetricScope, [String: DesktopPodMetric]>(
+        maxAge: .seconds(45), maxEntries: 8, maxCost: 2_000)
     private var loadedBatchKinds: Set<DesktopResourceKind> = []
+    private var batchValidatedAt: [DesktopResourceKind: ContinuousClock.Instant] = [:]
     private var pendingSelection: DesktopResourceReference?
     private var pendingMenuLog: (item: MenuDesktopLogSelection, connection: DesktopConnection)?
     private var closed = false
     private var connectionGeneration = UUID()
     private var discoveryGeneration = UUID()
     private var watchSubscription: DesktopWatchSubscription?
+    private var watchAttempt: UUID?
+    private var watchBaseline = UUID()
+    private var watchVersion: String?
+    private var watchSummaryTime: ContinuousClock.Instant?
+    private var watchConfirmedAt: ContinuousClock.Instant?
+    private var watchUnavailableUntil: [DesktopInventoryAccess.Scope: ContinuousClock.Instant] = [:]
+    private var pagePositions: [DesktopListRequest: PagePosition] = [:]
+    private var pendingBatchPosition: PagePosition?
+    private let inventoryNow: () -> ContinuousClock.Instant
     private var betaUpdates: AnyCancellable?
     private var previousKinds: [DesktopResourceKind] = []
     private var history: [NavigationStep] = []
     private var restoringTab: DesktopInspectorTab?
     private var relationHistory: [RelationStep] = []
+    private var workloadPageFilters: [DesktopResourceKind: WorkloadPageFilters] = [:]
+
+    private struct ListSnapshot {
+        var rows: [DesktopResourceRow]
+        let updatedAt: Date
+        var storedAt: ContinuousClock.Instant
+        var watchVersion: String?
+        var watchRevision: Int?
+        var batchValidatedAt: [DesktopResourceKind: ContinuousClock.Instant] = [:]
+        var issue: String?
+        func isExpired(at now: ContinuousClock.Instant) -> Bool { storedAt.duration(to: now) >= .seconds(60) }
+    }
+
+    private struct PagePosition {
+        var selection: DesktopResourceRow.ID?
+        var selectionKind: DesktopResourceKind?
+        var scrollOffset: Double?
+        var touchedAt = ContinuousClock.now
+    }
+
+    private struct MetricScope: Hashable, Sendable {
+        let connection: DesktopConnection
+        let namespace: DesktopNamespace
+    }
+
+    private struct WorkloadPageFilters {
+        let search: String
+        let mode: DesktopSearchMode
+        let inverted: Bool
+        let warningsOnly: Bool
+        let selector: String
+        let podStatuses: Set<DesktopPodState>
+        let batchStatuses: Set<DesktopBatchStatus>
+        let batchPlans: Set<DesktopResourceRow.ID>
+        let collapsedBatchMatches: Set<DesktopResourceRow.ID>
+    }
 
     private struct RelationStep {
         let source: DesktopResourceReference
@@ -279,6 +342,7 @@ final class DesktopWorkspace: ObservableObject {
         let mode: DesktopSearchMode
         let inverted: Bool
         let warningsOnly: Bool
+        let podStatuses: Set<DesktopPodState>
     }
 
     private struct NavigationStep {
@@ -288,14 +352,17 @@ final class DesktopWorkspace: ObservableObject {
         let searchMode: DesktopSearchMode
         let invertSearch: Bool
         let warningsOnly: Bool
-        let batchStatus: DesktopBatchStatus?
-        let workloadStatus: DesktopWorkloadStatus?
+        let podStatuses: Set<DesktopPodState>
+        let batchStatuses: Set<DesktopBatchStatus>
+        let workloadStatuses: Set<DesktopWorkloadStatus>
         let replicaOwnership: DesktopReplicaOwnership?
         let sortOrder: [DesktopTableSort]
         let tab: DesktopInspectorTab
     }
 
-    init(maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences) {
+    init(maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
+         inventoryNow: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.inventoryNow = inventoryNow
         self.maintenance = maintenance
         betaFeatures = betaPreferences.enabled
         aiAssistant = DesktopAIAssistant(isEnabled: betaPreferences.enabled.contains(.aiAssistant))
@@ -316,7 +383,7 @@ final class DesktopWorkspace: ObservableObject {
         betaFeatures = enabled
 
         aiAssistant.setEnabled(enabled.contains(.aiAssistant))
-        if disabled.contains(.aiAssistant) { showingAssistant = false }
+        if disabled.contains(.aiAssistant) { hideAssistant() }
         if disabled.contains(.tools) {
             showingPulse = false
             closeAuxiliary()
@@ -357,9 +424,40 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
+    var showingListSnapshot: Bool { filledRequest == nil && updatedAt != nil }
+    var hasWatchCheckpoint: Bool { watching || watchVersion != nil }
+    var shouldShowListLoadingPlaceholder: Bool {
+        loading && (updatedAt == nil || showingListSnapshot || (isBatchPage && loadedBatchKinds.count < 2))
+    }
+    var canClampListScrollOffset: Bool { !isBatchPage || loadedBatchKinds.count == 2 }
+    private var hasVisibleInventory: Bool { request != nil && displayedRequest == request }
+
+    func watchIsDisconnected() -> Bool {
+        watchFailureSince.map { $0.duration(to: inventoryNow()) >= .seconds(5) } ?? false
+    }
+
+    func scrollOffset(for request: DesktopListRequest) -> Double? { pagePositions[request]?.scrollOffset }
+
+    func saveScrollOffset(_ offset: Double, for request: DesktopListRequest) {
+        guard request.connection == connection, request == displayedRequest, !rows.isEmpty else { return }
+        savePagePosition(for: request) { $0.scrollOffset = offset }
+    }
+
+    private func savePagePosition(for request: DesktopListRequest, change: (inout PagePosition) -> Void) {
+        var position = pagePositions[request] ?? .init()
+        change(&position)
+        position.touchedAt = .now
+        pagePositions[request] = position
+        if pagePositions.count > 32, let oldest = pagePositions.min(by: { $0.value.touchedAt < $1.value.touchedAt }) {
+            pagePositions[oldest.key] = nil
+        }
+    }
+
     var isBatchPage: Bool { kind == .cronjobs }
 
-    var workloadStatusFilter: DesktopWorkloadStatus? { workloadStatusFilters[kind] }
+    var workloadStatusFilters: Set<DesktopWorkloadStatus> { workloadStatusesByKind[kind] ?? [] }
+
+    var usesWorkloadFilters: Bool { kind == .pods || kind.hasReplicaWorkbench || isBatchPage }
 
     var resourceTitle: String { isBatchPage ? studioText("批处理") : kind.title }
 
@@ -383,17 +481,34 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var isInspectorVisible: Bool {
-        showingInspector && !showingAssistant && !sessionPaneExpanded && canShowInspector
+        showingInspector && !sessionPaneExpanded && canShowInspector
             && (!compactResourceLayout || compactInspectorOpen)
     }
 
-    var isAssistantVisible: Bool { shows(.aiAssistant) && showingAssistant && !sessionPaneExpanded && !showingCommandHistory }
+    var isAssistantOpen: Bool { showingAssistant && shows(.aiAssistant) && !sessionPaneExpanded && !showingCommandHistory }
 
-    var usesResourceList: Bool {
-        hasResourceBrowser && !batchMode && !compactResourceLayout && (isInspectorVisible || isAssistantVisible)
+    var isAssistantVisible: Bool { isAssistantOpen && (!compactSessionLayout || assistantTabSelected) }
+
+    var isConsoleVisible: Bool { !showingCommandHistory && (sessionsVisible || isAssistantOpen) }
+
+    var isSessionContentVisible: Bool { isConsoleVisible && !(isAssistantVisible && compactSessionLayout) }
+
+    func updateSessionLayout(width: CGFloat) {
+        let compact = width < 760
+        if compactSessionLayout != compact { compactSessionLayout = compact }
     }
 
-    var usesPodGroups: Bool { kind == .pods && groupPodsByWorkload && !batchMode }
+    var usesResourceList: Bool {
+        hasResourceBrowser && !batchMode && !compactResourceLayout && isInspectorVisible
+    }
+
+    var usesPodList: Bool { kind == .pods && !batchMode }
+
+    func toggleInspector() {
+        guard canShowInspector else { return }
+        if isInspectorVisible { closeRightPane() }
+        else { showResourceInspector() }
+    }
 
     func inspectSelection(tab: DesktopInspectorTab? = nil) {
         dismissRelationInspection()
@@ -403,22 +518,21 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func showResourceInspector() {
-        showingAssistant = false
         showingInspector = true
         compactInspectorOpen = compactResourceLayout
         sessionPaneExpanded = false
     }
 
     func closeRightPane() {
-        showingAssistant = false
         compactInspectorOpen = false
         if !compactResourceLayout { showingInspector = false }
     }
 
     @discardableResult
     func inspectFoundResource(_ row: DesktopResourceRow, in connection: DesktopConnection,
-                              workspaceNamespace: DesktopNamespace) -> Bool {
+                              workspaceNamespace: DesktopNamespace, source: DesktopInventoryAccess.Stamp? = nil) -> Bool {
         guard !closed, self.connection == connection, namespace == workspaceNamespace,
+              inventoryAccess.authenticationIssue == nil, source?.isVisible(in: inventoryAccess) ?? true,
               DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
               Self.validNamespace(row.namespace) else { return false }
         closeCommandHistory()
@@ -428,6 +542,34 @@ final class DesktopWorkspace: ObservableObject {
         inspectorTab = .overview
         showResourceInspector()
         return true
+    }
+
+    func readFinderResource(_ resource: DesktopResourceReference, in connection: DesktopConnection,
+                            source: DesktopInventoryAccess.Stamp) async throws -> DesktopResourceRow {
+        try await readResourceDetail(resource, in: connection) {
+            source.isVisible(in: inventoryAccess)
+        }
+    }
+
+    private func readResourceDetail(_ resource: DesktopResourceReference, in connection: DesktopConnection,
+                                    remainsRelevant: () -> Bool) async throws -> DesktopResourceRow {
+        let identity = inventoryAccess.identity
+        func isCurrent() -> Bool {
+            !closed && !Task.isCancelled && self.connection == connection && inventoryAccess.identity == identity && remainsRelevant()
+        }
+        guard isCurrent(), inventoryAccess.authenticationIssue == nil else { throw CancellationError() }
+        let scope = DesktopInventoryAccess.Scope.list(resource.kind, namespace: .named(resource.namespace))
+        let ticket = inventoryAccess.ticket(for: scope)
+        do {
+            let row = try await DesktopResourceReader.row(resource, in: connection)
+            guard isCurrent() else { throw CancellationError() }
+            return row
+        } catch {
+            if isCurrent() {
+                recordInventoryError(error, scope: scope, ticket: ticket, in: connection, includeForbidden: false)
+            }
+            throw error
+        }
     }
 
     func canLocateFoundResource(_ row: DesktopResourceRow, in connection: DesktopConnection) -> Bool {
@@ -465,7 +607,8 @@ final class DesktopWorkspace: ObservableObject {
               showsResource(target.kind), KubernetesResourceKind.validName(target.name),
               target.kind.clusterScoped ? target.namespace.isEmpty : Self.validNamespace(target.namespace) else { return }
         let filters = relationHistory.isEmpty && foundInspection == nil && hasResourceBrowser
-            ? RelationFilters(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly) : nil
+            ? RelationFilters(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly,
+                              podStatuses: podStatusFilters) : nil
         relationHistory.append(.init(source: source, inspection: relationInspection, tab: inspectorTab, filters: filters))
         relationInspection = .init(target: target, connection: connection)
         inspectorTab = .overview
@@ -480,7 +623,7 @@ final class DesktopWorkspace: ObservableObject {
         }
         guard isCurrent(), var refreshed = self[keyPath: state], refreshed.loadedRevision != revision else { return }
         do {
-            let row = try await DesktopResourceReader.row(refreshed.target, in: refreshed.connection)
+            let row = try await readResourceDetail(refreshed.target, in: refreshed.connection, remainsRelevant: isCurrent)
             // A name-only relation becomes pinned to the object once its UID is known.
             refreshed.target = row.reference
             refreshed.row = row
@@ -511,11 +654,13 @@ final class DesktopWorkspace: ObservableObject {
 
     func navigateBackInInspector() {
         guard let step = relationHistory.popLast() else { return }
-        if let filters = step.filters, let selection, !filteredRows.contains(where: { $0.id == selection }) {
+        if let filters = step.filters, let selection,
+           !(kind == .pods ? matchingPodRows : filteredRows).contains(where: { $0.id == selection }) {
             search = filters.search
             searchMode = filters.mode
             invertSearch = filters.inverted
             warningsOnly = filters.warningsOnly
+            podStatusFilters = filters.podStatuses
         }
         relationInspection = step.inspection
         inspectorTab = step.tab
@@ -534,6 +679,16 @@ final class DesktopWorkspace: ObservableObject {
 
     var resourceSearch: DesktopResourceSearch { .init(search, mode: searchMode, inverted: invertSearch) }
 
+    func togglePodStatusFilter(_ status: DesktopPodState) {
+        guard kind == .pods else { return }
+        if podStatusFilters.contains(status) { podStatusFilters.remove(status) }
+        else { podStatusFilters.insert(status) }
+    }
+
+    func clearPodStatusFilters() {
+        if !podStatusFilters.isEmpty { podStatusFilters.removeAll() }
+    }
+
     private var filteredRows: [DesktopResourceRow] {
         let search = resourceSearch
         return rows.filter { row in
@@ -544,7 +699,20 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    var visibleResourceCount: Int { isBatchPage ? matchingBatchRows.count : matchingWorkloadRows.count }
+    private var matchingPodRows: [DesktopResourceRow] {
+        guard !podStatusFilters.isEmpty else { return filteredRows }
+        return filteredRows.filter { podStatusFilters.contains(DesktopPodState($0)) }
+    }
+
+    var podStatusCounts: [DesktopPodState: Int] {
+        filteredRows.reduce(into: [:]) { $0[DesktopPodState($1), default: 0] += 1 }
+    }
+
+    var visibleResourceCount: Int {
+        if isBatchPage { return matchingBatchRows.count }
+        if kind == .pods { return matchingPodRows.count }
+        return matchingWorkloadRows.count
+    }
 
     private var workloadInventory: [DesktopResourceRow] {
         guard kind == .replicasets, let replicaOwnershipFilter else { return filteredRows }
@@ -552,8 +720,9 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private var matchingWorkloadRows: [DesktopResourceRow] {
-        guard let workloadStatusFilter else { return workloadInventory }
-        return workloadInventory.filter { $0.workloadStatus == workloadStatusFilter }
+        let statuses = workloadStatusFilters
+        guard !statuses.isEmpty else { return workloadInventory }
+        return workloadInventory.filter { statuses.contains($0.workloadStatus) }
     }
 
     var workloadStatusCounts: [DesktopWorkloadStatus: Int] {
@@ -561,7 +730,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var workloadResourceCount: String {
-        let total = filteredRows.count.formatted()
+        let total = rows.count.formatted()
         let matched = visibleResourceCount.formatted()
         return total == matched ? studioText("\(total) 个资源") : studioText("显示 \(matched) / \(total) 个资源")
     }
@@ -574,7 +743,13 @@ final class DesktopWorkspace: ObservableObject {
 
     func filterWorkloadStatus(_ status: DesktopWorkloadStatus?) {
         guard kind.hasReplicaWorkbench else { return }
-        workloadStatusFilters[kind] = status == workloadStatusFilter ? nil : status
+        var statuses = workloadStatusFilters
+        if let status {
+            if statuses.remove(status) == nil { statuses.insert(status) }
+        } else {
+            statuses.removeAll()
+        }
+        workloadStatusesByKind[kind] = statuses
         reconcileWorkloadSelection(replacingInspection: true)
     }
 
@@ -620,7 +795,7 @@ final class DesktopWorkspace: ObservableObject {
             return outline.plans.flatMap { [$0.row] + (isBatchPlanExpanded($0.id) ? $0.runs : []) }
                 + outline.standalone + outline.ungrouped
         }
-        return sortedRows(matchingWorkloadRows)
+        return sortedRows(kind == .pods ? matchingPodRows : matchingWorkloadRows)
     }
 
     private func sortedRows(_ rows: [DesktopResourceRow]) -> [DesktopResourceRow] {
@@ -643,8 +818,8 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private var matchingBatchRows: [DesktopResourceRow] {
-        guard let batchStatusFilter else { return filteredRows }
-        return filteredRows.filter { $0.batchStatus == batchStatusFilter }
+        guard !batchStatusFilters.isEmpty else { return filteredRows }
+        return filteredRows.filter { $0.batchStatus.map(batchStatusFilters.contains) == true }
     }
 
     var batchOutline: DesktopBatchOutline {
@@ -655,15 +830,17 @@ final class DesktopWorkspace: ObservableObject {
         let matches = matchingBatchRows
         let plans = matches.filter { $0.reference.kind == .cronjobs }.count
         let jobs = matches.count - plans
-        if let batchStatusFilter {
-            return DesktopBatchStatus.schedules.contains(batchStatusFilter)
-                ? studioText("\(plans.formatted()) 个计划") : studioText("\(jobs.formatted()) 个 Job")
+        let scheduleStatuses = Set(DesktopBatchStatus.schedules)
+        if !batchStatusFilters.isEmpty {
+            if batchStatusFilters.isSubset(of: scheduleStatuses) { return studioText("\(plans.formatted()) 个计划") }
+            if batchStatusFilters.isDisjoint(with: scheduleStatuses) { return studioText("\(jobs.formatted()) 个 Job") }
         }
         return [studioText("\(plans.formatted()) 个计划"), studioText("\(jobs.formatted()) 个 Job")].joined(separator: " · ")
     }
 
     private var expandsMatchingJobs: Bool {
-        batchStatusFilter.map { !DesktopBatchStatus.schedules.contains($0) } ?? !search.trimmed.isEmpty
+        batchStatusFilters.isEmpty ? !search.trimmed.isEmpty
+            : !batchStatusFilters.isSubset(of: Set(DesktopBatchStatus.schedules))
     }
 
     func isBatchPlanExpanded(_ id: DesktopResourceRow.ID) -> Bool {
@@ -680,7 +857,11 @@ final class DesktopWorkspace: ObservableObject {
 
     func filterBatchStatus(_ status: DesktopBatchStatus?) {
         guard isBatchPage else { return }
-        batchStatusFilter = status == batchStatusFilter ? nil : status
+        if let status {
+            if batchStatusFilters.remove(status) == nil { batchStatusFilters.insert(status) }
+        } else {
+            batchStatusFilters.removeAll()
+        }
         batchCollapsedMatches.removeAll()
         if let row = selectedRow, matchingBatchRows.contains(where: { $0.id == row.id }) { revealBatchOwner(of: row) }
         else { selectBatchRow(firstBatchMatch?.id) }
@@ -692,6 +873,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func selectBatchRow(_ id: DesktopResourceRow.ID?) {
+        pendingBatchPosition = nil
         guard id != selection || relationInspection != nil || foundInspection != nil else { return }
         dismissRelationInspection()
         dismissFoundResource()
@@ -704,7 +886,7 @@ final class DesktopWorkspace: ObservableObject {
         if isBatchPage, hasResourceBrowser, relationInspection == nil, foundInspection == nil,
            let row = rows.first(where: { $0.reference == target }) {
             if filterHidesBatchRow(row) {
-                batchStatusFilter = nil
+                batchStatusFilters.removeAll()
                 batchCollapsedMatches.removeAll()
             }
             if !filteredRows.contains(where: { $0.id == row.id }) && !batchOutline.plans.contains(where: { $0.id == row.id }) {
@@ -721,7 +903,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func filterHidesBatchRow(_ row: DesktopResourceRow) -> Bool {
-        if batchStatusFilter == nil || row.batchStatus == batchStatusFilter { return false }
+        if batchStatusFilters.isEmpty || row.batchStatus.map(batchStatusFilters.contains) == true { return false }
         return !batchOutline.plans.contains { $0.id == row.id }
     }
 
@@ -742,9 +924,20 @@ final class DesktopWorkspace: ObservableObject {
         return rows.filter { $0.cronJobOwner == plan }
     }
 
+    func environmentColor(in workbench: WorkbenchModel) -> DesktopScopeColor? {
+        guard let contextName else { return nil }
+        if let connection {
+            return workbench.preferences.namespaceAppearance(for: namespace.name, in: DesktopContextKey(connection)).color
+        }
+        guard let context = workbench.contexts.first(where: { $0.name == contextName }) else { return nil }
+        return workbench.preferences.contextAppearance(in: workbench.contextScope(for: context)).color
+    }
+
     func synchronize(with workbench: WorkbenchModel) {
         guard !closed else { return }
         aiAssistant.providerChanged(to: workbench.preferences.aiProvider)
+        let intervals = workbench.preferences.desktopRefreshIntervals ?? .init()
+        if refreshIntervals != intervals { refreshIntervals = intervals }
         defer { synchronizeLocalTerminal() }
         let policy = workbench.isReadOnly(contextName)
         if readOnly != policy {
@@ -793,7 +986,16 @@ final class DesktopWorkspace: ObservableObject {
         aiAssistant.expire()
         connectionGeneration = UUID()
         revision &+= 1
+        listReads.cancelAll()
+        metricReads.cancelAll()
+        listSnapshots.removeAll()
+        sharedLists.removeAll()
+        sharedMetrics.removeAll()
+        inventoryAccess = .init()
+        watchUnavailableUntil.removeAll()
+        pagePositions.removeAll()
         connection = updated
+        workloadPageFilters.removeAll()
         expandedDeployments = []
         resetDiscovery()
         setBatchMode(false)
@@ -836,6 +1038,7 @@ final class DesktopWorkspace: ObservableObject {
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
         namespace = value
+        workloadPageFilters.removeAll()
         configurationFocus = nil
         expandedDeployments = []
         navigationIssue = nil
@@ -870,6 +1073,8 @@ final class DesktopWorkspace: ObservableObject {
     private func changeKind(_ value: DesktopResourceKind, preservingPage: Bool = false) {
         let value: DesktopResourceKind = value == .jobs ? .cronjobs : value
         guard value != kind || relatedOwner != nil else { return }
+        if value != kind { rememberWorkloadPageFilters() }
+        let saved = workloadPageFilters[value]
         if value != kind, showsResource(kind) {
             previousKinds.removeAll { $0 == kind }
             previousKinds.append(kind)
@@ -881,14 +1086,25 @@ final class DesktopWorkspace: ObservableObject {
         relatedOwner = nil
         pendingSelection = nil
         pendingMenuLog = nil
-        labelSelector = ""
-        search = ""
-        searchMode = .contains
-        invertSearch = false
-        warningsOnly = false
-        batchStatusFilter = nil
+        labelSelector = saved?.selector ?? ""
+        search = saved?.search ?? ""
+        searchMode = saved?.mode ?? .contains
+        invertSearch = saved?.inverted ?? false
+        warningsOnly = saved?.warningsOnly ?? false
+        podStatusFilters = saved?.podStatuses ?? []
+        batchStatusFilters = saved?.batchStatuses ?? []
         sortOrder = [.init()]
         clearResult(preservingPage: preservingPage)
+        batchExpandedPlans = saved?.batchPlans ?? []
+        batchCollapsedMatches = saved?.collapsedBatchMatches ?? []
+    }
+
+    private func rememberWorkloadPageFilters() {
+        guard usesWorkloadFilters, relatedOwner == nil else { return }
+        workloadPageFilters[kind] = .init(search: search, mode: searchMode, inverted: invertSearch,
+                                          warningsOnly: warningsOnly, selector: labelSelector,
+                                          podStatuses: podStatusFilters, batchStatuses: batchStatusFilters,
+                                          batchPlans: batchExpandedPlans, collapsedBatchMatches: batchCollapsedMatches)
     }
 
     func applyLabels(_ value: String) {
@@ -898,7 +1114,21 @@ final class DesktopWorkspace: ObservableObject {
         clearResult()
     }
 
-    func refresh() { revision &+= 1 }
+    func refresh() {
+        watchVersion = nil
+        watchConfirmedAt = nil
+        watchUnavailableUntil.removeAll()
+        stopWatch()
+        revision &+= 1
+    }
+
+    func resourceDidChange(_ target: MaintenanceTarget) {
+        guard connection == target.connection else { return }
+        listSnapshots.removeAll()
+        sharedLists.removeAll()
+        sharedMetrics.removeAll()
+        refresh()
+    }
 
     func showSessions(_ tab: DesktopSessionTab) {
         sessionTab = tab
@@ -1000,41 +1230,58 @@ final class DesktopWorkspace: ObservableObject {
         return .init(connection: connection, workspaceNamespace: namespace, pod: pod)
     }
 
-    func canAnalyzePod(_ row: DesktopResourceRow, connection: DesktopConnection) -> Bool {
-        row.pod != nil && inspectedResource == row.reference && aiScope(for: row.reference, connection: connection) != nil
+    private var inspectedAIPodScope: AIPodScope? {
+        guard let pod = inspectedResource, let connection else { return nil }
+        return aiScope(for: pod, connection: connection)
     }
 
-    func analyzePod(_ row: DesktopResourceRow, connection: DesktopConnection) {
-        guard canAnalyzePod(row, connection: connection), let scope = aiScope(for: row.reference, connection: connection) else { return }
+    var canAnalyzeInspectedPod: Bool {
+        guard isAssistantOpen, let scope = inspectedAIPodScope else { return false }
+        return scope != aiAssistant.scope || aiAssistant.expired || aiAssistant.log != nil
+    }
+
+    func analyzeInspectedPod() {
+        guard canAnalyzeInspectedPod, let scope = inspectedAIPodScope else { return }
         aiAssistant.open(scope)
-        showAssistant()
     }
 
-    func analyzeLog(_ session: DesktopLogSession, text: String, selectedLines: [Int]?) {
-        guard logs.contains(where: { $0 === session }), session.isInScope,
+    func canAttachLogToAssistant(_ session: DesktopLogSession) -> Bool {
+        canAttachLogToAssistant(session, scope: aiAssistant.scope, expired: aiAssistant.expired)
+    }
+
+    func canAttachLogToAssistant(_ session: DesktopLogSession, scope assistantScope: AIPodScope?, expired: Bool) -> Bool {
+        guard isAssistantOpen, let scope = aiScope(for: session.target, connection: session.connection) else { return false }
+        return !expired && (assistantScope == nil || assistantScope == scope)
+    }
+
+    func attachLogToAssistant(_ session: DesktopLogSession, text: String, selectedLines: [Int]?) {
+        guard canAttachLogToAssistant(session), logs.contains(where: { $0 === session }), session.isInScope,
               let scope = aiScope(for: session.target, connection: session.connection),
               let log = session.aiEvidence(text: text, selectedLines: selectedLines) else { return }
         aiAssistant.open(scope, log: log)
-        activeLog = session.id
-        showSessions(.logs)
-        showAssistant()
+        selectAssistantTab()
     }
 
     func showAssistant() {
         guard shows(.aiAssistant), !closed else { return }
         closeCommandHistory()
         sessionPaneExpanded = false
-        showingAssistant = true
+        if !showingAssistant {
+            sessionTab = .logs
+            showingAssistant = true
+        }
+        selectAssistantTab()
+        if aiAssistant.scope == nil { analyzeInspectedPod() }
     }
 
-    func analyzeInspectedPod() {
-        guard let connection, let row = relationInspection?.row ?? foundInspection?.row ?? xrayRow ?? selectedRow else { return }
-        analyzePod(row, connection: connection)
+    func selectAssistantTab() {
+        guard isAssistantOpen, !assistantTabSelected else { return }
+        assistantTabSelected = true
     }
 
-    var canAnalyzeInspectedPod: Bool {
-        guard let connection, let row = relationInspection?.row ?? foundInspection?.row ?? xrayRow ?? selectedRow else { return false }
-        return canAnalyzePod(row, connection: connection)
+    func hideAssistant() {
+        if showingAssistant { showingAssistant = false }
+        if assistantTabSelected { assistantTabSelected = false }
     }
 
     func canRevealAIScope(_ scope: AIPodScope) -> Bool {
@@ -1068,7 +1315,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func toggleSessions() {
-        if sessionsVisible {
+        if sessionsVisible || isAssistantOpen {
             hideSessions()
         } else {
             sessionsVisible = true
@@ -1076,6 +1323,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func hideSessions() {
+        hideAssistant()
         sessionsVisible = false
         sessionPaneExpanded = false
         forwardDetailID = nil
@@ -1094,7 +1342,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func selectedSessionTarget(for launch: DesktopSessionLaunch) -> DesktopResourceRow? {
         guard hasResourceBrowser,
-              filledRequest == request, let row = selectedRow, launch.supports(row) else { return nil }
+              hasVisibleInventory, let row = selectedRow, launch.supports(row) else { return nil }
         return row
     }
 
@@ -1113,7 +1361,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentContainer(_ action: DesktopContainerOperation, for row: DesktopResourceRow, container: String? = nil) {
-        guard let connection, filledRequest == request, row.reference.uid != nil,
+        guard let connection, hasVisibleInventory, row.reference.uid != nil,
               rows.contains(where: { $0.reference == row.reference }) else { return }
         let target = MaintenanceTarget(connection: connection, resource: row.reference)
         guard sessionLaunchIssue(for: target) == nil else { return }
@@ -1163,7 +1411,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentConfiguration(_ row: DesktopResourceRow, action: DesktopConfigurationEdit.Action) {
-        guard !readOnly, let connection, filledRequest == request, row.reference.uid != nil,
+        guard !readOnly, let connection, hasVisibleInventory, row.reference.uid != nil,
               row.reference.kind.configurationKind != nil, Self.validNamespace(row.namespace),
               namespace == .all || namespace == .named(row.namespace),
               rows.contains(where: { $0.id == row.id }) else { return }
@@ -1213,7 +1461,8 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func mark(_ row: DesktopResourceRow, enabled: Bool) {
-        guard batchMode, !readOnly, filledRequest == request, row.reference.uid != nil else { return }
+        guard batchMode, !readOnly, hasVisibleInventory, row.reference.uid != nil,
+              rows.contains(where: { $0.reference == row.reference }) else { return }
         batchAnchor = row.id
         if enabled { batchMarks.insert(row.id) } else { batchMarks.remove(row.id) }
     }
@@ -1224,12 +1473,12 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func markVisibleBatchRows() {
-        guard batchMode, !readOnly, filledRequest == request else { return }
+        guard batchMode, !readOnly, hasVisibleInventory else { return }
         batchMarks.formUnion(visibleRows.filter { $0.reference.uid != nil }.map(\.id))
     }
 
     func markBatchSelection(throughRange: Bool) -> Bool {
-        guard batchMode, !readOnly, filledRequest == request, let selection else { return false }
+        guard batchMode, !readOnly, hasVisibleInventory, let selection else { return false }
         let visible = visibleRows
         guard let index = visible.firstIndex(where: { $0.id == selection }), visible[index].reference.uid != nil else { return false }
         if throughRange, let anchor = visible.firstIndex(where: { $0.id == batchAnchor }) {
@@ -1241,11 +1490,14 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var batchSelection: BatchResourceSelection {
-        .init(marks: batchMarks, visibleRows: isBatchPage || kind.hasReplicaWorkbench ? visibleRows : filteredRows)
+        let matches = if isBatchPage || kind.hasReplicaWorkbench { visibleRows }
+            else if kind == .pods { matchingPodRows }
+            else { filteredRows }
+        return .init(marks: batchMarks, visibleRows: matches)
     }
 
     func presentBatch(_ action: BatchAction) {
-        guard batchMode, !readOnly, let connection, filledRequest == request else { return }
+        guard batchMode, !readOnly, let connection, hasVisibleInventory else { return }
         // Keep the target list fixed so changes in the live table cannot add unreviewed resources.
         let targets = batchSelection.targets(for: action, in: rows)
         guard !targets.isEmpty else { return }
@@ -1253,14 +1505,14 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentNodeMaintenance(_ action: NodeMaintenanceAction, for row: DesktopResourceRow) {
-        guard !readOnly, let connection, filledRequest == request,
+        guard !readOnly, let connection, hasVisibleInventory,
               row.reference.kind == .nodes, row.reference.uid != nil,
               rows.contains(where: { $0.reference == row.reference }) else { return }
         nodeMaintenance = .init(action: action, target: .init(connection: connection, resource: row.reference))
     }
 
     func presentResourceMutation(_ action: ResourceMutation, for row: DesktopResourceRow) {
-        guard !readOnly, let connection, filledRequest == request, row.reference.uid != nil,
+        guard !readOnly, let connection, hasVisibleInventory, row.reference.uid != nil,
               action.applies(to: row), rows.contains(where: { $0.reference == row.reference }),
               row.reference.kind.clusterScoped || namespace == .all || namespace == .named(row.namespace) else { return }
         resourceMutation = .init(action: action, target: .init(connection: connection, resource: row.reference),
@@ -1273,7 +1525,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentMaintenance(_ action: MaintenanceAction, for row: DesktopResourceRow) {
-        guard !readOnly, let connection, filledRequest == request, row.reference.uid != nil,
+        guard !readOnly, let connection, hasVisibleInventory, row.reference.uid != nil,
               action.supports(row.reference.kind), rows.contains(where: { $0.id == row.id }) else { return }
         maintenanceRequest = MaintenanceRequest(action: action, target: .init(connection: connection, resource: row.reference),
                                                 workspaceNamespace: namespace)
@@ -1306,11 +1558,11 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentTerminal(_ preset: CommandPreset, for row: DesktopResourceRow) {
-        guard !readOnly, let connection, filledRequest == request, let kind = row.reference.kind.presetKind,
-              rows.contains(where: { $0.id == row.id }) else { return }
+        guard !readOnly, let connection, hasVisibleInventory, let kind = row.reference.kind.presetKind,
+              row.reference.uid != nil, rows.contains(where: { $0.reference == row.reference }) else { return }
         terminalAction = DesktopTerminalAction(preset: preset, connection: connection,
                                                namespace: row.namespace, resource: .init(kind: kind, name: row.reference.name),
-                                               containers: row.pod?.containers.map(\.name) ?? [])
+                                               containers: row.pod?.containers.map(\.name) ?? [], reference: row.reference)
     }
 
     func openLocalTerminal() {
@@ -1333,7 +1585,8 @@ final class DesktopWorkspace: ObservableObject {
         guard showsResource(resource.kind) else { return }
         if remember, let request, let selected = selectedRow?.reference {
             history.append(.init(request: request, resource: selected, search: search, searchMode: searchMode, invertSearch: invertSearch,
-                                 warningsOnly: warningsOnly, batchStatus: batchStatusFilter, workloadStatus: workloadStatusFilter,
+                                 warningsOnly: warningsOnly, podStatuses: podStatusFilters,
+                                 batchStatuses: batchStatusFilters, workloadStatuses: workloadStatusFilters,
                                  replicaOwnership: kind == .replicasets ? replicaOwnershipFilter : nil,
                                  sortOrder: sortOrder, tab: inspectorTab))
             canNavigateBack = true
@@ -1345,9 +1598,12 @@ final class DesktopWorkspace: ObservableObject {
             setNamespace(.named(resource.namespace), source: .resourceNavigation)
         }
         search = ""
+        searchMode = .contains
+        invertSearch = false
         warningsOnly = false
-        batchStatusFilter = nil
-        workloadStatusFilters[kind] = nil
+        clearPodStatusFilters()
+        batchStatusFilters.removeAll()
+        workloadStatusesByKind[kind] = nil
         if kind == .replicasets { replicaOwnershipFilter = nil }
         applyLabels("")
         pendingSelection = resource
@@ -1369,8 +1625,9 @@ final class DesktopWorkspace: ObservableObject {
         searchMode = step.searchMode
         invertSearch = step.invertSearch
         warningsOnly = step.warningsOnly
-        batchStatusFilter = step.batchStatus
-        workloadStatusFilters[kind] = step.workloadStatus
+        podStatusFilters = step.podStatuses
+        batchStatusFilters = step.batchStatuses
+        workloadStatusesByKind[kind] = step.workloadStatuses
         if kind == .replicasets { replicaOwnershipFilter = step.replicaOwnership }
         sortOrder = step.sortOrder
         navigationIssue = nil
@@ -1421,14 +1678,21 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func showPods(for owner: DesktopResourceReference) {
+        if kind == .pods { rememberWorkloadPageFilters() }
         setKind(.pods)
         if namespace != .named(owner.namespace) { setNamespace(.named(owner.namespace), source: .resourceNavigation) }
         relatedOwner = owner
+        labelSelector = ""
+        search = ""
+        searchMode = .contains
+        invertSearch = false
+        warningsOnly = false
+        clearPodStatusFilters()
         clearResult()
     }
 
     func openXRay(_ row: DesktopResourceRow) {
-        guard let connection, filledRequest == request, rows.contains(where: { $0.reference == row.reference }) else { return }
+        guard let connection, hasVisibleInventory, rows.contains(where: { $0.reference == row.reference }) else { return }
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
@@ -1438,7 +1702,6 @@ final class DesktopWorkspace: ObservableObject {
         xraySelection = row.reference
         xrayRow = row
         xrayIssue = nil
-        showingAssistant = false
         showingInspector = true
         compactInspectorOpen = false
         inspectorTab = .overview
@@ -1458,12 +1721,17 @@ final class DesktopWorkspace: ObservableObject {
 
     func loadXRaySelection(_ resource: DesktopResourceReference?, request: DesktopXRayRequest?) async {
         guard let resource, let request, xrayRow == nil else { return }
+        func isCurrent() -> Bool {
+            !Task.isCancelled && xrayRequest == request && xraySelection == resource
+        }
         do {
-            let row = try await DesktopResourceReader.row(resource, in: request.connection)
-            guard !Task.isCancelled, xrayRequest == request, xraySelection == resource else { return }
+            let row = try await readResourceDetail(resource, in: request.connection, remainsRelevant: isCurrent)
+            guard isCurrent() else { return }
             xrayRow = row
+        } catch is CancellationError {
+            return
         } catch {
-            guard !Task.isCancelled, xrayRequest == request, xraySelection == resource else { return }
+            guard isCurrent() else { return }
             xrayIssue = error.localizedDescription
         }
     }
@@ -1529,14 +1797,13 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func presentSnapshot(_ row: DesktopResourceRow) {
-        guard shows(.tools), showsResource(row.reference.kind), let connection, row.reference.uid != nil, filledRequest == request,
+        guard shows(.tools), showsResource(row.reference.kind), let connection, row.reference.uid != nil, hasVisibleInventory,
               rows.contains(where: { $0.reference == row.reference }) else { return }
         snapshotRequest = .init(connection: connection, namespace: namespace, resource: row.reference)
     }
 
     func clearRelatedOwner() {
-        relatedOwner = nil
-        clearResult()
+        if relatedOwner != nil { changeKind(kind) }
     }
 
     func loadNamespaces(for requested: DesktopConnection?) async {
@@ -1553,76 +1820,396 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    func load(_ request: DesktopListRequest, revision: Int) async {
-        guard current(request, revision: revision) else { return }
-        stopWatch()
-        watching = false
-        loading = true
-        defer { if current(request, revision: revision) { loading = false } }
+    private func restoreListSnapshot(_ request: DesktopListRequest) {
+        let now = inventoryNow()
+        guard updatedAt == nil, let snapshot = listSnapshots[request], !snapshot.isExpired(at: now) else { return }
         if request.includesBatchResources {
-            await loadBatchResources(request, revision: revision)
+            batchValidatedAt = snapshot.batchValidatedAt.filter { kind, verified in
+                verified.duration(to: now) < .seconds(60) && inventoryAccess.allows(.list(kind, namespace: request.namespace))
+            }
+            guard !batchValidatedAt.isEmpty else { return }
+            loadedBatchKinds = Set(batchValidatedAt.keys)
+            rows = snapshot.rows.filter { loadedBatchKinds.contains($0.reference.kind) }
+            listError = snapshot.issue
+        } else {
+            guard listDependencies(for: request).allSatisfy(inventoryAccess.allows) else { return }
+            rows = snapshot.rows
+        }
+        displayedRequest = request
+        updatedAt = snapshot.updatedAt
+        if let remembered = pagePositions[request]?.selection, rows.contains(where: { $0.id == remembered }) {
+            selection = remembered
+            pendingBatchPosition = nil
+        }
+        if let version = snapshot.watchVersion, snapshot.watchRevision == revision, autoRefresh {
+            watchVersion = version
+            watchConfirmedAt = snapshot.storedAt
+        }
+    }
+
+    private func listDependencies(for request: DesktopListRequest) -> [DesktopInventoryAccess.Scope] {
+        var scopes: [DesktopInventoryAccess.Scope] = [.list(request.kind, namespace: request.namespace)]
+        if request.includesBatchResources { scopes.append(.list(.jobs, namespace: request.namespace)) }
+        if request.owner?.kind == .deployments { scopes.append(.list(.replicasets, namespace: request.namespace)) }
+        return scopes
+    }
+
+    func load(_ request: DesktopListRequest, revision: Int) async {
+        let scope = listScopeGeneration
+        guard current(request, revision: revision, scope: scope) else { return }
+        restoreListSnapshot(request)
+        watchVersion = nil
+        stopWatch()
+        loading = true
+        defer { if current(request, revision: revision, scope: scope) { loading = false } }
+        if request.includesBatchResources {
+            await loadBatchResources(request, revision: revision, scope: scope)
             return
         }
+        let dependencies = listDependencies(for: request).map(inventoryAccess.stamp)
         do {
-            let result = try await Self.fetch(request)
-            guard current(request, revision: revision) else { return }
-            apply(result, request: request)
+            if request.owner == nil {
+                _ = try await readInventory(resourceQuery(request), revision: revision)
+            } else {
+                let result = try await fetch(request, revision: revision)
+                guard current(request, revision: revision, scope: scope),
+                      dependencies.allSatisfy({ $0.isVisible(in: inventoryAccess) }) else { return }
+                apply(result, request: request)
+            }
+            guard current(request, revision: revision, scope: scope) else { return }
+            watchFailureSince = nil
+            watchIssue = nil
         } catch {
-            guard current(request, revision: revision) else { return }
-            if filledRequest != request { rows = [] }
+            guard current(request, revision: revision, scope: scope) else { return }
             listError = error.localizedDescription
         }
     }
 
-    private func loadBatchResources(_ request: DesktopListRequest, revision: Int) async {
-        async let planList = Self.readBatchResources(.cronjobs, request: request)
-        async let jobList = Self.readBatchResources(.jobs, request: request)
-        let (plans, jobs) = await (planList, jobList)
-        guard current(request, revision: revision) else { return }
-        let issue = [plans.issue, jobs.issue].compactMap { $0 }.joined(separator: "\n")
-        loadedBatchKinds.removeAll()
-        if plans.issue == nil { loadedBatchKinds.insert(.cronjobs) }
-        if jobs.issue == nil { loadedBatchKinds.insert(.jobs) }
-        if loadedBatchKinds.isEmpty {
-            listError = issue
-            return
-        }
+    private func loadBatchResources(_ request: DesktopListRequest, revision: Int, scope: UUID) async {
+        let kinds: [DesktopResourceKind] = [.cronjobs, .jobs]
+        let identity = inventoryAccess.identity
         let firstLoad = filledRequest != request
-        let result = plans.rows + jobs.rows
-        apply(result, request: request, issue: issue.isEmpty ? nil : issue)
-        if firstLoad, batchExpandedPlans.isEmpty,
-           let plan = batchOutline.plans.first(where: { !$0.runs.isEmpty }) {
-            batchExpandedPlans.insert(plan.id)
-        }
-        if !batchMode, pendingSelection == nil {
-            if let row = selectedRow, filterHidesBatchRow(row) {
-                selectBatchRow(firstBatchMatch?.id)
-            } else if selection == nil {
-                selectBatchRow(firstBatchMatch?.id)
+        var confirmed: Set<DesktopResourceKind> = []
+        var issues: [DesktopResourceKind: String] = [:]
+        await withTaskGroup(of: (DesktopResourceKind, DesktopInventoryAccess.Stamp, Result<[DesktopResourceRow], Error>).self) { group in
+            for kind in kinds {
+                let stamp = inventoryAccess.stamp(for: .list(kind, namespace: request.namespace))
+                group.addTask { @MainActor in
+                    do {
+                        let rows = try await self.readResourceRows(kind, in: request.connection, namespace: request.namespace,
+                                                                   selector: request.selector, revision: revision)
+                        return (kind, stamp, .success(rows))
+                    } catch {
+                        return (kind, stamp, .failure(error))
+                    }
+                }
+            }
+            for await (kind, stamp, result) in group {
+                guard current(request, revision: revision, scope: scope), inventoryAccess.identity == identity else {
+                    group.cancelAll()
+                    return
+                }
+                switch result {
+                case .success(let updated) where stamp.isVisible(in: inventoryAccess):
+                    confirmed.insert(kind)
+                    loadedBatchKinds.insert(kind)
+                    batchValidatedAt[kind] = inventoryNow()
+                    let combined = rows.filter { $0.reference.kind != kind } + updated
+                    let issue = kinds.compactMap { issues[$0] }.joined(separator: "\n")
+                    apply(combined, request: request, issue: issue.isEmpty ? nil : issue, confirmedBatchKinds: confirmed)
+                    if firstLoad, batchExpandedPlans.isEmpty,
+                       let plan = batchOutline.plans.first(where: { !$0.runs.isEmpty }) {
+                        batchExpandedPlans.insert(plan.id)
+                    }
+                    if !batchMode, pendingSelection == nil, pendingBatchPosition == nil,
+                       selection == nil || selectedRow.map(filterHidesBatchRow) == true {
+                        selectBatchRow(firstBatchMatch?.id)
+                    }
+                case .failure(let error) where !(error is CancellationError):
+                    issues[kind] = kind.title + " · " + error.localizedDescription
+                    listError = kinds.compactMap { issues[$0] }.joined(separator: "\n")
+                    listSnapshots[request]?.issue = listError
+                default: break
+                }
             }
         }
     }
 
-    private nonisolated static func readBatchResources(_ kind: DesktopResourceKind, request: DesktopListRequest) async
-        -> (rows: [DesktopResourceRow], issue: String?) {
+    func readResourceRows(_ kind: DesktopResourceKind, in connection: DesktopConnection, namespace: DesktopNamespace,
+                          selector: String = "", revision: Int? = nil) async throws -> [DesktopResourceRow] {
+        let query = resourceQuery(kind, in: connection, namespace: namespace, selector: selector)
+        return try await readInventory(query, revision: revision ?? self.revision).value.rows
+    }
+
+    func cachedResources(_ kind: DesktopResourceKind, in connection: DesktopConnection, namespace: DesktopNamespace)
+        -> DesktopInventorySnapshot<[DesktopResourceRow]>? {
+        guard !closed, self.connection == connection, inventoryAccess.allows(.list(kind, namespace: namespace)) else { return nil }
+        return sharedLists[resourceQuery(kind, in: connection, namespace: namespace)]
+    }
+
+    func sharedResources(_ kind: DesktopResourceKind, in connection: DesktopConnection, namespace: DesktopNamespace,
+                         revision: Int, freshFor: Duration = .seconds(5)) async throws -> DesktopInventorySnapshot<[DesktopResourceRow]> {
+        guard !closed, self.connection == connection, self.revision == revision else { throw CancellationError() }
+        guard kind.supportsSharedSnapshot else { throw DesktopReadError(studioText("读取失败")) }
+        let query = resourceQuery(kind, in: connection, namespace: namespace)
+        let access = DesktopInventoryAccess.Scope.list(kind, namespace: namespace)
+        let ticket = inventoryAccess.ticket(for: access)
+        let maxAge = kind == .events ? min(.seconds(3), freshFor) : freshFor
+        if let snapshot = cachedResources(kind, in: connection, namespace: namespace), snapshot.revision == revision,
+           snapshot.isRecent(within: maxAge) { return snapshot }
+        let response = try await readInventory(query, revision: revision)
+        guard connection == self.connection, revision == self.revision, inventoryAccess.ticket(for: access) == ticket else { throw CancellationError() }
+        if let current = sharedLists[query], current.revision == revision, current.receivedAt >= response.receivedAt { return current }
+        return response.map { $0.rows.map(\.sharedSummary) }
+    }
+
+    private func resourceQuery(_ kind: DesktopResourceKind, in connection: DesktopConnection, namespace: DesktopNamespace,
+                               selector: String = "") -> DesktopListRequest {
+        .init(connection: connection, namespace: kind.clusterScoped ? .all : namespace, kind: kind, selector: selector, owner: nil)
+    }
+
+    private func resourceQuery(_ request: DesktopListRequest) -> DesktopListRequest {
+        resourceQuery(request.kind, in: request.connection, namespace: request.namespace, selector: request.selector)
+    }
+
+    private func readInventory(_ query: DesktopListRequest, revision: Int, watchSource: DesktopWatchSource? = nil)
+        async throws -> DesktopInventorySnapshot<DesktopResourceList> {
+        guard !closed, connection == query.connection, self.revision == revision else { throw CancellationError() }
+        let scope = DesktopInventoryAccess.Scope.list(query.kind, namespace: query.namespace)
+        let ticket = inventoryAccess.ticket(for: scope)
+        func isCurrentRead() -> Bool {
+            !closed && !Task.isCancelled && connection == query.connection && self.revision == revision
+                && inventoryAccess.ticket(for: scope) == ticket
+        }
+        func read() async throws -> DesktopInventorySnapshot<DesktopResourceList> {
+            try await listReads.read(query, revision: revision, ticket: ticket, publish: { [weak self] snapshot in
+                guard let self, isCurrentRead() else { return }
+                confirmInventoryAccess(scope)
+                publishInventory(snapshot, for: query)
+            }) { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await prepareInventoryRead(query, revision: revision, scope: scope, ticket: ticket)
+                if let watchSource {
+                    let snapshot = try await watchSource.snapshot()
+                    return .init(rows: snapshot.rows, version: snapshot.version)
+                }
+                return try await DesktopResourceReader.listSnapshot(query.kind, in: query.connection, namespace: query.namespace,
+                                                                    selector: query.selector)
+            }
+        }
         do {
-            return (try await DesktopResourceReader.list(kind, in: request.connection, namespace: request.namespace,
-                                                         selector: request.selector), nil)
+            var snapshot = try await read()
+            guard isCurrentRead() else { throw CancellationError() }
+            // A normal kubectl LIST may have joined first and returned a synthesized list without a cursor.
+            if watchSource != nil && snapshot.value.version == nil { snapshot = try await read() }
+            guard isCurrentRead() else { throw CancellationError() }
+            return snapshot
         } catch {
-            return ([], kind.title + " · " + error.localizedDescription)
+            if self.revision == revision {
+                recordInventoryError(error, scope: scope, ticket: ticket, in: query.connection)
+            }
+            throw error
+        }
+    }
+
+    private func prepareInventoryRead(_ query: DesktopListRequest, revision: Int, scope: DesktopInventoryAccess.Scope,
+                                      ticket: DesktopInventoryAccess.Ticket) throws {
+        guard !closed, !Task.isCancelled, connection == query.connection, self.revision == revision,
+              inventoryAccess.ticket(for: scope) == ticket else { throw CancellationError() }
+        guard let active = request, active.owner == nil, !active.includesBatchResources,
+              resourceQuery(active) == query, watchVersion != nil || watchSubscription != nil else { return }
+        // Fence the stream before starting the new LIST. Delivery time cannot order Watch replay against a LIST response.
+        invalidateWatchBaseline(for: active)
+    }
+
+    private func publishInventory(_ snapshot: DesktopInventorySnapshot<DesktopResourceList>, for query: DesktopListRequest) {
+        func matches(_ page: DesktopListRequest) -> Bool {
+            page.owner == nil && !page.includesBatchResources && resourceQuery(page) == query
+        }
+        let result = snapshot.map(\.rows)
+        let shared: DesktopInventorySnapshot<[DesktopResourceRow]>?
+        if result.value.count <= sharedLists.maxCost {
+            shared = shareInventory(result, for: query)
+        } else {
+            sharedLists.remove(query)
+            shared = nil
+        }
+        if let active = request, matches(active) {
+            apply(result.value, request: active)
+            if autoRefresh, watchAttempt != nil, let version = snapshot.value.version {
+                watchSummaryTime = shared?.receivedAt
+                confirmWatch(version, request: active)
+            }
+        }
+        for page in Array(listSnapshots.keys) where page != displayedRequest && matches(page) {
+            rememberList(result.value, for: page, updatedAt: snapshot.updatedAt, complete: true)
+        }
+    }
+
+    func recordInventoryError(_ error: Error, scope: DesktopInventoryAccess.Scope, ticket: DesktopInventoryAccess.Ticket,
+                              in connection: DesktopConnection, includeForbidden: Bool = true) {
+        guard !closed, self.connection == connection, inventoryAccess.ticket(for: scope) == ticket,
+              let denial = (error as? DesktopReadError)?.accessDenial, includeForbidden || denial == .unauthorized else { return }
+        rejectInventory(scope, denial: denial, issue: error.localizedDescription)
+    }
+
+    private func confirmInventoryAccess(_ scope: DesktopInventoryAccess.Scope) {
+        if !inventoryAccess.allows(scope) { inventoryAccess.confirm(scope) }
+    }
+
+    func readInspectionEvents(for resource: DesktopResourceReference, in connection: DesktopConnection, revision: Int)
+        async throws -> (rows: [DesktopResourceRow], raw: String) {
+        guard !closed, self.connection == connection, self.revision == revision else { throw CancellationError() }
+        guard resource.uid?.isEmpty == false else { return ([], "") }
+        let namespace = resource.namespace.isEmpty ? DesktopNamespace.all : .named(resource.namespace)
+        let scope = DesktopInventoryAccess.Scope.list(.events, namespace: namespace)
+        let ticket = inventoryAccess.ticket(for: scope)
+        do {
+            let result = try await DesktopResourceReader.eventOutput(for: resource, in: connection)
+            guard !closed, !Task.isCancelled, self.connection == connection, self.revision == revision,
+                  inventoryAccess.ticket(for: scope) == ticket else { throw CancellationError() }
+            confirmInventoryAccess(scope)
+            return result
+        } catch {
+            if !Task.isCancelled, self.revision == revision { recordInventoryError(error, scope: scope, ticket: ticket, in: connection) }
+            throw error
+        }
+    }
+
+    func confirmInventoryAccess(_ scope: DesktopInventoryAccess.Scope, ticket: DesktopInventoryAccess.Ticket, in connection: DesktopConnection) {
+        guard !closed, self.connection == connection, inventoryAccess.ticket(for: scope) == ticket else { return }
+        confirmInventoryAccess(scope)
+    }
+
+    private func rejectInventory(_ scope: DesktopInventoryAccess.Scope, denial: DesktopAccessDenial, issue: String) {
+        if denial == .unauthorized && inventoryAccess.authenticationIssue != nil { return }
+        inventoryAccess.reject(scope, denial: denial, issue: issue)
+        if denial == .unauthorized {
+            listReads.cancelAll()
+            metricReads.cancelAll()
+            watchVersion = nil
+            stopWatch()
+            listSnapshots.removeAll()
+            sharedLists.removeAll()
+            sharedMetrics.removeAll()
+            watchUnavailableUntil.removeAll()
+            pagePositions.removeAll()
+            podMetrics = [:]
+            podDeploymentOwners.removeAll()
+            replicasByDeployment.removeAll()
+            visibleDeploymentReferences.removeAll()
+            hasCheckedReplicaOwnership = false
+            dismissFoundResource()
+            clearRelationInspection()
+            closeXRay()
+            closeRBACSubjects()
+            discardRestrictedList()
+            listError = issue
+            return
+        }
+        switch scope.resource {
+        case .list(let kind):
+            func matches(_ key: DesktopListRequest) -> Bool { .list(key.kind, namespace: key.namespace) == scope }
+            sharedLists.remove(where: matches)
+            for page in Array(listSnapshots.keys) where listDependencies(for: page).contains(scope) {
+                if page.includesBatchResources, var snapshot = listSnapshots[page] {
+                    snapshot.rows.removeAll { $0.reference.kind == kind }
+                    snapshot.batchValidatedAt[kind] = nil
+                    snapshot.issue = issue
+                    listSnapshots[page] = snapshot.batchValidatedAt.isEmpty ? nil : snapshot
+                    if pagePositions[page]?.selectionKind == kind {
+                        pagePositions[page]?.selection = nil
+                        pagePositions[page]?.selectionKind = nil
+                    }
+                } else {
+                    listSnapshots[page] = nil
+                    pagePositions[page] = nil
+                }
+            }
+            if let active = displayedRequest ?? request, active.includesBatchResources && active.namespace == scope.namespace,
+               kind == .jobs || kind == .cronjobs {
+                rows.removeAll { $0.reference.kind == kind }
+                loadedBatchKinds.remove(kind)
+                batchValidatedAt[kind] = nil
+                if pendingBatchPosition?.selectionKind == kind { pendingBatchPosition = nil }
+                batchMarks.formIntersection(rows.map(\.id))
+                if selection != nil && selectedRow == nil { selection = nil }
+                listError = issue
+            } else if let active = displayedRequest ?? request, listDependencies(for: active).contains(scope) {
+                watchVersion = nil
+                stopWatch()
+                discardRestrictedList()
+                listError = issue
+            }
+            if kind == .replicasets, scope.namespace == namespace {
+                replicasByDeployment.removeAll()
+                podDeploymentOwners.removeAll()
+            }
+            if kind == .deployments, scope.namespace == namespace {
+                visibleDeploymentReferences.removeAll()
+                hasCheckedReplicaOwnership = true
+                reconcileWorkloadSelection()
+            }
+        case .podMetrics:
+            if let connection { sharedMetrics.remove(.init(connection: connection, namespace: scope.namespace)) }
+            if scope.namespace == namespace { podMetrics = [:] }
+        case .nodeMetrics: break
+        }
+    }
+
+    private func shareInventory(_ response: DesktopInventorySnapshot<[DesktopResourceRow]>, for query: DesktopListRequest)
+        -> DesktopInventorySnapshot<[DesktopResourceRow]>? {
+        guard query.kind.supportsSharedSnapshot else { return nil }
+        let snapshot = response.map { $0.map(\.sharedSummary) }
+        sharedLists.store(snapshot, for: query, cost: snapshot.value.count)
+        return snapshot
+    }
+
+    func cachedPodMetrics(in connection: DesktopConnection, namespace: DesktopNamespace)
+        -> DesktopInventorySnapshot<[String: DesktopPodMetric]>? {
+        guard !closed, self.connection == connection, inventoryAccess.allows(.init(resource: .podMetrics, namespace: namespace)) else { return nil }
+        return sharedMetrics[.init(connection: connection, namespace: namespace)]
+    }
+
+    func sharedPodMetrics(in connection: DesktopConnection, namespace: DesktopNamespace, revision: Int)
+        async throws -> DesktopInventorySnapshot<[String: DesktopPodMetric]> {
+        guard !closed, self.connection == connection, self.revision == revision else { throw CancellationError() }
+        let scope = MetricScope(connection: connection, namespace: namespace)
+        let accessScope = DesktopInventoryAccess.Scope(resource: .podMetrics, namespace: namespace)
+        let ticket = inventoryAccess.ticket(for: accessScope)
+        if let cached = cachedPodMetrics(in: connection, namespace: namespace), cached.revision == revision,
+           cached.isRecent(within: .seconds(5)) { return cached }
+        do {
+            let snapshot = try await metricReads.read(scope, revision: revision, ticket: ticket, publish: { [weak self] snapshot in
+                guard let self, !closed, self.connection == connection, self.revision == revision,
+                      inventoryAccess.ticket(for: accessScope) == ticket else { return }
+                confirmInventoryAccess(accessScope)
+                sharedMetrics.store(snapshot, for: scope, cost: snapshot.value.count)
+            }) {
+                try await DesktopPodMetric.list(in: connection, namespace: namespace)
+            }
+            guard !closed, self.connection == connection, self.revision == revision,
+                  inventoryAccess.ticket(for: accessScope) == ticket else { throw CancellationError() }
+            if let current = sharedMetrics[scope], current.revision == revision, current.receivedAt >= snapshot.receivedAt { return current }
+            return snapshot
+        } catch {
+            if self.revision == revision { recordInventoryError(error, scope: accessScope, ticket: ticket, in: connection) }
+            throw error
         }
     }
 
     func loadMetrics(_ request: DesktopListRequest, revision: Int) async {
         guard current(request, revision: revision), request.kind == .pods else { return }
+        let access = DesktopInventoryAccess.Scope(resource: .podMetrics, namespace: request.namespace)
+        let ticket = inventoryAccess.ticket(for: access)
         do {
-            let values = try await DesktopPodMetric.list(in: request.connection, namespace: request.namespace)
-            guard current(request, revision: revision) else { return }
+            let values = try await sharedPodMetrics(in: request.connection, namespace: request.namespace, revision: revision).value
+            guard current(request, revision: revision), inventoryAccess.ticket(for: access) == ticket else { return }
             podMetrics = values
             metricsIssue = nil
         } catch {
             guard current(request, revision: revision) else { return }
-            podMetrics = [:]
+            if (error as? DesktopReadError)?.isAccessDenied == true { podMetrics = [:] }
             metricsIssue = error.localizedDescription
         }
     }
@@ -1630,18 +2217,20 @@ final class DesktopWorkspace: ObservableObject {
     func loadPodDeploymentOwners(_ request: DesktopListRequest, revision: Int) async {
         guard current(request, revision: revision), request.kind == .pods else { return }
         // Listing can be denied independently of Pods. Direct controller references still support grouping.
-        let replicas = try? await DesktopResourceReader.list(.replicasets, in: request.connection, namespace: request.namespace)
-        guard current(request, revision: revision) else { return }
-        let owners = DesktopPodGroup.deploymentOwners(replicas ?? [])
+        let access = inventoryAccess.stamp(for: .list(.replicasets, namespace: request.namespace))
+        guard let replicas = try? await readResourceRows(.replicasets, in: request.connection, namespace: request.namespace, revision: revision),
+              current(request, revision: revision), access.isVisible(in: inventoryAccess) else { return }
+        let owners = DesktopPodGroup.deploymentOwners(replicas)
         if podDeploymentOwners != owners { podDeploymentOwners = owners }
     }
 
     func loadWorkloadRelations(_ request: DesktopListRequest, revision: Int) async {
         guard current(request, revision: revision), request.kind.hasReplicaWorkbench else { return }
         let counterpart: DesktopResourceKind = request.kind == .deployments ? .replicasets : .deployments
+        let access = inventoryAccess.stamp(for: .list(counterpart, namespace: request.namespace))
         do {
-            let inventory = try await DesktopResourceReader.list(counterpart, in: request.connection, namespace: request.namespace)
-            guard current(request, revision: revision) else { return }
+            let inventory = try await readResourceRows(counterpart, in: request.connection, namespace: request.namespace, revision: revision)
+            guard current(request, revision: revision), access.isVisible(in: inventoryAccess) else { return }
             if request.kind == .deployments {
                 var grouped: [DesktopResourceReference: [DesktopResourceRow]] = [:]
                 for replica in inventory {
@@ -1658,7 +2247,7 @@ final class DesktopWorkspace: ObservableObject {
             workloadRelationsIssue = nil
         } catch {
             guard current(request, revision: revision) else { return }
-            if request.kind == .replicasets {
+            if request.kind == .replicasets, (error as? DesktopReadError)?.isAccessDenied == true {
                 visibleDeploymentReferences.removeAll()
                 hasCheckedReplicaOwnership = true
                 reconcileWorkloadSelection()
@@ -1674,71 +2263,247 @@ final class DesktopWorkspace: ObservableObject {
 
     func watch(_ source: DesktopWatchSource, revision: Int) async -> Bool {
         let request = source.request
-        guard current(request, revision: revision), autoRefresh else { return false }
-        stopWatch()
-        loading = true
+        let sharedQuery = resourceQuery(request.kind, in: request.connection, namespace: request.namespace, selector: request.selector)
+        let access = DesktopInventoryAccess.Scope.list(request.kind, namespace: request.namespace)
+        let ticket = inventoryAccess.ticket(for: access)
+        let scope = listScopeGeneration
+        guard current(request, revision: revision, scope: scope), autoRefresh,
+              watchUnavailableUntil[access].map({ $0 <= inventoryNow() }) ?? true else { return false }
+        restoreListSnapshot(request)
+        stopWatch(keepingHealth: true)
+        if watchConfirmedAt.map({ $0.duration(to: inventoryNow()) >= .seconds(60) }) == true
+            || watchFailureSince.map({ $0.duration(to: inventoryNow()) >= .seconds(15) }) == true {
+            invalidateWatchBaseline(for: request)
+        }
+        let attempt = UUID()
+        watchAttempt = attempt
+        func isCurrentAttempt() -> Bool {
+            watchAttempt == attempt && autoRefresh && current(request, revision: revision, scope: scope)
+                && inventoryAccess.ticket(for: access) == ticket
+        }
         defer {
-            if current(request, revision: revision) {
+            if watchAttempt == attempt {
                 loading = false
-                watching = false
+                stopWatch(keepingHealth: isCurrentAttempt())
             }
         }
         do {
-            let snapshot = try await source.snapshot()
-            guard current(request, revision: revision), autoRefresh else { return false }
-            apply(snapshot.rows, request: request)
-            loading = false
-            let subscription = try source.subscribe(version: snapshot.version)
-            watchSubscription = subscription
-            defer {
-                subscription.stop()
-                if watchSubscription === subscription { watchSubscription = nil }
+            if watchVersion == nil || displayedRequest != request {
+                loading = true
+                _ = try await readInventory(sharedQuery, revision: revision, watchSource: source)
+                guard isCurrentAttempt() else { return false }
             }
-            watching = true
-            for try await line in subscription.events {
-                guard current(request, revision: revision), autoRefresh else { return false }
-                if watchIssue != nil { watchIssue = nil }
-                switch try source.event(line) {
-                case .upsert(let row):
-                    var result = rows
-                    if let index = result.firstIndex(where: { $0.namespace == row.namespace && $0.name == row.name }) {
-                        result[index] = row
-                    } else { result.append(row) }
-                    apply(result, request: request)
-                case .delete(let row):
-                    apply(rows.filter { $0.id != row.id }, request: request)
-                case .bookmark: break
+            guard let version = watchVersion else { return false }
+            loading = false
+            let subscription = try source.subscribe(version: version)
+            let subscribedAt = inventoryNow()
+            let baseline = watchBaseline
+            watchSubscription = subscription
+            let recoveryDeadline = watchFailureSince.map { failure in
+                Task {
+                    let remaining = failure.advanced(by: .seconds(15))
+                    do { try await Task.sleep(for: max(.zero, inventoryNow().duration(to: remaining))) }
+                    catch { return }
+                    guard !Task.isCancelled, isCurrentAttempt(), baseline == watchBaseline else { return }
+                    invalidateWatchBaseline(for: request)
                 }
             }
-            return current(request, revision: revision)
+            defer { recoveryDeadline?.cancel() }
+            var receivedEvent = false
+            do {
+                for try await line in subscription.events {
+                    guard isCurrentAttempt() else { return false }
+                    guard baseline == watchBaseline else { return true }
+                    let event = try source.event(line)
+                    recoveryDeadline?.cancel()
+                    if let result = updatingInventory(rows, with: event.change) {
+                        apply(result, request: request)
+                        updateSharedWatchInventory(result, change: event.change, query: sharedQuery, revision: revision)
+                    } else {
+                        watchSummaryTime = sharedLists.confirm(sharedQuery, receivedAt: watchSummaryTime)
+                    }
+                    receivedEvent = true
+                    watching = true
+                    confirmWatch(event.version, request: request)
+                }
+            } catch {
+                if baseline != watchBaseline { return isCurrentAttempt() }
+                throw error
+            }
+            guard isCurrentAttempt() else { return false }
+            guard baseline == watchBaseline else { return true }
+            if let version = watchVersion, subscribedAt.duration(to: inventoryNow()) >= .seconds(40) {
+                watching = true
+                confirmWatch(version, request: request)
+            } else if !receivedEvent {
+                markWatchInterrupted(studioText("Watch 连接已中断。"))
+            }
+            return true
         } catch {
-            guard current(request, revision: revision) else { return false }
-            watchIssue = error.localizedDescription
-            let error = error.localizedDescription.lowercased()
-            return error.contains("expired") || error.contains("too old resource version")
+            guard isCurrentAttempt() else { return false }
+            let issue = error.localizedDescription
+            switch error as? DesktopWatchFailure {
+            case .expired:
+                invalidateWatchBaseline(for: request)
+                listSnapshots[request] = nil
+                sharedLists.remove(sharedQuery)
+                filledRequest = nil
+                return true
+            case .disconnected:
+                markWatchInterrupted(issue)
+                return true
+            case .accessDenied(.unauthorized, let issue):
+                rejectInventory(access, denial: .unauthorized, issue: issue)
+                return false
+            case .accessDenied(.forbidden, _):
+                watchUnavailableUntil = watchUnavailableUntil.filter { $0.value > inventoryNow() }
+                watchUnavailableUntil[access] = inventoryNow().advanced(by: .seconds(60))
+                fallthrough
+            default:
+                invalidateWatchBaseline(for: request)
+                watchIssue = issue
+                return false
+            }
         }
     }
 
-    private func apply(_ result: [DesktopResourceRow], request: DesktopListRequest, issue: String? = nil) {
+    private func markWatchInterrupted(_ issue: String) {
+        watching = false
+        watchIssue = issue
+        if watchFailureSince == nil { watchFailureSince = inventoryNow() }
+    }
+
+    private func invalidateWatchBaseline(for request: DesktopListRequest) {
+        watchBaseline = UUID()
+        watchVersion = nil
+        watchConfirmedAt = nil
+        watchSummaryTime = nil
+        watching = false
+        watchSubscription?.stop()
+        listSnapshots[request]?.watchVersion = nil
+        listSnapshots[request]?.watchRevision = nil
+    }
+
+    private func confirmWatch(_ version: String, request: DesktopListRequest) {
+        watchVersion = version
+        watchConfirmedAt = inventoryNow()
+        if filledRequest != request {
+            filledRequest = request
+            if pendingSelection != nil { selectPending(reportMissing: true) }
+        }
+        if watchIssue != nil { watchIssue = nil }
+        if watchFailureSince != nil { watchFailureSince = nil }
+        retainWatchCheckpoint(for: request)
+    }
+
+    private func retainWatchCheckpoint(for request: DesktopListRequest) {
+        guard let version = watchVersion, let confirmedAt = watchConfirmedAt, request.connection == connection,
+              inventoryAccess.allows(.list(request.kind, namespace: request.namespace)),
+              var snapshot = listSnapshots[request] else { return }
+        snapshot.storedAt = confirmedAt
+        snapshot.watchVersion = version
+        snapshot.watchRevision = revision
+        listSnapshots[request] = snapshot
+    }
+
+    private func updatingInventory(_ rows: [DesktopResourceRow], with change: DesktopWatchSource.Event.Change,
+                                   sharing: Bool = false) -> [DesktopResourceRow]? {
+        switch change {
+        case .upsert(let row):
+            var result = rows
+            let updated = sharing ? row.sharedSummary : row
+            if let index = result.firstIndex(where: { $0.namespace == row.namespace && $0.name == row.name }) {
+                result[index] = updated
+            } else { result.append(updated) }
+            return result
+        case .delete(let row): return rows.filter { $0.id != row.id }
+        case .bookmark: return nil
+        }
+    }
+
+    private func updateSharedWatchInventory(_ rows: [DesktopResourceRow], change: DesktopWatchSource.Event.Change,
+                                            query: DesktopListRequest, revision: Int) {
+        guard query.kind.supportsSharedSnapshot else { return }
+        guard rows.count <= sharedLists.maxCost else {
+            sharedLists.remove(query)
+            watchSummaryTime = nil
+            return
+        }
+        if let cached = sharedLists[query], cached.receivedAt == watchSummaryTime,
+           let updated = updatingInventory(cached.value, with: change, sharing: true) {
+            let snapshot = DesktopInventorySnapshot(updated, revision: revision)
+            sharedLists.store(snapshot, for: query, cost: updated.count)
+            watchSummaryTime = snapshot.receivedAt
+        } else {
+            watchSummaryTime = shareInventory(.init(rows, revision: revision), for: query)?.receivedAt
+        }
+    }
+
+    private func apply(_ result: [DesktopResourceRow], request: DesktopListRequest, issue: String? = nil,
+                       confirmedBatchKinds: Set<DesktopResourceKind> = []) {
         let firstLoad = filledRequest != request
         let hadSelection = selection != nil
+        displayedRequest = request
         rows = result
         if !batchMarks.isEmpty { batchMarks.formIntersection(result.map(\.id)) }
         filledRequest = request
         listError = issue
-        updatedAt = Date()
+        let date = Date.now
+        updatedAt = date
+        rememberList(result, for: request, updatedAt: date, complete: issue == nil)
+        if request.includesBatchResources { listSnapshots[request]?.issue = issue }
+        if request.includesBatchResources {
+            if let saved = pendingBatchPosition, let kind = saved.selectionKind, confirmedBatchKinds.contains(kind) {
+                pendingBatchPosition = nil
+                if selection == nil, pendingSelection == nil, let id = saved.selection, result.contains(where: { $0.id == id }) {
+                    selection = id
+                }
+            }
+        } else if firstLoad, selection == nil, pendingSelection == nil, let restored = pagePositions[request]?.selection,
+                  result.contains(where: { $0.id == restored }) { selection = restored }
         if let selection, !result.contains(where: { $0.id == selection }) { self.selection = nil }
-        if pendingSelection != nil {
-            selectPending(reportMissing: true, refreshedBatch: request.includesBatchResources)
-        } else if kind.hasReplicaWorkbench, firstLoad || hadSelection || workloadStatusFilter != nil
+        if let pendingSelection {
+            if !request.includesBatchResources || confirmedBatchKinds.contains(pendingSelection.kind) {
+                selectPending(reportMissing: true, refreshedBatch: request.includesBatchResources)
+            }
+        } else if kind.hasReplicaWorkbench, firstLoad || hadSelection || !workloadStatusFilters.isEmpty
             || (kind == .replicasets && replicaOwnershipFilter != nil) {
             reconcileWorkloadSelection()
         }
     }
 
+    private func rememberList(_ rows: [DesktopResourceRow], for request: DesktopListRequest, updatedAt: Date, complete: Bool) {
+        let rowLimit = 4_000
+        listSnapshots[request] = nil
+        guard (complete || request.includesBatchResources), rows.count <= rowLimit else { return }
+        let now = inventoryNow()
+        listSnapshots = listSnapshots.filter { !$0.value.isExpired(at: now) }
+        var cachedRows = listSnapshots.values.reduce(0) { $0 + $1.rows.count }
+        while listSnapshots.count >= 8 || cachedRows + rows.count > rowLimit {
+            guard let oldest = listSnapshots.min(by: { $0.value.storedAt < $1.value.storedAt }) else { break }
+            listSnapshots[oldest.key] = nil
+            cachedRows -= oldest.value.rows.count
+        }
+        listSnapshots[request] = ListSnapshot(rows: rows, updatedAt: updatedAt, storedAt: now,
+                                             batchValidatedAt: request.includesBatchResources ? batchValidatedAt : [:])
+    }
+
+    private func discardRestrictedList() {
+        clearBatchMarks()
+        loadedBatchKinds.removeAll()
+        batchValidatedAt.removeAll()
+        pendingBatchPosition = nil
+        filledRequest = nil
+        displayedRequest = nil
+        rows = []
+        selection = nil
+        updatedAt = nil
+        loading = false
+    }
+
     func canOpenLog(_ row: DesktopResourceRow) -> Bool {
         guard !closed, let connection, row.reference.kind == .pods, row.pod != nil else { return false }
-        if filledRequest == request, rows.contains(where: { $0.reference == row.reference }) { return true }
+        if hasVisibleInventory, row.reference.uid != nil, rows.contains(where: { $0.reference == row.reference }) { return true }
         guard namespace == .all || namespace == .named(row.namespace) else { return false }
         return (relationInspection?.connection == connection && relationInspection?.row?.reference == row.reference)
             || (row.reference.uid != nil && canLocateFoundResource(row, in: connection))
@@ -1782,15 +2547,32 @@ final class DesktopWorkspace: ObservableObject {
         localTerminal?.stop()
         localTerminal = nil
         betaUpdates?.cancel()
+        watchVersion = nil
         stopWatch()
+        listReads.cancelAll()
+        metricReads.cancelAll()
+        listSnapshots.removeAll()
+        sharedLists.removeAll()
+        sharedMetrics.removeAll()
         connection = nil
         logs.forEach { $0.stop() }
         containerSessions.forEach { $0.stop() }
     }
 
     private func clearResult(preservingPage: Bool = false) {
+        if let previous = displayedRequest, previous.connection == connection, selection != nil || pendingBatchPosition == nil {
+            savePagePosition(for: previous) {
+                $0.selection = selection
+                $0.selectionKind = selectedRow?.reference.kind
+            }
+        }
+        displayedRequest = nil
+        listScopeGeneration = UUID()
         clearRelationInspection()
         dismissFoundResource()
+        watchVersion = nil
+        watchConfirmedAt = nil
+        watchSummaryTime = nil
         stopWatch()
         if !preservingPage {
             if auxiliaryPage != nil { auxiliaryRevision = UUID() }
@@ -1802,12 +2584,13 @@ final class DesktopWorkspace: ObservableObject {
         batchExpandedPlans.removeAll()
         batchCollapsedMatches.removeAll()
         loadedBatchKinds.removeAll()
+        batchValidatedAt.removeAll()
         rows = []
         filledRequest = nil
         listError = nil
         updatedAt = nil
-        watching = false
         watchIssue = nil
+        watchFailureSince = nil
         podMetrics = [:]
         podDeploymentOwners = [:]
         replicasByDeployment = [:]
@@ -1817,6 +2600,8 @@ final class DesktopWorkspace: ObservableObject {
         metricsIssue = nil
         loading = false
         selection = nil
+        pendingBatchPosition = request.flatMap { $0.includesBatchResources && pagePositions[$0]?.selectionKind != nil ? pagePositions[$0] : nil }
+        if let request { restoreListSnapshot(request) }
     }
 
     private func updateLogScopes() {
@@ -1828,14 +2613,17 @@ final class DesktopWorkspace: ObservableObject {
         }
     }
 
-    private func stopWatch() {
+    private func stopWatch(keepingHealth: Bool = false) {
+        watchAttempt = nil
         watchSubscription?.stop()
         watchSubscription = nil
+        if !keepingHealth && watching { watching = false }
     }
 
-    private func current(_ pending: DesktopListRequest, revision: Int) -> Bool {
+    private func current(_ pending: DesktopListRequest, revision: Int, scope: UUID? = nil) -> Bool {
         // Recheck after an await so a prior scope or refresh cannot publish over the current list.
         !closed && !Task.isCancelled && request == pending && self.revision == revision
+            && (scope == nil || scope == listScopeGeneration)
     }
 
     private func selectPending(reportMissing: Bool, refreshedBatch: Bool = false) {
@@ -1872,14 +2660,14 @@ final class DesktopWorkspace: ObservableObject {
         openLog(row, container: container, previous: item.previous, range: item.range)
     }
 
-    private nonisolated static func fetch(_ request: DesktopListRequest) async throws -> [DesktopResourceRow] {
-        async let all = DesktopResourceReader.list(request.kind, in: request.connection,
-                                                   namespace: request.namespace, selector: request.selector)
+    private func fetch(_ request: DesktopListRequest, revision: Int) async throws -> [DesktopResourceRow] {
+        async let all = readResourceRows(request.kind, in: request.connection, namespace: request.namespace,
+                                         selector: request.selector, revision: revision)
         guard let owner = request.owner, let ownerUID = owner.uid else { return try await all }
         let owners: Set<String>
         if owner.kind == .deployments {
-            let replicas = try await DesktopResourceReader.list(.replicasets, in: request.connection,
-                                                                  namespace: request.namespace)
+            let replicas = try await readResourceRows(.replicasets, in: request.connection,
+                                                      namespace: request.namespace, revision: revision)
             owners = Set(replicas.filter { $0.owner?.uid == ownerUID }.compactMap { $0.reference.uid })
         } else {
             owners = [ownerUID]

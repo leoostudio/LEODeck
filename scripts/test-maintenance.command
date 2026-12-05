@@ -12,6 +12,7 @@ run_directory="$(mktemp -d "${TMPDIR:-/tmp}/leostudio-maintenance.XXXXXX")"
 trap 'rm -rf -- "$run_directory"' EXIT
 cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4}.py "$run_directory/"
 xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
+xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -o "$run_directory/ai-agent-cli"
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
 cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Resources/"
@@ -33,7 +34,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
     "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
     "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceRequests}.swift \
-    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,DesktopAIAssistant}.swift \
+    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AIProviderCatalog,DesktopAIAssistant}.swift \
     "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \

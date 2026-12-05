@@ -20,11 +20,64 @@ enum DesktopRelationCategory {
 }
 
 struct DesktopResourceRelations: Sendable {
+    typealias Inventory = @Sendable (DesktopResourceKind, DesktopNamespace) async throws -> [DesktopResourceRow]
+
     var links: [DesktopResourceRelation] = []
     var issue: String?
     var workloadChildren: [DesktopResourceRow] = []
+    var inventoryFailure: InventoryFailure?
     static let endpointSlice = DesktopResourceKind.discovered(.init(name: "endpointslices",
         kind: "EndpointSlice", group: "discovery.k8s.io", version: "v1", namespaced: true))
+
+    static func inventoryScope(for source: DesktopResourceReference) -> DesktopInventoryAccess.Scope? {
+        let kind: DesktopResourceKind
+        switch source.kind {
+        case .pods: kind = .services
+        case .services: kind = endpointSlice
+        case .deployments: kind = .replicasets
+        case .cronjobs: kind = .jobs
+        case .nodes: return .list(.pods, namespace: .all)
+        case .replicasets, .jobs, .statefulsets, .daemonsets, .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts:
+            kind = .pods
+        default: return nil
+        }
+        return .list(kind, namespace: .named(source.namespace))
+    }
+
+    func visible(for source: DesktopResourceReference, stamp: DesktopInventoryAccess.Stamp?,
+                 access: DesktopInventoryAccess) -> Self {
+        guard let stamp, !stamp.isVisible(in: access) else { return self }
+        return .init(links: links.filter { $0.label != Self.inventoryLabel(for: source.kind) }, issue: studioText("权限不足"))
+    }
+
+    func retainingInventory(from previous: Self, for source: DesktopResourceReference) -> Self {
+        guard case .transient = inventoryFailure else { return self }
+        let label = Self.inventoryLabel(for: source.kind)
+        var retained = self
+        retained.links = Self.sorted(links + previous.links.filter { $0.label == label })
+        retained.workloadChildren = previous.workloadChildren
+        return retained
+    }
+
+    private static func inventoryLabel(for kind: DesktopResourceKind) -> String {
+        switch kind {
+        case .pods: "匹配的 Service"
+        case .services: "服务后端"
+        case .nodes: "节点上的 Pod"
+        case .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts: "引用此配置的 Pod"
+        default: "下级资源"
+        }
+    }
+
+    enum InventoryFailure: Sendable {
+        case transient
+        case denied(DesktopReadError)
+
+        init(_ error: Error) {
+            if let denied = error as? DesktopReadError, denied.isAccessDenied { self = .denied(denied) }
+            else { self = .transient }
+        }
+    }
 
     struct CronJobRunHistory: Sendable {
         let runs: [DesktopResourceRow]
@@ -46,8 +99,13 @@ struct DesktopResourceRelations: Sendable {
     }
 
     static func endpointReadiness(for service: DesktopResourceReference, in connection: DesktopConnection) async -> EndpointReadiness? {
-        guard service.kind == .services, !service.namespace.isEmpty,
-              let associated = try? await slices(for: service, in: connection), !associated.isEmpty else { return nil }
+        try? await readEndpointReadiness(for: service, in: connection)
+    }
+
+    static func readEndpointReadiness(for service: DesktopResourceReference, in connection: DesktopConnection) async throws -> EndpointReadiness? {
+        guard service.kind == .services, !service.namespace.isEmpty else { return nil }
+        let associated = try await slices(for: service, in: connection)
+        guard !associated.isEmpty else { return nil }
         var readiness: [String: Bool] = [:]
         for endpoint in associated.flatMap(\.endpoints) {
             guard let address = endpoint.addresses?.first, !address.isEmpty else { return nil }
@@ -59,19 +117,16 @@ struct DesktopResourceRelations: Sendable {
         return EndpointReadiness(ready: readiness.values.filter { $0 }.count, total: readiness.count)
     }
 
-    static func load(for row: DesktopResourceRow, in connection: DesktopConnection, tree: Bool = false) async throws -> Self {
+    static func load(for row: DesktopResourceRow, in connection: DesktopConnection, tree: Bool = false,
+                     inventory: Inventory? = nil) async throws -> Self {
         let source = row.reference
         if source.kind.group == .access && source.kind != .serviceaccounts {
             return try await DesktopRBACDetails.relations(for: row, in: connection)
         }
-        var links: [DesktopResourceRelation] = []
-        if let owner = row.owner { links.append(.init(label: "上级资源", target: owner)) }
-        if let node = row.node, KubernetesResourceKind.validName(node) {
-            links.append(.init(label: "运行节点", target: .init(kind: .nodes, name: node, namespace: "", uid: nil)))
-        }
-        links += row.configurationReferences.map { .init(label: "引用的配置", target: $0) }
+        var links = directLinks(for: row)
         var issues: [String] = []
         var workloadChildren: [DesktopResourceRow] = []
+        var inventoryFailure: InventoryFailure?
         if source.kind == .serviceaccounts && !tree {
             let access = try await DesktopRBACDetails.relations(for: row, in: connection)
             links += access.links
@@ -79,7 +134,7 @@ struct DesktopResourceRelations: Sendable {
         }
         if source.kind == .pods && !tree {
             async let deployment = deploymentOwner(of: row, in: connection)
-            async let services = matchingServices(for: row, in: connection)
+            async let services = matchingServices(for: row, in: connection, inventory: inventory)
             do {
                 if let owner = try await deployment { links.append(.init(label: "上级资源", target: owner)) }
             } catch is CancellationError {
@@ -93,6 +148,7 @@ struct DesktopResourceRelations: Sendable {
                 throw CancellationError()
             } catch {
                 issues.append(error.localizedDescription)
+                inventoryFailure = .init(error)
             }
         }
 
@@ -120,14 +176,14 @@ struct DesktopResourceRelations: Sendable {
                 targets = pods.filter { $0.node == source.name }.map(\.reference)
                 label = "节点上的 Pod"
             case .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts:
-                targets = try await usedBy(source, in: connection)
+                targets = try await usedBy(source, in: connection, inventory: inventory)
                 label = "引用此配置的 Pod"
             case .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs:
                 if source.kind.hasReplicaWorkbench {
-                    workloadChildren = try await Self.workloadChildren(of: source, in: connection)
+                    workloadChildren = try await Self.workloadChildren(of: source, in: connection, inventory: inventory)
                     targets = workloadChildren.map(\.reference)
                 } else {
-                    targets = try await children(of: source, in: connection)
+                    targets = try await children(of: source, in: connection, inventory: inventory)
                 }
                 label = "下级资源"
             default:
@@ -139,15 +195,47 @@ struct DesktopResourceRelations: Sendable {
             throw CancellationError()
         } catch {
             issues.append(error.localizedDescription)
+            if inventoryScope(for: source) != nil { inventoryFailure = .init(error) }
         }
         return .init(links: sorted(links), issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"),
-                     workloadChildren: workloadChildren)
+                     workloadChildren: workloadChildren, inventoryFailure: inventoryFailure)
     }
 
-    static func usedBy(_ source: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceReference] {
+    static func usedBy(_ source: DesktopResourceReference, in connection: DesktopConnection,
+                       inventory: Inventory? = nil) async throws -> [DesktopResourceReference] {
+        try await users(of: source, among: list(.pods, namespace: .named(source.namespace), in: connection, inventory: inventory))
+    }
+
+    private static func users(of source: DesktopResourceReference, among rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
         let reference = DesktopResourceReference(kind: source.kind, name: source.name, namespace: source.namespace, uid: nil)
-        return try await DesktopResourceReader.list(.pods, in: connection, namespace: .named(source.namespace))
-            .filter { $0.configurationReferences.contains(reference) }.map(\.reference)
+        return rows.filter { $0.configurationReferences.contains(reference) }.map(\.reference)
+    }
+
+    static func preview(for row: DesktopResourceRow, relatedRows: [DesktopResourceRow]) -> Self {
+        var links = directLinks(for: row)
+        let owner = row.reference
+        var workloads: [DesktopResourceRow] = []
+        switch owner.kind {
+        case .pods:
+            links += matchingServices(for: row, among: relatedRows).map { .init(label: "匹配的 Service", target: $0) }
+        case .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts:
+            links += users(of: owner, among: relatedRows).map { .init(label: "引用此配置的 Pod", target: $0) }
+        case .deployments, .replicasets:
+            workloads = workloadChildren(of: owner, among: relatedRows)
+        case .statefulsets, .daemonsets:
+            links += owned(by: owner, among: relatedRows).map { .init(label: "下级资源", target: $0.reference) }
+        default: break
+        }
+        return .init(links: sorted(links), workloadChildren: workloads)
+    }
+
+    private static func directLinks(for row: DesktopResourceRow) -> [DesktopResourceRelation] {
+        var links = row.configurationReferences.map { DesktopResourceRelation(label: "引用的配置", target: $0) }
+        if let owner = row.owner { links.append(.init(label: "上级资源", target: owner)) }
+        if let node = row.node, KubernetesResourceKind.validName(node) {
+            links.append(.init(label: "运行节点", target: .init(kind: .nodes, name: node, namespace: "", uid: nil)))
+        }
+        return links
     }
 
     private static func sorted(_ links: [DesktopResourceRelation]) -> [DesktopResourceRelation] {
@@ -164,50 +252,71 @@ struct DesktopResourceRelations: Sendable {
         return parent.owner?.kind == .deployments ? parent.owner : nil
     }
 
-    private static func matchingServices(for row: DesktopResourceRow, in connection: DesktopConnection)
+    private static func matchingServices(for row: DesktopResourceRow, in connection: DesktopConnection, inventory: Inventory?)
         async throws -> [DesktopResourceReference] {
         guard !row.labels.isEmpty, KubernetesResourceKind.validNamespace(row.namespace) else { return [] }
-        return try await DesktopResourceReader.list(.services, in: connection, namespace: .named(row.namespace))
-            .filter { service in
-                !service.serviceSelector.isEmpty && service.serviceSelector.allSatisfy { row.labels[$0.key] == $0.value }
-            }
-            .map(\.reference)
+        return try await matchingServices(for: row, among: list(.services, namespace: .named(row.namespace), in: connection, inventory: inventory))
     }
 
-    private static func children(of owner: DesktopResourceReference, in connection: DesktopConnection)
+    private static func matchingServices(for row: DesktopResourceRow, among rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
+        rows.filter { service in
+            service.namespace == row.namespace && !service.serviceSelector.isEmpty
+                && service.serviceSelector.allSatisfy { row.labels[$0.key] == $0.value }
+        }.map(\.reference)
+    }
+
+    private static func children(of owner: DesktopResourceReference, in connection: DesktopConnection, inventory: Inventory?)
         async throws -> [DesktopResourceReference] {
         let kind: DesktopResourceKind = switch owner.kind {
         case .deployments: .replicasets
         case .cronjobs: .jobs
         default: .pods
         }
-        return try await owned(kind, by: owner, in: connection).map(\.reference)
+        return try await owned(kind, by: owner, in: connection, inventory: inventory).map(\.reference)
     }
 
-    static func cronJobRunHistory(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> CronJobRunHistory {
+    static func cronJobRunHistory(for owner: DesktopResourceReference, in connection: DesktopConnection,
+                                  inventory: Inventory? = nil) async throws -> CronJobRunHistory {
         guard owner.kind == .cronjobs else { return .init(runs: []) }
-        return .init(runs: try await owned(.jobs, by: owner, in: connection))
+        return .init(runs: try await owned(.jobs, by: owner, in: connection, inventory: inventory))
     }
 
-    static func jobPods(for owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
+    static func jobPods(for owner: DesktopResourceReference, in connection: DesktopConnection,
+                        inventory: Inventory? = nil) async throws -> [DesktopResourceRow] {
         guard owner.kind == .jobs else { return [] }
-        return try await owned(.pods, by: owner, in: connection).sorted { $0.name < $1.name }
+        return try await owned(.pods, by: owner, in: connection, inventory: inventory).sorted { $0.name < $1.name }
     }
 
-    static func workloadChildren(of owner: DesktopResourceReference, in connection: DesktopConnection) async throws -> [DesktopResourceRow] {
+    static func workloadChildren(of owner: DesktopResourceReference, in connection: DesktopConnection,
+                                 inventory: Inventory? = nil) async throws -> [DesktopResourceRow] {
         guard owner.kind.hasReplicaWorkbench, owner.uid?.isEmpty == false,
               KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
         let kind: DesktopResourceKind = owner.kind == .deployments ? .replicasets : .pods
-        return try await DesktopResourceReader.list(kind, in: connection, namespace: .named(owner.namespace))
-            .filter { $0.namespace == owner.namespace && $0.controllerOwner == owner }
+        return try await workloadChildren(of: owner, among: list(kind, namespace: .named(owner.namespace), in: connection, inventory: inventory))
+    }
+
+    static func workloadChildren(of owner: DesktopResourceReference, among rows: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        guard owner.uid?.isEmpty == false else { return [] }
+        return rows.filter { $0.namespace == owner.namespace && $0.controllerOwner == owner }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private static func owned(_ kind: DesktopResourceKind, by owner: DesktopResourceReference, in connection: DesktopConnection)
+    private static func owned(_ kind: DesktopResourceKind, by owner: DesktopResourceReference, in connection: DesktopConnection,
+                              inventory: Inventory?)
         async throws -> [DesktopResourceRow] {
         guard owner.uid?.isEmpty == false, KubernetesResourceKind.validNamespace(owner.namespace) else { return [] }
-        return try await DesktopResourceReader.list(kind, in: connection, namespace: .named(owner.namespace))
-            .filter { (owner.kind == .cronjobs ? $0.cronJobOwner : $0.owner) == owner }
+        return try await owned(by: owner, among: list(kind, namespace: .named(owner.namespace), in: connection, inventory: inventory))
+    }
+
+    static func owned(by owner: DesktopResourceReference, among rows: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        guard owner.uid?.isEmpty == false else { return [] }
+        return rows.filter { $0.namespace == owner.namespace && (owner.kind == .cronjobs ? $0.cronJobOwner : $0.owner) == owner }
+    }
+
+    private static func list(_ kind: DesktopResourceKind, namespace: DesktopNamespace, in connection: DesktopConnection,
+                             inventory: Inventory?) async throws -> [DesktopResourceRow] {
+        if let inventory { return try await inventory(kind, namespace) }
+        return try await DesktopResourceReader.list(kind, in: connection, namespace: namespace)
     }
 
     private struct EndpointSlice: Decodable {

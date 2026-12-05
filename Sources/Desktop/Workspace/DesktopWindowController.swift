@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 @MainActor
-final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
@@ -19,6 +19,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     private var layoutUpdates: AnyCancellable?
     private var titleUpdates: AnyCancellable?
     private var assistantToolbarUpdates: AnyCancellable?
+    private var finderColorUpdates: AnyCancellable?
     private var inputMonitor: Any?
     private var doubleShift = DesktopDoubleShift()
     private var lastResourceClick: DesktopResourceRow.ID?
@@ -47,6 +48,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         window.titleVisibility = .hidden
         window.toolbarStyle = .unified
         window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
         window.minSize = minimum
         window.collectionBehavior.insert(.fullScreenPrimary)
         let layout = DesktopSplitLayout(workspace: workspace, workbench: workbench,
@@ -100,6 +102,13 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         installToolbar()
         assistantToolbarUpdates = workspace.$betaFeatures.map { $0.contains(.aiAssistant) }.removeDuplicates().dropFirst()
             .sink { [weak self] enabled in self?.installPaneAccessory(assistantEnabled: enabled) }
+        finderColorUpdates = toolbarButtonChanges
+            .map { [weak self] in self?.toolbarEnvironmentColor }
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, finderOverlay != nil else { return }
+                updateFinderButton(expanded: true)
+            }
         window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
         window.center()
         updateToolbarGeometry()
@@ -117,10 +126,20 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func installToolbar() {
         guard let window else { return }
         closeResourceFinder()
-        let toolbar = NSToolbar(identifier: "LEOStudioDesktop")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        window.toolbar = toolbar
+        if window.toolbar == nil {
+            let toolbar = NSToolbar(identifier: "LEOStudioDesktop")
+            toolbar.displayMode = .iconOnly
+            window.toolbar = toolbar
+        }
+        if let index = window.titlebarAccessoryViewControllers.firstIndex(where: { $0.view === scopeControls }) {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
+        let scope = DesktopScopeControls(workspace: workspace, workbench: workbench, openEnvironmentSettings: openEnvironmentSettings)
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .left
+        accessory.view = scope
+        scopeControls = scope
+        window.addTitlebarAccessoryViewController(accessory)
 
         let search = DesktopToolbarButton(symbol: "magnifyingglass")
         search.target = self
@@ -142,7 +161,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         if assistantEnabled { lookupButtons.append(DesktopPaneToolbarButton(controller: self, pane: .assistant)) }
         let panes = DesktopToolbarAccessory(lookupButtons: lookupButtons, buttons: [
             DesktopPaneToolbarButton(controller: self, pane: .sessions),
-            DesktopPaneToolbarButton(controller: self, pane: .inspector),
         ], spacing: Self.toolbarItemSpacing)
         paneAccessory = panes
         window.addTitlebarAccessoryViewController(panes)
@@ -161,7 +179,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
             guard let button = window.standardWindowButton(type), !button.isHiddenOrHasHiddenAncestor else { return nil }
             return button.convert(button.bounds, to: nil).maxX
         }.max() ?? 0
-        // Allow for the native margins around the scope item.
+        // Reserve spacing on both sides of the environment capsule.
         let scopeMargin = 2 * Self.toolbarItemSpacing
         let leading = windowButtonsEnd + scopeMargin
         let trailing = window.frame.width - paneAccessory.view.bounds.width - scopeMargin
@@ -241,7 +259,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard event.type == .leftMouseDown, event.clickCount <= 2,
               event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers).isEmpty,
               workspace.hasResourceBrowser,
-              !workspace.usesPodGroups,
+              !workspace.usesPodList,
               !(workspace.compactResourceLayout && workspace.isInspectorVisible),
               let request = workspace.request,
               let hit = layout?.resourceRow(at: event.locationInWindow) else { return }
@@ -259,10 +277,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         }
         let row = rows[hit.index]
         lastResourceClick = row.id
-        if row.pod != nil, workspace.compactResourceLayout, !workspace.batchMode, workspace.selection == row.id {
-            workspace.inspectSelection()
-        }
-
         let doubleClick = event.clickCount == 2 && previousRow == row.id
         let configuration = row.reference.kind.configurationKind != nil
         let openYAML = doubleClick && configuration && !workspace.batchMode
@@ -306,15 +320,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     @objc func toggleSessions() { workspace.toggleSessions() }
 
-    @objc func toggleInspector() {
-        guard workspace.canShowInspector else { return }
-        if workspace.isInspectorVisible { workspace.closeRightPane() }
-        else { workspace.showResourceInspector() }
-    }
-
     @objc func toggleAssistant() {
         guard workspace.shows(.aiAssistant) else { return }
-        if workspace.isAssistantVisible { workspace.closeRightPane() }
+        if workspace.isAssistantVisible { workspace.hideAssistant() }
         else { workspace.showAssistant() }
     }
 
@@ -323,9 +331,16 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         else { closeResourceFinder() }
     }
 
+    fileprivate var toolbarEnvironmentColor: DesktopScopeColor? { workspace.environmentColor(in: workbench) }
+    fileprivate var assistantProvider: AIProviderConfiguration? { workbench.preferences.aiProvider }
+
+    fileprivate var toolbarButtonChanges: some Publisher<Void, Never> {
+        Publishers.Merge(workspace.objectWillChange, workbench.objectWillChange).receive(on: DispatchQueue.main)
+    }
+
     private func updateFinderButton(expanded: Bool) {
         guard let finderButton else { return }
-        finderButton.present(label: studioText("查找资源"), selected: expanded)
+        finderButton.present(label: studioText("查找资源"), selected: expanded, environmentColor: toolbarEnvironmentColor)
         if !expanded { finderButton.contentTintColor = .labelColor }
         finderButton.toolTip = studioText("查找资源… ⌘K")
         finderButton.setAccessibilityHelp(finderButton.toolTip)
@@ -337,7 +352,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         guard finderOverlay == nil, let connection = workspace.connection, let window,
               let content = window.contentView, window.attachedSheet == nil else { return }
         let request = DesktopResourceFinderRequest(connection: connection, namespace: workspace.namespace)
-        let finder = DesktopResourceFinder(workspace: workspace, scope: request, updateSearch: { [weak self] query in
+        let finder = DesktopResourceFinder(workspace: workspace, workbench: workbench, scope: request, updateSearch: { [weak self] query in
             guard let self, workspace.resourceFinder?.id == request.id else { return }
             finderQuery = query
         }, close: { [weak self] in self?.closeResourceFinder() })
@@ -402,16 +417,18 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
     @objc func findInWorkspace() {
         closeResourceFinder()
         var view = window?.firstResponder as? NSView
-        while let candidate = view {
+        while workspace.isSessionContentVisible, let candidate = view {
             if candidate.identifier?.rawValue == "desktopLogConsole" {
                 workspace.logFindRequest += 1
                 return
             }
             view = candidate.superview
         }
-        if workspace.sessionTab == .logs && (workspace.sessionPaneExpanded || workspace.logSearchFocused) {
+        if workspace.isSessionContentVisible && workspace.sessionTab == .logs
+            && (workspace.sessionPaneExpanded || workspace.logSearchFocused) {
             workspace.logFindRequest += 1
-        } else if workspace.sessionTab == .activity && (workspace.sessionPaneExpanded || workspace.activitySearchFocused) {
+        } else if workspace.isSessionContentVisible && workspace.sessionTab == .activity
+            && (workspace.sessionPaneExpanded || workspace.activitySearchFocused) {
             workspace.activityFindRequest += 1
         } else if workspace.showingCommandHistory {
             workspace.commandHistoryFindRequest += 1
@@ -419,28 +436,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate, NSToo
         else { workspace.findRequest += 1 }
     }
 
-    private static let scopeTool = NSToolbarItem.Identifier("scope")
     private static let toolbarItemSpacing: CGFloat = 8
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.scopeTool]
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard identifier == Self.scopeTool else { return nil }
-        let item = NSToolbarItem(itemIdentifier: identifier)
-        item.label = studioText("Kubernetes 环境")
-        let controls = DesktopScopeControls(workspace: workspace, workbench: workbench, openEnvironmentSettings: openEnvironmentSettings)
-        if flag { scopeControls = controls }
-        item.view = controls
-        item.visibilityPriority = .user
-        return item
-    }
 }
 
 @MainActor
@@ -490,41 +486,41 @@ private final class DesktopResourceFinderOverlay: NSView {
 @MainActor
 private final class DesktopSplitLayout {
     private static let inspectorMinimum: CGFloat = 380
-    private static let assistantMinimum: CGFloat = 345
+    private static let compactInspectorMinimum: CGFloat = 320
     private static let tableMinimum: CGFloat = 250
     private static let compactWidth: CGFloat = 670
+    private static let workloadListMinimum: CGFloat = 310
+    private static let workloadListMaximum: CGFloat = 620
     let controller = NSSplitViewController()
     private let rows = DesktopSessionSplitController()
     private let columns = DesktopInspectorSplitController()
     private let sidebar: NSSplitViewItem
     private let inspector: NSSplitViewItem
-    private let logs: NSSplitViewItem
+    private let console: NSSplitViewItem
     private let expandedSessions: NSViewController
     private let resourceHost: NSViewController
     private weak var workspace: DesktopWorkspace?
     private var widthUpdates: AnyCancellable?
     private var sessionHeight: CGFloat = 285
     private var preferredResourceWidth: CGFloat = 280
-    private var preferredBatchResourceWidth: CGFloat?
-    private var preferredAssistantWidth: CGFloat = 410
-    private var showingBatchLayout = false
-    private var showingAssistantLayout = false
+    private var preferredWorkloadResourceWidth: CGFloat?
+    private var showingWorkloadLayout = false
     private var centerWidth: CGFloat = 0
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
          openQuickCommands: @escaping () -> Void, openSettings: @escaping () -> Void,
          openToolsSettings: @escaping () -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
-        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace,
+        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
                                                            openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openSettings: openSettings, openToolsSettings: openToolsSettings,
-                                                       openAISettings: openAISettings))
-        let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench,
-                                                               openAISettings: openAISettings))
-        let logHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench, maintenance: workspace.maintenance))
+                                                       openSettings: openSettings, openToolsSettings: openToolsSettings))
+        let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace))
+        let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
+                                                       maintenance: workspace.maintenance, openAISettings: openAISettings))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
-                                                        maintenance: workspace.maintenance, expandedPane: true))
+                                                        maintenance: workspace.maintenance, openAISettings: openAISettings,
+                                                        expandedPane: true))
 
         sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = DesktopResourceSidebar.width
@@ -544,23 +540,27 @@ private final class DesktopSplitLayout {
         resourceSplit.isVertical = true
         resourceSplit.dividerStyle = .thin
         columns.splitView = resourceSplit
+        let table = NSSplitViewItem(viewController: resourceHost)
+        table.minimumThickness = Self.tableMinimum
+        columns.addSplitViewItem(table)
+        columns.addSplitViewItem(inspector)
+
         rows.splitView.isVertical = false
         rows.splitView.dividerStyle = .thin
-        let resources = NSSplitViewItem(viewController: resourceHost)
+        let resources = NSSplitViewItem(viewController: columns)
         resources.minimumThickness = 185
-        logs = NSSplitViewItem(viewController: logHost)
-        logs.minimumThickness = 235
-        logs.preferredThicknessFraction = 0.34
+        console = NSSplitViewItem(viewController: consoleHost)
+        console.minimumThickness = 235
+        console.preferredThicknessFraction = 0.34
         // Keep the session height on window resize while letting AppKit's 490-priority drag win.
-        logs.holdingPriority = .init(rawValue: 300)
-        logs.isCollapsed = true
+        console.holdingPriority = .init(rawValue: 300)
+        console.isCollapsed = true
         rows.addSplitViewItem(resources)
-        rows.addSplitViewItem(logs)
+        rows.addSplitViewItem(console)
 
         controller.splitView.isVertical = true
         controller.splitView.dividerStyle = .thin
         controller.addSplitViewItem(sidebar)
-        // The right column spans the resource list and the bottom console.
         let center = NSViewController()
         center.view = NSView()
         let main = NSViewController()
@@ -577,12 +577,8 @@ private final class DesktopSplitLayout {
                 view.bottomAnchor.constraint(equalTo: main.view.bottomAnchor),
             ])
         }
-        let table = NSSplitViewItem(viewController: main)
-        table.minimumThickness = Self.tableMinimum
-        columns.addSplitViewItem(table)
-        columns.addSplitViewItem(inspector)
         let status = Self.host(DesktopWindowStatusBar(workspace: workspace, workbench: workbench, refresh: refreshResources))
-        for child in [columns, status] {
+        for child in [main, status] {
             center.addChild(child)
             let view = child.view
             view.translatesAutoresizingMaskIntoConstraints = false
@@ -593,8 +589,8 @@ private final class DesktopSplitLayout {
             ])
         }
         NSLayoutConstraint.activate([
-            columns.view.topAnchor.constraint(equalTo: center.view.topAnchor),
-            columns.view.bottomAnchor.constraint(equalTo: status.view.topAnchor),
+            main.view.topAnchor.constraint(equalTo: center.view.topAnchor),
+            main.view.bottomAnchor.constraint(equalTo: status.view.topAnchor),
             status.view.bottomAnchor.constraint(equalTo: center.view.bottomAnchor),
             status.view.heightAnchor.constraint(equalToConstant: DesktopWindowStatusBar.height),
         ])
@@ -602,10 +598,7 @@ private final class DesktopSplitLayout {
         controller.addSplitViewItem(NSSplitViewItem(viewController: center))
         resourceSplit.didDragDivider = { [weak self] width in
             guard let self else { return }
-            if self.workspace?.isAssistantVisible == true {
-                self.preferredAssistantWidth = self.centerWidth - self.columns.splitView.dividerThickness - width
-            }
-            else if self.workspace?.isBatchPage == true { self.preferredBatchResourceWidth = width }
+            if self.showingWorkloadLayout { self.preferredWorkloadResourceWidth = width }
             else { self.preferredResourceWidth = width }
         }
         center.view.postsFrameChangedNotifications = true
@@ -642,22 +635,22 @@ private final class DesktopSplitLayout {
         updateSidebar(visible: workspace.showingSidebar)
         if centerWidth > 0 { updateCompactMode(centerWidth) }
         updateInspector()
-        let logs = workspace.sessionsVisible && !workspace.showingCommandHistory
-        let openingSessions = logs && self.logs.isCollapsed
-        let fullPane = logs && workspace.sessionPaneExpanded
-        if !logs && !self.logs.isCollapsed {
-            sessionHeight = self.logs.viewController.view.frame.height
+        let showConsole = workspace.isConsoleVisible
+        let openingSessions = showConsole && console.isCollapsed
+        let fullPane = showConsole && workspace.sessionPaneExpanded
+        if !showConsole && !console.isCollapsed {
+            sessionHeight = console.viewController.view.frame.height
         }
         rows.view.isHidden = fullPane
         expandedSessions.view.isHidden = !fullPane
-        if !fullPane { set(self.logs, collapsed: !logs) }
+        if !fullPane { set(console, collapsed: !showConsole) }
         if openingSessions && !fullPane {
             let split = rows.splitView
             split.layoutSubtreeIfNeeded()
             let available = split.bounds.height - split.dividerThickness
             let resourcesMinimum = rows.splitViewItems[0].minimumThickness
-            if available >= resourcesMinimum + self.logs.minimumThickness {
-                let height = min(max(sessionHeight, self.logs.minimumThickness), available - resourcesMinimum)
+            if available >= resourcesMinimum + console.minimumThickness {
+                let height = min(max(sessionHeight, console.minimumThickness), available - resourcesMinimum)
                 split.setPosition(available - height, ofDividerAt: 0)
             }
         }
@@ -667,7 +660,7 @@ private final class DesktopSplitLayout {
         guard visible == sidebar.isCollapsed else { return }
         let split = controller.splitView
         let remainingWidth = split.bounds.width - (visible ? DesktopResourceSidebar.width + split.dividerThickness : 0)
-        if remainingWidth > 0 && remainingWidth < Self.compactWidth {
+        if remainingWidth > 0 && remainingWidth < compactThreshold(at: remainingWidth) {
             updateCompactMode(remainingWidth)
             set(inspector, collapsed: true)
         }
@@ -679,15 +672,30 @@ private final class DesktopSplitLayout {
     private func updateWidth(_ width: CGFloat, forceLayout: Bool = false) {
         guard width > 0, forceLayout || width != centerWidth else { return }
         centerWidth = width
+        workspace?.updateSessionLayout(width: width)
         updateCompactMode(width)
         updateInspector(restoreWidth: true)
     }
 
+    private func compactThreshold(at width: CGFloat) -> CGFloat {
+        guard let workspace else { return Self.compactWidth }
+        let workload = workspace.usesWorkloadFilters && workspace.hasResourceBrowser
+        guard workload || workspace.isAssistantOpen else { return Self.compactWidth }
+        let listMinimum = workload ? Self.workloadListMinimum : Self.tableMinimum
+        return listMinimum + inspectorMinimum(at: width) + columns.splitView.dividerThickness
+    }
+
+    private func inspectorMinimum(at width: CGFloat) -> CGFloat {
+        let regularWidth = Self.workloadListMinimum + Self.inspectorMinimum + columns.splitView.dividerThickness
+        if workspace?.isAssistantOpen == true && width < regularWidth {
+            return Self.compactInspectorMinimum
+        }
+        return Self.inspectorMinimum
+    }
+
     private func updateCompactMode(_ width: CGFloat) {
         guard let workspace else { return }
-        let threshold = workspace.isAssistantVisible
-            ? Self.tableMinimum + Self.assistantMinimum + columns.splitView.dividerThickness : Self.compactWidth
-        let compact = width < threshold
+        let compact = width < compactThreshold(at: width)
         guard compact != workspace.compactResourceLayout else { return }
         workspace.compactInspectorOpen = compact && workspace.showingInspector && workspace.hasInspectorContent
         workspace.compactResourceLayout = compact
@@ -695,28 +703,36 @@ private final class DesktopSplitLayout {
 
     private func updateInspector(restoreWidth: Bool = false) {
         guard let workspace else { return }
-        let changedLayout = showingBatchLayout != workspace.isBatchPage || showingAssistantLayout != workspace.isAssistantVisible
-        showingBatchLayout = workspace.isBatchPage
-        showingAssistantLayout = workspace.isAssistantVisible
+        let workloadLayout = workspace.usesWorkloadFilters && workspace.hasResourceBrowser
+        let minimum = inspectorMinimum(at: centerWidth)
+        let changedLayout = showingWorkloadLayout != workloadLayout || inspector.minimumThickness != minimum
+        showingWorkloadLayout = workloadLayout
         let wasCollapsed = inspector.isCollapsed
         let split = columns.splitView
+        let table = columns.splitViewItems[0]
         let available = centerWidth - split.dividerThickness
-        let minimum = showingAssistantLayout ? Self.assistantMinimum : Self.inspectorMinimum
-        guard workspace.isInspectorVisible || workspace.isAssistantVisible, !workspace.compactResourceLayout,
-              available >= Self.tableMinimum + minimum else {
+        let capWorkloadList = showingWorkloadLayout
+        let listMinimum = capWorkloadList ? Self.workloadListMinimum : Self.tableMinimum
+        guard workspace.isInspectorVisible, !workspace.compactResourceLayout,
+              available >= listMinimum + minimum else {
             set(inspector, collapsed: true)
+            table.maximumThickness = NSSplitViewItem.unspecifiedDimension
+            table.minimumThickness = Self.tableMinimum
             return
         }
+        let maximumList = available - minimum
+        let listLimit = capWorkloadList ? max(listMinimum, min(Self.workloadListMaximum, available * 0.58, maximumList)) : maximumList
+        table.maximumThickness = capWorkloadList ? listLimit : NSSplitViewItem.unspecifiedDimension
+        table.minimumThickness = listMinimum
         if minimum < inspector.minimumThickness { inspector.minimumThickness = minimum }
-        inspector.maximumThickness = available - Self.tableMinimum
+        inspector.maximumThickness = capWorkloadList ? NSSplitViewItem.unspecifiedDimension : available - listMinimum
         inspector.minimumThickness = minimum
         set(inspector, collapsed: false)
         if restoreWidth || wasCollapsed || changedLayout {
             split.layoutSubtreeIfNeeded()
-            let preferredWidth = if showingAssistantLayout { available - preferredAssistantWidth }
-                else if showingBatchLayout { preferredBatchResourceWidth ?? min(available * 0.52, 580) }
+            let preferredWidth = if showingWorkloadLayout { preferredWorkloadResourceWidth ?? available * 0.48 }
                 else { preferredResourceWidth }
-            let width = min(max(preferredWidth, Self.tableMinimum), available - minimum)
+            let width = min(max(preferredWidth, listMinimum), listLimit)
             split.setPosition(width, ofDividerAt: 0)
         }
     }
@@ -759,7 +775,127 @@ private final class DesktopSessionSplitController: NSSplitViewController {
     }
 }
 
-private final class DesktopScopeControls: NSView {
+class DesktopScopeCapsule: NSView {
+    private let glass = NSGlassEffectView()
+    private let content = NSView()
+    fileprivate let contextButton = DesktopScopeButton(defaultIcon: .server)
+    fileprivate let namespaceButton = DesktopScopeButton(defaultIcon: .grid)
+    private let separator = NSImageView()
+    private var availableWidth: CGFloat = .greatestFiniteMagnitude
+    private let capsuleHeight: CGFloat = 36
+    private let capsulePadding: CGFloat = 3
+    private let inset: CGFloat = 6
+    private let separatorWidth: CGFloat = 16
+    private let minimumButtonWidth: CGFloat = 88
+
+    private var horizontalInsets: CGFloat { 2 * inset + separatorWidth }
+    private var capsuleFrame: NSRect {
+        NSRect(x: capsulePadding, y: bounds.midY - capsuleHeight / 2,
+               width: max(0, bounds.width - 2 * capsulePadding), height: capsuleHeight)
+    }
+    fileprivate var interactive = true
+
+    override var intrinsicContentSize: NSSize {
+        let contextWidth = contextButton.preferredWidth
+        let namespaceWidth = namespaceButton.preferredWidth
+        let padding = horizontalInsets + 2 * capsulePadding
+        let preferredWidth = contextWidth + namespaceWidth + padding
+        let minimumWidth = min(minimumButtonWidth, contextWidth) + min(minimumButtonWidth, namespaceWidth) + padding
+        return NSSize(width: min(preferredWidth, max(minimumWidth, availableWidth)), height: capsuleHeight + 2 * capsulePadding)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        glass.cornerRadius = capsuleHeight / 2
+        glass.contentView = content
+        addSubview(glass)
+        separator.image = desktopToolbarSymbol("chevron.forward", pointSize: 9)
+        separator.contentTintColor = .tertiaryLabelColor
+        separator.setAccessibilityElement(false)
+        content.addSubview(contextButton)
+        content.addSubview(separator)
+        content.addSubview(namespaceButton)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        interactive ? super.hitTest(point) : nil
+    }
+
+    func updateAvailableWidth(_ width: CGFloat) {
+        let previousSize = intrinsicContentSize
+        availableWidth = floor(width)
+        updateSize(from: previousSize)
+    }
+
+    fileprivate func updateSize(from previousSize: NSSize) {
+        let size = intrinsicContentSize
+        guard size != previousSize else { return }
+        // The titlebar sets the accessory height and observes its frame width.
+        setFrameSize(NSSize(width: size.width, height: frame.height))
+        invalidateIntrinsicContentSize()
+    }
+
+    override func layout() {
+        super.layout()
+        glass.frame = capsuleFrame
+        let available = max(0, glass.bounds.width - horizontalInsets)
+        let preferredContextWidth = contextButton.preferredWidth
+        let preferredNamespaceWidth = namespaceButton.preferredWidth
+        let contextWidth = min(preferredContextWidth, max(floor(available / 2), available - preferredNamespaceWidth))
+        let namespaceWidth = min(preferredNamespaceWidth, available - contextWidth)
+        let leading = max(inset, (glass.bounds.width - contextWidth - separatorWidth - namespaceWidth) / 2)
+        let y = glass.bounds.midY - 14
+        contextButton.frame = NSRect(x: leading, y: y, width: contextWidth, height: 28)
+        separator.frame = NSRect(x: contextButton.frame.maxX + (separatorWidth - 8) / 2,
+                                 y: glass.bounds.midY - 7, width: 8, height: 14)
+        namespaceButton.frame = NSRect(x: contextButton.frame.maxX + separatorWidth, y: y, width: namespaceWidth, height: 28)
+    }
+}
+
+struct StudioScopeCapsulePreview: View {
+    let contextName: String
+    let namespaceName: String
+    let contextAppearance: DesktopScopeAppearance
+    let namespaceAppearance: DesktopScopeAppearance
+
+    var body: some View {
+        let contextColor = contextAppearance.color?.title ?? studioText("无颜色")
+        let namespaceColor = namespaceAppearance.color?.title ?? studioText("无颜色")
+        NativeCapsule(preview: self)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(studioText("Context：\(contextName) · \(contextColor)，Namespace：\(namespaceName) · \(namespaceColor)"))
+            .accessibilityIdentifier("settingsEnvironmentCapsulePreview")
+    }
+
+    private struct NativeCapsule: NSViewRepresentable {
+        let preview: StudioScopeCapsulePreview
+
+        func makeNSView(context: Context) -> DesktopScopeCapsule {
+            let capsule = DesktopScopeCapsule(frame: .zero)
+            capsule.interactive = false
+            updateNSView(capsule, context: context)
+            return capsule
+        }
+
+        func updateNSView(_ capsule: DesktopScopeCapsule, context: Context) {
+            capsule.contextButton.present(value: preview.contextName, help: preview.contextName,
+                                          appearance: preview.contextAppearance)
+            capsule.namespaceButton.present(value: preview.namespaceName, help: preview.namespaceName,
+                                            appearance: preview.namespaceAppearance)
+            capsule.invalidateIntrinsicContentSize()
+            capsule.needsLayout = true
+        }
+
+        func sizeThatFits(_ proposal: ProposedViewSize, nsView: DesktopScopeCapsule, context: Context) -> CGSize? {
+            let size = nsView.intrinsicContentSize
+            return CGSize(width: min(size.width, proposal.width ?? size.width), height: size.height)
+        }
+    }
+}
+
+private final class DesktopScopeControls: DesktopScopeCapsule {
     private enum MenuAction {
         case context(KubernetesContext)
         case manageContext
@@ -779,18 +915,10 @@ private final class DesktopScopeControls: NSView {
     private let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let openEnvironmentSettings: (DesktopContextKey?) -> Void
-    private let contextButton = DesktopScopeButton(symbol: "server.rack")
-    private let namespaceButton = DesktopScopeButton(symbol: "square.grid.2x2")
-    private let separator = NSImageView()
     private let scopeEditor = NSPopover()
     private var editingTarget: EditTarget?
     private var updates: AnyCancellable?
-    private var availableWidth: CGFloat = .greatestFiniteMagnitude
-    private let inset: CGFloat = 6
-    private let separatorWidth: CGFloat = 16
-    private let minimumButtonWidth: CGFloat = 88
 
-    private var horizontalInsets: CGFloat { 2 * inset + separatorWidth }
     private var selectedContext: KubernetesContext? {
         workbench.contexts.first { $0.name == workspace.contextName }
     }
@@ -810,25 +938,12 @@ private final class DesktopScopeControls: NSView {
         return NamespacePresentation(name: title, alias: alias, source: workspace.namespaceSource)
     }
 
-    override var intrinsicContentSize: NSSize {
-        let contextWidth = contextButton.preferredWidth
-        let namespaceWidth = namespaceButton.preferredWidth
-        let preferredWidth = contextWidth + namespaceWidth + horizontalInsets
-        let minimumWidth = min(minimumButtonWidth, contextWidth) + min(minimumButtonWidth, namespaceWidth) + horizontalInsets
-        return NSSize(width: min(preferredWidth, max(minimumWidth, availableWidth)), height: 32)
-    }
-
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel, openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void) {
         self.workspace = workspace
         self.workbench = workbench
         self.openEnvironmentSettings = openEnvironmentSettings
         super.init(frame: .zero)
-        separator.image = desktopToolbarSymbol("chevron.forward", pointSize: 9)
-        separator.contentTintColor = .tertiaryLabelColor
-        separator.setAccessibilityElement(false)
-        addSubview(contextButton)
-        addSubview(separator)
-        addSubview(namespaceButton)
+        identifier = NSUserInterfaceItemIdentifier("desktopScopeControls")
         configureMenuButton(contextButton, label: "Context", id: "desktopContext", action: #selector(showContexts))
         configureMenuButton(namespaceButton, label: "Namespace", id: "desktopNamespace", action: #selector(showNamespaces))
         scopeEditor.behavior = .transient
@@ -842,35 +957,6 @@ private final class DesktopScopeControls: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func updateAvailableWidth(_ width: CGFloat) {
-        let previousSize = intrinsicContentSize
-        availableWidth = floor(width)
-        updateSize(from: previousSize)
-    }
-
-    private func updateSize(from previousSize: NSSize) {
-        let size = intrinsicContentSize
-        guard size != previousSize else { return }
-        // A custom toolbar view can be in the overflow menu when its width changes.
-        setFrameSize(size)
-        invalidateIntrinsicContentSize()
-    }
-
-    override func layout() {
-        super.layout()
-        let available = max(0, bounds.width - horizontalInsets)
-        let preferredContextWidth = contextButton.preferredWidth
-        let preferredNamespaceWidth = namespaceButton.preferredWidth
-        let contextWidth = min(preferredContextWidth, max(floor(available / 2), available - preferredNamespaceWidth))
-        let namespaceWidth = min(preferredNamespaceWidth, available - contextWidth)
-        let leading = max(inset, (bounds.width - contextWidth - separatorWidth - namespaceWidth) / 2)
-        let y = bounds.midY - 14
-        contextButton.frame = NSRect(x: leading, y: y, width: contextWidth, height: 28)
-        separator.frame = NSRect(x: contextButton.frame.maxX + (separatorWidth - 8) / 2,
-                                 y: bounds.midY - 7, width: 8, height: 14)
-        namespaceButton.frame = NSRect(x: contextButton.frame.maxX + separatorWidth, y: y, width: namespaceWidth, height: 28)
-    }
-
     private func configureMenuButton(_ button: DesktopToolbarButton, label: String, id: String, action: Selector) {
         button.target = self
         button.action = action
@@ -883,10 +969,16 @@ private final class DesktopScopeControls: NSView {
         let previousSize = intrinsicContentSize
         let contextName = workspace.contextName
         let context = selectedContext
+        let contextAppearance = context.map { workbench.preferences.contextAppearance(in: workbench.contextScope(for: $0)) }
+            ?? DesktopScopeAppearance()
+        let namespaceAppearance = workspace.connection.map {
+            workbench.preferences.namespaceAppearance(for: workspace.namespace.name, in: DesktopContextKey($0))
+        } ?? DesktopScopeAppearance()
         let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label } ?? contextName
         let contextPrompt = studioText("选择 Context")
         let contextHelp = contextName.map { "\(contextPrompt)\n\(scopeTitle($0, displayName: contextLabel))" } ?? contextPrompt
-        contextButton.present(value: contextLabel ?? studioText("选择 Context…"), help: contextHelp, placeholder: contextLabel == nil)
+        contextButton.present(value: contextLabel ?? studioText("选择 Context…"), help: contextHelp,
+                              appearance: contextAppearance, placeholder: contextLabel == nil)
 
         if scopeEditor.isShown, let editingTarget {
             let currentTarget: EditTarget? = switch editingTarget {
@@ -907,7 +999,7 @@ private final class DesktopScopeControls: NSView {
             namespaceHelp = studioText("请先选择 Context")
         }
         namespaceButton.present(value: namespaceButton.isEnabled ? (current.alias ?? current.name) : studioText("命名空间"),
-                                help: namespaceHelp)
+                                help: namespaceHelp, appearance: namespaceAppearance)
         updateSize(from: previousSize)
         needsLayout = true
     }
@@ -917,6 +1009,7 @@ private final class DesktopScopeControls: NSView {
         for context in workbench.contexts {
             let title = scopeTitle(context.name, displayName: workbench.contextAlias(for: context) ?? context.label)
             let item = menuItem(title, action: .context(context), checked: workspace.contextName == context.name)
+            item.setScopeAppearance(workbench.preferences.contextAppearance(in: workbench.contextScope(for: context)), defaultIcon: .server)
             item.toolTip = title
             menu.addItem(item)
         }
@@ -959,8 +1052,8 @@ private final class DesktopScopeControls: NSView {
     @objc private func showNamespaces() {
         guard let connection = workspace.connection else { return }
         let menu = NSMenu()
-        let names = workbench.namespaceDisplayNames(in: DesktopContextKey(connection))
-        let scope = workbench.contextScope(for: connection.context)
+        let scope = DesktopContextKey(connection)
+        let names = workbench.namespaceDisplayNames(in: scope)
         let configured = workbench.preferences.workspaceNamespace(for: connection.context, kubeconfig: scope.kubeconfig).name
         let current = currentNamespacePresentation
         menu.addNamespaceHeader(current, hasRealName: workspace.namespace != .all)
@@ -968,10 +1061,12 @@ private final class DesktopScopeControls: NSView {
         let target = scopeTitle(configured, displayName: names[configured])
         let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(configured) ? nil : target),
                              action: .useEnvironmentDefaultNamespace)
+        reset.setScopeAppearance(workbench.preferences.namespaceAppearance(for: configured, in: scope), defaultIcon: .grid)
         reset.toolTip = target
         menu.addItem(reset)
         menu.addItem(.separator())
-        let known = Set(workspace.namespaceChoices).union(names.keys).union([configured]).sorted()
+        let known = Set(workspace.namespaceChoices).union(names.keys).union([configured])
+            .union(workbench.preferences.styledNamespaceNames(in: scope)).sorted()
         let choices = [DesktopNamespace.all] + known.map(DesktopNamespace.named)
         for choice in choices {
             let title: String
@@ -980,13 +1075,14 @@ private final class DesktopScopeControls: NSView {
             case .named(let name): title = scopeTitle(name, displayName: names[name])
             }
             let item = menuItem(title, action: .namespace(choice), checked: workspace.namespace == choice)
+            item.setScopeAppearance(workbench.preferences.namespaceAppearance(for: choice.name, in: scope), defaultIcon: .grid)
             item.toolTip = title
             menu.addItem(item)
         }
         menu.addItem(.separator())
         menu.addItem(menuItem(studioText("输入命名空间…"), action: .namespaceEntry))
         if namespaceEditTarget != nil {
-            menu.addItem(menuItem(studioText("编辑显示名称…"), action: .editNamespaceName))
+            menu.addItem(menuItem(studioText("编辑 Namespace…"), action: .editNamespaceName))
         }
         menu.addItem(menuItem(studioText("在设置中管理环境…"), action: .manageEnvironment))
         namespaceButton.show(menu)
@@ -1037,8 +1133,10 @@ private struct DesktopContextEditor: View {
     let close: () -> Void
     private let savedDisplayName: String
     private let savedReadOnly: Bool
+    private let savedAppearance: DesktopScopeAppearance
     @State private var displayName: String
     @State private var readOnly: Bool
+    @State private var appearance: DesktopScopeAppearance
 
     init(workbench: WorkbenchModel, context: KubernetesContext, close: @escaping () -> Void) {
         self.workbench = workbench
@@ -1047,8 +1145,10 @@ private struct DesktopContextEditor: View {
         scope = workbench.contextScope(for: context)
         savedDisplayName = workbench.contextAlias(for: context) ?? ""
         savedReadOnly = workbench.isReadOnly(context.name)
+        savedAppearance = workbench.preferences.contextAppearance(in: scope)
         _displayName = State(initialValue: savedDisplayName)
         _readOnly = State(initialValue: savedReadOnly)
+        _appearance = State(initialValue: savedAppearance)
     }
 
     private var nameChange: String? {
@@ -1056,6 +1156,7 @@ private struct DesktopContextEditor: View {
         return name == savedDisplayName ? nil : name
     }
     private var readOnlyChange: Bool? { readOnly == savedReadOnly ? nil : readOnly }
+    private var appearanceChange: DesktopScopeAppearance? { appearance == savedAppearance ? nil : appearance }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1078,6 +1179,7 @@ private struct DesktopContextEditor: View {
                 Text(studioText("留空时显示 context 的简称。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            StudioScopeAppearancePicker(appearance: $appearance, defaultIcon: .server)
             Toggle(studioText("此 Context 只读"), isOn: $readOnly)
                 .toggleStyle(.switch)
                 .accessibilityIdentifier("contextEditorReadOnly")
@@ -1089,10 +1191,11 @@ private struct DesktopContextEditor: View {
                 Button(studioText("取消"), action: close)
                     .keyboardShortcut(.cancelAction)
                 Button(studioText("保存")) {
-                    if workbench.saveContextSettings(displayName: nameChange, readOnly: readOnlyChange, for: scope) { close() }
+                    if workbench.saveContextSettings(displayName: nameChange, readOnly: readOnlyChange,
+                                                     appearance: appearanceChange, for: scope) { close() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(nameChange == nil && readOnlyChange == nil)
+                .disabled(nameChange == nil && readOnlyChange == nil && appearanceChange == nil)
                 .accessibilityIdentifier("contextEditorSave")
             }
         }
@@ -1107,9 +1210,11 @@ private final class DesktopScopeButton: DesktopToolbarButton {
     private let iconSize: CGFloat = 16
     private let labelGap: CGFloat = 6
     private let horizontalPadding: CGFloat = 7
+    private let defaultIcon: DesktopScopeIcon
 
-    init(symbol: String) {
-        super.init(symbol: symbol, pointSize: 13)
+    init(defaultIcon: DesktopScopeIcon) {
+        self.defaultIcon = defaultIcon
+        super.init(symbol: defaultIcon.rawValue, pointSize: 13)
         contentTintColor = .secondaryLabelColor
         valueView.font = Self.valueFont
         valueView.lineBreakMode = .byTruncatingMiddle
@@ -1151,11 +1256,14 @@ private final class DesktopScopeButton: DesktopToolbarButton {
         capsule(in: highlightBounds).fill()
     }
 
-    func present(value: String, help: String, placeholder: Bool = false) {
+    func present(value: String, help: String, appearance: DesktopScopeAppearance, placeholder: Bool = false) {
         valueView.textColor = !isEnabled ? .tertiaryLabelColor : placeholder ? .secondaryLabelColor : .labelColor
         if valueView.stringValue != value { valueView.stringValue = value }
-        toolTip = help
-        setAccessibilityHelp(help)
+        setSymbol((appearance.icon ?? defaultIcon).rawValue, color: appearance.color)
+        contentTintColor = appearance.color?.tint ?? .secondaryLabelColor
+        let detail = appearance.color.map { help + "\n" + studioText("环境颜色：\($0.title)") } ?? help
+        toolTip = detail
+        setAccessibilityHelp(detail)
         setAccessibilityValue(isEnabled ? value : nil)
     }
 }
@@ -1222,17 +1330,15 @@ private final class DesktopToolbarGroup: NSView {
 }
 
 private final class DesktopPaneToolbarButton: DesktopToolbarButton {
-    enum Pane { case sessions, inspector, assistant }
+    enum Pane { case sessions, assistant }
 
     private var updates: AnyCancellable?
 
     init(controller: DesktopWindowController, pane: Pane) {
-        let workspace = controller.workspace
         let symbol: String
         let action: Selector
         switch pane {
         case .sessions: (symbol, action) = ("rectangle.bottomthird.inset.filled", #selector(DesktopWindowController.toggleSessions))
-        case .inspector: (symbol, action) = ("tablecells", #selector(DesktopWindowController.toggleInspector))
         case .assistant: (symbol, action) = ("sparkles", #selector(DesktopWindowController.toggleAssistant))
         }
         super.init(symbol: symbol)
@@ -1240,32 +1346,28 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         self.action = action
         switch pane {
         case .sessions: setAccessibilityIdentifier("desktopSessionsToggle")
-        case .inspector: setAccessibilityIdentifier("desktopInspectorToggle")
         case .assistant: setAccessibilityIdentifier("desktopAssistantToggle")
         }
-        let update = { [weak self, weak workspace] in
-            guard let self, let workspace else { return }
+        let update = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            let workspace = controller.workspace
+            let tint = controller.toolbarEnvironmentColor
             switch pane {
             case .sessions:
-                let visible = workspace.sessionsVisible
-                present(label: visible ? studioText("隐藏底部面板") : studioText("显示底部面板"), selected: visible)
+                let visible = workspace.isConsoleVisible
+                present(label: visible ? studioText("隐藏底部面板") : studioText("显示底部面板"),
+                        selected: visible, environmentColor: tint)
             case .assistant:
                 let visible = workspace.isAssistantVisible
-                present(label: studioText("AI 助手"), selected: visible)
+                let provider = controller.assistantProvider
+                setProviderBrand(provider?.brand)
+                present(label: provider?.providerName ?? studioText("AI 助手"), selected: visible, environmentColor: tint)
                 setAccessibilityHelp(toolTip)
                 setAccessibilityExpanded(visible)
-            case .inspector:
-                isEnabled = workspace.canShowInspector
-                let visible = workspace.isInspectorVisible
-                if workspace.hasResourceBrowser && !workspace.compactResourceLayout && !workspace.isAssistantVisible {
-                    present(label: visible ? studioText("切换到宽表格") : studioText("显示三栏布局"), selected: !visible)
-                } else {
-                    present(label: visible ? studioText("隐藏检查器") : studioText("显示检查器"), selected: visible)
-                }
             }
         }
         update()
-        updates = workspace.objectWillChange.receive(on: DispatchQueue.main).sink { _ in update() }
+        updates = controller.toolbarButtonChanges.sink { _ in update() }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1273,12 +1375,18 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
 
 private class DesktopToolbarButton: NSButton {
     private let symbolView = NSImageView()
+    private var symbol: String
+    private var symbolColor: DesktopScopeColor?
+    private var providerBrand: AIProviderBrand?
+    private let pointSize: CGFloat
     private var selected = false
     private var hoverTracking: NSTrackingArea?
     private var hovering = false
     private(set) var menuOpen = false
 
     init(symbol: String, pointSize: CGFloat = 16) {
+        self.symbol = symbol
+        self.pointSize = pointSize
         super.init(frame: .zero)
         setButtonType(.momentaryPushIn)
         if let cell = cell as? NSButtonCell {
@@ -1298,8 +1406,45 @@ private class DesktopToolbarButton: NSButton {
 
     required init?(coder: NSCoder) { nil }
 
+    func setSymbol(_ name: String, color: DesktopScopeColor?) {
+        guard symbol != name || symbolColor != color else { return }
+        symbol = name
+        symbolColor = color
+        updateSymbolImage()
+    }
+
+    func setProviderBrand(_ brand: AIProviderBrand?) {
+        guard providerBrand != brand else { return }
+        providerBrand = brand
+        updateSymbolImage()
+        updateSymbolTint()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if symbolColor != nil {
+            updateSymbolImage()
+            needsDisplay = true
+        }
+    }
+
+    private func updateSymbolImage() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if let providerBrand, let mark = NSImage(named: providerBrand.assetName)?.copy() as? NSImage {
+                mark.size = NSSize(width: pointSize, height: pointSize)
+                mark.isTemplate = providerBrand.usesTemplate
+                symbolView.image = mark
+            } else {
+                symbolView.image = desktopToolbarSymbol(symbol, pointSize: pointSize, tint: isEnabled ? symbolColor?.tint : nil)
+            }
+        }
+    }
+
     override var isEnabled: Bool {
-        didSet { updateSymbolTint() }
+        didSet {
+            if oldValue != isEnabled, symbolColor != nil { updateSymbolImage() }
+            updateSymbolTint()
+        }
     }
 
     override var contentTintColor: NSColor? {
@@ -1307,7 +1452,7 @@ private class DesktopToolbarButton: NSButton {
     }
 
     private func updateSymbolTint() {
-        symbolView.contentTintColor = isEnabled ? contentTintColor ?? .labelColor : .tertiaryLabelColor
+        symbolView.contentTintColor = isEnabled ? providerBrand?.nativeTint ?? contentTintColor ?? .labelColor : .tertiaryLabelColor
     }
 
     var symbolFrame: NSRect {
@@ -1349,10 +1494,17 @@ private class DesktopToolbarButton: NSButton {
     }
 
     func drawHighlight(hovering: Bool) {
-        guard isEnabled && (hovering || menuOpen || isHighlighted || selected) else { return }
-        let color: NSColor = selected ? .controlAccentColor : .labelColor
-        color.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
-        capsule(in: bounds.insetBy(dx: 2, dy: 2)).fill()
+        guard isEnabled else { return }
+        let highlightBounds = bounds.insetBy(dx: 2, dy: 2)
+        if selected {
+            guard hovering else { return }
+            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            (symbolColor?.tint ?? NSColor.controlAccentColor).withAlphaComponent(dark ? 0.08 : 0.05).setFill()
+            capsule(in: highlightBounds).fill()
+        } else if hovering || menuOpen || isHighlighted {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
+            capsule(in: highlightBounds).fill()
+        }
     }
 
     func capsule(in rect: NSRect) -> NSBezierPath {
@@ -1360,13 +1512,15 @@ private class DesktopToolbarButton: NSButton {
         return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
     }
 
-    func present(label: String, selected: Bool) {
+    func present(label: String, selected: Bool, environmentColor: DesktopScopeColor?) {
         toolTip = label
         setAccessibilityLabel(label)
         setAccessibilityValue(selected ? 1 : 0)
         state = .off
         self.selected = selected
-        contentTintColor = selected ? .controlAccentColor : .secondaryLabelColor
+        let tint = selected ? environmentColor : nil
+        setSymbol(symbol, color: tint)
+        contentTintColor = selected ? tint?.tint ?? .controlAccentColor : .secondaryLabelColor
         needsDisplay = true
     }
 
@@ -1387,9 +1541,10 @@ private class DesktopToolbarButton: NSButton {
     }
 }
 
-private func desktopToolbarSymbol(_ name: String, pointSize: CGFloat = 16) -> NSImage? {
+private func desktopToolbarSymbol(_ name: String, pointSize: CGFloat = 16, tint: NSColor? = nil) -> NSImage? {
     let size = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
-    let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(size)
-    image?.isTemplate = true
+    let configuration = tint.map { size.applying(.init(paletteColors: [$0])) } ?? size
+    let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+    image?.isTemplate = tint == nil
     return image
 }

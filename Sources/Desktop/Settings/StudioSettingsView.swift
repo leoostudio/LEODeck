@@ -2,45 +2,141 @@ import AppKit
 import SwiftUI
 
 enum StudioSettingsSection: String, CaseIterable, Identifiable {
-    case general, menuBar, quickActions, tools, environment, aws, aiAssistant, shortcuts, terminal
+    case general, workbench, tools, environment, refresh, aws, terminal, aiAssistant, beta
 
     var id: Self { self }
 
     var title: String {
         switch self {
         case .general: studioText("通用")
-        case .menuBar: studioText("菜单栏")
-        case .quickActions: studioText("快操作")
-        case .shortcuts: studioText("快捷键")
-        case .tools: studioText("工具")
+        case .workbench: studioText("工作台")
+        case .tools: studioText("集群连接")
         case .environment: studioText("环境")
-        case .aws: studioText("EKS 集成")
+        case .refresh: studioText("刷新策略")
+        case .aws: studioText("AWS 认证")
         case .aiAssistant: studioText("AI 助手")
         case .terminal: studioText("终端")
+        case .beta: studioText("Beta 功能")
         }
     }
 
     var icon: String {
         switch self {
         case .general: "gearshape"
-        case .menuBar: "menubar.rectangle"
-        case .quickActions: "bolt.circle"
-        case .shortcuts: "keyboard"
-        case .tools: "wrench.and.screwdriver"
+        case .workbench: "macwindow"
+        case .tools: "point.3.connected.trianglepath.dotted"
         case .environment: "square.stack.3d.up"
-        case .aws: "cloud"
+        case .refresh: "arrow.clockwise"
+        case .aws: "key"
         case .aiAssistant: "sparkles"
         case .terminal: "terminal"
+        case .beta: "flask"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .general: studioText("管理界面语言、外观和应用更新。")
+        case .workbench: studioText("设置菜单栏、快操作、查找快捷键和 Pod 日志。")
+        case .tools: studioText("指定 kubectl 和 kubeconfig，管理工作台的集群配置来源。")
+        case .environment: studioText("按 Context 管理工作台的默认 Namespace、标识和操作权限。")
+        case .refresh: studioText("控制后台请求的频率和 Watch 中断后的重连等待。")
+        case .aws: studioText("管理 AWS CLI、默认 Profile 和各 Context 的凭据。")
+        case .terminal: studioText("选择外部终端，并设置 zsh 自动加载 Kubernetes 环境。")
+        case .aiAssistant: studioText("为辅助诊断选择已安装的 CLI 或模型 API。")
+        case .beta: studioText("按需启用新增的工作台功能。")
+        }
+    }
+}
+
+private enum StudioSettingsGroup: String, CaseIterable, Identifiable {
+    case app, kubernetes, integrations, experiments
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .app: studioText("应用设置")
+        case .kubernetes: "Kubernetes"
+        case .integrations: studioText("集成")
+        case .experiments: studioText("实验")
+        }
+    }
+
+    var sections: [StudioSettingsSection] {
+        switch self {
+        case .app: [.general, .workbench]
+        case .kubernetes: [.tools, .environment, .refresh]
+        case .integrations: [.aws, .terminal, .aiAssistant]
+        case .experiments: [.beta]
         }
     }
 }
 
 @MainActor
 final class StudioSettingsNavigation: ObservableObject {
-    @Published var section: StudioSettingsSection = .general
+    enum Destination: Equatable {
+        case section(StudioSettingsSection, focusKubectl: Bool = false)
+        case environment(DesktopContextKey?)
+        case aws(String)
+        case close
+    }
+
+    @Published private(set) var section: StudioSettingsSection = .general
     @Published var kubectlPathFocusRequest: UUID?
-    @Published var environmentSelection: DesktopContextKey?
+    @Published private(set) var environmentSelection: DesktopContextKey?
     @Published var awsContextName: String?
+    @Published var pendingDeparture: Destination?
+    var closeWindow: () -> Void = {}
+    private var editedSections: Set<StudioSettingsSection> = []
+
+    func updateDraftStatus(_ changed: Bool, in section: StudioSettingsSection) {
+        if changed { editedSections.insert(section) } else { editedSections.remove(section) }
+    }
+
+    func resolveEnvironmentSelection(_ scope: DesktopContextKey) {
+        if environmentSelection != scope { environmentSelection = scope }
+    }
+
+    func request(_ destination: Destination) {
+        switch destination {
+        case .section(let target, _) where target == section:
+            proceed(to: destination)
+        case .environment(let scope) where section == .environment && scope == environmentSelection:
+            break
+        default:
+            if editedSections.contains(section) { pendingDeparture = destination }
+            else { proceed(to: destination) }
+        }
+    }
+
+    func confirmDeparture(to destination: Destination) {
+        pendingDeparture = nil
+        updateDraftStatus(false, in: section)
+        proceed(to: destination)
+    }
+
+    func canClose() -> Bool {
+        guard editedSections.contains(section) else { return true }
+        request(.close)
+        return false
+    }
+
+    private func proceed(to destination: Destination) {
+        switch destination {
+        case .section(let target, let focusKubectl):
+            section = target
+            if focusKubectl { kubectlPathFocusRequest = UUID() }
+        case .environment(let scope):
+            environmentSelection = scope
+            section = .environment
+        case .aws(let name):
+            awsContextName = name
+            section = .aws
+        case .close:
+            closeWindow()
+        }
+    }
 }
 
 @MainActor
@@ -51,13 +147,14 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
          chooseFile: @escaping (@escaping (URL) -> Void) -> Void,
          chooseKubeconfigFiles: @escaping (@escaping ([URL]) -> Void) -> Void,
          editQuickActions: @escaping () -> Void) {
-        let size = NSSize(width: 748, height: 550)
-        let minimum = NSSize(width: 640, height: 460)
-        let frameName = "LEOStudioCompactSettingsWindow"
+        let size = NSSize(width: 944, height: 790)
+        let minimum = NSSize(width: 640, height: 470)
+        let frameName = "LEOStudioGroupedSettingsWindow"
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         super.init(window: window)
+        navigation.closeWindow = { [weak window] in window?.close() }
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.isExcludedFromWindowsMenu = true
@@ -80,6 +177,8 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
     required init?(coder: NSCoder) { nil }
 
     func updateLocalizedLabels() { window?.title = studioText("设置") }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { navigation.canClose() }
 
     func windowWillClose(_ notification: Notification) { navigation.kubectlPathFocusRequest = nil }
 }
@@ -140,7 +239,10 @@ struct StudioSettingsView: View {
     @State private var awsPath = ""
     @State private var awsDefaultProfile = ""
     @State private var awsContextProfile = ""
-    @State private var editingAWSContextProfile = false
+    @State private var manualAWSProfileSelection: AWSPreferences.ProfileSelection?
+    @State private var awsContextChanges: [AWSPreferences.ContextKey: AWSPreferences.ContextSettings] = [:]
+    @State private var confirmingAWSDisable = false
+    @State private var awsSaved = false
     @State private var kubectlPath = ""
     @State private var kubeconfigEntries: [KubeconfigEntry] = []
     @State private var kubeconfigRowFrames: [UUID: CGRect] = [:]
@@ -156,6 +258,11 @@ struct StudioSettingsView: View {
         case kubectl = "kubectl"
     }
 
+    private enum AWSDeparture {
+        case disable
+        case navigate(StudioSettingsNavigation.Destination)
+    }
+
     private struct KubeconfigEntry: Identifiable {
         let id = UUID()
         var path: String
@@ -168,32 +275,39 @@ struct StudioSettingsView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: Binding<StudioSettingsSection?>(
-                get: { navigation.section }, set: { if let value = $0 { navigation.section = value } }
+                get: { navigation.section }, set: { if let value = $0 { navigation.request(.section(value)) } }
             )) {
-                ForEach(StudioSettingsSection.allCases) { section in
-                    Label {
-                        Text(section.title)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } icon: {
-                        Image(systemName: section.icon)
+                ForEach(StudioSettingsGroup.allCases) { group in
+                    Section(group.title) {
+                        ForEach(group.sections) { section in
+                            sidebarLabel(section)
+                                .tag(section)
+                                .accessibilityIdentifier("settingsSection." + section.rawValue)
+                        }
                     }
-                    .tag(section)
-                    .accessibilityIdentifier("settingsSection." + section.rawValue)
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 174, ideal: 196, max: 232)
-            .safeAreaPadding(.top, 18)
+            .environment(\.defaultMinListRowHeight, 27)
+            .navigationSplitViewColumnWidth(min: 146, ideal: 157, max: 184)
+            .safeAreaPadding(.top, 5)
         } detail: {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(navigation.section.title)
-                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                ScrollViewReader { scroll in
-                    ScrollView {
-                        sectionContent(scroll: scroll)
-                            .frame(maxWidth: 640)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(navigation.section.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    Text(navigation.section.summary).font(.callout).foregroundStyle(.secondary)
+                }
+                if navigation.section == .environment {
+                    StudioEnvironmentSettings(model: model, navigation: navigation)
+                        .frame(maxWidth: 940)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else {
+                    ScrollViewReader { scroll in
+                        ScrollView {
+                            sectionContent(scroll: scroll)
+                                .frame(maxWidth: 680)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
                 if let issue = model.storageIssue {
@@ -202,25 +316,38 @@ struct StudioSettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(20)
-            .safeAreaPadding(.top, 18)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .safeAreaPadding(.top, 5)
         }
         .onAppear {
-            awsPath = model.preferences.awsSettings.executable
-            awsDefaultProfile = model.preferences.awsSettings.defaultProfile ?? ""
+            resetAWSChanges()
             kubectlPath = model.preferences.kubectlExecutable
             kubeconfigEntries = savedKubeconfigPaths.map { KubeconfigEntry(path: $0) }
         }
         .onChange(of: kubectlPath) { pathsSaved = false }
         .onChange(of: kubeconfigPathsChanged) { _, changed in if changed { pathsSaved = false } }
         .sheet(item: $reviewedKubeconfigTrust, content: kubeconfigTrustReview)
+        .onChange(of: hasAWSChanges, initial: true) { _, changed in navigation.updateDraftStatus(changed, in: .aws) }
+        .onChange(of: model.tools.kubeconfig) { _, _ in resetAWSChanges() }
+    }
+
+    @ViewBuilder private func sidebarLabel(_ section: StudioSettingsSection) -> some View {
+        if section == .aiAssistant {
+            AIProviderLabel(title: section.title, brand: model.preferences.aiProvider?.brand, fallback: section.icon)
+        } else {
+            Label {
+                Text(section.title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: section.icon)
+            }
+        }
     }
 
     @ViewBuilder private func sectionContent(scroll: ScrollViewProxy) -> some View {
         switch navigation.section {
         case .general: generalSection
-        case .menuBar: menuBarSection
-        case .quickActions: quickActionsSection
+        case .workbench: workbenchSection
         case .tools:
             let request = navigation.kubectlPathFocusRequest
             toolsSection
@@ -236,15 +363,12 @@ struct StudioSettingsView: View {
                     if let entry { scroll.scrollTo(entry) }
                 }
         case .terminal: terminalSection
-        case .shortcuts: shortcutsSection
-        case .environment:
-            StudioEnvironmentSettings(model: model, navigation: navigation)
-                .id("settingsEnvironmentTop")
-                .onChange(of: navigation.environmentSelection) { _, _ in
-                    scroll.scrollTo("settingsEnvironmentTop", anchor: .top)
-                }
+        case .refresh: refreshSection
+        case .beta: betaSection
+        case .environment: EmptyView()
         case .aws:
-            awsSection.task(id: model.preferences.awsSettings.executable) {
+            awsSection.task(id: model.preferences.awsSettings.isEnabled ? model.preferences.awsSettings.executable : nil) {
+                guard model.preferences.awsSettings.isEnabled else { return }
                 await CommandHistory.$source.withValue(.backgroundRefresh) { await model.refreshAWSProfiles() }
             }
         case .aiAssistant: StudioAISettingsView(workbench: model, betaPreferences: betaPreferences)
@@ -253,15 +377,54 @@ struct StudioSettingsView: View {
 
     private var generalSection: some View {
         Form {
-            Picker(studioText("界面语言"), selection: $language) {
-                ForEach(StudioLanguage.allCases) { Text($0.label).tag($0) }
+            Section(studioText("语言与外观")) {
+                Picker(studioText("界面语言"), selection: $language) {
+                    ForEach(StudioLanguage.allCases) { Text($0.label).tag($0) }
+                }
+                .accessibilityIdentifier("studioLanguagePicker")
+                Picker(studioText("应用外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
+                    Text(studioText("浅色")).tag(WorkbenchTheme.light)
+                    Text(studioText("深色")).tag(WorkbenchTheme.dark)
+                }
+                .accessibilityIdentifier("studioAppearancePicker")
             }
-            .accessibilityIdentifier("studioLanguagePicker")
-            Picker(studioText("应用外观"), selection: Binding(get: { model.theme }, set: model.setTheme)) {
-                Text(studioText("浅色")).tag(WorkbenchTheme.light)
-                Text(studioText("深色")).tag(WorkbenchTheme.dark)
+            Section(studioText("更新")) {
+                Toggle(studioText("每天自动检查更新"), isOn: $updates.automaticallyChecks)
+                    .accessibilityIdentifier("automaticUpdateChecks")
+                Toggle(studioText("检查更新时包含测试版"), isOn: $updates.includesPrereleases)
+                    .accessibilityIdentifier("includePrereleaseUpdates")
             }
-            .accessibilityIdentifier("studioAppearancePicker")
+        }
+        .formStyle(.grouped)
+    }
+
+    private var refreshSection: some View {
+        Form {
+            Section {
+                refreshRow(.resourceList)
+                refreshRow(.watchReconnect)
+            } header: {
+                Text(studioText("资源列表"))
+            } footer: {
+                Text(studioText("自动刷新开启时，无法使用 Watch 的资源列表会轮询。手动刷新会立即请求集群。"))
+            }
+            Section(studioText("工作台数据")) {
+                refreshRow(.workloadRelations)
+                refreshRow(.podMetrics)
+                refreshRow(.pulse)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func refreshRow(_ source: DesktopRefreshIntervals.Source) -> some View {
+        RefreshIntervalControl(source: source, seconds: (model.preferences.desktopRefreshIntervals ?? .init())[source]) {
+            model.setDesktopRefreshInterval($0, for: source)
+        }
+    }
+
+    private var betaSection: some View {
+        Form {
             Section(studioText("Beta 功能")) {
                 ForEach(DesktopBetaFeature.allCases) { feature in
                     Toggle(feature.title, isOn: Binding(
@@ -271,12 +434,23 @@ struct StudioSettingsView: View {
                     .accessibilityIdentifier("betaFeature." + feature.rawValue)
                 }
             }
-            Section(studioText("更新")) {
-                Toggle(studioText("每天自动检查更新"), isOn: $updates.automaticallyChecks)
-                    .accessibilityIdentifier("automaticUpdateChecks")
-                Toggle(studioText("检查更新时包含测试版"), isOn: $updates.includesPrereleases)
-                    .accessibilityIdentifier("includePrereleaseUpdates")
-            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var workbenchSection: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            heading(studioText("菜单栏"))
+            menuBarSection
+            heading(studioText("快操作与快捷键"))
+            quickActionsSection
+            shortcutsSection
+            logSection
+        }
+    }
+
+    private var logSection: some View {
+        Form {
             Section(studioText("日志")) {
                 Picker(studioText("Pod 日志级别颜色"), selection: Binding(get: { model.podLogColor }, set: model.setPodLogColor)) {
                     ForEach(PodLogColorMode.allCases) { Text($0.title).tag($0) }
@@ -527,19 +701,100 @@ struct StudioSettingsView: View {
     }
 
     private var awsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            awsToolsCard
-            awsContextCard
+        VStack(alignment: .leading, spacing: 11) {
+            PanelCard {
+                Toggle(isOn: Binding(get: { model.preferences.awsSettings.isEnabled }, set: { enabled in
+                    if !enabled && hasAWSChanges { confirmingAWSDisable = true }
+                    else { model.setAWSIntegrationEnabled(enabled) }
+                })) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        heading(studioText("启用 AWS 认证"))
+                        note(studioText("开关立即生效。开启后可配置 AWS CLI 和 Profile。"))
+                    }
+                }
+                .toggleStyle(.switch)
+                .padding(12)
+                .accessibilityIdentifier("settingsAWSAuthenticationEnabled")
+            }
+            if model.preferences.awsSettings.isEnabled {
+                awsContextCard
+                awsToolsCard
+                HStack(spacing: 8) {
+                    if hasAWSChanges { note(studioText("有未保存的修改。")) }
+                    else if awsSaved { note(studioText("AWS 认证设置已保存。")) }
+                    Spacer(minLength: 0)
+                    if hasAWSChanges {
+                        Button(studioText("还原修改"), action: resetAWSChanges)
+                    }
+                    Button(studioText("保存 AWS 认证")) { saveAWSChanges() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!hasAWSChanges || !validAWSPath)
+                        .accessibilityIdentifier("settingsSaveAWSIntegration")
+                }
+                .controlSize(.small)
+                Divider()
+            }
+        }
+        .alert(studioText("保存 AWS 认证修改？"), isPresented: Binding(get: {
+            awsDeparture != nil
+        }, set: { if !$0 { confirmingAWSDisable = false; navigation.pendingDeparture = nil } }), presenting: awsDeparture) { departure in
+            Button(studioText("保存")) { finishAWSDeparture(departure, save: true) }.disabled(!validAWSPath)
+            Button(studioText("放弃修改"), role: .destructive) { finishAWSDeparture(departure, save: false) }
+            Button(studioText("继续编辑"), role: .cancel) {}
+        } message: { _ in
+            Text(studioText("有未保存的修改。"))
+        }
+    }
+
+    private var awsDeparture: AWSDeparture? {
+        if confirmingAWSDisable { return .disable }
+        return navigation.pendingDeparture.map(AWSDeparture.navigate)
+    }
+
+    private var hasAWSChanges: Bool {
+        let settings = model.preferences.awsSettings
+        return awsPath.trimmed != settings.executable || awsDefaultProfile.trimmed != (settings.defaultProfile ?? "")
+            || !awsContextChanges.isEmpty
+    }
+
+    private var validAWSPath: Bool { awsPath.trimmed.isEmpty || Toolchain.expand(awsPath).hasPrefix("/") }
+
+    private func resetAWSChanges() {
+        awsPath = model.preferences.awsSettings.executable
+        awsDefaultProfile = model.preferences.awsSettings.defaultProfile ?? ""
+        awsContextChanges = [:]
+        manualAWSProfileSelection = nil
+        awsSaved = false
+    }
+
+    @discardableResult private func saveAWSChanges() -> Bool {
+        guard validAWSPath, model.saveAWSIntegration(executable: awsPath, defaultProfile: awsDefaultProfile,
+                                       contextChanges: awsContextChanges) else { return false }
+        resetAWSChanges()
+        awsSaved = true
+        return true
+    }
+
+    private func finishAWSDeparture(_ departure: AWSDeparture, save: Bool) {
+        confirmingAWSDisable = false
+        navigation.pendingDeparture = nil
+        if save {
+            guard saveAWSChanges() else { return }
+        } else { resetAWSChanges() }
+        switch departure {
+        case .disable: model.setAWSIntegrationEnabled(false)
+        case .navigate(let destination): navigation.confirmDeparture(to: destination)
         }
     }
 
     private var awsToolsCard: some View {
         let settings = model.preferences.awsSettings
-        let changed = awsPath.trimmed != settings.executable || awsDefaultProfile.trimmed != (settings.defaultProfile ?? "")
         return PanelCard {
             VStack(alignment: .leading, spacing: 10) {
+                heading(studioText("AWS CLI 与默认凭据"))
                 pathRow(.aws, value: $awsPath, saved: settings.executable,
                         placeholder: model.awsExecutable ?? studioText("自动检测"), status: executableStatus(model.awsExecutable))
+                if !validAWSPath { note(studioText("请输入绝对路径，或留空以自动检测。")) }
                 Divider()
                 heading(studioText("AWS 默认 Profile"))
                 HStack {
@@ -553,22 +808,13 @@ struct StudioSettingsView: View {
                         }
                     }
                 }
-                note(studioText("此默认值仅用于选择继承的 AWS context。留空时使用本机凭据链。"))
+                note(studioText("此默认值仅用于选择继承的 Context。留空时使用本机凭据链。"))
                 if let issue = model.awsProfilesIssue { note(issue) }
                 HStack {
                     Button(studioText("刷新 AWS Profile")) { Task { await model.refreshAWSProfiles() } }
                         .disabled(model.loadingAWSProfiles || model.awsExecutable == nil)
                     if model.loadingAWSProfiles { ProgressView().controlSize(.small) }
-                    Spacer()
-                    Button(studioText("保存")) {
-                        if model.saveAWSIntegration(executable: awsPath, defaultProfile: awsDefaultProfile) {
-                            awsPath = model.preferences.awsSettings.executable
-                            awsDefaultProfile = model.preferences.awsSettings.defaultProfile ?? ""
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!changed)
-                    .accessibilityIdentifier("settingsSaveAWSIntegration")
+                    Spacer(minLength: 0)
                 }
                 .controlSize(.small)
             }
@@ -586,7 +832,15 @@ struct StudioSettingsView: View {
     private var awsContextCard: some View {
         PanelCard {
             VStack(alignment: .leading, spacing: 10) {
-                heading(studioText("Context 认证"))
+                HStack {
+                    heading(studioText("Context 认证"))
+                    Spacer(minLength: 0)
+                    if let context = selectedAWSContext {
+                        Button(studioText("查看环境")) { navigation.request(.environment(model.contextScope(for: context))) }
+                            .buttonStyle(.link)
+                            .accessibilityIdentifier("settingsAWSEnvironment")
+                    }
+                }
                 if let context = selectedAWSContext {
                     Picker("Context", selection: Binding(get: { context.name }, set: { navigation.awsContextName = $0 })) {
                         ForEach(model.contexts) { value in Text(value.name).tag(value.name) }
@@ -594,9 +848,9 @@ struct StudioSettingsView: View {
                     .accessibilityIdentifier("settingsAWSContext")
                     awsContextDetails(context)
                         .id(context.name)
-                        .onAppear { editingAWSContextProfile = false }
+                        .onAppear { manualAWSProfileSelection = nil }
                 } else {
-                    note(studioText("先在工具设置中加载 kubeconfig。"))
+                    note(studioText("先在集群连接中加载 kubeconfig。"))
                 }
             }
             .padding(11)
@@ -604,45 +858,65 @@ struct StudioSettingsView: View {
     }
 
     @ViewBuilder private func awsContextDetails(_ context: KubernetesContext) -> some View {
-        let settings = model.awsContextSettings(for: context)
+        let key = AWSPreferences.ContextKey(context, kubeconfig: model.tools.kubeconfig)
+        let settings = awsContextChanges[key] ?? model.awsContextSettings(for: context)
         let plugin = model.config.credentialPlugin(for: context)
         if AWSIntegration.automaticallyDetected(plugin) {
             LabeledContent(studioText("凭据插件"), value: "aws eks get-token")
         } else {
-            Toggle(studioText("对此 context 启用 AWS 认证集成"), isOn: Binding(get: { settings.explicitlyEnabled }, set: { enabled in
+            Toggle(studioText("对此 Context 启用 AWS 认证集成"), isOn: Binding(get: { settings.explicitlyEnabled }, set: { enabled in
                 var next = settings
                 next.explicitlyEnabled = enabled
-                model.saveAWSContextSettings(next, for: context)
+                stageAWSContext(next, for: context)
             }))
             .accessibilityIdentifier("settingsAWSContextOverride")
-            note(studioText("适用于 kubeconfig 通过自定义凭据脚本使用 AWS 的 context。"))
+            note(studioText("适用于 kubeconfig 通过自定义凭据脚本使用 AWS 的 Context。"))
         }
-        if let authentication = model.awsAuthentication(for: context) {
-            LabeledContent("AWS Profile", value: authentication.label)
-            note(authentication.profileSource)
+        let saved = model.awsAuthentication(for: context)
+        let proposed = proposedAWSAuthentication(for: context, key: key, settings: settings)
+        if saved != nil || proposed != nil {
+            LabeledContent(studioText("当前生效的 Profile"), value: saved?.label ?? studioText("未启用"))
+            if proposed?.label != saved?.label {
+                LabeledContent(studioText("待保存"), value: proposed?.label ?? studioText("未启用"))
+            }
+        }
+        if let authentication = proposed {
+            LabeledContent(studioText("Profile 来源"), value: authentication.profileSource)
             if authentication.pinnedProfile == nil {
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Menu(studioText("更改 Profile")) {
-                        AWSContextProfileOptions(model: model, context: context, authentication: authentication)
+                        ForEach(authentication.profileOptions(discovered: model.profiles)) { option in
+                            Button {
+                                stageAWSProfile(option.id, for: context, settings: settings)
+                                manualAWSProfileSelection = nil
+                            } label: {
+                                if option.id == authentication.selection { Label(option.title, systemImage: "checkmark") }
+                                else { Text(option.title) }
+                            }
+                        }
                         Divider()
                         Button(studioText("手动输入 Profile…")) {
-                            awsContextProfile = authentication.selectedProfile ?? ""
-                            editingAWSContextProfile = true
+                            if case .named(let profile) = settings.profile { awsContextProfile = profile }
+                            else { awsContextProfile = "" }
+                            manualAWSProfileSelection = settings.profile
                         }
                     }
                     .accessibilityIdentifier("settingsAWSContextProfile")
-                    if editingAWSContextProfile {
-                        TextField("AWS Profile", text: $awsContextProfile)
-                        Button(studioText("应用")) {
-                            model.selectAWSProfile(.named(awsContextProfile.trimmed), for: context)
-                            editingAWSContextProfile = false
-                        }
-                        .disabled(awsContextProfile.trimmed.isEmpty)
+                    if let previousSelection = manualAWSProfileSelection {
+                        TextField(studioText("手动输入 Profile…"), text: Binding(get: { awsContextProfile }, set: { value in
+                            awsContextProfile = value
+                            let name = value.trimmed
+                            stageAWSProfile(name.isEmpty ? previousSelection : .named(name), for: context, settings: settings)
+                        }))
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("settingsAWSManualProfile")
                     }
                 }
             }
+        }
+        if saved != nil, let command = model.awsLoginCommand(for: context) {
             Button {
-                model.copy(model.awsLoginCommand(for: context))
+                model.copy(command)
                 model.openTerminal()
             } label: {
                 Label(studioText("复制 SSO 登录命令并打开终端"), systemImage: "terminal")
@@ -652,8 +926,29 @@ struct StudioSettingsView: View {
         }
     }
 
+    private func proposedAWSAuthentication(for context: KubernetesContext, key: AWSPreferences.ContextKey,
+                                           settings: AWSPreferences.ContextSettings) -> AWSContextAuthentication? {
+        var preferences = model.preferences.awsSettings
+        preferences.contexts[key] = settings
+        preferences.defaultProfile = awsDefaultProfile.trimmed.isEmpty ? nil : awsDefaultProfile.trimmed
+        return AWSIntegration.authentication(for: context, config: model.config, kubeconfig: model.tools.kubeconfig,
+                                             preferences: preferences, inherited: model.tools.environment)
+    }
+
+    private func stageAWSContext(_ settings: AWSPreferences.ContextSettings, for context: KubernetesContext) {
+        let key = AWSPreferences.ContextKey(context, kubeconfig: model.tools.kubeconfig)
+        awsContextChanges[key] = settings == model.awsContextSettings(for: context) ? nil : settings
+    }
+
+    private func stageAWSProfile(_ selection: AWSPreferences.ProfileSelection, for context: KubernetesContext,
+                                 settings: AWSPreferences.ContextSettings) {
+        var next = settings
+        next.profile = selection
+        stageAWSContext(next, for: context)
+    }
+
     private var kubeconfigEditor: some View {
-        let label = "Kubeconfig"
+        let label = "kubeconfig"
         let status = toolPathStatus(kubeconfigStatus, changed: kubeconfigPathsChanged)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -706,7 +1001,7 @@ struct StudioSettingsView: View {
             if !model.refreshing, !kubeconfigPathsChanged, model.tools.kubectl != nil, let issue = model.kubeconfigIssue {
                 note(String(issue.prefix(350))).textSelection(.enabled)
             }
-            note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 namespace。"))
+            note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 Namespace。"))
             note(studioText("请仅添加可信的 kubeconfig。凭据插件可以执行本机命令。"))
             if !toolPathsChanged && !model.pendingKubeconfigTrust.isEmpty {
                 ForEach(model.pendingKubeconfigTrust) { request in
@@ -722,8 +1017,7 @@ struct StudioSettingsView: View {
                 }
             }
             Button(studioText("管理环境…")) {
-                navigation.environmentSelection = nil
-                navigation.section = .environment
+                navigation.request(.environment(nil))
             }
             .controlSize(.small)
             .accessibilityIdentifier("settingsManageEnvironments")
@@ -773,12 +1067,12 @@ struct StudioSettingsView: View {
     private func kubeconfigRow(_ entry: Binding<KubeconfigEntry>) -> some View {
         let id = entry.wrappedValue.id
         let path = entry.wrappedValue.path
-        let label = path.trimmed.isEmpty ? studioText("Kubeconfig 路径") : path
+        let label = path.trimmed.isEmpty ? studioText("kubeconfig 路径") : path
         let insertingAtEnd = kubeconfigInsertionIndex == kubeconfigEntries.count
 
         return HStack(spacing: 3) {
             kubeconfigDragHandle(id, label: label)
-            TextField(studioText("Kubeconfig 路径"), text: entry.path, prompt: Text("~/.kube/config"))
+            TextField(studioText("kubeconfig 路径"), text: entry.path, prompt: Text("~/.kube/config"))
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12, design: .monospaced))
                 .focused($focusedKubeconfigEntry, equals: id)
@@ -890,7 +1184,7 @@ struct StudioSettingsView: View {
             return StudioStatus(title: studioText("需要确认 kubeconfig 信任"), severity: .attention)
         }
         let count = model.contexts.count
-        return StudioStatus(title: studioText("\(count) 个 context"), severity: count == 0 ? .neutral : .healthy)
+        return StudioStatus(title: studioText("\(count) 个 Context"), severity: count == 0 ? .neutral : .healthy)
     }
 
     private var terminalSection: some View {
@@ -916,7 +1210,7 @@ struct StudioSettingsView: View {
         PanelCard {
             VStack(alignment: .leading, spacing: 9) {
                 heading(studioText("zsh 自动加载"))
-                note(studioText("在 zsh 中执行一次设置命令。之后新开的终端会加载所选 Kubernetes 环境及该 context 的认证设置。"))
+                note(studioText("在 zsh 中执行一次设置命令。之后新开的终端会加载所选 Kubernetes 环境及该 Context 的认证设置。"))
                 Button {
                     model.copy(model.files.installCommand)
                     copied = true
@@ -992,4 +1286,121 @@ struct StudioSettingsView: View {
         return status
     }
 
+}
+
+private struct RefreshIntervalControl: View {
+    let source: DesktopRefreshIntervals.Source
+    let seconds: Int
+    let save: (Int) -> Void
+
+    @State private var secondsDraft: String?
+    @FocusState private var editingSeconds: Bool
+    @GestureState private var draggedSeconds: Int?
+
+    private let thumbWidth: CGFloat = 24
+    private var identifier: String { "desktopRefreshInterval." + source.rawValue }
+    private var preview: Int { draggedSeconds ?? seconds }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(source.title)
+                Text(studioText("\(source.range.lowerBound)–\(source.range.upperBound) 秒"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(width: 174, alignment: .leading)
+
+            slider
+
+            HStack(spacing: 6) {
+                TextField(studioText("\(source.title)（秒）"), text: Binding(
+                    get: { draggedSeconds.map(String.init) ?? secondsDraft ?? String(seconds) },
+                    set: { secondsDraft = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 46)
+                .focused($editingSeconds)
+                .onSubmit { submitSeconds() }
+                .onChange(of: editingSeconds) { _, editing in
+                    if !editing { submitSeconds() }
+                }
+                .accessibilityIdentifier(identifier + ".seconds")
+                Text(studioText("秒"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private var slider: some View {
+        GeometryReader { geometry in
+            let inset = thumbWidth / 2
+            let travel = max(1, geometry.size.width - thumbWidth)
+            let filledWidth = progress(for: preview) * travel
+
+            ZStack(alignment: .leading) {
+                Capsule().fill(.quaternary)
+                    .frame(height: 4)
+                    .padding(.horizontal, inset)
+                Capsule().fill(Color.accentColor)
+                    .frame(width: filledWidth, height: 4)
+                    .offset(x: inset)
+                Color.clear
+                    .frame(width: thumbWidth, height: 16)
+                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 7.5))
+                    .offset(x: filledWidth)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($draggedSeconds) { drag, value, _ in
+                    value = seconds(at: drag, travel: travel)
+                }
+                .onEnded { drag in commit(seconds(at: drag, travel: travel)) })
+        }
+        .frame(minWidth: 52, idealWidth: 160, maxWidth: .infinity)
+        .frame(height: 28)
+        .focusable()
+        .onMoveCommand { direction in
+            switch direction {
+            case .left, .down: commit(seconds - 1)
+            case .right, .up: commit(seconds + 1)
+            default: break
+            }
+        }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { Double(preview) }, set: { commit(Int($0.rounded())) }),
+                   in: Double(source.range.lowerBound)...Double(source.range.upperBound), step: 1) {
+                Text(source.title)
+            }
+            .accessibilityValue(Text(studioText("\(preview) 秒")))
+            .accessibilityIdentifier(identifier)
+        }
+    }
+
+    private func progress(for value: Int) -> CGFloat {
+        CGFloat(value - source.range.lowerBound) / CGFloat(source.range.upperBound - source.range.lowerBound)
+    }
+
+    private func seconds(at drag: DragGesture.Value, travel: CGFloat) -> Int {
+        let inset = thumbWidth / 2
+        let startOffset = drag.startLocation.x - (inset + progress(for: seconds) * travel)
+        let grabOffset = abs(startOffset) <= inset ? startOffset : 0
+        let fraction = min(1, max(0, (drag.location.x - inset - grabOffset) / travel))
+        let span = source.range.upperBound - source.range.lowerBound
+        return source.range.lowerBound + Int((fraction * CGFloat(span)).rounded())
+    }
+
+    private func submitSeconds() {
+        if let secondsDraft, let value = Int(secondsDraft.trimmed) { commit(value) }
+        secondsDraft = nil
+    }
+
+    private func commit(_ value: Int) {
+        let bounded = source.bounded(value)
+        if bounded != seconds { save(bounded) }
+    }
 }

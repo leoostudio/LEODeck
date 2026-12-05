@@ -128,10 +128,50 @@ enum TerminalPreference: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct DesktopRefreshIntervals: Codable, Equatable, Sendable {
+    enum Source: String, CaseIterable, Identifiable {
+        case resourceList, watchReconnect, workloadRelations, podMetrics, pulse
+
+        var id: Self { self }
+
+        var title: String {
+            switch self {
+            case .resourceList: studioText("资源列表轮询")
+            case .watchReconnect: studioText("Watch 重连等待")
+            case .workloadRelations: studioText("工作负载关系刷新")
+            case .podMetrics: studioText("Pod 指标刷新")
+            case .pulse: studioText("集群概览刷新")
+            }
+        }
+
+        var defaultSeconds: Int {
+            switch self {
+            case .resourceList, .workloadRelations: 12
+            case .watchReconnect: 1
+            case .podMetrics, .pulse: 15
+            }
+        }
+
+        var range: ClosedRange<Int> {
+            self == .watchReconnect ? 1...30 : 5...300
+        }
+
+        func bounded(_ seconds: Int) -> Int { min(max(seconds, range.lowerBound), range.upperBound) }
+    }
+
+    private var secondsBySource: [String: Int] = [:]
+
+    subscript(_ source: Source) -> Int {
+        get { source.bounded(secondsBySource[source.rawValue] ?? source.defaultSeconds) }
+        set { secondsBySource[source.rawValue] = source.bounded(newValue) }
+    }
+}
+
 struct Preferences: Codable, Sendable {
     var aiModel: AIModelConfiguration?
     var aiConnectionMode: AIConnectionMode?
     var aiLocalCLI: AILocalCLIConfiguration?
+    var aiAgentCLI: AIAgentCLIConfiguration?
     var awsProfile: String?
     var contextName: String?
     var namespaces: [String: String] = [:]
@@ -150,6 +190,7 @@ struct Preferences: Codable, Sendable {
     var terminal: TerminalPreference?
     var forwardPresets: [DesktopForwardPreset]?
     var resourceColumns: [DesktopColumnLayout]?
+    var desktopRefreshIntervals: DesktopRefreshIntervals?
     var desktopSearchShortcut: DesktopSearchShortcut?
     var namespaceAliases: [DesktopNamespaceAlias]?
     var contextSettings: [DesktopContextKey: DesktopContextSettings]?
@@ -161,6 +202,7 @@ struct Preferences: Codable, Sendable {
         switch aiConnectionMode ?? .api {
         case .api: aiModel.map(AIProviderConfiguration.api)
         case .cli: aiLocalCLI.map(AIProviderConfiguration.cli)
+        case .agentCLI: aiAgentCLI.map(AIProviderConfiguration.agentCLI)
         }
     }
 
@@ -176,6 +218,24 @@ struct Preferences: Codable, Sendable {
         namespaceAliases?.last { $0.scope == scope && $0.namespace == name }?.displayName
     }
 
+    func contextAppearance(in scope: DesktopContextKey) -> DesktopScopeAppearance {
+        contextSettings?[scope]?.appearance ?? DesktopScopeAppearance()
+    }
+
+    func namespaceAppearanceOverride(for name: String, in scope: DesktopContextKey) -> DesktopScopeAppearance {
+        contextSettings?[scope]?.namespaceAppearances?[name] ?? DesktopScopeAppearance()
+    }
+
+    func styledNamespaceNames(in scope: DesktopContextKey) -> [String] {
+        contextSettings?[scope]?.namespaceAppearances?.keys.map { $0 } ?? []
+    }
+
+    func namespaceAppearance(for name: String?, in scope: DesktopContextKey) -> DesktopScopeAppearance {
+        let context = contextAppearance(in: scope)
+        guard let name else { return context }
+        return namespaceAppearanceOverride(for: name, in: scope).inheriting(context)
+    }
+
     func isContextReadOnly(_ scope: DesktopContextKey, target: String? = nil) -> Bool {
         if let target, let policy = kubeconfigReadOnlyTargets?[target] { return policy }
         if contextSettings?.contains(where: { previous, settings in
@@ -189,9 +249,14 @@ struct Preferences: Codable, Sendable {
         namespaces[context.name] ?? contextSettings?[DesktopContextKey(context, kubeconfig: kubeconfig)]?.defaultNamespace
     }
 
-    func workspaceNamespace(for context: KubernetesContext, kubeconfig: String?) -> NamespaceDefault {
+    func workspaceNamespace(for context: KubernetesContext, kubeconfig: String?,
+                            defaultUpdate: DesktopDefaultNamespaceUpdate = .unchanged) -> NamespaceDefault {
         let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
-        if let name = contextSettings?[scope]?.defaultNamespace {
+        let configured = switch defaultUpdate {
+        case .unchanged: contextSettings?[scope]?.defaultNamespace
+        case .set(let name): name
+        }
+        if let name = configured {
             return NamespaceDefault(name: name, source: .environment)
         }
         if let name = namespaces[context.name] {
@@ -314,17 +379,10 @@ struct Toolchain: Sendable {
     init(preferences: Preferences, files: EnvironmentFiles = .applicationSupport) {
         let inherited = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let directories = [
-            "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin",
-            "/usr/sbin", "/sbin", "\(home)/.local/bin", "\(home)/bin"
-        ]
-        let inheritedDirectories = (inherited["PATH"] ?? "").split(separator: ":").map(String.init)
         let overrides = [preferences.kubectlExecutable]
             .filter { !$0.trimmed.isEmpty }
             .map { URL(fileURLWithPath: Self.expand($0)).deletingLastPathComponent().path }
-        var seen = Set<String>()
-        searchPath = (overrides + inheritedDirectories + directories)
-            .filter { $0.hasPrefix("/") && seen.insert($0).inserted }
+        searchPath = Self.executableDirectories(path: inherited["PATH"], home: home, overrides: overrides)
         let configured = Self.kubeconfigPaths(preferences.kubeconfig)
         if configured.isEmpty {
             let originalPaths = inherited["KUBECONFIG"]?.split(separator: ":").map(String.init)
@@ -345,6 +403,14 @@ struct Toolchain: Sendable {
 
     static func expand(_ path: String) -> String {
         (path.trimmed as NSString).expandingTildeInPath
+    }
+
+    static func executableDirectories(path: String?, home: String, overrides: [String] = []) -> [String] {
+        let defaults = ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin",
+                        "/usr/sbin", "/sbin", "\(home)/.local/bin", "\(home)/bin"]
+        let inherited = (path ?? "").split(separator: ":").map(String.init)
+        var seen = Set<String>()
+        return (overrides + inherited + defaults).filter { $0.hasPrefix("/") && seen.insert($0).inserted }
     }
 
     static func kubeconfigPaths(_ text: String) -> [String] {
@@ -391,7 +457,11 @@ struct EnvironmentFiles {
     }
 
     func load() throws -> Preferences {
-        guard FileManager.default.fileExists(atPath: settings.path) else { return Preferences() }
+        guard FileManager.default.fileExists(atPath: settings.path) else {
+            var preferences = Preferences()
+            preferences.awsSettings = AWSPreferences(enabled: false)
+            return preferences
+        }
         return try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: settings))
     }
 

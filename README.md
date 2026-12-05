@@ -13,11 +13,17 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 - **Inspect Helm, access, and metrics.** Browse Helm releases, revisions, manifests, and values in read-only mode. Inspect RBAC bindings and check permissions. View Pod and node metrics when the cluster exposes the metrics API.
 - **Use menu bar shortcuts.** Open frequently used actions from the menu bar. Choose English, Simplified Chinese, or the system language under **Settings → General**.
 
-**Settings → General → Beta Features** lets you enable Cluster, RBAC, More Resources, Tools, and AI Assistant independently. Beta features are off by default. The built-in Pod troubleshooting steps are available with AI Assistant off.
+**Settings → Beta Features** lets you enable Cluster, RBAC, More Resources, Tools, and AI Assistant independently. Beta features are off by default. The built-in Pod troubleshooting steps are available with AI Assistant off.
+
+In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI or Claude Code installation and select **Test and Enable**. The test sends synthetic data using the CLI's existing sign-in. Codex requires a valid file-based sign-in in `~/.codex/auth.json`. Renew an expired sign-in in Terminal before testing. **Model API** offers presets for DeepSeek, OpenAI, Google Gemini, OpenRouter, Z.ai, Zhipu BigModel, and SiliconFlow. **Offline CLI** runs a local model in a network-disabled sandbox.
 
 ## Install
 
-LEO Deck 0.2.6 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG and drag **LEO Deck.app** to **Applications**. The preview uses ad hoc signing and has no Apple notarization, so macOS may block it from opening. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.6/LEO-Deck-0.2.6-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.6) · [Build from source](#build-and-launch)
+LEO Deck 0.2.7 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.7/LEO-Deck-0.2.7-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.7) · [Build from source](#build-and-launch)
+
+**Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
+
+**Can't read a cluster configuration?** Use **Add Files…** in the app’s settings to select the kubeconfig again. If macOS blocks access to the Desktop, Documents, or Downloads folder containing the file, check LEO Deck’s access under **System Settings → Privacy & Security → Files and Folders**, then retry. [Apple’s guide to file access](https://support.apple.com/en-us/guide/mac-help/mchld5a35146/mac)
 
 Install `kubectl` separately for Kubernetes features and choose a version supported by your cluster. [Install kubectl on macOS](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [Version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -28,19 +34,19 @@ Install `kubectl` separately for Kubernetes features and choose a version suppor
 | [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | List local containers when a Docker engine is running. |
 | [k9s](https://k9scli.io/topics/install/) | Open the selected context and namespace in a terminal. |
 
-LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew/bin` and `/usr/local/bin`. Use **Settings → Tools** to set the `kubectl` path and manage kubeconfig files.
+LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew/bin` and `/usr/local/bin`. Use **Settings → Cluster Connection** to set the `kubectl` path and manage kubeconfig files.
 
 ## Connect to a Kubernetes cluster
 
-1. Press `⌘,` and open **Tools**. Use **Add Files…** to select kubeconfig files, or add or paste paths into the list. Drag the rows into load order and choose **Save and Scan Again**. With the list empty, the app uses its inherited `KUBECONFIG` or defaults to `~/.kube/config`. If a context requires trust review, check the listed configuration sources and credential plugins in **Tools** before approving the connection. Credential plugins can run local commands.
+1. Press `⌘,` and open **Cluster Connection**. Use **Add Files…** to select kubeconfig files, or add or paste paths into the list. Drag the rows into load order and choose **Save and Scan Again**. With the list empty, the app uses its inherited `KUBECONFIG` or defaults to `~/.kube/config`. If a context requires trust review, check the listed configuration sources and credential plugins in **Cluster Connection** before approving the connection. Credential plugins can run local commands.
 2. In the workspace toolbar, choose a **Context** and **Namespace**, then select a resource such as **Pods**.
-3. In **Settings → Environment**, select a context to set its display name, namespace aliases, or default namespace for new workspaces. Enable **Read-only Context** to restrict actions in LEO Deck and stop its active port forwards for that target. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
+3. In **Settings → Environment**, select a Context card to edit its display name, color, icon, namespace aliases, or default namespace for new workspaces. Save the environment to apply the changes. Enable **Read-only Context** to restrict actions in LEO Deck and stop its active port forwards for that target. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
 
-### EKS integration
+### AWS authentication
 
-Open **Settings → EKS Integration** to set the AWS CLI path, refresh discovered profiles, and choose an optional integration default. LEO Deck detects contexts that use `aws eks get-token`. For a custom AWS credential wrapper, select the context and enable the integration manually.
+Open **Settings → AWS Authentication** and enable the integration to set the AWS CLI path, refresh discovered profiles, and choose an optional integration default. LEO Deck detects contexts that use `aws eks get-token`. For a custom AWS credential wrapper, select the context and enable the integration manually.
 
-For an AWS context, the Profile pinned in kubeconfig takes priority. Otherwise, choose a Profile for that context, inherit the integration default, or use your local credential chain. The SSO action copies a login command for the effective Profile and opens your preferred terminal. Paste the command to sign in. Existing default Profiles and AWS CLI paths move to this settings page on upgrade.
+For an AWS context, the Profile pinned in kubeconfig takes priority. Otherwise, choose a Profile for that context, inherit the integration default, or use your local credential chain. The SSO action copies a login command for the effective Profile and opens your preferred terminal. Paste the command to sign in. Existing installations keep their AWS authentication behavior and saved profiles. New installations start with the integration off.
 
 ### Troubleshooting
 
@@ -88,11 +94,15 @@ To also verify against a disposable, ready kind cluster without the AWS CLI, run
 
 ### Apple Silicon DMG
 
+Before packaging for the first time, use Python 3.9 or later to install `dmgbuild` in a local virtual environment.
+
 ```sh
+python3 -m venv .build/dmg-tools
+.build/dmg-tools/bin/python -m pip install dmgbuild==1.6.5
 ./scripts/package-arm64.command
 ```
 
-The script builds the `arm64` Release app, verifies its architecture and ad hoc signature, and writes `.build/Distribution/LEO Deck-<version>-arm64.dmg`. An installer for public distribution should go through Developer ID signing and Apple notarization.
+The script builds the `arm64` Release app, verifies its architecture and ad hoc signature, and writes the DMG and a `-preview.png` installer window preview to `.build/Distribution`. Set `LEODECK_DMG_OUTPUT_DIR` to use another output directory. An installer for public distribution should go through Developer ID signing and Apple notarization.
 
 ## Project layout
 

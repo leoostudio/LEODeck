@@ -13,11 +13,17 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 - **查看 Helm、权限和指标。** 以只读方式浏览 Helm Release、修订历史、清单和 values。可查看 RBAC 绑定、检查权限，并在集群提供指标 API 时查看 Pod 和节点指标。
 - **菜单栏快操作。** 从菜单栏访问常用操作。在**设置 → 通用**中可选择简体中文、英文或跟随系统。
 
-集群、RBAC、更多资源、工具和 AI 助手默认关闭，可在**设置 → 通用 → Beta 功能**中分别开启。AI 助手关闭时仍可使用内置的 Pod 排查步骤。
+集群、RBAC、更多资源、工具和 AI 助手默认关闭，可在**设置 → Beta 功能**中分别开启。AI 助手关闭时仍可使用内置的 Pod 排查步骤。
+
+在**设置 → AI 助手 → 联网 CLI** 中选择检测到的 Codex CLI 或 Claude Code，然后点**测试并启用**。测试会复用 CLI 的登录状态，只发送模拟数据。Codex 需要保存在 `~/.codex/auth.json` 中的有效文件凭据。登录过期后，请先在终端重新登录，再进行测试。**模型 API** 提供 DeepSeek、OpenAI、Google Gemini、OpenRouter、Z.ai、智谱 BigModel 和硅基流动预设。**离线 CLI** 在断网沙箱中运行本地模型。
 
 ## 安装
 
-LEO Deck 0.2.6 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG 后将 **LEO Deck.app** 拖到**应用程序**。测试版采用临时签名，未经 Apple 公证，macOS 可能阻止打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.6/LEO-Deck-0.2.6-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.6) · [从源码构建](#构建和运行)
+LEO Deck 0.2.7 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.7/LEO-Deck-0.2.7-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.7) · [从源码构建](#构建和运行)
+
+**首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
+
+**连接集群时无法读取配置？** 先用应用设置里的**添加文件…**重新选择 kubeconfig。如果 macOS 阻止访问配置所在的「桌面」「文稿」或「下载」，到「系统设置 → 隐私与安全 → 文件和文件夹」检查 LEO Deck 对该目录的授权，再重试。[Apple 文件访问指南](https://support.apple.com/zh-cn/guide/mac-help/mchld5a35146/mac)
 
 Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS 安装指南](https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/) · [版本兼容规则](https://kubernetes.io/releases/version-skew-policy/#kubectl)
 
@@ -28,19 +34,19 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 | [Docker CLI](https://docs.docker.com/desktop/setup/install/mac-install/) | 在 Docker 引擎运行时查看本地容器。 |
 | [k9s](https://k9scli.io/topics/install/) | 在终端打开所选的上下文和命名空间。 |
 
-应用会从进程的 `PATH` 以及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见位置查找工具。可在**设置 → 工具**中指定 `kubectl` 路径和管理 kubeconfig 文件。
+应用会从进程的 `PATH` 以及 `/opt/homebrew/bin`、`/usr/local/bin` 等常见位置查找工具。可在**设置 → 集群连接**中指定 `kubectl` 路径和管理 kubeconfig 文件。
 
 ## 连接 Kubernetes 集群
 
-1. 按 `⌘,` 打开设置，进入**工具**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。如果 Context 需要信任确认，请先在**工具**中核对列出的配置来源与凭据插件，再允许连接。凭据插件可以执行本地命令。
+1. 按 `⌘,` 打开设置，进入**集群连接**。点按**添加文件…**并选择 kubeconfig 文件，或添加、粘贴路径。拖动列表项调整加载顺序，再点按**保存并重新检测**。列表为空时，应用读取进程继承的 `KUBECONFIG`，默认路径为 `~/.kube/config`。如果 Context 需要信任确认，请先在**集群连接**中核对列出的配置来源与凭据插件，再允许连接。凭据插件可以执行本地命令。
 2. 在工作台工具栏选择 **Context** 和 **Namespace**，然后打开 **Pods** 等资源列表。
-3. 在**设置 → 环境**中选择 Context，可设置其显示名称、命名空间别名，以及新工作台的默认命名空间。开启**此 Context 只读**可限制 LEO Deck 内的操作，并停止应用对该目标的端口转发。集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
+3. 在**设置 → 环境**中点选 Context 卡片，可设置其显示名称、颜色、图标、命名空间别名，以及新工作台的默认命名空间，点按「保存环境」后应用。开启**此 Context 只读**可限制 LEO Deck 内的操作，并停止应用对该目标的端口转发。集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
 
-### EKS 集成
+### AWS 认证
 
-打开**设置 → EKS 集成**配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
+打开**设置 → AWS 认证**并开启集成，即可配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
 
-kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile、继承集成默认值，或使用本机凭据链。SSO 按钮会复制对应 Profile 的登录命令并打开首选终端，粘贴即可登录。升级时，原有的默认 Profile 和 AWS CLI 路径会迁移至此设置页。
+kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile、继承集成默认值，或使用本机凭据链。SSO 按钮会复制对应 Profile 的登录命令并打开首选终端，粘贴即可登录。已有安装保留原有认证行为和已保存的 Profile。新安装默认关闭 AWS 认证。
 
 ### 常见问题
 
@@ -88,11 +94,15 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 
 ### Apple 芯片 DMG
 
+首次打包时，用 Python 3.9 或更新版本安装 `dmgbuild` 到项目的本地虚拟环境。
+
 ```sh
+python3 -m venv .build/dmg-tools
+.build/dmg-tools/bin/python -m pip install dmgbuild==1.6.5
 ./scripts/package-arm64.command
 ```
 
-脚本会构建 `arm64` Release 应用、校验架构和临时签名，并生成 `.build/Distribution/LEO Deck-<version>-arm64.dmg`。面向公众分发的安装包应进行 Developer ID 签名和 Apple 公证。
+脚本会构建 `arm64` Release 应用、校验架构和临时签名，并在 `.build/Distribution` 生成 DMG 和 `-preview.png` 安装窗口预览。可用 `LEODECK_DMG_OUTPUT_DIR` 指定输出目录。面向公众分发的安装包应进行 Developer ID 签名和 Apple 公证。
 
 ## 项目结构
 

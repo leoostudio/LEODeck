@@ -172,7 +172,8 @@ struct DesktopLogView: View {
     @Binding var colorMode: PodLogColorMode
     let findRequest: Int
     let searchFocusChanged: (Bool) -> Void
-    let analyzeLog: ((String, [Int]?) -> Void)?
+    let attachLog: ((String, [Int]?) -> Void)?
+    let aiBrand: AIProviderBrand?
     var issueToReveal: DesktopLogSession.Issue?
     var dismissIssue: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
@@ -204,7 +205,7 @@ struct DesktopLogView: View {
         let selectedLog = selection.flatMap { selection in
             Range(selection.range, in: shown).flatMap { shown[$0] == selection.text ? selection : nil }
         }
-        let analyzeTitle = selectedLog == nil ? studioText("分析最近日志…") : studioText("分析选中日志…")
+        let attachTitle = selectedLog == nil ? studioText("附加最近日志到诊断") : studioText("附加选中日志到诊断")
         let citationRanges = session.citationRanges
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
@@ -245,21 +246,21 @@ struct DesktopLogView: View {
                     if session.running { session.stop() } else { session.start(keepingOutput: true) }
                 }
                 .disabled(!session.isInScope)
-                if let analyzeLog {
+                if let attachLog {
                     Button {
                         if let selectedLog, let lines = sourceLines(for: selectedLog, in: shown,
                                                                     filtered: filtering && !showingCitation ? matches.map(\.offset) : nil) {
-                            analyzeLog(selectedLog.text, lines)
+                            attachLog(selectedLog.text, lines)
                         } else {
-                            analyzeLog(session.output, nil)
+                            attachLog(session.output, nil)
                         }
                     } label: {
-                        Image(systemName: "sparkles")
+                        AIProviderMark(brand: aiBrand, fallback: "paperclip")
                     }
                     .disabled(!session.isInScope || session.target.uid?.isEmpty != false || session.output.isEmpty)
-                    .help(analyzeTitle)
-                    .accessibilityLabel(analyzeTitle)
-                    .accessibilityIdentifier("desktopAnalyzeLogs")
+                    .help(attachTitle)
+                    .accessibilityLabel(attachTitle)
+                    .accessibilityIdentifier("desktopAttachLogsToAssistant")
                 }
             }
             HStack {

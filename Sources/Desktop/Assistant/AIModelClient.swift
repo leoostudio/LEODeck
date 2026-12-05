@@ -27,14 +27,15 @@ struct AIModelConfiguration: Codable, Equatable, Sendable {
 }
 
 enum AIConnectionMode: String, CaseIterable, Codable, Identifiable, Sendable {
-    case api, cli
+    case agentCLI, api, cli
 
     var id: Self { self }
 
     var title: String {
         switch self {
+        case .agentCLI: studioText("联网 CLI")
         case .api: studioText("模型 API")
-        case .cli: studioText("本地 CLI")
+        case .cli: studioText("离线 CLI")
         }
     }
 }
@@ -42,18 +43,36 @@ enum AIConnectionMode: String, CaseIterable, Codable, Identifiable, Sendable {
 enum AIProviderConfiguration: Equatable, Sendable {
     case api(AIModelConfiguration)
     case cli(AILocalCLIConfiguration)
+    case agentCLI(AIAgentCLIConfiguration)
 
     var mode: AIConnectionMode {
         switch self {
+        case .agentCLI: .agentCLI
         case .api: .api
         case .cli: .cli
+        }
+    }
+
+    var brand: AIProviderBrand? {
+        switch self {
+        case .api(let configuration): AIAPIPreset.matching(configuration.endpoint.absoluteString)?.brand
+        case .agentCLI(let configuration): configuration.tool.brand
+        case .cli: nil
+        }
+    }
+
+    var providerName: String? {
+        switch self {
+        case .api(let configuration): AIAPIPreset.matching(configuration.endpoint.absoluteString)?.title
+        case .agentCLI(let configuration): configuration.tool.title
+        case .cli: nil
         }
     }
 
     var isReady: Bool {
         switch self {
         case .api(let configuration): configuration.credentialID != nil
-        case .cli: true
+        case .cli, .agentCLI: true
         }
     }
 
@@ -63,6 +82,9 @@ enum AIProviderConfiguration: Equatable, Sendable {
             return AIChatCompletionsClient(configuration: configuration, key: try AIModelCredentials.read(configuration))
         case .cli(let configuration):
             return AILocalCLIClient(configuration: configuration)
+        case .agentCLI(let configuration):
+            try configuration.validate()
+            return AIAgentCLIClient(configuration: configuration)
         }
     }
 }
@@ -73,6 +95,7 @@ enum AIModelError: LocalizedError, Equatable {
     case requestTooLarge, invalidResponse, incompleteResponse, invalidDiagnosis
     case invalidCLIExecutable, invalidCLIArguments, invalidCLIModel, cliIsolationUnavailable
     case cliFailed(Int32), cliInvalidOutput, cliTimedOut
+    case agentCLIUnsupported, agentCLIUntrusted, agentCLIChanged, agentCLILogin(AIAgentCLI), agentCLIFailed(AIAgentCLI, Int32)
 
     var errorDescription: String? {
         switch self {
@@ -99,6 +122,13 @@ enum AIModelError: LocalizedError, Equatable {
         case .cliFailed(let code): studioText("本地 CLI 运行失败（退出状态 \(code)）。请检查模型、参数和隔离要求。")
         case .cliInvalidOutput: studioText("本地 CLI 未返回有效的文本，或输出超出大小限制。")
         case .cliTimedOut: studioText("本地 CLI 推理超时。")
+        case .agentCLIUnsupported: studioText("此 CLI 安装不支持所需的非交互模式。请更新到官方 macOS 原生版本后重试。")
+        case .agentCLIUntrusted: studioText("无法验证 CLI 的官方签名。请安装供应商签名的 macOS 版本后重试。")
+        case .agentCLIChanged: studioText("CLI 安装已移动、更新或移除。请在 AI 设置中重新检测并测试。")
+        case .agentCLILogin(.codex): studioText("请在终端使用 Codex 的文件凭据模式重新登录，确认凭据保存在 ~/.codex/auth.json 后再测试。也可改用模型 API。")
+        case .agentCLILogin(.claude): studioText("请在终端打开 claude，使用 /login 登录后重新测试。")
+        case .agentCLILogin(let tool): studioText("请先在终端登录 \(tool.title)，然后重新测试。")
+        case .agentCLIFailed(let tool, let code): studioText("\(tool.title) 运行失败（退出状态 \(code)）。请检查登录状态和网络，然后重新测试。")
         }
     }
 }

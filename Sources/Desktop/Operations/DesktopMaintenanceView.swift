@@ -601,16 +601,26 @@ private struct DesktopSessionTargetPicker: View {
 }
 
 struct DesktopSessionPane: View {
+    private enum TabTitles { case all, selected, compact }
+
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var maintenance: MaintenanceSessions
+    let openAISettings: () -> Void
     var expandedPane = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.pixelLength) private var pixelLength
     @State private var choosingTarget: DesktopSessionTargetChoice?
     @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopResourceRow)?
     @State private var launchError: String?
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
+    private var showsAssistantTab: Bool { workspace.isAssistantOpen && workspace.compactSessionLayout }
+    private var selectedTabID: String {
+        showsAssistantTab && workspace.assistantTabSelected ? "aiAssistant" : workspace.sessionTab.rawValue
+    }
 
     var body: some View {
         if workspace.sessionPaneExpanded == expandedPane {
@@ -623,30 +633,45 @@ struct DesktopSessionPane: View {
     }
 
     private var content: some View {
-        VStack(spacing: 0) {
-            sessionBar
-            Divider()
-            switch workspace.sessionTab {
-            case .terminal:
-                launchBar([.container(.shell), .container(.attach)])
-                DesktopContainerPane(workspace: workspace)
-            case .localTerminal:
-                DesktopLocalTerminalPane(workspace: workspace)
-            case .logs:
-                if workspace.logs.isEmpty {
-                    ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
-                                           description: Text(studioText("从 Pod 检查器打开当前或上次容器日志。")))
-                } else { DesktopLogPane(workspace: workspace, colorMode: Binding(
-                    get: { workbench.podLogColor }, set: workbench.setPodLogColor
-                )) }
-            case .forwards:
-                launchBar([.forward])
-                DesktopForwardPresets(workspace: workspace, workbench: workbench)
-                DesktopForwardSessionList(workspace: workspace, maintenance: maintenance)
-            case .activity:
-                MaintenanceActivity(maintenance: maintenance, findRequest: workspace.activityFindRequest,
-                                    requestedDetail: requestedActivityDetail,
-                                    searchFocusChanged: { workspace.activitySearchFocused = $0 })
+        GeometryReader { geometry in
+            let width = max(0, geometry.size.width)
+            let sideBySide = workspace.isAssistantOpen && !workspace.compactSessionLayout
+            let sessionWidth = sideBySide ? floor(width / 2) : width
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    sessionBar.frame(width: sessionWidth)
+                    if sideBySide { assistantBar }
+                }
+                ZStack(alignment: .leading) {
+                    // Keep the log view mounted when switching tabs so its selection and scroll position survive.
+                    sessionContent
+                        .frame(width: sessionWidth)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .opacity(workspace.isSessionContentVisible ? 1 : 0)
+                        .disabled(!workspace.isSessionContentVisible)
+                        .allowsHitTesting(workspace.isSessionContentVisible)
+                        .accessibilityHidden(!workspace.isSessionContentVisible)
+                    if workspace.isAssistantOpen {
+                        DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
+                                               openSettings: openAISettings)
+                            .frame(width: sideBySide ? width - sessionWidth : width)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                            .opacity(workspace.isAssistantVisible ? 1 : 0)
+                            .disabled(!workspace.isAssistantVisible)
+                            .allowsHitTesting(workspace.isAssistantVisible)
+                            .accessibilityHidden(!workspace.isAssistantVisible)
+                    }
+                }
+            }
+            .overlay(alignment: .leading) {
+                if sideBySide {
+                    Rectangle()
+                        .fill(contrast == .increased ? palette.muted : palette.border)
+                        .frame(width: pixelLength)
+                        .offset(x: sessionWidth)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -661,51 +686,144 @@ struct DesktopSessionPane: View {
         }
     }
 
+    private var sessionContent: some View {
+        VStack(spacing: 0) {
+            switch workspace.sessionTab {
+            case .terminal:
+                launchBar([.container(.shell), .container(.attach)])
+                DesktopContainerPane(workspace: workspace)
+            case .localTerminal:
+                DesktopLocalTerminalPane(workspace: workspace)
+            case .logs:
+                if workspace.logs.isEmpty {
+                    ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
+                                           description: Text(studioText("从 Pod 检查器打开当前或上次容器日志。")))
+                } else {
+                    DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider?.brand, colorMode: Binding(
+                        get: { workbench.podLogColor }, set: workbench.setPodLogColor
+                    ))
+                }
+            case .forwards:
+                launchBar([.forward])
+                DesktopForwardPresets(workspace: workspace, workbench: workbench)
+                DesktopForwardSessionList(workspace: workspace, maintenance: maintenance)
+            case .activity:
+                MaintenanceActivity(maintenance: maintenance, findRequest: workspace.activityFindRequest,
+                                    requestedDetail: requestedActivityDetail,
+                                    searchFocusChanged: { workspace.activitySearchFocused = $0 })
+            }
+        }
+    }
+
+    private var assistantBar: some View {
+        HStack {
+            AIProviderLabel(title: workbench.preferences.aiProvider?.providerName ?? studioText("AI 助手"),
+                            brand: workbench.preferences.aiProvider?.brand)
+                .font(.caption.weight(.semibold))
+            Spacer(minLength: 0)
+            Button(action: workspace.hideAssistant) {
+                Label(studioText("收起 AI 助手"), systemImage: "xmark").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help(studioText("收起 AI 助手"))
+            .accessibilityIdentifier("desktopAssistantCollapse")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: DesktopSessionBarButtonStyle.controlSize + 10)
+        .background(palette.surface)
+        .overlay(alignment: .bottom) { Divider().accessibilityHidden(true) }
+    }
+
     private var requestedActivityDetail: MaintenanceRecord.ID? {
         guard case .activity(let id)? = workspace.sessionIssueDetail else { return nil }
         return id
     }
 
     private var sessionBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             ViewThatFits(in: .horizontal) {
-                sessionTabs(showAllTitles: true).frame(minWidth: 650, alignment: .leading).fixedSize()
-                sessionTabs(showAllTitles: false)
+                sessionTabs(.all).fixedSize(horizontal: true, vertical: false)
+                sessionTabs(.selected).fixedSize(horizontal: true, vertical: false)
+                sessionTabs(.compact).fixedSize(horizontal: true, vertical: false)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        sessionTabs(.compact)
+                    }
+                    .frame(height: DesktopSessionBarButtonStyle.controlSize)
+                    .onChange(of: selectedTabID, initial: true) { _, tab in
+                        proxy.scrollTo(tab)
+                    }
+                }
             }
             Spacer(minLength: 0)
+            sessionBarActions
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background {
+            ZStack {
+                if reduceTransparency {
+                    palette.surface
+                } else {
+                    Rectangle().fill(.regularMaterial)
+                }
+                LinearGradient(colors: [palette.well.opacity(0.68), palette.surface.opacity(0.28)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(contrast == .increased ? palette.muted : palette.border)
+                .frame(height: pixelLength)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopSessionBar")
+    }
+
+    private var sessionBarActions: some View {
+        HStack(spacing: 2) {
             let expandTitle = expandedPane ? studioText("还原会话区") : studioText("展开会话区")
-            Button { workspace.sessionPaneExpanded.toggle() } label: {
+            Button {
+                if !workspace.sessionsVisible { workspace.sessionsVisible = true }
+                workspace.sessionPaneExpanded.toggle()
+            } label: {
                 Label(expandTitle, systemImage: expandedPane ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .labelStyle(.iconOnly)
             }
             .help(expandTitle)
+            .accessibilityIdentifier("desktopSessionExpand")
             Button(action: workspace.hideSessions) {
                 Label(studioText("收起会话区"), systemImage: "chevron.down").labelStyle(.iconOnly)
             }
             .help(studioText("收起会话区"))
+            .accessibilityIdentifier("desktopSessionCollapse")
         }
-        .buttonStyle(.borderless)
-        .controlSize(.small)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(palette.surface)
-        .accessibilityIdentifier("desktopSessionBar")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(palette.muted)
+        .buttonStyle(DesktopSessionBarButtonStyle())
+        .fixedSize()
     }
 
-    private func sessionTabs(showAllTitles: Bool) -> some View {
+    private func sessionTabs(_ titles: TabTitles) -> some View {
         let failedCount = maintenance.failedForwards.count
         let failedRecords = maintenance.records.count(where: \.failed)
         return HStack(spacing: 2) {
             ForEach(DesktopSessionTab.allCases) { tab in
-                let selected = workspace.sessionTab == tab
-                let showsTitle = showAllTitles || selected
+                let selected = workspace.sessionTab == tab && !(showsAssistantTab && workspace.assistantTabSelected)
+                let showsTitle = titles == .all || selected || (showsAssistantTab && tab == .logs)
                 Button { workspace.sessionTab = tab } label: {
                     HStack(spacing: 4) {
                         Image(systemName: tab.symbol)
                             .foregroundStyle(tab.tint(in: palette))
                             .accessibilityLabel(tab.title)
                             .accessibilityHidden(showsTitle)
-                        if showsTitle { Text(tab.shortTitle).accessibilityLabel(tab.title) }
+                        if showsTitle {
+                            Text(titles == .compact ? tab.compactTitle : tab.shortTitle)
+                                .accessibilityLabel(tab.title)
+                        }
                         if tab == .logs, let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
                             DesktopLogConnectionMark(session: log, compact: true)
                         }
@@ -731,19 +849,28 @@ struct DesktopSessionPane: View {
                     .foregroundStyle(selected ? palette.ink : palette.muted)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                    .padding(.horizontal, showAllTitles ? 7 : 5)
-                    .frame(minWidth: 26, minHeight: 27)
-                    .contentShape(Rectangle())
-                    .background(selected ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 5))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 5)
-                            .strokeBorder(selected ? palette.reference.opacity(0.38) : .clear)
-                            .allowsHitTesting(false)
-                    }
+                    .padding(.horizontal, titles == .all ? 7 : 5)
                 }
+                .buttonStyle(DesktopSessionBarButtonStyle(selected: selected))
                 .help(tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("desktopSessionTab.\(tab.symbol)")
+                .id(tab.rawValue)
+            }
+            if showsAssistantTab {
+                let selected = workspace.assistantTabSelected
+                Button(action: workspace.selectAssistantTab) {
+                    AIProviderLabel(title: studioText("AI 助手"), brand: workbench.preferences.aiProvider?.brand)
+                        .foregroundStyle(selected ? palette.ink : palette.muted)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                }
+                .buttonStyle(DesktopSessionBarButtonStyle(selected: selected))
+                .help(studioText("AI 助手"))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("desktopSessionTab.aiAssistant")
+                .id("aiAssistant")
             }
         }
         .accessibilityElement(children: .contain)
@@ -788,6 +915,47 @@ struct DesktopSessionPane: View {
     }
 }
 
+private struct DesktopSessionBarButtonStyle: ButtonStyle {
+    static let controlSize: CGFloat = 28
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        ButtonBody(configuration: configuration, selected: selected)
+    }
+
+    private struct ButtonBody: View {
+        let configuration: Configuration
+        let selected: Bool
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.colorSchemeContrast) private var contrast
+        @State private var hovered = false
+
+        private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+        private var fill: Color {
+            if selected {
+                return palette.reference.opacity(configuration.isPressed ? 0.26 : hovered ? 0.19 : 0.13)
+            }
+            return palette.ink.opacity(configuration.isPressed ? 0.13 : hovered ? 0.07 : 0)
+        }
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 7)
+            configuration.label
+                .frame(minWidth: DesktopSessionBarButtonStyle.controlSize, minHeight: DesktopSessionBarButtonStyle.controlSize)
+                .background(fill, in: shape)
+                .overlay {
+                    if selected {
+                        shape.strokeBorder(palette.reference.opacity(contrast == .increased ? 0.8 : 0.32))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
 private extension DesktopSessionTab {
     var title: String { self == .terminal ? studioText("容器终端") : StudioTranslations.lookup(rawValue) }
 
@@ -797,6 +965,14 @@ private extension DesktopSessionTab {
         case .forwards: studioText("转发")
         case .activity: studioText("记录")
         default: title
+        }
+    }
+
+    var compactTitle: String {
+        switch self {
+        case .terminal: studioText("容器")
+        case .localTerminal: studioText("本地")
+        default: shortTitle
         }
     }
 

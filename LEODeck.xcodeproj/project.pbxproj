@@ -21,6 +21,9 @@
         00000000000000000000022A /* DesktopAIAssistant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000229; };
         00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022B; };
         00000000000000000000022E /* AILocalCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022D; };
+        0000000000000000000002B6 /* AIProviderMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B5; };
+        0000000000000000000002B4 /* AIAgentCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B3; };
+        0000000000000000000002B2 /* AIProviderCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B1; };
         00000000000000000000017D /* KubernetesConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000017C; };
         000000000000000000000105 /* DesktopSearchShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000115; };
         000000000000000000000015 /* CommandRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000025; };
@@ -54,6 +57,7 @@
         0000000000000000000000C3 /* DesktopMaintenanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D3; };
         0000000000000000000000C4 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D4; };
         0000000000000000000000C5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000160; };
+        0000000000000000000002B8 /* AIProviderIcons-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B7; };
         0000000000000000000000C6 /* DeckBrand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000161; };
         0000000000000000000000C8 /* StudioLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D8; };
         0000000000000000000000C9 /* StudioLocalizedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D9; };
@@ -113,6 +117,9 @@
         000000000000000000000229 /* DesktopAIAssistant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistant.swift; sourceTree = "<group>"; };
         00000000000000000000022B /* DesktopAIAssistantView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistantView.swift; sourceTree = "<group>"; };
         00000000000000000000022D /* AILocalCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AILocalCLIClient.swift; sourceTree = "<group>"; };
+        0000000000000000000002B5 /* AIProviderMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderMark.swift; sourceTree = "<group>"; };
+        0000000000000000000002B3 /* AIAgentCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAgentCLIClient.swift; sourceTree = "<group>"; };
+        0000000000000000000002B1 /* AIProviderCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderCatalog.swift; sourceTree = "<group>"; };
         000000000000000000000224 /* DesktopContainerSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopContainerSession.swift; sourceTree = "<group>"; };
         00000000000000000000017C /* KubernetesConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubernetesConnection.swift; sourceTree = "<group>"; };
         000000000000000000000115 /* DesktopSearchShortcut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSearchShortcut.swift; sourceTree = "<group>"; };
@@ -147,6 +154,7 @@
         0000000000000000000000D3 /* DesktopMaintenanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMaintenanceView.swift; sourceTree = "<group>"; };
         0000000000000000000000D4 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
         000000000000000000000160 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+        0000000000000000000002B7 /* AIProviderIcons-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "AIProviderIcons-LICENSE.txt"; sourceTree = "<group>"; };
         000000000000000000000161 /* DeckBrand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeckBrand.swift; sourceTree = "<group>"; };
         0000000000000000000000D6 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         0000000000000000000000D8 /* StudioLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLanguage.swift; sourceTree = "<group>"; };
@@ -254,6 +262,9 @@
                 000000000000000000000229 /* DesktopAIAssistant.swift */,
                 00000000000000000000022B /* DesktopAIAssistantView.swift */,
                 00000000000000000000022D /* AILocalCLIClient.swift */,
+                0000000000000000000002B5 /* AIProviderMark.swift */,
+                0000000000000000000002B3 /* AIAgentCLIClient.swift */,
+                0000000000000000000002B1 /* AIProviderCatalog.swift */,
             );
             path = Assistant;
             sourceTree = "<group>";
@@ -494,6 +505,7 @@
             children = (
                 0000000000000000000000D4 /* AppIcon.icns */,
                 000000000000000000000160 /* Assets.xcassets */,
+                0000000000000000000002B7 /* AIProviderIcons-LICENSE.txt */,
                 0000000000000000000000D6 /* Info.plist */,
                 0000000000000000000000D7 /* StudioEnglish.json */,
             );
@@ -542,6 +554,7 @@
             buildActionMask = 2147483647;
             files = (0000000000000000000000C4 /* AppIcon.icns in Resources */,
                      0000000000000000000000C5 /* Assets.xcassets in Resources */,
+                     0000000000000000000002B8 /* AIProviderIcons-LICENSE.txt in Resources */,
                      0000000000000000000000C7 /* StudioEnglish.json in Resources */);
             runOnlyForDeploymentPostprocessing = 0;
         };
@@ -564,6 +577,9 @@
                 00000000000000000000022A /* DesktopAIAssistant.swift in Sources */,
                 00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */,
                 00000000000000000000022E /* AILocalCLIClient.swift in Sources */,
+                0000000000000000000002B6 /* AIProviderMark.swift in Sources */,
+                0000000000000000000002B4 /* AIAgentCLIClient.swift in Sources */,
+                0000000000000000000002B2 /* AIProviderCatalog.swift in Sources */,
                 000000000000000000000225 /* DesktopContainerSession.swift in Sources */,
                 00000000000000000000017D /* KubernetesConnection.swift in Sources */,
                 000000000000000000000105,
@@ -667,11 +683,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 8;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.6;
+                MARKETING_VERSION = 0.2.7;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -683,11 +699,11 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 8;
+                CURRENT_PROJECT_VERSION = 9;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.6;
+                MARKETING_VERSION = 0.2.7;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
