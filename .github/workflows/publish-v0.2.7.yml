@@ -32,8 +32,20 @@ jobs:
           set -euo pipefail
           git checkout --detach "$RELEASE_COMMIT"
           cp ".github/release-notes-v$VERSION.md" "$RUNNER_TEMP/leodeck-release-notes.md"
-          xcodebuild -version
-          ./scripts/test-maintenance.command
+          toolchain=$(xcodebuild -version | tr '\n' ' ')
+          printf 'Toolchain: %s\n' "$toolchain"
+          test_log="$RUNNER_TEMP/leodeck-smoke.log"
+          if ./scripts/test-maintenance.command > "$test_log" 2>&1; then
+            cat "$test_log"
+          else
+            status=$?
+            cat "$test_log"
+            diagnostics=$(grep -E 'error:|^FAIL|Fatal error:' "$test_log" | awk '!seen[$0]++ && ++count <= 8' || true)
+            while IFS= read -r diagnostic; do
+              printf '::error::%s\n' "${diagnostic//%/%25}"
+            done <<< "${diagnostics:-Smoke tests exited with status $status ($toolchain)}"
+            exit "$status"
+          fi
       - name: Build and verify the Apple Silicon disk image
         run: |
           set -euo pipefail
