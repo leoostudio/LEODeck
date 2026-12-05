@@ -1,0 +1,83 @@
+name: Publish LEO Deck 0.2.7 preview
+run-name: Publish LEO Deck 0.2.7 preview
+
+"on":
+  push:
+    branches: [codex/publish-v0.2.7]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-leodeck-v0.2.7
+  cancel-in-progress: false
+
+env:
+  VERSION: 0.2.7
+  RELEASE_COMMIT: 3ab60c5562c13b0f98ccad8df4ce99d7b34a066d
+
+jobs:
+  publish:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select and test the release source
+        env:
+          LEODECK_CLI_SANDBOX_REQUIRED: '1'
+        run: |
+          set -euo pipefail
+          git checkout --detach "$RELEASE_COMMIT"
+          cp ".github/release-notes-v$VERSION.md" "$RUNNER_TEMP/leodeck-release-notes.md"
+          xcodebuild -version
+          ./scripts/test-maintenance.command
+      - name: Build and verify the Apple Silicon disk image
+        run: |
+          set -euo pipefail
+          python3 -m venv .build/dmg-tools
+          .build/dmg-tools/bin/python -m pip install --disable-pip-version-check dmgbuild==1.6.5
+          build_log="$RUNNER_TEMP/leodeck-package.log"
+          if ./scripts/package-arm64.command > "$build_log" 2>&1; then
+            tail -n 25 "$build_log"
+          else
+            status=$?
+            tail -n 100 "$build_log"
+            diagnostics=$(grep -E 'error:|hdiutil:.*failed' "$build_log" | awk '!seen[$0]++ && ++count <= 8' || true)
+            while IFS= read -r diagnostic; do
+              printf '::error::%s\n' "${diagnostic//%/%25}"
+            done <<< "${diagnostics:-Release packaging exited with status $status}"
+            exit "$status"
+          fi
+          asset="$RUNNER_TEMP/LEO-Deck-$VERSION-arm64.dmg"
+          cp ".build/Distribution/LEO Deck-$VERSION-arm64.dmg" "$asset"
+          digest=$(shasum -a 256 "$asset" | cut -d ' ' -f 1)
+          printf '\n**DMG SHA-256**\n\n`%s`\n' "$digest" >> "$RUNNER_TEMP/leodeck-release-notes.md"
+          printf 'DMG SHA-256: %s\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload and publish the GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          asset="LEO-Deck-$VERSION-arm64.dmg"
+          repo="$GITHUB_REPOSITORY"
+          title="LEO Deck $VERSION · Public Preview / 公开测试版"
+          notes="$RUNNER_TEMP/leodeck-release-notes.md"
+          if existing=$(gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease,targetCommitish); then
+            jq -e --arg commit "$RELEASE_COMMIT" '.isDraft and .isPrerelease and .targetCommitish == $commit' <<< "$existing"
+            gh release edit "$tag" --repo "$repo" --title "$title" --notes-file "$notes"
+            gh release upload "$tag" "$RUNNER_TEMP/$asset" --repo "$repo" --clobber
+          else
+            gh release create "$tag" "$RUNNER_TEMP/$asset" --repo "$repo" --target "$RELEASE_COMMIT" \
+              --draft --prerelease --latest=false --title "$title" --notes-file "$notes"
+          fi
+          size=$(stat -f %z "$RUNNER_TEMP/$asset")
+          gh release view "$tag" --repo "$repo" --json isDraft,isPrerelease,assets \
+            | jq -e --arg asset "$asset" --argjson size "$size" \
+                '.isDraft and .isPrerelease and any(.assets[]; .name == $asset and .size == $size)'
+          gh release edit "$tag" --repo "$repo" --draft=false --prerelease --latest=false
+          gh release view "$tag" --repo "$repo" --json url,isDraft,isPrerelease,assets \
+            | jq -e --arg asset "$asset" 'select(.isPrerelease and (.isDraft | not) and any(.assets[]; .name == $asset and .size > 0)) | .url'
