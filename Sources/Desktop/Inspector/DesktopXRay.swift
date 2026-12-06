@@ -124,7 +124,8 @@ private struct XRayBranch: View {
             defer { if !Task.isCancelled { loading = false } }
             do {
                 let row = try await DesktopResourceReader.row(target, in: request.connection)
-                let result = try await DesktopResourceRelations.load(for: row, in: request.connection, tree: true)
+                let scope = request.namespace.configuredNames == nil ? .all : request.namespace
+                let result = try await DesktopResourceRelations.load(for: row, in: request.connection, tree: true, crossNamespaceScope: scope)
                 guard !Task.isCancelled, workspace.xrayRequest == request else { return }
                 loaded = result
                 loadedRevision = revision

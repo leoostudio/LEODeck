@@ -26,6 +26,25 @@ struct CommandRow: Identifiable, Sendable {
 }
 
 struct PodResult: Sendable {
+    struct DeclaredPort: Hashable, Identifiable, Sendable {
+        let number: Int
+        let name: String?
+        let transport: String
+        let container: String
+        let canForward: Bool
+
+        var id: Self { self }
+    }
+
+    struct Condition: Identifiable, Sendable {
+        let type: String
+        let status: String
+        let reason: String?
+        let message: String?
+
+        var id: String { type }
+    }
+
     let name: String
     let uid: String?
     let restartCount: Int
@@ -37,6 +56,10 @@ struct PodResult: Sendable {
     var health: PodHealth? = nil
     var phase: String? = nil
     var schedulingBlocked = false
+    var addresses: [String] = []
+    var conditions: [Condition] = []
+    var controllerDisplayName: String? = nil
+    var declaredPorts: [DeclaredPort] = []
 
     var presentationStatus: StudioStatus { health?.status ?? .resource(reason, warning: false) }
 
@@ -47,6 +70,26 @@ struct PodResult: Sendable {
     var primaryApplicationContainer: Container? {
         let applications = applicationContainers
         return applications.first { $0.name == defaultContainer } ?? applications.first
+    }
+
+    static func declaredPorts(in spec: [String: Any]) -> [DeclaredPort] {
+        let keys = ["containers", "initContainers", "ephemeralContainers"]
+        let declarations = keys.flatMap { key in
+            (spec[key] as? [[String: Any]] ?? []).flatMap { definition -> [DeclaredPort] in
+                guard let container = definition["name"] as? String, !container.isEmpty else { return [] }
+                let eligible = key == "containers" || (key == "initContainers" && definition["restartPolicy"] as? String == "Always")
+                return (definition["ports"] as? [[String: Any]] ?? []).compactMap { port in
+                    guard let number = port["containerPort"] as? Int, (1...65535).contains(number) else { return nil }
+                    let name = port["name"] as? String ?? ""
+                    let transport = port["protocol"] as? String ?? "TCP"
+                    return .init(number: number, name: name.isEmpty ? nil : name, transport: transport,
+                                 container: container, canForward: eligible && transport == "TCP")
+                }
+            }
+        }
+        return Set(declarations).sorted {
+            ($0.number, $0.transport, $0.container, $0.name ?? "") < ($1.number, $1.transport, $1.container, $1.name ?? "")
+        }
     }
 
     struct Container: Identifiable, Sendable {
@@ -356,9 +399,16 @@ enum RenderedCommandResult: Sendable {
                                readyCondition: conditions.first { $0["type"] as? String == "Ready" }?["status"] as? String,
                                applicationReady: observedApplicationReadiness == appCount && appCount > 0 ? ready == appCount : nil,
                                containers: containers.compactMap(\.health))
-        let conditionValues = conditions.compactMap { condition -> String? in
+        let podConditions = conditions.compactMap { condition -> PodResult.Condition? in
             guard let type = condition["type"] as? String, let value = condition["status"] as? String else { return nil }
-            return [type + " " + value, condition["reason"] as? String].compactMap { $0 }.joined(separator: " · ")
+            return .init(type: type, status: value, reason: condition["reason"] as? String, message: condition["message"] as? String)
+        }
+        let conditionValues = podConditions.map {
+            [$0.type + " " + $0.status, $0.reason].compactMap { $0 }.joined(separator: " · ")
+        }
+        var addresses = [status["podIP"] as? String].compactMap { $0 }.filter { !$0.isEmpty }
+        for address in objects(status["podIPs"]).compactMap({ $0["ip"] as? String }) where !address.isEmpty && !addresses.contains(address) {
+            addresses.append(address)
         }
         let fields = [
             CommandField(name: studioText("节点"), value: spec["nodeName"] as? String ?? ""),
@@ -372,7 +422,9 @@ enum RenderedCommandResult: Sendable {
             ?? objects(spec["containers"]).first?["name"] as? String
         return PodResult(name: name, uid: uid, restartCount: restartCount,
                          ready: "\(ready)/\(appCount)", reason: health.status.title, fields: fields, containers: containers,
-                         defaultContainer: defaultContainer, health: health, phase: phase, schedulingBlocked: schedulingBlocked)
+                         defaultContainer: defaultContainer, health: health, phase: phase, schedulingBlocked: schedulingBlocked,
+                         addresses: addresses, conditions: podConditions, controllerDisplayName: controller.isEmpty ? nil : controller,
+                         declaredPorts: PodResult.declaredPorts(in: spec))
     }
 
     private static func dictionary(_ object: Any?) -> [String: Any] { object as? [String: Any] ?? [:] }

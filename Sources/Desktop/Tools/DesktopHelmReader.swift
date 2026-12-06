@@ -73,6 +73,14 @@ struct DesktopHelmReader: Equatable, Sendable {
     let namespace: DesktopNamespace
 
     func releases() async throws -> [DesktopHelmRelease] {
+        if let names = namespace.configuredNames {
+            var rows: [DesktopHelmRelease] = []
+            for name in names {
+                let reader = Self(executable: executable, connection: connection, namespace: .named(name))
+                rows += try await reader.releases()
+            }
+            return rows
+        }
         let limit = 128
         var rows: [DesktopHelmRelease] = []
         var identities: Set<DesktopHelmRelease.ID> = []
@@ -111,7 +119,7 @@ struct DesktopHelmReader: Equatable, Sendable {
 
     private func matches(_ release: DesktopHelmRelease) -> Bool {
         KubernetesResourceKind.validName(release.name) && KubernetesResourceKind.validNamespace(release.namespace)
-            && (namespace == .all || namespace == .named(release.namespace))
+            && namespace.contains(release.namespace)
     }
 
     private func read(_ args: [String], scope: DesktopNamespace) async throws -> Data {

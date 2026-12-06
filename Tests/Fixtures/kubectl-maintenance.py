@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic kubectl process fixture. This script performs no network IO."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -54,7 +55,7 @@ def target(kind, name, version):
         spec["selector"] = {} if state.get("selectorless_service") else {"app": "fixture"}
         spec["clusterIP"] = "None" if state.get("headless_service") else "10.96.0.10"
         spec["ports"] = [{"name": "http", "port": 80, "targetPort": "web"},
-                         {"port": 8443, "targetPort": 9443, "protocol": "TCP"}, {"port": 9900},
+                         {"port": 8443, "targetPort": 9443, "protocol": "TCP", "appProtocol": "https"}, {"port": 9900},
                          {"name": "metrics-udp", "port": 9000, "protocol": "UDP"}]
         if state.get("numeric_port_name"):
             spec["ports"][0]["name"] = "8443"
@@ -82,6 +83,9 @@ def target(kind, name, version):
     if state.get("paused"):
         spec["paused"] = True
     status = {"phase": "Running"} if kind == "pods" else {"updateRevision": name + "-active"}
+    if kind == "pods" and "terminal_environment" in state:
+        spec = {"containers": [{"name": "worker", "image": "fixture/shell"}]}
+        status["containerStatuses"] = [{"name": "worker", "ready": True, "restartCount": 0, "state": {"running": {}}}]
     return {"metadata": meta, "spec": spec, "status": status}
 
 if command == "auth":
@@ -146,7 +150,23 @@ elif command in ("patch", "replace"):
         assert isinstance(patch["spec"]["replicas"], int)
     print(operand + " updated", flush=True)
 elif command == "exec":
-    assert args[args.index("--") + 1:] == ["/bin/sh"], "kubectl flags reached the remote shell"
+    remote = args[args.index("--") + 1:]
+    if "terminal_environment" in state:
+        terminal_env = state["terminal_environment"]
+        if remote == ["printenv", "PS1"]:
+            assert "-i" not in args and "-t" not in args
+            if state.get("terminal_probe_fails"):
+                fail("unable to upgrade connection")
+            if "PS1" not in terminal_env:
+                fail("command terminated with exit code 1")
+            print(terminal_env["PS1"])
+            sys.exit(0)
+        assert value("--container") == "worker" and "-i" in args and "-t" in args
+        assert remote[0] == "/bin/sh"
+        if len(remote) > 1:
+            assert remote[1] == "-c" and remote[3:] == ["leo-deck", "worker"]
+        os.execve(remote[0], remote, {"PATH": "/usr/bin:/bin", "HOME": str(root), "TERM": "vt100", **terminal_env})
+    assert remote == ["/bin/sh"], "kubectl flags reached the remote shell"
     assert value("--container") == "worker" and "-i" in args and "-t" in args
     print("fixture-shell-ready", flush=True)
     print("fixture-received:" + sys.stdin.readline().strip(), flush=True)
@@ -163,7 +183,6 @@ elif command == "port-forward":
     local = local or "52643"
     remote = {"http": "8080", "web": "8079" if operand == "pods/worker-canary" else "8080",
               "8443": "9443" if operand.startswith("services/") else "8443", "proxy": "9300"}.get(remote, remote)
-    import os
     (root / "stream.pid").write_text(str(os.getpid()))
     print(f"Forwarding from 127.0.0.1:{local} -> {remote}", flush=True)
     time.sleep(30)

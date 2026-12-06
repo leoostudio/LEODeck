@@ -1,11 +1,17 @@
 import Foundation
 import Combine
 
+enum ForwardBrowserScheme: String, Codable, CaseIterable, Sendable {
+    case http, https
+}
+
 struct ForwardPorts: Equatable, Sendable {
     let local: Int?
     let remote: String
+    let browserScheme: ForwardBrowserScheme?
 
-    init?(local: String, remote: String, namedPorts: [String], allowedRemotePorts: [Int]? = nil) {
+    init?(local: String, remote: String, namedPorts: [String], allowedRemotePorts: [Int]? = nil,
+          browserScheme: ForwardBrowserScheme? = nil) {
         let local = local.trimmed
         let remote = remote.trimmed
         if !local.isEmpty {
@@ -21,6 +27,7 @@ struct ForwardPorts: Equatable, Sendable {
             guard !remote.isEmpty, namedPorts.contains(remote) else { return nil }
             self.remote = remote
         }
+        self.browserScheme = browserScheme
     }
 
     var argument: String { (local.map(String.init) ?? "") + ":" + remote }
@@ -28,16 +35,50 @@ struct ForwardPorts: Equatable, Sendable {
 
 struct MaintenanceRecord: Identifiable {
     enum Outcome: Equatable {
-        case succeeded, inProgress, stopped, attention, failed
+        case submitted, succeeded, inProgress, stopped, attention, failed
+
+        var title: String {
+            switch self {
+            case .submitted: studioText("已提交")
+            case .succeeded: studioText("成功")
+            case .inProgress: studioText("进行中")
+            case .stopped: studioText("已停止")
+            case .attention: studioText("需要关注")
+            case .failed: studioText("失败")
+            }
+        }
     }
 
     let id = UUID()
     let date = Date()
     let action: String
     let target: String
+    let resource: String
+    let scope: String
     let detail: String
     let outcome: Outcome
+
+    init(action: String, target: MaintenanceTarget, detail: String, outcome: Outcome) {
+        self.action = action
+        self.target = target.title
+        resource = target.argument
+        let namespace = target.resource.kind.clusterScoped ? studioText("集群级") : target.resource.namespace
+        scope = [target.connection.context.name, namespace].filter { !$0.isEmpty }.joined(separator: " / ")
+        self.detail = detail
+        self.outcome = outcome
+    }
+
     var failed: Bool { outcome == .failed }
+
+    var failureReason: String? {
+        guard failed else { return nil }
+        return detail.trimmed.split(whereSeparator: \.isNewline).first.map(String.init)
+    }
+
+    func matches(_ query: String) -> Bool {
+        let term = query.trimmed
+        return term.isEmpty || [action, target, scope, outcome.title, detail].contains { $0.localizedStandardContains(term) }
+    }
 }
 
 @MainActor
@@ -58,13 +99,16 @@ final class MaintenanceSessions: ObservableObject {
 
     @discardableResult
     func start(_ target: MaintenanceTarget, uid: String, ports: ForwardPorts,
+               inferredBrowserScheme: ForwardBrowserScheme? = nil, replacingFailed: ForwardSession.ID? = nil,
                onStartup: ((ForwardSession) -> Void)? = nil) throws -> ForwardSession {
         try validateForwardPolicy(target.connection)
         if let local = ports.local,
            forwards.contains(where: { $0.active && ($0.boundPort == local || $0.ports.local == local) }) {
             throw DesktopReadError(studioText("本机端口 \(local) 已被 \(DeckBrand.name) 的端口转发占用。"))
         }
-        let session = ForwardSession(target: target, uid: uid, ports: ports, onStartup: onStartup, validate: { [weak self] in
+        let session = ForwardSession(target: target, uid: uid, ports: ports,
+                                     browserScheme: ports.browserScheme ?? inferredBrowserScheme,
+                                     onStartup: onStartup, validate: { [weak self] in
             guard let self else { throw CancellationError() }
             try self.validateForwardPolicy(target.connection)
         }) { [weak self] session in
@@ -78,13 +122,17 @@ final class MaintenanceSessions: ObservableObject {
             }
             self.record(studioText("端口转发"), target: session.target, detail: session.statusText, outcome: outcome)
         }
-        forwards.insert(session, at: 0)
+        if let replacingFailed, let index = forwards.firstIndex(where: { $0.id == replacingFailed && $0.state.failed }) {
+            forwards[index] = session
+        } else {
+            forwards.insert(session, at: 0)
+        }
         session.start()
         return session
     }
 
     func remove(_ session: ForwardSession) {
-        session.stop()
+        guard !session.active else { return }
         forwards.removeAll { $0.id == session.id }
     }
 
@@ -111,7 +159,7 @@ final class MaintenanceSessions: ObservableObject {
     }
 
     func record(_ action: String, target: MaintenanceTarget, detail: String, outcome: MaintenanceRecord.Outcome) {
-        records.insert(MaintenanceRecord(action: action, target: target.title, detail: detail, outcome: outcome), at: 0)
+        records.insert(MaintenanceRecord(action: action, target: target, detail: detail, outcome: outcome), at: 0)
         if records.count > 200 { records.removeLast(records.count - 200) }
     }
 }
@@ -157,8 +205,17 @@ final class ForwardSession: ObservableObject, Identifiable {
     var statusText: String { state == .stopped ? stopReason ?? state.text : state.text }
     var boundPort: Int? { binding?.local }
     var address: String? { boundPort.map { "127.0.0.1:\($0)" } }
+    var browserURL: URL? {
+        guard state == .listening, let browserScheme, let boundPort else { return nil }
+        var components = URLComponents()
+        components.scheme = browserScheme.rawValue
+        components.host = "127.0.0.1"
+        components.port = boundPort
+        return components.url
+    }
 
     private let uid: String
+    private let browserScheme: ForwardBrowserScheme?
     private let validate: () throws -> Void
     private let changed: (ForwardSession) -> Void
     private var onStartup: ((ForwardSession) -> Void)?
@@ -166,11 +223,13 @@ final class ForwardSession: ObservableObject, Identifiable {
     private var task: Task<Void, Never>?
     private(set) var stopReason: String?
 
-    fileprivate init(target: MaintenanceTarget, uid: String, ports: ForwardPorts, onStartup: ((ForwardSession) -> Void)?,
+    fileprivate init(target: MaintenanceTarget, uid: String, ports: ForwardPorts, browserScheme: ForwardBrowserScheme?,
+                     onStartup: ((ForwardSession) -> Void)?,
                      validate: @escaping () throws -> Void, changed: @escaping (ForwardSession) -> Void) {
         self.target = target
         self.uid = uid
         self.ports = ports
+        self.browserScheme = browserScheme
         self.onStartup = onStartup
         self.validate = validate
         self.changed = changed

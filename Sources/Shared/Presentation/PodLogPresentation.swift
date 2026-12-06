@@ -38,6 +38,84 @@ enum PodLogColorMode: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+enum PodLogTimestampMode: String, CaseIterable, Identifiable, Sendable {
+    case deduplicate, preferApplication, original, hideKubernetes
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .deduplicate: studioText("自动去重")
+        case .preferApplication: studioText("优先应用时间")
+        case .original: studioText("原样显示")
+        case .hideKubernetes: studioText("隐藏 Kubernetes 时间")
+        }
+    }
+
+    func display(_ output: String) -> String {
+        guard self != .original, !output.isEmpty else { return output }
+        let source = output as NSString
+        let fullRange = NSRange(location: 0, length: source.length)
+        var rendered = ""
+        var offset = 0
+        Self.kubernetesPrefix.enumerateMatches(in: output, range: fullRange) { match, _, _ in
+            guard let match else { return }
+            let timestamp = match.range(at: 1)
+            let remainder = NSMaxRange(match.range)
+
+            if self != .hideKubernetes {
+                let endOfLine = NSMaxRange(source.lineRange(for: timestamp))
+                let body = NSRange(location: remainder, length: endOfLine - remainder)
+                guard let application = Self.applicationPrefix.firstMatch(in: output, options: .anchored, range: body) else { return }
+                let bracketed = application.range(at: 1)
+                let token = bracketed.location == NSNotFound ? application.range(at: 2) : bracketed
+                guard let applicationTime = Instant(source.substring(with: token)),
+                      let kubernetesTime = Instant(source.substring(with: timestamp)),
+                      self == .preferApplication || kubernetesTime == applicationTime else { return }
+            }
+
+            // Keep the container prefix and the original line endings for selection and log citations.
+            rendered += source.substring(with: NSRange(location: offset, length: timestamp.location - offset))
+            offset = remainder
+        }
+        guard offset > 0 else { return output }
+        rendered += source.substring(from: offset)
+        return rendered
+    }
+
+    private static let date = #"[0-9]{4}-[0-9]{2}-[0-9]{2}"#
+    private static let time = #"[0-9]{2}:[0-9]{2}:[0-9]{2}"#
+    private static let kubernetesPrefix = try! NSRegularExpression(
+        pattern: #"(?m)^(?:\[[^\]\r\n]+\] )?(\#(date)T\#(time)(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})) "#)
+    private static let applicationTimestamp = #"\#(date)[T ]\#(time)(?:[.,][0-9]{1,9})?(?:Z|[+-][0-9]{2}:?[0-9]{2})"#
+    private static let applicationPrefix = try! NSRegularExpression(
+        pattern: #"[ \t]*(?:\[(\#(applicationTimestamp))\]|(\#(applicationTimestamp)))(?=[ \t]|\R|\z)"#)
+
+    private struct Instant: Equatable {
+        let second: Date
+        let fraction: String
+        private static let utc = Date.ISO8601FormatStyle()
+
+        init?(_ timestamp: String) {
+            let tail = timestamp.dropFirst(19)
+            guard let zoneStart = tail.firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) else { return nil }
+            let zone = tail[zoneStart...]
+            let wallTime = timestamp.prefix(19).replacingOccurrences(of: " ", with: "T") + "Z"
+            guard let seconds = try? Self.utc.parse(wallTime), Self.utc.format(seconds) == wallTime else { return nil }
+
+            var offset = 0
+            if zone != "Z" {
+                guard let hours = Int(zone.dropFirst().prefix(2)), hours < 24,
+                      let minutes = Int(zone.suffix(2)), minutes < 60 else { return nil }
+                offset = (hours * 60 + minutes) * (zone.first == "-" ? -60 : 60)
+            }
+            second = seconds.addingTimeInterval(TimeInterval(-offset))
+            // Compare fractional seconds separately so Date rounding cannot collapse adjacent nanoseconds.
+            fraction = String(tail[..<zoneStart].dropFirst()).padding(toLength: 9, withPad: "0", startingAt: 0)
+        }
+    }
+}
+
 enum PodLogConnectionState: Equatable {
     case waiting, connecting, readingPrevious, following
     case stopped, scopeChanged, finished, previousFinished

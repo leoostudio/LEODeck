@@ -722,7 +722,11 @@ final class WorkbenchModel: ObservableObject {
                 let appearance = change.appearance(over: appearances[name] ?? .init())
                 appearances[name] = appearance.isEmpty ? nil : appearance
             }
-            if change.includeInSettings { configured.insert(name) }
+            switch change.includeInSettings {
+            case true?: configured.insert(name)
+            case false?: configured.remove(name)
+            case nil: break
+            }
         }
         if !namespaceChanges.isEmpty {
             next.namespaceAliases = aliases.isEmpty ? nil : aliases
@@ -737,6 +741,29 @@ final class WorkbenchModel: ObservableObject {
 
     func saveDefaultNamespace(_ name: String?, for scope: DesktopContextKey) -> Bool {
         saveContextSettings(displayName: nil, readOnly: nil, defaultNamespace: .set(name), for: scope)
+    }
+
+    func batchDisplayTimeZoneID(for connection: DesktopConnection) -> String? {
+        preferences.contextSettings?[DesktopContextKey(connection)]?.batchDisplayTimeZone
+    }
+
+    func batchDisplayTimeZone(for connection: DesktopConnection) -> TimeZone {
+        batchDisplayTimeZoneID(for: connection).flatMap(TimeZone.init(identifier:)) ?? .autoupdatingCurrent
+    }
+
+    @discardableResult
+    func saveBatchDisplayTimeZone(_ identifier: String?, for connection: DesktopConnection) -> Bool {
+        guard self.connection(for: connection.context) == connection,
+              identifier.map({ TimeZone(identifier: $0) != nil }) ?? true else { return false }
+        var next = preferences
+        let scope = DesktopContextKey(connection)
+        var settings = next.contextSettings ?? [:]
+        var scoped = settings[scope] ?? DesktopContextSettings()
+        guard scoped.batchDisplayTimeZone != identifier else { return true }
+        scoped.batchDisplayTimeZone = identifier
+        settings[scope] = scoped
+        next.contextSettings = settings
+        return persist(next)
     }
 
     func namespaceDisplayNames(in scope: DesktopContextKey) -> [String: String] {

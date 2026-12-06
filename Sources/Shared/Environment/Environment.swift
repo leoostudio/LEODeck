@@ -230,6 +230,13 @@ struct Preferences: Codable, Sendable {
         contextSettings?[scope]?.namespaceAppearances?.keys.map { $0 } ?? []
     }
 
+    func configuredNamespaces(in scope: DesktopContextKey) -> Set<String> {
+        guard let settings = contextSettings?[scope] else { return [] }
+        var names = settings.configuredNamespaces ?? []
+        if let name = settings.defaultNamespace { names.insert(name) }
+        return names.filter(KubernetesResourceKind.validNamespace)
+    }
+
     func namespaceAppearance(for name: String?, in scope: DesktopContextKey) -> DesktopScopeAppearance {
         let context = contextAppearance(in: scope)
         guard let name else { return context }
@@ -250,19 +257,24 @@ struct Preferences: Codable, Sendable {
     }
 
     func workspaceNamespace(for context: KubernetesContext, kubeconfig: String?,
-                            defaultUpdate: DesktopDefaultNamespaceUpdate = .unchanged) -> NamespaceDefault {
+                            defaultUpdate: DesktopDefaultNamespaceUpdate = .unchanged,
+                            configuredNamespaces: [String] = []) -> NamespaceDefault {
         let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
         let configured = switch defaultUpdate {
         case .unchanged: contextSettings?[scope]?.defaultNamespace
         case .set(let name): name
         }
-        if let name = configured {
+        if let name = configured, KubernetesResourceKind.validNamespace(name) {
             return NamespaceDefault(name: name, source: .environment)
         }
-        if let name = namespaces[context.name] {
+        if let name = namespaces[context.name], configuredNamespaces.isEmpty || configuredNamespaces.contains(name) {
             return NamespaceDefault(name: name, source: .menuBar)
         }
-        return kubeconfigNamespace(for: context)
+        let inherited = kubeconfigNamespace(for: context)
+        if let first = configuredNamespaces.first, !configuredNamespaces.contains(inherited.name) {
+            return NamespaceDefault(name: first, source: .environment)
+        }
+        return inherited
     }
 
     func menuBarNamespace(for context: KubernetesContext, kubeconfig: String?,

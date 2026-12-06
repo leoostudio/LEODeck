@@ -198,7 +198,6 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             openQuickCommands: { [weak self] workspace in
                 self?.showQuickCommands(from: workspace)
             },
-            openSettings: { [weak self] in self?.showSettings() },
             openToolsSettings: { [weak self] in
                 guard let self else { return }
                 self.presentSettings(.tools, focusKubectlPath: self.model.tools.kubectl == nil)
@@ -257,18 +256,19 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func showQuickCommands(from workspace: DesktopWorkspace) {
         guard workspace.shows(.tools) else { return }
-        guard let name = workspace.contextName, let context = model.contexts.first(where: { $0.name == name }) else {
+        guard let connection = workspace.connection, workspace.matches(connection, workbench: model) else {
             model.navigate(to: .quick)
             showPanel()
             return
         }
+        let context = connection.context
         switch workspace.namespace {
         case .named(let namespace):
             showQuickCommands(context: context, namespace: namespace)
-        case .all:
+        case .all, .configured:
             if let namespace = workspace.selectedRow?.namespace, !namespace.isEmpty {
                 showQuickCommands(context: context, namespace: namespace)
-            } else if let window = activeDesktop?.window {
+            } else if let window = desktopWindows.first(where: { $0.workspace === workspace })?.window {
                 let alert = NSAlert()
                 alert.messageText = studioText("为快操作选择命名空间")
                 let choices = NSComboBox(frame: NSRect(x: 0, y: 0, width: 270, height: 25))
@@ -281,7 +281,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 alert.addButton(withTitle: studioText("继续"))
                 alert.addButton(withTitle: studioText("取消"))
                 alert.beginSheetModal(for: window) { [weak self] response in
-                    guard response == .alertFirstButtonReturn, workspace.shows(.tools) else { return }
+                    guard let self, response == .alertFirstButtonReturn, workspace.shows(.tools),
+                          workspace.matches(connection, workbench: self.model) else { return }
                     let namespace = choices.stringValue.trimmed
                     guard DesktopWorkspace.validNamespace(namespace) else {
                         let issue = NSAlert()
@@ -289,7 +290,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                         issue.beginSheetModal(for: window)
                         return
                     }
-                    self?.showQuickCommands(context: context, namespace: namespace)
+                    guard workspace.namespace.contains(namespace) else {
+                        let issue = NSAlert()
+                        issue.messageText = studioText("此命名空间不在当前 Context 的配置中。")
+                        issue.beginSheetModal(for: window)
+                        return
+                    }
+                    self.showQuickCommands(context: context, namespace: namespace)
                 }
             }
         }

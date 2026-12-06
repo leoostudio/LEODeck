@@ -52,9 +52,19 @@ struct DesktopResourceSearch {
 struct DesktopResourceSearchScope: Codable, Equatable {
     private(set) var selection: Set<DesktopNamespace>
 
-    init(_ namespace: DesktopNamespace) { selection = [namespace] }
+    init(_ namespace: DesktopNamespace) { selection = [namespace.isAggregate ? .all : namespace] }
 
     var namespaces: [DesktopNamespace] { selection.sorted { $0.title < $1.title } }
+
+    func available(configuredNamespaces: [String], fallback: DesktopNamespace) -> Self {
+        guard configuredNamespaces.isEmpty, selection.contains(where: \.isAggregate), !fallback.isAggregate else { return self }
+        return .init(fallback)
+    }
+
+    func inventoryNamespaces(configuredNamespaces: [String]) -> [DesktopNamespace] {
+        if selection.contains(where: \.isAggregate) { return configuredNamespaces.map(DesktopNamespace.named) }
+        return namespaces
+    }
 
     static func namedNamespace(_ input: String) -> DesktopNamespace? {
         let name = input.trimmed
@@ -63,9 +73,9 @@ struct DesktopResourceSearchScope: Codable, Equatable {
 
     mutating func set(_ namespace: DesktopNamespace, selected: Bool) {
         if !selected { selection.remove(namespace) }
-        else if namespace == .all { selection = [.all] }
+        else if namespace.isAggregate { selection = [.all] }
         else {
-            selection.remove(.all)
+            selection = selection.filter { !$0.isAggregate }
             selection.insert(namespace)
         }
     }

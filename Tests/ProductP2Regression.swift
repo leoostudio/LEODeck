@@ -7,6 +7,14 @@ extension MaintenanceSmoke {
 
     private static func verifyManualFinderNamespace() {
         var scope = DesktopResourceSearchScope(.all)
+        let fallback = DesktopNamespace.named("team-a")
+        let restored = scope.available(configuredNamespaces: [], fallback: fallback)
+        check(restored.namespaces == [fallback] && restored.inventoryNamespaces(configuredNamespaces: []) == [fallback],
+              "restoring an all-namespaces search without a configured list searches the active namespace")
+        let configured = ["team-a", "team-b"]
+        check(scope.available(configuredNamespaces: configured, fallback: fallback) == scope
+              && scope.inventoryNamespaces(configuredNamespaces: configured) == [.named("team-a"), .named("team-b")],
+              "Finder tracks results and read errors separately for each configured namespace")
         let team = DesktopResourceSearchScope.namedNamespace("  team-a\n")
         check(team == .named("team-a"), "Finder normalizes a manually entered Kubernetes namespace")
         if let team { scope.set(team, selected: true) }

@@ -9,6 +9,7 @@ struct DesktopForwardPreset: Codable, Identifiable, Equatable, Sendable {
     let title: String
     let local: String
     let remote: String
+    let browserScheme: ForwardBrowserScheme?
 
     init(id: UUID = UUID(), target: MaintenanceTarget, title: String, ports: ForwardPorts) {
         self.id = id
@@ -19,6 +20,7 @@ struct DesktopForwardPreset: Codable, Identifiable, Equatable, Sendable {
         self.title = title
         local = ports.local.map(String.init) ?? ""
         remote = ports.remote
+        browserScheme = ports.browserScheme
     }
 
     func matches(_ target: MaintenanceTarget) -> Bool {

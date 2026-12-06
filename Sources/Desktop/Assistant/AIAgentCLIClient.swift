@@ -319,7 +319,18 @@ struct AIAgentCLIClient: AIModelClient {
                 (allow file-read* file-test-existence file-map-executable
                     (literal "/usr/bin/security") (literal "/bin/sh") (literal "/bin/bash"))
                 """ : "(deny process-fork)"
-            let network = input == nil ? "" : "(allow network-outbound (remote tcp) (remote udp))"
+            let network: String
+            if input == nil {
+                network = ""
+            } else if configuration.tool == .codex {
+                // The macOS resolver checks both socket paths before connecting to mDNSResponder.
+                network = """
+                    (allow network-outbound (remote tcp) (remote udp) (literal "/private/var/run/mDNSResponder"))
+                    (allow file-test-existence (literal "/var/run/mDNSResponder") (literal "/private/var/run/mDNSResponder"))
+                    """
+            } else {
+                network = "(allow network-outbound (remote tcp) (remote udp))"
+            }
             // The in-process app-server uses macOS services outside the explicit filesystem and network grants.
             let bootstrap = configuration.tool == .codex ? """
                 (allow default)

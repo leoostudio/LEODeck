@@ -1,20 +1,40 @@
 import Foundation
 
+struct DesktopPulseScope: Equatable, Sendable {
+    let connection: DesktopConnection
+    let namespace: String?
+
+    func namespace(for kind: DesktopResourceKind) -> DesktopNamespace? {
+        kind.clusterScoped ? .all : namespace.map(DesktopNamespace.named)
+    }
+}
+
 struct DesktopInventoryAccess {
     enum Resource: Hashable { case list(DesktopResourceKind), podMetrics, nodeMetrics }
 
-    struct Scope: Hashable {
+    struct Scope: Hashable, Sendable {
         let resource: Resource
         let namespace: DesktopNamespace
 
         static func list(_ kind: DesktopResourceKind, namespace: DesktopNamespace) -> Self {
-            .init(resource: .list(kind), namespace: kind.clusterScoped ? .all : namespace)
+            .init(resource: .list(kind), namespace: kind.inventoryNamespace(namespace))
+        }
+
+        func depends(on scope: Self) -> Bool {
+            if self == scope { return true }
+            guard resource == scope.resource, let name = scope.namespace.name else { return false }
+            return namespace.configuredNames?.contains(name) == true
+        }
+
+        var namespaceMembers: [Self] {
+            (namespace.configuredNames ?? []).map { .init(resource: resource, namespace: .named($0)) }
         }
     }
 
     struct Ticket: Hashable, Sendable {
         let identity: UUID
         let scope: UUID?
+        let memberVersions: [UUID?]
     }
 
     struct Stamp: Equatable, Sendable {
@@ -31,11 +51,15 @@ struct DesktopInventoryAccess {
     private var versions: [Scope: UUID] = [:]
     private var denied: Set<Scope> = []
 
-    func ticket(for scope: Scope) -> Ticket { .init(identity: identity, scope: versions[scope]) }
+    func ticket(for scope: Scope) -> Ticket {
+        .init(identity: identity, scope: versions[scope], memberVersions: scope.namespaceMembers.map { versions[$0] })
+    }
 
     func stamp(for scope: Scope) -> Stamp { .init(scope: scope, ticket: ticket(for: scope)) }
 
-    func allows(_ scope: Scope) -> Bool { authenticationIssue == nil && !denied.contains(scope) }
+    func allows(_ scope: Scope) -> Bool {
+        authenticationIssue == nil && !denied.contains(scope) && !scope.namespaceMembers.contains(where: denied.contains)
+    }
 
     mutating func reject(_ scope: Scope, denial: DesktopAccessDenial, issue: String) {
         switch denial {
@@ -51,6 +75,7 @@ struct DesktopInventoryAccess {
     mutating func confirm(_ scope: Scope) {
         authenticationIssue = nil
         denied.remove(scope)
+        denied.subtract(scope.namespaceMembers)
     }
 }
 
@@ -226,11 +251,18 @@ struct DesktopXRayRequest: Identifiable, Equatable {
 enum DesktopAuxiliaryPage { case snapshots, helm }
 
 enum DesktopSessionLaunch {
+    case logs(container: String? = nil, previous: Bool = false)
     case forward
     case container(DesktopContainerOperation)
 
+    var requiresWritableContext: Bool {
+        if case .logs = self { return false }
+        return true
+    }
+
     var title: String {
         switch self {
+        case .logs: studioText("打开日志会话")
         case .forward: studioText("新建转发")
         case .container(.shell): studioText("打开 Shell")
         case .container(.attach): DesktopContainerOperation.attach.title
@@ -240,13 +272,16 @@ enum DesktopSessionLaunch {
     var kinds: [DesktopResourceKind] {
         switch self {
         case .forward: [.pods, .services, .deployments, .statefulsets, .daemonsets]
-        case .container: [.pods]
+        case .container, .logs: [.pods]
         }
     }
 
     func supports(_ row: DesktopResourceRow) -> Bool {
-        guard row.reference.uid != nil, kinds.contains(row.reference.kind) else { return false }
-        if case .container = self { return row.pod?.containers.isEmpty == false }
-        return true
+        guard let uid = row.reference.uid, kinds.contains(row.reference.kind) else { return false }
+        switch self {
+        case .container: return row.pod?.containers.isEmpty == false
+        case .logs: return !uid.isEmpty && row.pod?.containers.isEmpty == false
+        case .forward: return true
+        }
     }
 }

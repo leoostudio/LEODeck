@@ -60,7 +60,7 @@ struct DesktopRBACDetails: Sendable {
     }
 
     static func grants(in connection: DesktopConnection, namespace: DesktopNamespace) async throws -> (grants: [Grant], issues: [String]) {
-        async let all = readBindings(.rolebindings, in: connection, scope: .all)
+        async let all = readBindings(.rolebindings, in: connection, scope: namespace.configuredNames == nil ? .all : namespace)
         async let cluster = readBindings(.clusterrolebindings, in: connection, scope: .all)
         let (allBindings, clusterBindings) = await (all, cluster)
         let local: Bindings
@@ -114,7 +114,8 @@ struct DesktopRBACDetails: Sendable {
         return .denied(status.reason ?? "")
     }
 
-    static func relations(for row: DesktopResourceRow, in connection: DesktopConnection) async throws -> DesktopResourceRelations {
+    static func relations(for row: DesktopResourceRow, in connection: DesktopConnection,
+                          crossNamespaceScope: DesktopNamespace = .all) async throws -> DesktopResourceRelations {
         let source = row.reference
         switch source.kind {
         case .rolebindings, .clusterrolebindings:
@@ -126,11 +127,11 @@ struct DesktopRBACDetails: Sendable {
             try Task.checkCancellation()
             return matching([bindings], source: source)
         case .clusterroles, .serviceaccounts:
-            async let namespaced = readBindings(.rolebindings, in: connection, scope: .all)
+            async let namespaced = readBindings(.rolebindings, in: connection, scope: crossNamespaceScope)
             async let cluster = readBindings(.clusterrolebindings, in: connection, scope: .all)
             let (all, clusterResult) = await (namespaced, cluster)
             try Task.checkCancellation()
-            if all.issue != nil, source.kind == .serviceaccounts {
+            if all.issue != nil, source.kind == .serviceaccounts, crossNamespaceScope.contains(source.namespace) {
                 let local = await readBindings(.rolebindings, in: connection, scope: .named(source.namespace))
                 try Task.checkCancellation()
                 return matching([local, clusterResult], source: source, warning: all.issue)

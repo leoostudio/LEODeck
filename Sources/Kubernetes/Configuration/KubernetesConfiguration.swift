@@ -26,6 +26,28 @@ enum ConfigurationSection: String, CaseIterable, Hashable {
 struct ConfigurationKey: Hashable {
     let section: ConfigurationSection
     let name: String
+
+    var syntax: ConfigurationValueSyntax {
+        guard section == .data else { return .base64 }
+        switch (name as NSString).pathExtension.lowercased() {
+        case "yaml", "yml": return .yaml
+        case "json": return .json
+        default: return .text
+        }
+    }
+}
+
+enum ConfigurationValueSyntax {
+    case text, yaml, json, base64
+
+    var title: String {
+        switch self {
+        case .text: studioText("文本")
+        case .yaml: "YAML"
+        case .json: "JSON"
+        case .base64: "Base64"
+        }
+    }
 }
 
 enum ConfigurationFormat: String, Hashable {
@@ -41,6 +63,11 @@ struct ConfigurationEntry: Identifiable {
     var value: String
 
     var configurationKey: ConfigurationKey { .init(section: section, name: key) }
+
+    var supportsInlineEditing: Bool {
+        format == .text && configurationKey.syntax == .text
+            && value.prefix(121).count <= 120 && !value.contains(where: \.isNewline)
+    }
 }
 
 struct ConfigurationChange: Identifiable {

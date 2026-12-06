@@ -25,6 +25,12 @@ struct DesktopContainerRequest: Identifiable {
     let namespace: DesktopNamespace
     let containers: [String]
     let initialContainer: String
+    var choosesRunningContainers = false
+
+    func readAuthorizedPod() async throws -> DesktopResourceRow {
+        try await WorkloadMaintenance.requirePodStreamAccess(action.subresource, target: target)
+        return try await DesktopResourceReader.row(target.resource, in: target.connection)
+    }
 }
 
 @MainActor
@@ -63,9 +69,10 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         return .init(phase: phase, title: status)
     }
 
-    func start(in selected: PodResult.Container) throws {
+    func start(in selected: PodResult.Container, useDefaultPrompt: Bool = false) throws {
         interactive = request.action == .shell || selected.stdin
-        process = try DesktopPTY(request.action.command(for: request.target, container: selected)) { [weak self] data in
+        let command = request.action.command(for: request.target, container: selected, useDefaultPrompt: useDefaultPrompt)
+        process = try DesktopPTY(command) { [weak self] data in
             DispatchQueue.main.async { self?.receive(data) }
         } didExit: { [weak self] status in
             DispatchQueue.main.async { self?.finished(status) }

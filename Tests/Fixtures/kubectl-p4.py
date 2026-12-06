@@ -72,6 +72,8 @@ if command == "get" and (target.startswith("cronjobs") or raw.path.endswith("/cr
         record("cron-get", resource=name)
         if namespace != "qa" or name not in names:
             fail("Error from server (NotFound): CronJob not found")
+        if name == "report-a" and state.get(name, {}).get("suspend"):
+            fail("Unable to connect to the server: context deadline exceeded")
         row = cron(name)
         if ".metadata.resourceVersion" in flag("-o"):
             metadata = row["metadata"]
@@ -129,6 +131,8 @@ elif command == "patch" and target.startswith("cronjobs."):
     tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(state_file)
+    if name == "report-a":
+        fail("Unable to connect to the server: context deadline exceeded")
     emit(cron(name))
 elif command == "port-forward":
     assert dev and namespace == "qa" and target == "pods/web" and "--address=127.0.0.1" in args

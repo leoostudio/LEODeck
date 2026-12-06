@@ -1,3 +1,4 @@
+#include "ai-cli-dns.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -13,6 +14,7 @@ int main(int argc, char **argv) {
         return 10;
     if (getenv("KUBECONFIG") || getenv("AWS_PROFILE") || getenv("OPENAI_API_KEY") || getenv("LEODECK_CLI_SANDBOX_REQUIRED"))
         return 11;
+    if (!check_mdns_permissions(0)) return 19;
     char working_directory[128];
     if (!getcwd(working_directory, sizeof(working_directory)) || strcmp(working_directory, "/") != 0)
         return 12;

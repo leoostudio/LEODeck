@@ -46,7 +46,7 @@ enum MaintenanceAction: CaseIterable, Identifiable, Sendable {
 
 enum MaintenanceInput: Sendable {
     case value(String)
-    case forward(local: String, remote: String)
+    case forward(local: String, remote: String, browserScheme: ForwardBrowserScheme? = nil)
 }
 
 struct MaintenanceRequest: Identifiable, Sendable {
@@ -55,6 +55,7 @@ struct MaintenanceRequest: Identifiable, Sendable {
     let target: MaintenanceTarget
     var input: MaintenanceInput = .value("")
     var workspaceNamespace: DesktopNamespace? = nil
+    var replacingFailedForward: ForwardSession.ID? = nil
 }
 
 struct WorkloadRevision: Identifiable, Sendable {
@@ -71,6 +72,15 @@ struct ForwardPortOption: Hashable, Sendable {
     let container: String?
     let targetPort: String?
     let hasConflictingTarget: Bool
+    var appProtocol: String? = nil
+
+    var browserScheme: ForwardBrowserScheme? {
+        if let appProtocol, !appProtocol.isEmpty {
+            return ForwardBrowserScheme(rawValue: appProtocol.lowercased())
+        }
+        guard let name = name?.lowercased() else { return nil }
+        return ForwardBrowserScheme.allCases.first { name == $0.rawValue || name.hasPrefix($0.rawValue + "-") }
+    }
 
     func argument(for kind: DesktopResourceKind) -> String {
         if kind != .pods, let name, Int(name) == nil { return name }
@@ -96,9 +106,20 @@ struct MaintenancePreview: Sendable {
 
     var availableForwardPorts: [ForwardPortOption] { forwardPorts.filter { !$0.hasConflictingTarget } }
     var namedPorts: [String] { Set(availableForwardPorts.compactMap(\.name)).sorted() }
+
+    func browserScheme(for remote: String) -> ForwardBrowserScheme? {
+        let matchingPorts = availableForwardPorts.filter { $0.matches(remote) }
+        guard let scheme = matchingPorts.first?.browserScheme,
+              matchingPorts.allSatisfy({ $0.browserScheme == scheme }) else { return nil }
+        return scheme
+    }
 }
 
 enum WorkloadMaintenance {
+    struct WriteUnverified: LocalizedError {
+        var errorDescription: String? { studioText("提交超时，结果待确认。请刷新资源检查实际状态。") }
+    }
+
     private static let deploymentAnnotationsToKeep: Set<String> = [
         "kubectl.kubernetes.io/last-applied-configuration",
         "deployment.kubernetes.io/revision", "deployment.kubernetes.io/revision-history",
@@ -177,20 +198,8 @@ enum WorkloadMaintenance {
             return serviceForwardPorts(spec)
         }
         let podSpec = kind == .pods ? spec : fields(fields(spec["template"])["spec"])
-        let containers = podSpec["containers"] as? [[String: Any]] ?? []
-        let sidecars = (podSpec["initContainers"] as? [[String: Any]] ?? [])
-            .filter { $0["restartPolicy"] as? String == "Always" }
-        let ports = (containers + sidecars).flatMap { container in
-            (container["ports"] as? [[String: Any]] ?? []).compactMap { port -> ForwardPortOption? in
-                guard (port["protocol"] as? String ?? "TCP") == "TCP",
-                      let number = port["containerPort"] as? Int, (1...65535).contains(number) else { return nil }
-                let name = port["name"] as? String ?? ""
-                return .init(number: number, name: name.isEmpty ? nil : name, container: container["name"] as? String,
-                             targetPort: nil, hasConflictingTarget: false)
-            }
-        }
-        return Set(ports).sorted {
-            ($0.number, $0.name ?? "", $0.container ?? "") < ($1.number, $1.name ?? "", $1.container ?? "")
+        return PodResult.declaredPorts(in: podSpec).filter(\.canForward).map { port in
+            .init(number: port.number, name: port.name, container: port.container, targetPort: nil, hasConflictingTarget: false)
         }
     }
 
@@ -215,7 +224,8 @@ enum WorkloadMaintenance {
             guard (port["protocol"] as? String ?? "TCP") == "TCP" else { continue }
             let name = port["name"] as? String ?? ""
             options.append(.init(number: number, name: name.isEmpty ? nil : name, container: nil,
-                                 targetPort: target, hasConflictingTarget: firstTarget != target))
+                                 targetPort: target, hasConflictingTarget: firstTarget != target,
+                                 appProtocol: port["appProtocol"] as? String))
         }
         return options.sorted { $0.number < $1.number }
     }
@@ -300,8 +310,8 @@ enum WorkloadMaintenance {
         return object
     }
 
-    private static func canAccess(_ verb: String, resource: String, subresource: String?,
-                                  target: MaintenanceTarget) async throws -> Bool {
+    static func canAccess(_ verb: String, resource: String, subresource: String? = nil,
+                          target: MaintenanceTarget) async throws -> Bool {
         let arguments = ["auth", "can-i", verb, resource] + (subresource.map { ["--subresource", $0] } ?? [])
         let result = try await CommandRunner.runInMemory(target.command(arguments), timeout: 16)
         try Task.checkCancellation()
@@ -404,7 +414,7 @@ enum WorkloadMaintenance {
         try Task.checkCancellation()
         let result = try await CommandRunner.runInMemory(command, input: input, timeout: 20)
         guard !result.timedOut, !result.truncated else {
-            throw DesktopReadError(studioText("提交超时，结果待确认。请刷新资源检查实际状态。"))
+            throw WriteUnverified()
         }
         guard result.succeeded else {
             let message = result.errorText.lowercased()
@@ -413,8 +423,9 @@ enum WorkloadMaintenance {
                 .contains(where: message.contains) {
                 throw DesktopReadError(studioText("资源在确认后已变更。请重新读取并核对目标。"))
             }
-            if message.contains("timed out waiting for the condition") {
-                throw DesktopReadError(studioText("提交超时，结果待确认。请刷新资源检查实际状态。"))
+            if ["timed out waiting for the condition", "context deadline exceeded", "i/o timeout", "client.timeout exceeded"]
+                .contains(where: message.contains) {
+                throw WriteUnverified()
             }
             throw DesktopReadError(result: result)
         }

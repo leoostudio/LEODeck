@@ -70,23 +70,28 @@ struct DesktopResourceFinder: View {
 
     private var connection: DesktopConnection { scope.connection }
     private var workspaceNamespace: DesktopNamespace { scope.namespace }
-    private var namespaces: [String] { workspace.connection == connection ? workspace.namespaces : [] }
+    private var namespaces: [String] { workspace.connection == connection ? workspace.configuredNamespaces : [] }
+    private var availableSearchScope: DesktopResourceSearchScope {
+        searchScope.available(configuredNamespaces: namespaces, fallback: workspaceNamespace)
+    }
     private var enteredNamespace: DesktopNamespace? { DesktopResourceSearchScope.namedNamespace(namespaceEntry) }
 
     private var request: Request {
         .init(kinds: kind.map { [$0] } ?? DesktopResourceSearchInventory.supportedKinds,
-              namespaces: searchScope.namespaces, revision: workspace.revision, repeats: workspace.autoRefresh)
+              namespaces: availableSearchScope.inventoryNamespaces(configuredNamespaces: namespaces),
+              revision: workspace.revision, repeats: workspace.autoRefresh)
     }
     private var namespaceChoices: [DesktopNamespace] {
         let names = namespaces + workbench.preferences.styledNamespaceNames(in: searchContext)
         let named = Set(names.map(DesktopNamespace.named))
-            .union([workspaceNamespace]).union(searchScope.selection)
-            .union(draftScope?.selection ?? []).subtracting([.all])
+            .union([workspaceNamespace]).union(availableSearchScope.selection)
+            .union(draftScope?.selection ?? []).filter { !$0.isAggregate }
         return [.all] + named.sorted { $0.title < $1.title }
     }
     private var scopeTitle: String {
-        if searchScope.selection.count == 1, let namespace = searchScope.selection.first { return namespace.title }
-        return studioText("\(searchScope.selection.count) 个命名空间")
+        let selection = availableSearchScope.selection
+        if selection.count == 1, let namespace = selection.first { return namespace.title }
+        return studioText("\(selection.count) 个命名空间")
     }
     private var currentLoad: Loaded? {
         guard workspace.connection == connection, let loaded, loaded.request.hasSameScope(as: request) else { return nil }
@@ -95,7 +100,7 @@ struct DesktopResourceFinder: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var searchContext: DesktopContextKey { .init(connection) }
     private var currentQuery: DesktopResourceSearchHistory.Query {
-        .init(kind: kind, scope: searchScope, name: name, labels: labels)
+        .init(kind: kind, scope: availableSearchScope, name: name, labels: labels)
     }
     private var inventory: DesktopResourceSearchInventory? {
         guard let currentLoad else { return nil }
@@ -271,7 +276,7 @@ struct DesktopResourceFinder: View {
                 editingLabel = false
                 if draftScope == nil {
                     namespaceEntry = ""
-                    draftScope = searchScope
+                    draftScope = availableSearchScope
                 } else {
                     closeScopeEditor()
                 }
@@ -287,7 +292,7 @@ struct DesktopResourceFinder: View {
             .tint(draftScope != nil ? palette.reference : nil)
             .accessibilityLabel(studioText("搜索范围"))
             .accessibilityValue(scopeTitle)
-            .help(searchScope.namespaces.map(\.title).joined(separator: ", "))
+            .help(availableSearchScope.namespaces.map(\.title).joined(separator: ", "))
             .accessibilityIdentifier("desktopResourceFinderScope")
             Button(action: editLabel) {
                 HStack(spacing: 5) {
@@ -388,9 +393,9 @@ struct DesktopResourceFinder: View {
             sectionTitle(studioText("选择命名空间"))
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    if let issue = workspace.namespaceError, workspace.connection == connection {
-                        Text(studioText("当前无法列出命名空间。可输入已知名称。"))
-                            .font(.caption).foregroundStyle(.secondary).help(issue)
+                    if namespaces.isEmpty {
+                        Text(studioText("请在设置 → 环境中添加命名空间。"))
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(namespaceChoices, id: \.self) { namespace in
                         let appearance = workbench.preferences.namespaceAppearance(for: namespace.name, in: searchContext)
@@ -401,6 +406,7 @@ struct DesktopResourceFinder: View {
                                 .lineLimit(1).truncationMode(.middle)
                         }
                         .toggleStyle(.checkbox)
+                        .disabled(namespace.isAggregate && namespaces.isEmpty)
                         .tint(palette.reference)
                         .help(namespace.title)
                         .accessibilityIdentifier("desktopResourceFinderNamespace-" + namespace.title)
@@ -653,7 +659,7 @@ struct DesktopResourceFinder: View {
 
     private func restore(_ query: DesktopResourceSearchHistory.Query) {
         kind = query.kind
-        searchScope = query.scope
+        searchScope = query.scope.available(configuredNamespaces: namespaces, fallback: workspaceNamespace)
         name = query.name
         labels = query.labels
         highlighted = nil
@@ -684,7 +690,8 @@ struct DesktopResourceFinder: View {
 
     private func open(_ row: DesktopResourceRow) {
         guard openingResource == nil, request.kinds.contains(row.reference.kind) else { return }
-        let namespace = request.namespaces.contains(.all) ? .all : DesktopNamespace.named(row.namespace)
+        let namespace = DesktopNamespace.named(row.namespace)
+        guard request.namespaces.contains(namespace) else { return }
         let scope = DesktopInventoryAccess.Scope.list(row.reference.kind, namespace: namespace)
         guard let part = currentLoad?.coverage.parts[scope], part.isVisible(in: scope, access: workspace.inventoryAccess) else { return }
         openIssue = nil

@@ -7,6 +7,7 @@ struct DesktopLocalShell {
 
     private var state: URL { directory.appendingPathComponent("scope.zsh") }
     private var inactiveKubeconfig: URL { directory.appendingPathComponent("inactive-kubeconfig.json") }
+    var scopeTitle: String? { publishedScope?.footerTitle }
 
     private enum Scope: Equatable {
         case connected(DesktopConnection, namespace: String)
@@ -32,6 +33,15 @@ struct DesktopLocalShell {
                 studioText("当前 Context 为只读，终端的 Kubernetes 连接已暂停。")
             }
         }
+
+        var footerTitle: String {
+            switch self {
+            case .connected(let connection, let namespace): connection.context.name + " / " + namespace
+            case .unavailable: studioText("Kubernetes 未连接")
+            case .allNamespaces: studioText("请选择具体命名空间")
+            case .readOnly: studioText("只读 · Kubernetes 同步暂停")
+            }
+        }
     }
 
     init(under parent: URL = FileManager.default.temporaryDirectory) throws {
@@ -51,10 +61,47 @@ struct DesktopLocalShell {
 
     func command(environment inherited: [String: String] = ProcessInfo.processInfo.environment) -> Command {
         var environment = inherited
+        environment["PATH"] = Self.pathIncludingHomebrew(inherited)
         environment["LEODECK_PREVIOUS_ZDOTDIR"] = inherited["ZDOTDIR"]
         environment["LEODECK_MANAGED_TERMINAL"] = "1"
         environment["ZDOTDIR"] = directory.path
         return Command(executable: "/bin/zsh", arguments: ["-i"], environment: environment)
+    }
+
+    static func pathIncludingHomebrew(_ environment: [String: String],
+                                     fallbackPrefixes: [String] = homebrewFallbackPrefixes) -> String? {
+        let original = environment["PATH"]
+        let path = original ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let entries = path.components(separatedBy: ":")
+        let inheritedPrefixes = entries.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            .filter { $0.lastPathComponent == "bin" }.map { $0.deletingLastPathComponent().path }
+        let prefixes = [environment["HOMEBREW_PREFIX"]].compactMap { $0 } + inheritedPrefixes + fallbackPrefixes
+        let files = FileManager.default
+        guard let prefix = prefixes.lazy.filter({ $0.hasPrefix("/") && !$0.contains(":") })
+            .map({ URL(fileURLWithPath: $0, isDirectory: true) })
+            .first(where: { prefix in
+                let brew = prefix.appendingPathComponent("bin/brew").path
+                var isDirectory: ObjCBool = false
+                return files.fileExists(atPath: brew, isDirectory: &isDirectory) && !isDirectory.boolValue
+                    && files.isExecutableFile(atPath: brew)
+            }) else { return original }
+
+        // Compare directory spellings without rewriting inherited PATH entries or their order.
+        let present = Set(entries.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        let additions = ["bin", "sbin"].map { prefix.appendingPathComponent($0, isDirectory: true) }.filter { directory in
+            var isDirectory: ObjCBool = false
+            return !present.contains(directory.standardizedFileURL.path)
+                && files.fileExists(atPath: directory.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }.map(\.path)
+        return additions.isEmpty ? original : (entries + additions).joined(separator: ":")
+    }
+
+    private static var homebrewFallbackPrefixes: [String] {
+        #if arch(arm64)
+        ["/opt/homebrew", "/usr/local"]
+        #else
+        ["/usr/local", "/opt/homebrew"]
+        #endif
     }
 
     mutating func synchronize(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) throws {
@@ -117,6 +164,10 @@ struct DesktopLocalShell {
         if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
           source "${ZDOTDIR:-$HOME}/.zshrc"
         fi
+        # Only replace the stock Zsh or macOS prompt after user configuration has run.
+        if [[ ( ${PROMPT-} == '%m%# ' || ${PROMPT-} == '%n@%m %1~ %# ' ) && -z ${RPROMPT-} && -z ${NO_COLOR-} && -o promptpercent ]]; then
+          PROMPT='%F{green}%n%f@%F{blue}%m%f:%F{magenta}%2~%f %# '
+        fi
         typeset -g _leodeck_description='' _leodeck_kubectl='' _leodeck_kubectl_path=''
         typeset -ga _leodeck_scoped_names
         typeset -gA _leodeck_previous_env
@@ -135,7 +186,7 @@ struct DesktopLocalShell {
         }
 
         function _leodeck_refresh_scope {
-          local previous="$_leodeck_description" name
+          local name
           _leodeck_description=\(Shell.quote(studioText("工作台终端连接不可用。")))
           _leodeck_kubectl=''
           _leodeck_kubectl_path=''
@@ -151,9 +202,6 @@ struct DesktopLocalShell {
           _leodeck_previous_env=()
           if [[ -r \(Shell.quote(state.path)) ]]; then
             source \(Shell.quote(state.path))
-          fi
-          if [[ "$previous" != "$_leodeck_description" ]]; then
-            print -r -- "$_leodeck_description" >&2
           fi
           return 0
         }
@@ -183,21 +231,24 @@ final class DesktopLocalTerminalSession: ObservableObject {
     @Published private(set) var stopping = false
     @Published private(set) var status = DesktopTerminalStatus(phase: .idle, title: studioText("本地终端"))
     @Published private(set) var scopeIssue: String?
+    @Published private(set) var scopeTitle: String?
 
     private var shell: DesktopLocalShell?
     private var process: DesktopPTY?
     private var screen = DesktopTerminalScreen()
     private var size = (columns: 80, rows: 24)
+    private var restartAfterExit: (() -> Void)?
 
     var presentationStatus: DesktopTerminalStatus {
-        stopping ? .init(phase: .stopping, title: studioText("正在停止")) : status
+        stopping ? .init(phase: .stopping, title: restartAfterExit == nil ? studioText("正在停止") : studioText("正在重启终端…")) : status
     }
 
     var scopeWarning: DesktopTerminalStatus? {
         scopeIssue.map { _ in .init(phase: .interrupted, title: studioText("Kubernetes 同步失败")) }
     }
 
-    func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) {
+    func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool,
+               environment: [String: String] = ProcessInfo.processInfo.environment) {
         guard process == nil else { return }
         screen = DesktopTerminalScreen()
         screen.resize(columns: size.columns, rows: size.rows)
@@ -206,7 +257,7 @@ final class DesktopLocalTerminalSession: ObservableObject {
             let shell = try DesktopLocalShell()
             self.shell = shell
             synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
-            process = try DesktopPTY(shell: shell.command(), workingDirectory: FileManager.default.homeDirectoryForCurrentUser) {
+            process = try DesktopPTY(shell: shell.command(environment: environment), workingDirectory: FileManager.default.homeDirectoryForCurrentUser) {
                 [weak self] data in DispatchQueue.main.async { self?.receive(data) }
             } didExit: { [weak self] code in
                 DispatchQueue.main.async { self?.finished(code) }
@@ -224,8 +275,10 @@ final class DesktopLocalTerminalSession: ObservableObject {
         guard shell != nil else { return }
         do {
             try shell?.synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
+            if scopeTitle != shell?.scopeTitle { scopeTitle = shell?.scopeTitle }
             if scopeIssue != nil { scopeIssue = nil }
         } catch {
+            if scopeTitle != nil { scopeTitle = nil }
             let issue = error.localizedDescription
             if scopeIssue != issue { scopeIssue = issue }
         }
@@ -242,6 +295,21 @@ final class DesktopLocalTerminalSession: ObservableObject {
     }
 
     func stop() {
+        restartAfterExit = nil
+        stopProcess()
+    }
+
+    func restart(using start: @escaping () -> Void) {
+        guard !stopping else { return }
+        if running {
+            restartAfterExit = start
+            stopProcess()
+        } else {
+            start()
+        }
+    }
+
+    private func stopProcess() {
         guard running, !stopping else { return }
         stopping = true
         closeScope()
@@ -262,11 +330,15 @@ final class DesktopLocalTerminalSession: ObservableObject {
         else if code == 0 { status = .init(phase: .exited, title: studioText("终端会话已结束")) }
         else { status = .init(phase: .failed, title: studioText("终端会话已退出（\(code)）")) }
         stopping = false
+        let restart = restartAfterExit
+        restartAfterExit = nil
+        restart?()
     }
 
     private func closeScope() {
         shell?.close()
         shell = nil
         if scopeIssue != nil { scopeIssue = nil }
+        if scopeTitle != nil { scopeTitle = nil }
     }
 }

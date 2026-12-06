@@ -52,18 +52,19 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     @Published var search = ""
     @Published var followTail = true
     @Published var wrap = false
-    @Published var showTimestamps = true
+    @Published var timestampMode = PodLogTimestampMode.deduplicate
     @Published var matchingLinesOnly = false
     @Published var regularExpression = false
     @Published var invertMatches = false
     @Published var exportError: String?
     @Published private(set) var isInScope = true
     @Published private(set) var citation: Citation?
+    var consoleOrigin: CGPoint?
 
     private var task: Task<Void, Never>?
     private var process: CommandLogProcess?
     private var generation = UUID()
-    private var outputID = UUID()
+    private(set) var outputID = UUID()
     private var outputOffset = 0
 
     init(connection: DesktopConnection, target: DesktopResourceReference, containers: [String],
@@ -125,11 +126,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     var displayedOutput: String {
-        guard !showTimestamps else { return output }
-        return output.replacingOccurrences(
-            of: #"(?m)^((?:\[[^\r\n]+?\] )?)\d{4}-\d{2}-\d{2}T\S+ "#,
-            with: "$1", options: .regularExpression
-        )
+        timestampMode.display(output)
     }
 
     var citationRanges: [NSRange]? {
@@ -139,6 +136,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     func reveal(_ anchor: DesktopLogAnchor) -> Bool {
         guard anchor.ranges(in: output, bufferID: outputID, offset: outputOffset) != nil else { return false }
         followTail = false
+        consoleOrigin = nil
         citation = .init(anchor: anchor)
         return true
     }
@@ -195,6 +193,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         if resumeTime == nil {
             clearCitation()
             outputID = UUID()
+            consoleOrigin = nil
             outputOffset = 0
             output = ""
             truncated = false

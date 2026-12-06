@@ -2,119 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DesktopPodLogSelection: Equatable {
-    var container: String? = nil
-    var previous = false
-}
-
-struct DesktopPodInspectorLogs: View {
-    @Binding var selection: DesktopPodLogSelection
-    @StateObject private var session: DesktopLogSession
-    @State private var showingDiagnostics = false
-    private let preferredContainer: String
-    private let openSession: (String, Bool) -> Void
-
-    init(connection: DesktopConnection, target: DesktopResourceReference, containers: [String],
-         preferredContainer: String, selection: Binding<DesktopPodLogSelection>, openSession: @escaping (String, Bool) -> Void) {
-        _selection = selection
-        let initial = selection.wrappedValue
-        _session = StateObject(wrappedValue: DesktopLogSession(connection: connection, target: target, containers: containers,
-            container: initial.container.flatMap { containers.contains($0) ? $0 : nil } ?? preferredContainer,
-            previous: initial.previous))
-        self.preferredContainer = preferredContainer
-        self.openSession = openSession
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { containerPicker; instancePicker; sessionControls }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 8) {
-                    containerPicker
-                    HStack(spacing: 8) { instancePicker; sessionControls }
-                }
-            }
-            HStack(spacing: 8) {
-                StudioStatusLabel(session.presentationStatus)
-                if let diagnostic = session.diagnostics {
-                    Button(studioText("诊断信息")) { showingDiagnostics.toggle() }
-                        .buttonStyle(.link)
-                        .popover(isPresented: $showingDiagnostics) {
-                            ScrollView { Text(diagnostic).textSelection(.enabled).padding() }
-                                .frame(idealWidth: 420, maxHeight: 240)
-                        }
-                }
-            }
-            .font(.caption)
-            if session.truncated {
-                Text(studioText("较早输出已从缓冲区移除")).font(.caption).foregroundStyle(.secondary)
-            }
-            ConsoleTextView(text: session.output.isEmpty ? session.status : session.displayedOutput, search: "",
-                            wraps: true, followsTail: !session.previous, scrollIdentifier: "desktopPodInspectorLogConsole")
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .clipShape(.rect(cornerRadius: 6))
-                .accessibilityIdentifier("desktopPodInspectorLogOutput")
-        }
-        .controlSize(.small)
-        .padding(12)
-        .onAppear { start() }
-        .onDisappear { session.stop() }
-        .onChange(of: selection) { _, request in
-            let container = request.container.flatMap { session.containers.contains($0) ? $0 : nil } ?? preferredContainer
-            showingDiagnostics = false
-            CommandHistory.$source.withValue(.inspector) {
-                session.change(container: container, previous: request.previous)
-            }
-        }
-    }
-
-    private var containerPicker: some View {
-        Picker(studioText("日志容器"), selection: Binding(get: { session.container }, set: {
-            selection.container = $0
-        })) {
-            ForEach(session.containers, id: \.self) { Text($0).tag($0) }
-        }
-        .labelsHidden().accessibilityLabel(studioText("日志容器"))
-        .frame(maxWidth: 164)
-        .accessibilityIdentifier("desktopPodInspectorLogContainer")
-    }
-
-    private var instancePicker: some View {
-        Picker(studioText("容器实例"), selection: Binding(get: { session.previous }, set: { selection.previous = $0 })) {
-            Text(studioText("当前")).tag(false)
-            Text(studioText("上次")).tag(true)
-        }
-        .pickerStyle(.segmented).labelsHidden().accessibilityLabel(studioText("容器实例"))
-        .fixedSize()
-        .accessibilityIdentifier("desktopPodInspectorLogInstance")
-    }
-
-    private var sessionControls: some View {
-        let action = session.running ? studioText("停止") : session.previous ? studioText("重新读取") : studioText("重新连接")
-        let open = studioText("在会话窗格中打开")
-        return HStack(spacing: 5) {
-            Button {
-                if session.running { session.stop() }
-                else { start(keepingOutput: true) }
-            } label: {
-                Image(systemName: session.running ? "stop.fill" : "arrow.clockwise")
-            }
-            .help(action).accessibilityLabel(action)
-            Button {
-                session.stop()
-                openSession(session.container, session.previous)
-            } label: {
-                Image(systemName: "rectangle.bottomthird.inset.filled")
-            }
-            .help(open).accessibilityLabel(open)
-        }
-    }
-
-    private func start(keepingOutput: Bool = false) {
-        CommandHistory.$source.withValue(.inspector) { session.start(keepingOutput: keepingOutput) }
-    }
-}
-
 private struct DesktopLogFile: FileDocument {
     static let readableContentTypes: [UTType] = [.plainText]
     let text: String
@@ -167,7 +54,48 @@ struct DesktopLogConnectionMark: View {
     }
 }
 
-struct DesktopLogView: View {
+struct DesktopLogSessionTab: View {
+    @ObservedObject var session: DesktopLogSession
+    let selected: Bool
+    let select: () -> Void
+    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let mode = session.previous ? studioText("上次日志") : studioText("当前日志")
+        let detail = [session.scopeTitle, mode, session.status].joined(separator: " · ")
+        HStack(spacing: 4) {
+            Button(action: select) {
+                HStack(spacing: 4) {
+                    DesktopLogConnectionMark(session: session, compact: true)
+                    Text(session.target.name).fontWeight(selected ? .semibold : .regular).truncationMode(.middle)
+                    if session.previous { Text(studioText("上次")).foregroundStyle(.secondary).fixedSize() }
+                }
+                .lineLimit(1)
+                .frame(maxWidth: 185, alignment: .leading)
+                .padding(.vertical, 4)
+            }
+            .help(detail)
+            .accessibilityLabel(detail)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("desktopLogSessionTab")
+
+            Button(action: close) {
+                Label(studioText("关闭日志会话"), systemImage: "xmark").labelStyle(.iconOnly).padding(3)
+            }
+            .foregroundStyle(.secondary)
+            .help(studioText("关闭日志会话") + " · " + session.scopeTitle)
+            .accessibilityLabel(studioText("关闭日志会话") + " · " + session.scopeTitle)
+            .accessibilityIdentifier("desktopLogSessionClose")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 5)
+        .background(selected ? WorkbenchPalette(scheme: scheme).reference.opacity(0.14) : .clear,
+                    in: .rect(cornerRadius: 5))
+    }
+}
+
+struct DesktopLogView<SessionTabs: View>: View {
     @ObservedObject var session: DesktopLogSession
     @Binding var colorMode: PodLogColorMode
     let findRequest: Int
@@ -176,6 +104,7 @@ struct DesktopLogView: View {
     let aiBrand: AIProviderBrand?
     var issueToReveal: DesktopLogSession.Issue?
     var dismissIssue: (() -> Void)?
+    @ViewBuilder let sessionTabs: () -> SessionTabs
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searchFocused: Bool
     @State private var nextMatch = 0
@@ -207,142 +136,36 @@ struct DesktopLogView: View {
         }
         let attachTitle = selectedLog == nil ? studioText("附加最近日志到诊断") : studioText("附加选中日志到诊断")
         let citationRanges = session.citationRanges
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 5) {
-                Label(session.scopeTitle, systemImage: "server.rack")
-                    .font(.caption.monospaced()).foregroundStyle(palette.reference)
-                    .lineLimit(1).truncationMode(.head)
-                    .help(session.scopeTitle).accessibilityIdentifier("desktopLogScope")
-                Spacer(minLength: 0)
-                DesktopLogConnectionMark(session: session).accessibilityIdentifier("desktopLogStatus")
-                if session.truncated {
-                    DesktopSessionStatusNotice(title: studioText("较早输出已从缓冲区移除"), symbol: "exclamationmark.triangle",
-                                               tint: palette.warning)
-                }
-                if let exportError = session.exportError {
-                    DesktopSessionStatusNotice(title: studioText("保存失败"), symbol: "exclamationmark.octagon",
-                                               tint: palette.critical, detail: exportError)
-                }
+        let outputID = session.outputID
+        let citationID = session.citation?.id
+        let display = shown.isEmpty && filtering && !showingCitation ? studioText("没有匹配的日志") : shown
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                sessionTabs()
+                logSettings(shown: shown, selectedLog: selectedLog, filtered: filtering && !showingCitation,
+                            attachTitle: attachTitle, sourceMatches: matches.map(\.offset))
             }
-            if let issueToReveal, let issue = session.issue(issueToReveal) {
-                DesktopSessionIssueDetails(title: issue.status.title, detail: issue.detail,
-                                           tint: palette.color(for: issue.status.severity), dismiss: dismissIssue)
-                    .padding(7)
-                    .background(palette.color(for: issue.status.severity).opacity(0.08), in: .rect(cornerRadius: 5))
-            }
-            HStack {
-                ViewThatFits(in: .horizontal) {
-                    HStack { logTargetControls(compact: false) }.labelsHidden()
-                        .fixedSize(horizontal: true, vertical: false)
-                    Menu {
-                        logTargetControls(compact: true)
-                    } label: {
-                        Label(studioText("日志来源"), systemImage: "slider.horizontal.3")
-                    }
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(palette.surface)
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                searchBar(pattern: pattern, matchCount: matches.count, hasTerm: !term.isEmpty)
+                if showingCitation { citationNotice(found: citationRanges != nil) }
+                ConsoleTextView(text: display,
+                                search: showingCitation || session.regularExpression || session.invertMatches ? "" : session.search,
+                                wraps: session.wrap, followsTail: session.followTail,
+                                jump: jump, nextMatch: nextMatch, colorMode: shown.isEmpty ? .plain : colorMode,
+                                scrollIdentifier: "desktopLogConsole",
+                                selectionChanged: { selection = $0 }, citationID: citationID,
+                                citationRanges: citationRanges ?? [],
+                                restoreScrollOrigin: session.consoleOrigin, saveScrollOrigin: { origin in
+                    guard session.outputID == outputID, session.citation?.id == citationID else { return }
+                    session.consoleOrigin = origin
+                }) {
+                    session.followTail = false
                 }
-                .disabled(!session.isInScope)
-                Spacer(minLength: 0)
-                Button(session.running ? studioText("停止") : session.previous ? studioText("重新读取") : studioText("重新连接")) {
-                    if session.running { session.stop() } else { session.start(keepingOutput: true) }
-                }
-                .disabled(!session.isInScope)
-                if let attachLog {
-                    Button {
-                        if let selectedLog, let lines = sourceLines(for: selectedLog, in: shown,
-                                                                    filtered: filtering && !showingCitation ? matches.map(\.offset) : nil) {
-                            attachLog(selectedLog.text, lines)
-                        } else {
-                            attachLog(session.output, nil)
-                        }
-                    } label: {
-                        AIProviderMark(brand: aiBrand, fallback: "paperclip")
-                    }
-                    .disabled(!session.isInScope || session.target.uid?.isEmpty != false || session.output.isEmpty)
-                    .help(attachTitle)
-                    .accessibilityLabel(attachTitle)
-                    .accessibilityIdentifier("desktopAttachLogsToAssistant")
-                }
-            }
-            HStack {
-                TextField(studioText("查找日志"), text: $session.search)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searchFocused)
-                    .onSubmit { nextMatch += 1 }
-                    .accessibilityIdentifier("desktopLogSearch")
-                if case .failure(let issue)? = pattern {
-                    DesktopSessionStatusNotice(title: studioText("无效的正则表达式"), symbol: "exclamationmark.triangle",
-                                               tint: palette.warning, detail: issue.localizedDescription)
-                } else if !term.isEmpty {
-                    DesktopSessionStatusMark(title: studioText("\(matches.count) 行匹配"), tint: palette.reference,
-                                             count: matches.count, compact: true)
-                }
-                Button {
-                    session.clearCitation()
-                    session.followTail.toggle()
-                    if session.followTail { jump += 1 }
-                } label: {
-                    Image(systemName: session.followTail ? "pause.fill" : "play.fill")
-                }
-                .help(session.followTail ? studioText("暂停滚动") : studioText("继续滚动"))
-                .accessibilityLabel(session.followTail ? studioText("暂停滚动") : studioText("继续滚动"))
-                Button {
-                    session.clearCitation()
-                    jump += 1
-                } label: { Image(systemName: "arrow.down.to.line") }
-                    .help(studioText("跳至末尾")).accessibilityLabel(studioText("跳至末尾"))
-                Menu {
-                    Picker(studioText("Pod 日志级别颜色"), selection: $colorMode) {
-                        ForEach(PodLogColorMode.allCases) { Text($0.title).tag($0) }
-                    }
-                    Divider()
-                    Toggle(studioText("自动换行"), isOn: $session.wrap)
-                    Toggle(studioText("显示时间戳"), isOn: $session.showTimestamps)
-                    Toggle(studioText("仅显示匹配行"), isOn: $session.matchingLinesOnly).disabled(term.isEmpty)
-                    Toggle(studioText("正则表达式"), isOn: $session.regularExpression)
-                    Toggle(studioText("反向筛选"), isOn: $session.invertMatches)
-                    Button(studioText("复制日志")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(session.displayedOutput, forType: .string)
-                    }
-                    .disabled(session.output.isEmpty)
-                    Button(studioText("复制原始输出")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(session.output, forType: .string)
-                    }
-                    .disabled(session.output.isEmpty)
-                    Button(studioText("保存日志…")) {
-                        export(session.displayedOutput)
-                    }
-                    .disabled(session.output.isEmpty)
-                    if filtering && !showingCitation {
-                        Button(studioText("保存筛选结果…")) { export(shown) }.disabled(shown.isEmpty)
-                    }
-                    Button(studioText("保存所选日志…")) { if let selectedLog { export(selectedLog.text) } }
-                        .disabled(selectedLog == nil)
-                } label: {
-                    Label(studioText("日志选项"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-                }
-            }
-            if showingCitation {
-                HStack(spacing: 6) {
-                    Label(citationRanges == nil ? studioText("引用日志已离开缓冲区") : studioText("已定位到引用日志"),
-                          systemImage: citationRanges == nil ? "exclamationmark.circle" : "location.circle")
-                        .foregroundStyle(palette.warning)
-                        .accessibilityIdentifier("desktopLogCitationStatus")
-                    Spacer(minLength: 0)
-                    Button(studioText("退出定位"), action: session.clearCitation).buttonStyle(.link)
-                }
-                .font(.caption)
-            }
-            let display = shown.isEmpty && filtering && !showingCitation ? studioText("没有匹配的日志") : shown
-            ConsoleTextView(text: display,
-                            search: showingCitation || session.regularExpression || session.invertMatches ? "" : session.search,
-                            wraps: session.wrap, followsTail: session.followTail,
-                            jump: jump, nextMatch: nextMatch, colorMode: shown.isEmpty ? .plain : colorMode, scrollIdentifier: "desktopLogConsole",
-                            selectionChanged: { selection = $0 }, citationID: session.citation?.id,
-                            citationRanges: citationRanges ?? []) {
-                session.followTail = false
-            }
                 .accessibilityIdentifier("desktopLogOutput")
                 .overlay(alignment: .topLeading) {
                     if display.isEmpty {
@@ -350,8 +173,11 @@ struct DesktopLogView: View {
                             .padding(8).allowsHitTesting(false)
                     }
                 }
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
                 .clipShape(.rect(cornerRadius: 6))
+                footer
+            }
+            .padding(8)
         }
         .controlSize(.small)
         .onChange(of: session.search) {
@@ -361,7 +187,7 @@ struct DesktopLogView: View {
         .onChange(of: session.container) { selection = nil }
         .onChange(of: session.previous) { selection = nil }
         .onChange(of: session.range) { selection = nil }
-        .onChange(of: session.showTimestamps) { session.clearCitation(); selection = nil }
+        .onChange(of: session.timestampMode) { session.clearCitation(); selection = nil }
         .onChange(of: session.regularExpression) { session.clearCitation(); selection = nil }
         .onChange(of: session.matchingLinesOnly) { session.clearCitation(); selection = nil }
         .onChange(of: session.invertMatches) { session.clearCitation(); selection = nil }
@@ -376,7 +202,128 @@ struct DesktopLogView: View {
         }
     }
 
-    private func logTargetControls(compact: Bool) -> some View {
+    private func searchBar(pattern: Result<NSRegularExpression, Error>?, matchCount: Int, hasTerm: Bool) -> some View {
+        HStack(spacing: 5) {
+            TextField(studioText("查找日志"), text: $session.search)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 75)
+                .focused($searchFocused)
+                .onSubmit { nextMatch += 1 }
+                .accessibilityIdentifier("desktopLogSearch")
+            if case .failure(let issue)? = pattern {
+                DesktopSessionStatusNotice(title: studioText("无效的正则表达式"), symbol: "exclamationmark.triangle",
+                                           tint: palette.warning, detail: issue.localizedDescription)
+            } else if hasTerm {
+                DesktopSessionStatusMark(title: studioText("\(matchCount) 行匹配"), tint: palette.reference,
+                                         count: matchCount, compact: true)
+            }
+            Menu {
+                Toggle(studioText("仅显示匹配行"), isOn: $session.matchingLinesOnly).disabled(!hasTerm)
+                Toggle(studioText("正则表达式"), isOn: $session.regularExpression)
+                Toggle(studioText("反向筛选"), isOn: $session.invertMatches)
+            } label: {
+                Label(studioText("查找选项"), systemImage: "line.3.horizontal.decrease").labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(studioText("查找选项"))
+            .accessibilityIdentifier("desktopLogFindOptions")
+
+            scrollControls.fixedSize()
+        }
+    }
+
+    private var scrollControls: some View {
+        let action = session.followTail ? studioText("暂停滚动") : studioText("继续滚动")
+        return HStack(spacing: 5) {
+            Button {
+                session.clearCitation()
+                session.followTail.toggle()
+                if session.followTail { jump += 1 }
+            } label: {
+                Label(action, systemImage: session.followTail ? "pause.fill" : "play.fill").labelStyle(.iconOnly)
+            }
+            .help(action)
+            .accessibilityLabel(action)
+            .accessibilityIdentifier("desktopLogFollow")
+            Button {
+                session.clearCitation()
+                jump += 1
+            } label: {
+                Label(studioText("跳至末尾"), systemImage: "arrow.down.to.line").labelStyle(.iconOnly)
+            }
+            .help(studioText("跳至末尾"))
+            .accessibilityLabel(studioText("跳至末尾"))
+            .accessibilityIdentifier("desktopLogJump")
+        }
+    }
+
+    private func logSettings(shown: String, selectedLog: ConsoleTextView.Selection?, filtered: Bool,
+                             attachTitle: String, sourceMatches: [Int]) -> some View {
+        Menu {
+            Section(studioText("日志来源")) {
+                logTargetControls
+            }
+            Section {
+                Picker(studioText("Pod 日志级别颜色"), selection: $colorMode) {
+                    ForEach(PodLogColorMode.allCases) { Text($0.title).tag($0) }
+                }
+                Toggle(studioText("自动换行"), isOn: $session.wrap)
+                Picker(studioText("时间戳显示"), selection: $session.timestampMode) {
+                    ForEach(PodLogTimestampMode.allCases) { Text($0.title).tag($0) }
+                }
+                .accessibilityIdentifier("desktopLogTimestampMode")
+            }
+            Section {
+                Button(session.running ? studioText("停止接收") : session.previous ? studioText("重新读取") : studioText("重新连接")) {
+                    if session.running { session.stop() } else { session.start(keepingOutput: true) }
+                }
+                .disabled(!session.isInScope)
+                Button(studioText("复制日志")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(session.displayedOutput, forType: .string)
+                }
+                .disabled(session.output.isEmpty)
+                Button(studioText("复制原始输出")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(session.output, forType: .string)
+                }
+                .disabled(session.output.isEmpty)
+                Button(studioText("保存日志…")) { export(session.displayedOutput) }.disabled(session.output.isEmpty)
+                if filtered {
+                    Button(studioText("保存筛选结果…")) { export(shown) }.disabled(shown.isEmpty)
+                }
+                Button(studioText("保存所选日志…")) { if let selectedLog { export(selectedLog.text) } }
+                    .disabled(selectedLog == nil)
+                if let attachLog {
+                    Button {
+                        if let selectedLog, let lines = sourceLines(for: selectedLog, in: shown,
+                                                                    filtered: filtered ? sourceMatches : nil) {
+                            attachLog(selectedLog.text, lines)
+                        } else {
+                            attachLog(session.output, nil)
+                        }
+                    } label: {
+                        Label {
+                            Text(attachTitle)
+                        } icon: {
+                            AIProviderMark(brand: aiBrand, fallback: "paperclip")
+                        }
+                    }
+                    .disabled(!session.isInScope || session.target.uid?.isEmpty != false || session.output.isEmpty)
+                    .accessibilityIdentifier("desktopAttachLogsToAssistant")
+                }
+            }
+        } label: {
+            Label(studioText("日志设置"), systemImage: "slider.horizontal.3")
+        }
+        .fixedSize()
+        .help(studioText("日志设置"))
+        .accessibilityIdentifier("desktopLogSettings")
+    }
+
+    private var logTargetControls: some View {
         Group {
             Picker(studioText("容器"), selection: Binding(get: { session.container }, set: {
                 session.change(container: $0, previous: session.previous)
@@ -385,22 +332,85 @@ struct DesktopLogView: View {
                 ForEach(session.containers, id: \.self) { Text($0).tag($0) }
             }
             .accessibilityLabel(studioText("日志容器"))
-            if compact { instancePicker }
-            else { instancePicker.pickerStyle(.segmented) }
+            Picker(studioText("实例"), selection: Binding(get: { session.previous }, set: {
+                session.change(container: session.container, previous: $0)
+            })) {
+                Text(studioText("当前")).tag(false)
+                Text(studioText("上次")).tag(true)
+            }
+            .accessibilityLabel(studioText("容器实例"))
             Picker(studioText("时间范围"), selection: Binding(get: { session.range }, set: { session.change(range: $0) })) {
                 ForEach(PodLogRange.allCases) { Text($0.title).tag($0) }
             }
         }
+        .disabled(!session.isInScope)
     }
 
-    private var instancePicker: some View {
-        Picker(studioText("实例"), selection: Binding(get: { session.previous }, set: {
-            session.change(container: session.container, previous: $0)
-        })) {
-            Text(studioText("当前")).tag(false)
-            Text(studioText("上次")).tag(true)
+    private func citationNotice(found: Bool) -> some View {
+        HStack(spacing: 6) {
+            Label(found ? studioText("已定位到引用日志") : studioText("引用日志已离开缓冲区"),
+                  systemImage: found ? "location.circle" : "exclamationmark.circle")
+                .foregroundStyle(palette.warning)
+                .accessibilityIdentifier("desktopLogCitationStatus")
+            Spacer(minLength: 0)
+            Button(studioText("退出定位"), action: session.clearCitation).buttonStyle(.link)
         }
-        .accessibilityLabel(studioText("容器实例"))
+        .font(.caption)
+    }
+
+    private var footer: some View {
+        let scope = session.scopeTitle + " · " + (session.previous ? studioText("上次日志") : studioText("当前日志"))
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text(scope)
+                    .font(.caption.monospaced()).foregroundStyle(palette.muted)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(scope).accessibilityIdentifier("desktopLogScope")
+                    .layoutPriority(1)
+                Spacer(minLength: 0)
+                if session.connectionIssue == nil {
+                    let status = session.state == .following && !session.followTail ? studioText("滚动已暂停") : session.status
+                    Text(status).foregroundStyle(palette.color(for: session.presentationStatus.severity))
+                        .lineLimit(1).help(status)
+                }
+                DesktopLogConnectionMark(session: session).accessibilityIdentifier("desktopLogStatus")
+                if session.truncated {
+                    DesktopSessionStatusNotice(title: studioText("较早输出已从缓冲区移除"), symbol: "exclamationmark.triangle",
+                                               tint: palette.warning)
+                }
+                if let exportError = session.exportError {
+                    DesktopSessionStatusNotice(title: studioText("保存失败"), symbol: "exclamationmark.octagon",
+                                               tint: palette.critical, detail: exportError)
+                }
+            }
+
+            if let connectionIssue = session.connectionIssue {
+                HStack(spacing: 6) {
+                    if issueToReveal == .connection {
+                        DesktopSessionIssueDetails(title: connectionIssue.title, detail: session.diagnostics,
+                                                   tint: palette.color(for: connectionIssue.severity), dismiss: dismissIssue)
+                    } else {
+                        Text(connectionIssue.title)
+                            .foregroundStyle(palette.color(for: connectionIssue.severity))
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            .accessibilityIdentifier("desktopLogConnectionIssue")
+                    }
+                    Spacer(minLength: 0)
+                    if session.isInScope {
+                        Button(studioText("重试")) { session.start(keepingOutput: true) }
+                            .fixedSize()
+                            .accessibilityIdentifier("desktopLogRetry")
+                    }
+                }
+            }
+            if let issueToReveal, issueToReveal != .connection, let issue = session.issue(issueToReveal) {
+                DesktopSessionIssueDetails(title: issue.status.title, detail: issue.detail,
+                                           tint: palette.color(for: issue.status.severity), dismiss: dismissIssue)
+                    .padding(7)
+                    .background(palette.color(for: issue.status.severity).opacity(0.08), in: .rect(cornerRadius: 5))
+            }
+        }
+        .font(.caption)
     }
 
     private func sourceLines(for selection: ConsoleTextView.Selection, in text: String, filtered: [Int]?) -> [Int]? {

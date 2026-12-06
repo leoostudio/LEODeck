@@ -27,6 +27,7 @@ struct DesktopContextSettings: Codable, Sendable {
     var appearance: DesktopScopeAppearance?
     var namespaceAppearances: [String: DesktopScopeAppearance]?
     var configuredNamespaces: Set<String>?
+    var batchDisplayTimeZone: String?
 }
 
 enum DesktopDefaultNamespaceUpdate {
@@ -38,7 +39,7 @@ struct DesktopNamespaceSettingsChange: Equatable {
     var displayName: String?
     var appearance: DesktopScopeAppearance?
     var originalAppearance: DesktopScopeAppearance?
-    var includeInSettings = false
+    var includeInSettings: Bool?
 
     func appearance(over current: DesktopScopeAppearance) -> DesktopScopeAppearance {
         guard let appearance else { return current }

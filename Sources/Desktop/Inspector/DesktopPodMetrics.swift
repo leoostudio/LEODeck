@@ -3,15 +3,23 @@ import Foundation
 struct DesktopCompute: Decodable, Sendable {
     var cpu: String?
     var memory: String?
+    var other: [String: String] = [:]
 
     init(cpu: String? = nil, memory: String? = nil) {
         self.cpu = cpu
         self.memory = memory
     }
 
+    init(resources: [String: String]) {
+        self.init(cpu: resources["cpu"], memory: resources["memory"])
+        other = resources.filter { $0.key != "cpu" && $0.key != "memory" }
+    }
+
+    private enum CodingKeys: String, CodingKey { case cpu, memory }
+
     var title: String {
-        [cpu.map { "CPU " + $0 }, memory.map { studioText("内存") + " " + $0 }]
-            .compactMap { $0 }.joined(separator: " · ")
+        let compute = [cpu.map { "CPU " + $0 }, memory.map { studioText("内存") + " " + $0 }].compactMap { $0 }
+        return (compute + other.sorted(by: { $0.key < $1.key }).map { $0.key + " " + $0.value }).joined(separator: " · ")
     }
 
     func percentages(of budget: Self) -> String {
@@ -63,21 +71,22 @@ struct DesktopPodMetric: Decodable, Sendable {
     }
 
     static func list(in connection: DesktopConnection, namespace: DesktopNamespace) async throws -> [String: Self] {
+        if let names = namespace.configuredNames {
+            var result: [String: Self] = [:]
+            for name in names {
+                let metrics = try await list(in: connection, namespace: .named(name))
+                result.merge(metrics) { _, latest in latest }
+            }
+            return result
+        }
         struct List: Decodable { let items: [DesktopPodMetric] }
         let base = "/apis/metrics.k8s.io/v1beta1"
-        let path: String
-        switch namespace {
-        case .all: path = base + "/pods"
-        case .named(let name): path = base + "/namespaces/" + name + "/pods"
-        }
+        let path = base + (namespace.name.map { "/namespaces/" + $0 } ?? "") + "/pods"
         let command = connection.command(["get", "--raw", path], historyScope: .from(arguments: namespace.listArguments),
                                          historyResource: "pods.metrics.k8s.io", historyCategory: .diagnostics)
         let data = try await DesktopResourceReader.read(command)
         let items = try JSONDecoder().decode(List.self, from: data).items
-        let scoped = items.filter { item in
-            if case .named(let requested) = namespace { return item.metadata.namespace == requested }
-            return true
-        }
+        let scoped = items.filter { namespace.contains($0.metadata.namespace) }
         return Dictionary(scoped.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
     }
 }

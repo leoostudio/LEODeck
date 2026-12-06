@@ -12,11 +12,13 @@ struct MaintenanceSmoke {
         try await CommandRunnerRegression.run(in: root)
         try await CommandHistoryRegression.run(in: root)
         verifyBatchSelectionRegression()
+        verifyLatestCronJob()
         try verifyPreferences(in: root)
         try verifyDefaultNamespace()
         try await verifyKubeconfigSecurity(in: root)
         try await verifyAWSIsolation(in: root)
         try await verifyLocalTerminal(in: root)
+        try await verifyLocalTerminalStartup(in: root)
         if let kubeconfig = ProcessInfo.processInfo.environment["LEODECK_TEST_KIND_KUBECONFIG"] {
             try await verifyKindWithoutAWS(kubeconfig: kubeconfig, in: root)
         }
@@ -26,6 +28,7 @@ struct MaintenanceSmoke {
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         try await AIAssistantRegression.verifyAgentCLI(in: root)
         verifyLogLevels()
+        verifyLogTimestampModes()
         verifySessionIssueOrdinals()
         verifyPodDescribe()
         verifyDescribeLabel()
@@ -121,6 +124,9 @@ struct MaintenanceSmoke {
               "forward suggestions include named and numeric TCP ports only")
         check(svcPreview.forwardPorts.map(\.targetPort) == ["web", "9443", "9900"],
               "Service preview reflects named, numeric and omitted target ports")
+        check(svcPreview.browserScheme(for: "http") == .http && svcPreview.browserScheme(for: "80") == .http
+              && svcPreview.browserScheme(for: "8443") == .https && svcPreview.browserScheme(for: "9900") == nil,
+              "port names and Service appProtocol identify web forwards without assigning URLs to other TCP ports")
         let servicePorts = svcPreview.forwardPorts.map(\.number)
         check(ForwardPorts(local: "", remote: "80", namedPorts: svcPreview.namedPorts, allowedRemotePorts: servicePorts)?.argument == ":80"
               && ForwardPorts(local: "", remote: "8080", namedPorts: svcPreview.namedPorts, allowedRemotePorts: servicePorts) == nil
@@ -152,6 +158,13 @@ struct MaintenanceSmoke {
             .init(number: 9100, name: nil, container: "metrics", targetPort: nil, hasConflictingTarget: false),
             .init(number: 9300, name: "proxy", container: "proxy", targetPort: nil, hasConflictingTarget: false),
         ], "live Pod TCP declarations preserve numbers, names and declaring containers")
+        let podJSON = try await DesktopResourceReader.read(pod.command(["get", pod.argument, "-o", "json"]))
+        let podObject = try JSONSerialization.jsonObject(with: podJSON) as! [String: Any]
+        let declared = RenderedCommandResult.row(for: .pods, object: podObject)?.pod?.declaredPorts ?? []
+        check(declared.map(\.number) == [8080, 9000, 9100, 9200, 9300]
+              && declared.first(where: { $0.number == 9000 })?.transport == "UDP"
+              && declared.filter(\.canForward).map(\.number) == [8080, 9100, 9300],
+              "the inspector shows all declarations and only offers TCP from application and restartable init containers")
         try configure(["duplicate_pod_port_names": true])
         let duplicatePod = try await WorkloadMaintenance.prepare(.init(action: .forward, target: pod))
         check(duplicatePod.forwardPorts.filter { $0.name == "web" }.map { $0.argument(for: .pods) } == ["8080", "9100"],
@@ -165,10 +178,14 @@ struct MaintenanceSmoke {
         let auto = ForwardPorts(local: "", remote: "http", namedPorts: svcPreview.namedPorts)!
         check(auto.argument == ":http", "automatic local port")
         var startupStates: [ForwardSession.State] = []
-        try registry.start(service, uid: svcPreview.uid, ports: auto) { startupStates.append($0.state) }
+        let session = try registry.start(service, uid: svcPreview.uid, ports: auto,
+                                         inferredBrowserScheme: svcPreview.browserScheme(for: auto.remote)) { startupStates.append($0.state) }
+        check(session.browserURL == nil, "browser URL is unavailable while the port is starting")
         try await wait { registry.forwards.first?.state == .listening }
-        let session = registry.forwards[0]
         check(registry.activeCount == 1 && session.address == "127.0.0.1:52643", "forward state")
+        check(session.browserURL?.absoluteString == "http://127.0.0.1:52643", "browser URL uses the actual bound loopback port")
+        registry.remove(session)
+        check(registry.forwards.first?.id == session.id && session.state == .listening, "removing a record cannot stop a live forward")
         check(session.binding == .init(local: 52643, remote: 8080) && startupStates == [.listening],
               "session reports the actual local and resolved remote port on startup")
         check(registry.records.prefix(2).map(\.outcome) == [.succeeded, .inProgress],
@@ -180,6 +197,8 @@ struct MaintenanceSmoke {
         let processId = try String(contentsOf: root.appendingPathComponent("stream.pid"), encoding: .utf8)
         session.stop()
         try await wait { session.state == .stopped && registry.activeCount == 0 }
+        check(registry.forwards.first?.id == session.id && session.browserURL == nil,
+              "a stopped forward keeps its row and loses its browser action")
         check(registry.records.first?.outcome == .stopped, "activity distinguishes a deliberate stop from success")
         check(startupStates == [.listening], "startup completion is delivered once")
         check(kill(Int32(processId)!, 0) == -1 && errno == ESRCH, "stop terminates kubectl")
@@ -198,7 +217,8 @@ struct MaintenanceSmoke {
                                        namedPorts: chosenPreview.namedPorts)!
         let chosenSession = try registry.start(chosen, uid: chosenPreview.uid, ports: chosenPorts)
         try await wait { chosenSession.state == .listening }
-        check(chosenSession.binding?.remote == 8079, "explicit Pod forwards to the selected Pod’s resolved port")
+        check(chosenSession.binding?.remote == 8079 && chosenSession.browserURL == nil,
+              "explicit Pod resolves the selected port without assuming an unknown port is HTTP")
         chosenSession.stop()
         try await wait { chosenSession.state == .stopped }
         registry.remove(chosenSession)
@@ -295,12 +315,30 @@ struct MaintenanceSmoke {
         check(!sessionsWorkspace.showSessionIssue(terminalIssue) && !sessionsWorkspace.sessionsVisible,
               "a stale choice leaves the tool pane collapsed")
         if let record = registry.records.first(where: \.failed) {
-            registry.record(record.action, target: pod, detail: "another failure on the same resource", failed: true)
+            registry.record(record.action, target: pod, detail: "Another failure\n409 Conflict", failed: true)
+            guard let latestFailure = registry.records.first else { fatalError("Missing latest failure") }
+            registry.record(MaintenanceAction.restart.title, target: dev, detail: "已提交滚动重启", outcome: .submitted)
+            let submitted = registry.records[0]
+            check(submitted.outcome == .submitted && submitted.matches("已提交") && !submitted.failed,
+                  "accepted operations have a searchable submitted result distinct from success and failure")
+            check(latestFailure.failureReason == "Another failure" && latestFailure.matches("409 Conflict")
+                  && latestFailure.scope == "dev-fixture / dev" && latestFailure.resource == "pods/worker",
+                  "failed records retain full details for search and a short reason with structured scope")
             let activity = sessionsWorkspace.sessionIssues.filter { $0.target.tab == .activity }
             check(activity.count >= 2 && activity.contains { $0.target == .activity(record.id) && $0.reason == record.detail && $0.date == record.date },
                   "the issue list carries separate reasons and times for repeated operations")
             check(sessionsWorkspace.showSessionIssue(.activity(record.id)) && sessionsWorkspace.sessionTab == .activity
-                  && sessionsWorkspace.sessionIssueDetail == .activity(record.id), "a choice can open an older matching record")
+                  && sessionsWorkspace.sessionIssueDetail == .activity(record.id)
+                  && sessionsWorkspace.activityDetailRequest?.recordID == record.id, "a choice can open an older matching record")
+            sessionsWorkspace.showLatestActivityFailure()
+            let reveal = sessionsWorkspace.activityDetailRequest
+            check(reveal?.recordID == latestFailure.id && sessionsWorkspace.sessionIssueDetail == .activity(latestFailure.id),
+                  "the failure shortcut skips newer submissions and opens the newest failure")
+            sessionsWorkspace.showLatestActivityFailure()
+            check(sessionsWorkspace.activityDetailRequest?.recordID == latestFailure.id && reveal != sessionsWorkspace.activityDetailRequest,
+                  "pressing the same failure shortcut sends a fresh reveal request")
+            sessionsWorkspace.hideSessions()
+            check(sessionsWorkspace.activityDetailRequest == nil, "dismissing the tool pane clears the pending record detail")
         } else {
             check(false, "a failed terminal produces an activity record")
         }
@@ -309,6 +347,59 @@ struct MaintenanceSmoke {
         let attach = DesktopContainerOperation.attach.command(for: pod, container: outputOnly)
         check(Array(attach.arguments.suffix(4)) == ["attach", "pods/worker", "--container", "worker"],
               "attach without stdin does not request input or a TTY")
+
+        func launchPromptFixture(_ environment: [String: String], probeFails: Bool = false) async throws -> DesktopContainerSession {
+            try configure(["terminal_environment": environment, "terminal_probe_fails": probeFails])
+            let request = DesktopContainerRequest(action: .shell, target: pod, namespace: .named(pod.resource.namespace),
+                                                  containers: [interactive.name], initialContainer: interactive.name)
+            try await sessionsWorkspace.startContainerSession(request, container: interactive.name) {}
+            return sessionsWorkspace.containerSessions.last!
+        }
+        func waitForPrompt(_ session: DesktopContainerSession, containing expected: String) async throws {
+            do { try await wait { session.display.text.contains(expected) } }
+            catch { throw DesktopReadError("Expected \(expected.debugDescription) in \(session.display.text.debugDescription)") }
+        }
+        let defaultPrompt = try await launchPromptFixture([:])
+        defer { defaultPrompt.stop() }
+        try await waitForPrompt(defaultPrompt, containing: "@worker:")
+        defaultPrompt.send("cd /usr\r")
+        try await waitForPrompt(defaultPrompt, containing: "@worker:/usr ")
+        let prompt = defaultPrompt.display
+        let expectedColors: [DesktopTerminalScreen.Color] = [.indexed(2), .indexed(4), .indexed(5)]
+        check(Array(prompt.styledRuns.suffix(3)).compactMap(\.style.foreground) == expectedColors &&
+              (prompt.text as NSString).substring(with: prompt.styledRuns.last!.range) == "/usr",
+              "the default container prompt colors user, Pod and working directory and updates after cd")
+        defaultPrompt.send("exit\r")
+        try await wait { !defaultPrompt.running }
+
+        let exportedPrompt = try await launchPromptFixture(["PS1": "\u{1B}[31mcontainer-prompt> \u{1B}[0m"])
+        defer { exportedPrompt.stop() }
+        try await waitForPrompt(exportedPrompt, containing: "container-prompt> ")
+        check(exportedPrompt.display.styledRuns.last?.style.foreground == .indexed(1),
+              "an exported container prompt retains its custom text and ANSI color")
+        exportedPrompt.send("exit\r")
+        try await wait { !exportedPrompt.running }
+
+        let startup = root.appendingPathComponent("terminal-startup.sh")
+        try Data("printf 'fixture-startup\\n'\nPS1='startup-prompt> '\n".utf8).write(to: startup)
+        let startupPrompt = try await launchPromptFixture(["ENV": startup.path])
+        defer { startupPrompt.stop() }
+        try await waitForPrompt(startupPrompt, containing: "startup-prompt> ")
+        check(startupPrompt.display.text.components(separatedBy: "fixture-startup").count == 2,
+              "the original interactive startup file runs once and defines the prompt")
+        startupPrompt.send("exit\r")
+        try await wait { !startupPrompt.running }
+
+        let fallbackPrompt = try await launchPromptFixture(["PS1": ""], probeFails: true)
+        defer { fallbackPrompt.stop() }
+        fallbackPrompt.send("printf 'fallback-%s\\n' interactive\r")
+        try await waitForPrompt(fallbackPrompt, containing: "fallback-interactive")
+        check(fallbackPrompt.display.styledRuns.isEmpty && !fallbackPrompt.display.text.contains("@worker:"),
+              "an inconclusive probe preserves a working shell with an intentionally empty prompt")
+        fallbackPrompt.send("exit\r")
+        try await wait { !fallbackPrompt.running }
+        print("PASS default container prompt colors, working directory changes, custom prompt and startup file precedence")
+
         try configure(["replacement": true])
         try registry.start(pod, uid: pod.resource.uid!, ports: fixed)
         try await wait { registry.forwards.first?.state.failed == true }
@@ -333,8 +424,17 @@ struct MaintenanceSmoke {
               "the collapsed failure shortcut opens and targets the first failed forward")
         sessionsWorkspace.hideSessions()
         check(sessionsWorkspace.forwardDetailID == nil, "collapsing clears the forwarding detail selection")
-        registry.remove(conflicted)
-        check(!registry.failedForwards.contains { $0.id == conflicted.id }, "removed failures leave the badge count")
+        try configure()
+        let edited = ForwardPorts(local: "52644", remote: conflicted.ports.remote, namedPorts: [], browserScheme: .https)!
+        let retried = try registry.start(conflicted.target, uid: pod.resource.uid!, ports: edited,
+                                         inferredBrowserScheme: .http, replacingFailed: conflicted.id)
+        try await wait { retried.state == .listening }
+        check(!registry.failedForwards.contains { $0.id == conflicted.id }
+              && retried.browserURL?.absoluteString == "https://127.0.0.1:52644",
+              "a retry replaces the failed row, uses the edited port and honors the explicit browser protocol")
+        retried.stop()
+        try await wait { retried.state == .stopped }
+        registry.remove(retried)
         try configure(["no_running_pod": true])
         try registry.start(service, uid: svcPreview.uid, ports: auto)
         try await wait { registry.forwards.first?.state.failed == true }
@@ -377,7 +477,9 @@ struct MaintenanceSmoke {
         check(scaleOperations.allSatisfy { $0["context"] as? String == "prod-fixture" && $0["namespace"] as? String == "prod" },
               "scale never crosses contexts")
         let streams = calls.filter { $0["command"] as? String == "port-forward" }
-        check(streams.count == 6 && streams[0]["namespace"] as? String == "prod", "no stream for replaced Pod")
+        check(streams.count == 7 && streams[0]["namespace"] as? String == "prod", "no stream for replaced Pod")
+        check(streams.contains { ($0["args"] as? [String])?.contains("52644:8080") == true },
+              "the retried command uses the edited local port")
         let chosenArgs = streams[1]["args"] as? [String] ?? []
         check(chosenArgs.contains("pods/worker-canary") && chosenArgs.contains(":8079"),
               "explicit workload Pod selection streams directly to the chosen Pod")
@@ -468,6 +570,12 @@ struct MaintenanceSmoke {
         let config = KubernetesConfiguration(kind: "ConfigMap", metadata: metadata, type: nil,
                                              data: ["level": "info", "keep": "value"], binaryData: nil, immutable: nil)
         let edit = ConfigurationEntry(section: .data, format: .text, key: "level", value: "debug")
+        let yaml = ConfigurationEntry(section: .data, format: .text, key: "application.YML", value: "port: 8080")
+        let multiline = ConfigurationEntry(section: .data, format: .text, key: "script", value: "first\nsecond")
+        let long = ConfigurationEntry(section: .data, format: .text, key: "long", value: String(repeating: "a", count: 121))
+        check(edit.supportsInlineEditing && yaml.configurationKey.syntax == .yaml && !yaml.supportsInlineEditing
+              && !multiline.supportsInlineEditing && !long.supportsInlineEditing,
+              "only short, single-line text keys use inline editing, including when YAML has just one line")
         let review = try config.reviewEntry(edit, replacing: edit.configurationKey)
         check(review.changes.count == 1 && review.changes[0].old == "info" && review.changes[0].new == "debug",
               "single-key review leaves unrelated keys out of the diff")
@@ -1081,7 +1189,115 @@ struct MaintenanceSmoke {
         let alternateData = try Data(contentsOf: alternateBase)
         check(primaryData == Data("[]".utf8) && alternateData == Data("{}".utf8),
               "desktop terminal keeps base kubeconfig files unchanged")
+
+        let session = DesktopLocalTerminalSession()
+        defer { session.stop() }
+        func startSession(_ namespace: String) {
+            session.start(connection: primary, namespace: .named(namespace), readOnly: false, environment: environment)
+        }
+        startSession("dev")
+        try await wait { session.display.text.contains("fixture-startup-ready") }
+        check(session.scopeTitle == "dev's fixture / dev", "the terminal footer shows the published scope")
+        session.synchronize(connection: primary, namespace: .all, readOnly: false)
+        check(session.scopeTitle == studioText("请选择具体命名空间"), "an aggregate namespace shows the reason synchronization is unavailable")
+        session.synchronize(connection: primary, namespace: .named("dev"), readOnly: true)
+        check(session.scopeTitle == studioText("只读 · Kubernetes 同步暂停"), "a read-only scope is shown as paused")
+        session.send("printf 'old-%s\\n' session-marker\r")
+        try await wait { session.display.text.contains("old-session-marker") }
+
+        var restarts = 0
+        session.restart {
+            check(!session.running && !session.stopping, "restart waits for the old PTY to finish")
+            restarts += 1
+            startSession("next")
+        }
+        check(session.stopping && restarts == 0, "restart queues a new session behind the current process")
+        try await wait { restarts == 1 && session.running && session.display.text.contains("fixture-startup-ready") }
+        check(session.scopeTitle == "dev's fixture / next" && !session.display.text.contains("old-session-marker"),
+              "restart clears the old output and publishes the new scope")
+        session.send("printf 'new-%s\\n' session-marker\r")
+        try await wait { session.display.text.contains("new-session-marker") }
+        session.restart { restarts += 1 }
+        session.stop()
+        try await wait { !session.running }
+        check(restarts == 1 && session.presentationStatus.phase == .stopped
+            && session.scopeTitle == nil && session.display.text.contains("new-session-marker"),
+              "closing cancels a queued restart and leaves prior output available")
         print("PASS embedded local shell, PTY resize and interrupt, workspace scope synchronization and isolation")
+    }
+
+    static func verifyLocalTerminalStartup(in root: URL) async throws {
+        let fixture = root.appendingPathComponent("local-shell-startup", isDirectory: true)
+        let files = FileManager.default
+        let userBin = fixture.appendingPathComponent("user bin", isDirectory: true)
+        let custom = fixture.appendingPathComponent("custom brew", isDirectory: true)
+        let fallback = fixture.appendingPathComponent("fallback brew", isDirectory: true)
+        func makeTool(_ name: String, in directory: URL, script: String) throws {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            let executable = directory.appendingPathComponent(name)
+            try Data(("#!/bin/sh\n" + script + "\n").utf8).write(to: executable)
+            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        for prefix in [custom, fallback] {
+            try makeTool("brew", in: prefix.appendingPathComponent("bin"), script: "exit 99")
+            try files.createDirectory(at: prefix.appendingPathComponent("sbin"), withIntermediateDirectories: true)
+        }
+        try makeTool("fzf", in: custom.appendingPathComponent("bin"), script: "printf 'fixture-fzf\\n'")
+        try makeTool("shared-tool", in: userBin, script: "printf 'original-tool\\n'")
+        try makeTool("shared-tool", in: custom.appendingPathComponent("bin"), script: "printf 'brew-tool\\n'")
+        let originalPath = userBin.path + ":/usr/bin:/bin"
+        let augmentedPath = originalPath + ":" + custom.path + "/bin:" + custom.path + "/sbin"
+        let environment = ["PATH": originalPath, "HOMEBREW_PREFIX": custom.path, "HOME": fixture.path]
+        check(DesktopLocalShell.pathIncludingHomebrew(environment) == augmentedPath,
+              "Homebrew directories append after the user's original PATH")
+
+        let existing = userBin.path + "::" + fallback.path + "/bin/:/usr/bin:/usr/bin"
+        check(DesktopLocalShell.pathIncludingHomebrew(["PATH": existing], fallbackPrefixes: [custom.path])
+              == existing + ":" + fallback.path + "/sbin",
+              "the inherited brew wins and existing PATH spellings, duplicates, and empty entries are preserved")
+        check(DesktopLocalShell.pathIncludingHomebrew(["PATH": originalPath, "HOMEBREW_PREFIX": "/missing"],
+                                                     fallbackPrefixes: [fallback.path, custom.path])
+              == originalPath + ":" + fallback.path + "/bin:" + fallback.path + "/sbin",
+              "fallback discovery selects the first valid installation")
+        check(DesktopLocalShell.pathIncludingHomebrew(["PATH": originalPath], fallbackPrefixes: ["/missing"]) == originalPath,
+              "PATH is unchanged when Homebrew cannot be found")
+
+        let startup = #"""
+        print -r -- "fzf-path=$(command -v fzf)"
+        fzf --version
+        shared-tool
+        """#
+        try Data(startup.utf8).write(to: fixture.appendingPathComponent(".zshrc"))
+        let shell = try DesktopLocalShell(under: fixture)
+        defer { shell.close() }
+        let command = shell.command(environment: environment)
+        let result = try await CommandRunner.runInMemory(.init(executable: command.executable,
+            arguments: command.arguments + ["-c", ":"], environment: command.environment))
+        check(result.succeeded && result.output.contains("fzf-path=" + custom.path + "/bin/fzf")
+            && result.output.contains("fixture-fzf") && result.output.contains("original-tool"),
+              "the user's startup file can run fzf while conflicting executables keep their original precedence")
+
+        let session = DesktopLocalTerminalSession()
+        defer { session.stop() }
+        session.start(connection: nil, namespace: .all, readOnly: false, environment: environment)
+        let promptColors: [DesktopTerminalScreen.Color] = [.indexed(2), .indexed(4), .indexed(5)]
+        try await wait { Array(session.display.styledRuns.suffix(3)).compactMap(\.style.foreground) == promptColors }
+        session.send("cd /usr\r")
+        try await wait {
+            let display = session.display
+            guard let path = display.styledRuns.last, path.style.foreground == .indexed(5) else { return false }
+            return (display.text as NSString).substring(with: path.range) == "/usr"
+        }
+        session.stop()
+        try await wait { !session.running }
+
+        try Data("PROMPT='custom prompt> '\n".utf8).write(to: fixture.appendingPathComponent(".zshrc"))
+        session.start(connection: nil, namespace: .all, readOnly: false, environment: environment)
+        try await wait { session.display.text.contains("custom prompt> ") }
+        check(session.display.styledRuns.isEmpty, "a custom prompt remains unmodified")
+        session.stop()
+        try await wait { !session.running }
+        print("PASS local terminal Homebrew PATH order, fzf lookup at startup, and default and custom prompt rendering")
     }
 
     static func verifyPodDescribe() {
@@ -1272,6 +1488,37 @@ struct MaintenanceSmoke {
         }
     }
 
+    static func verifyLogTimestampModes() {
+        let first = "2026-12-06T10:00:00.123000000Z"
+        let prefix = "[pod/fixture/api] "
+        let same = "2026-12-06 18:00:00,123+0800 INFO 中文"
+        let different = "2026-12-06T10:00:00.123000001Z WARN later"
+        let wrapped = "[2026-12-06T06:00:00.123-04:00] INFO bracketed"
+        let unknown = "2026-12-06 18:00:00.123 INFO unknown zone"
+        let invalid = "2026-11-31T10:00:00.123Z INFO invalid date"
+        let json = #"{"timestamp":"2026-12-06T10:00:00.123Z","level":"INFO"}"#
+        let message = "INFO upstream response at 2026-12-06T10:00:00.123Z"
+
+        let original = prefix + first + " " + same + "\r\n" + first + " " + different + "\n"
+            + first + " \t" + wrapped + "\n" + first + " " + unknown + "\n" + first + " " + invalid + "\n"
+            + first + " " + json + "\n" + first + " " + message + "\n\n  continued"
+        let deduplicated = prefix + same + "\r\n" + first + " " + different + "\n"
+            + "\t" + wrapped + "\n" + first + " " + unknown + "\n" + first + " " + invalid + "\n"
+            + first + " " + json + "\n" + first + " " + message + "\n\n  continued"
+        check(PodLogTimestampMode.deduplicate.display(original) == deduplicated,
+              "deduplicate only equal zoned instants, keeping adjacent nanoseconds and embedded timestamps")
+        let preferred = prefix + same + "\r\n" + different + "\n"
+            + "\t" + wrapped + "\n" + first + " " + unknown + "\n" + first + " " + invalid + "\n"
+            + first + " " + json + "\n" + first + " " + message + "\n\n  continued"
+        check(PodLogTimestampMode.preferApplication.display(original) == preferred,
+              "prefer valid application timestamps and retain Kubernetes timestamps for other lines")
+        check(PodLogTimestampMode.hideKubernetes.display(original) == prefix + same + "\r\n" + different + "\n"
+            + "\t" + wrapped + "\n" + unknown + "\n" + invalid + "\n" + json + "\n" + message + "\n\n  continued",
+              "hiding Kubernetes timestamps preserves application payload, prefix and line endings")
+        check(PodLogTimestampMode.original.display(original) == original, "original display leaves all output intact")
+        print("PASS log timestamp modes, timezone equivalence, nanosecond precision, and original output")
+    }
+
     static func verifySessionIssueOrdinals() {
         let second = Date(timeIntervalSinceReferenceDate: 800_000_000)
         func issue(at date: Date?, reason: String = "Test failure", scope: String = "fixture / payments",
@@ -1420,6 +1667,17 @@ struct MaintenanceSmoke {
         screen.receive(Data("\u{1B}[?25h\u{1B}[10G".utf8))
         check(screen.display.cursor == .init(utf16Offset: screen.display.text.utf16.count, virtualColumns: 6),
               "native terminal restores the caret in empty cells past the end of a line")
+        var coloredScreen = DesktopTerminalScreen()
+        coloredScreen.receive(Data("\u{1B}[1;32m用🙂\u{1B}[38;5".utf8))
+        coloredScreen.receive(Data(";141;22m / \u{1B}[48;2;12;34;56m路径\u{1B}[0m $".utf8))
+        check(coloredScreen.display.text == "用🙂 / 路径 $" && coloredScreen.display.styledRuns == [
+            .init(range: NSRange(location: 0, length: 3), style: .init(foreground: .indexed(2), bold: true)),
+            .init(range: NSRange(location: 3, length: 3), style: .init(foreground: .indexed(141))),
+            .init(range: NSRange(location: 6, length: 2), style: .init(foreground: .indexed(141), background: .rgb(12, 34, 56)))
+        ], "native terminal retains ANSI colors across chunks and keeps attributed ranges in UTF-16")
+        coloredScreen.receive(Data("\r\u{1B}[2Kplain".utf8))
+        check(coloredScreen.display.text == "plain" && coloredScreen.display.styledRuns.isEmpty,
+              "erasing and redrawing a line removes its former colors")
         print("PASS XRay, UsedBy, Pod/Container metrics, RBAC subjects, Watch events and terminal screen")
     }
 
@@ -1563,12 +1821,37 @@ struct MaintenanceSmoke {
         let suspend = ResourceMutationRequest(action: .suspendCronJob, target: cron(dev), workspaceNamespace: qa)
         let paused = try await ResourceMutations.prepare(suspend)
         check(paused.schedule == "*/5 * * * *" && paused.identity.version == "17", "confirmation captures the dev CronJob schedule")
-        _ = try await ResourceMutations.execute(suspend, preview: paused, review: nil, validate: {})
+        var verifiedSchedule: DesktopResourceRow?
+        _ = try await ResourceMutations.execute(suspend, preview: paused, review: nil,
+                                                onVerifiedSchedule: { verifiedSchedule = $0 }, validate: {})
+        check(verifiedSchedule?.reference == suspend.target.resource && verifiedSchedule?.cronSuspended == true,
+              "the switch receives the verified suspended CronJob and its UID")
         let resume = ResourceMutationRequest(action: .resumeCronJob, target: cron(dev), workspaceNamespace: qa)
         let resumed = try await ResourceMutations.prepare(resume)
         check(resumed.identity.uid == suspend.target.resource.uid && resumed.identity.version == "18",
               "resume preflight rechecks the same CronJob at its new resource version")
-        _ = try await ResourceMutations.execute(resume, preview: resumed, review: nil, validate: {})
+        _ = try await ResourceMutations.execute(resume, preview: resumed, review: nil,
+                                                onVerifiedSchedule: { verifiedSchedule = $0 }, validate: {})
+        check(verifiedSchedule?.reference == resume.target.resource && verifiedSchedule?.cronSuspended == false,
+              "the switch receives the verified enabled CronJob")
+        let timeoutTarget = MaintenanceTarget(connection: dev, resource: .init(kind: .cronjobs, name: "report-a",
+            namespace: "qa", uid: "dev-fixture-qa-CronJob-report-a"))
+        let timeoutRequest = ResourceMutationRequest(action: .suspendCronJob, target: timeoutTarget, workspaceNamespace: qa)
+        let timeoutPreview = try await ResourceMutations.prepare(timeoutRequest)
+        do {
+            _ = try await ResourceMutations.execute(timeoutRequest, preview: timeoutPreview, review: nil,
+                onVerifiedSchedule: { _ in check(false, "an unverified write must not update the switch") }, validate: {})
+            check(false, "a write timeout followed by an unreadable CronJob must stay unverified")
+        } catch let failure as ResourceMutationFailure where failure == .scheduleUnverified {
+            let record = MaintenanceRecord(action: timeoutRequest.action.title, target: timeoutTarget,
+                                           detail: failure.localizedDescription, outcome: failure.maintenanceOutcome)
+            check(record.outcome == .attention && !record.failed && ResourceMutationFailure.conflict.maintenanceOutcome == .failed,
+                  "unverified submissions stay visible as attention without counting as failed writes")
+            let data = try Data(contentsOf: root.appendingPathComponent("p4-state.json"))
+            let writes = try JSONSerialization.jsonObject(with: data) as? [String: [String: Any]]
+            check(writes?["report-a"]?["suspend"] as? Bool == true,
+                  "the server can apply a patch even when the write and its verification time out")
+        }
         let denied = ResourceMutationRequest(action: .suspendCronJob, target: cron(prod), workspaceNamespace: qa)
         try await expectError("权限不足") { _ = try await ResourceMutations.prepare(denied) }
         let prodRow = try await DesktopResourceReader.row(cron(prod).resource, in: prod)
@@ -1601,8 +1884,14 @@ struct MaintenanceSmoke {
             uid: "dev-fixture-qa-Pod-web"))
         let prodPod = MaintenanceTarget(connection: prod, resource: .init(kind: .pods, name: "web", namespace: "qa",
             uid: "prod-fixture-qa-Pod-web"))
-        let preset = DesktopForwardPreset(target: devPod, title: "Web Fixture", ports: ForwardPorts(local: "", remote: "8080", namedPorts: [])!)
+        let webPorts = ForwardPorts(local: "", remote: "8080", namedPorts: [], browserScheme: .http)!
+        let preset = DesktopForwardPreset(target: devPod, title: "Web Fixture", ports: webPorts)
         check(preset.matches(devPod) && !preset.matches(prodPod) && preset.local.isEmpty && preset.remote == "8080", "preset targets are scoped")
+        var legacyPreset = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preset)) as! [String: Any]
+        legacyPreset.removeValue(forKey: "browserScheme")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyPreset)
+        let decodedLegacyPreset = try JSONDecoder().decode(DesktopForwardPreset.self, from: legacyData)
+        check(decodedLegacyPreset.browserScheme == nil, "older presets can still use automatic browser protocol detection")
         try await expectError("权限不足") { _ = try await WorkloadMaintenance.prepare(.init(action: .forward, target: prodPod)) }
         let settings = EnvironmentFiles(directory: root.appendingPathComponent("p4-config"))
         let model = WorkbenchModel(files: settings)
@@ -1730,6 +2019,7 @@ struct MaintenanceSmoke {
 
         let delete = request(.delete, .pods, "Pod")
         let deletion = try await ResourceMutations.prepare(delete)
+        check(deletion.podController == "ReplicaSet/worker-75f", "Pod deletion shows the controller from the identity-checked preview")
         _ = try await ResourceMutations.execute(delete, preview: deletion, review: nil, validate: {})
         let trigger = request(.triggerCronJob, .cronjobs, "CronJob")
         let cron = try await ResourceMutations.prepare(trigger)

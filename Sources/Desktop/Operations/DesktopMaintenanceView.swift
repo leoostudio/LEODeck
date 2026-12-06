@@ -16,7 +16,9 @@ struct DesktopMaintenanceSheet: View {
     @State private var automaticLocalPort = true
     @State private var localPort = ""
     @State private var remotePort = ""
+    @State private var browserScheme: ForwardBrowserScheme?
     @State private var startingForward: ForwardSession?
+    @State private var failedForwardID: ForwardSession.ID?
     @State private var workloadUID: String?
     @State private var selectedForwardPod: DesktopResourceReference?
     @State private var forwardPodChoices: [DesktopResourceReference]?
@@ -44,7 +46,7 @@ struct DesktopMaintenanceSheet: View {
         guard let preview, automaticLocalPort || !localPort.trimmed.isEmpty else { return nil }
         let allowed = forwardTarget.resource.kind == .services ? preview.availableForwardPorts.map(\.number) : nil
         return ForwardPorts(local: automaticLocalPort ? "" : localPort, remote: remotePort,
-                            namedPorts: preview.namedPorts, allowedRemotePorts: allowed)
+                            namedPorts: preview.namedPorts, allowedRemotePorts: allowed, browserScheme: browserScheme)
     }
 
     private var canSubmit: Bool {
@@ -165,7 +167,7 @@ struct DesktopMaintenanceSheet: View {
             }
             .onChange(of: selectedPreset) {
                 if let item = presets.first(where: { $0.id == selectedPreset }) {
-                    setForwardPorts(local: item.local, remote: item.remote)
+                    setForwardPorts(local: item.local, remote: item.remote, browserScheme: item.browserScheme)
                 }
             }
         }
@@ -199,6 +201,13 @@ struct DesktopMaintenanceSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityIdentifier("desktopForwardLocalPort")
         }
+        Picker(studioText("浏览器协议"), selection: $browserScheme) {
+            Text(studioText("自动识别")).tag(nil as ForwardBrowserScheme?)
+            ForEach(ForwardBrowserScheme.allCases, id: \.self) { scheme in
+                Text(verbatim: scheme.rawValue.uppercased()).tag(Optional(scheme))
+            }
+        }
+        .accessibilityIdentifier("desktopForwardBrowserScheme")
         if ports == nil {
             Text(forwardInputHint)
                 .font(.caption).foregroundStyle(.secondary)
@@ -335,10 +344,11 @@ struct DesktopMaintenanceSheet: View {
         .accessibilityIdentifier("desktopForwardPortOptions")
     }
 
-    private func setForwardPorts(local: String, remote: String) {
+    private func setForwardPorts(local: String, remote: String, browserScheme: ForwardBrowserScheme?) {
         automaticLocalPort = local.trimmed.isEmpty
         localPort = local
         remotePort = remote
+        self.browserScheme = browserScheme
     }
 
     private func savePreset() {
@@ -375,8 +385,8 @@ struct DesktopMaintenanceSheet: View {
                     revision = Int64(initialValue).flatMap { desired in
                         result.revisions.contains(where: { $0.id == desired }) ? desired : nil
                     }
-                case .forward(let local, let remote):
-                    setForwardPorts(local: local, remote: remote)
+                case .forward(let local, let remote, let browserScheme):
+                    setForwardPorts(local: local, remote: remote, browserScheme: browserScheme)
                 }
             } else if let revision, !result.revisions.contains(where: { $0.id == revision }) {
                 self.revision = nil
@@ -395,7 +405,7 @@ struct DesktopMaintenanceSheet: View {
     private func submit() {
         guard canSubmit, let preview else { return }
         if action == .forward, let ports {
-            startForward(ports, uid: preview.uid)
+            startForward(ports, preview: preview)
             return
         }
         let desired = action == .scale ? replicas.trimmed : revision.map(String.init) ?? ""
@@ -406,7 +416,7 @@ struct DesktopMaintenanceSheet: View {
                 guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
                 guard current else { throw ResourceMutationFailure.changedScope }
                 try await WorkloadMaintenance.execute(request, preview: preview, value: desired)
-                workspace.maintenance.record(action.title, target: target, detail: success(desired), failed: false)
+                workspace.maintenance.record(action.title, target: target, detail: success(desired), outcome: .submitted)
                 workspace.maintenance.workloadChanged.send(target)
                 workspace.showSessions(.activity)
                 submitting = false
@@ -420,11 +430,15 @@ struct DesktopMaintenanceSheet: View {
         }
     }
 
-    private func startForward(_ ports: ForwardPorts, uid: String) {
+    private func startForward(_ ports: ForwardPorts, preview: MaintenancePreview) {
         submitting = true
         error = nil
         do {
-            startingForward = try workspace.maintenance.start(forwardTarget, uid: uid, ports: ports, onStartup: finishForwardStartup)
+            startingForward = try workspace.maintenance.start(
+                forwardTarget, uid: preview.uid, ports: ports,
+                inferredBrowserScheme: preview.browserScheme(for: ports.remote),
+                replacingFailed: failedForwardID ?? request.replacingFailedForward, onStartup: finishForwardStartup
+            )
         } catch {
             submitting = false
             self.error = error.localizedDescription
@@ -445,6 +459,7 @@ struct DesktopMaintenanceSheet: View {
             return
         }
         if session.state == .bindingFailed {
+            failedForwardID = session.id
             error = studioText("无法绑定本机端口，请更换端口或选择自动分配。")
             return
         }
@@ -502,7 +517,7 @@ private struct DesktopSessionTargetPicker: View {
     let choice: DesktopSessionTargetChoice
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
-    let choose: (DesktopResourceRow) -> Void
+    let choose: (DesktopSessionLaunch, DesktopResourceRow) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var kind = DesktopResourceKind.pods
     @State private var rows: [DesktopResourceRow] = []
@@ -510,9 +525,19 @@ private struct DesktopSessionTargetPicker: View {
     @State private var loading = true
     @State private var attempt = 0
     @State private var error: String?
+    @State private var logTarget: DesktopResourceRow?
+    @State private var logContainer = ""
+    @State private var previousLog = false
+
+    private var choosesLog: Bool {
+        if case .logs = choice.launch { return true }
+        return false
+    }
 
     private var scopeIssue: String? {
-        if workbench.isReadOnly(choice.connection) { return ConfigurationFailure.readOnly.localizedDescription }
+        if choice.launch.requiresWritableContext, workbench.isReadOnly(choice.connection) {
+            return ConfigurationFailure.readOnly.localizedDescription
+        }
         guard workspace.namespace == choice.namespace, workspace.matches(choice.connection, workbench: workbench) else {
             return ResourceMutationFailure.changedScope.localizedDescription
         }
@@ -521,9 +546,16 @@ private struct DesktopSessionTargetPicker: View {
 
     private var matchingRows: [DesktopResourceRow] {
         let query = search.trimmed
-        return query.isEmpty ? rows : rows.filter {
-            $0.name.localizedStandardContains(query) || $0.namespace.localizedStandardContains(query)
-        }
+        return query.isEmpty ? rows : rows.filter { matchesFilter($0, query: query) }
+    }
+
+    private var visibleLogTarget: DesktopResourceRow? {
+        guard let logTarget, matchesFilter(logTarget, query: search.trimmed) else { return nil }
+        return logTarget
+    }
+
+    private func matchesFilter(_ row: DesktopResourceRow, query: String) -> Bool {
+        query.isEmpty || row.name.localizedStandardContains(query) || row.namespace.localizedStandardContains(query)
     }
 
     var body: some View {
@@ -556,10 +588,18 @@ private struct DesktopSessionTargetPicker: View {
                 } else {
                     List(matchingRows) { row in
                         Button {
-                            choose(row)
-                            dismiss()
+                            if choosesLog { selectLogTarget(row) }
+                            else {
+                                choose(choice.launch, row)
+                                dismiss()
+                            }
                         } label: {
                             HStack {
+                                if choosesLog {
+                                    Image(systemName: logTarget?.id == row.id ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(logTarget?.id == row.id ? Color.accentColor : .secondary)
+                                        .accessibilityHidden(true)
+                                }
                                 Text(row.name)
                                 Spacer()
                                 Text(row.namespace).foregroundStyle(.secondary)
@@ -567,15 +607,44 @@ private struct DesktopSessionTargetPicker: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(logTarget?.id == row.id ? .isSelected : [])
                     }
                     .listStyle(.bordered)
                     .accessibilityIdentifier("desktopSessionTargets")
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 210)
+            if choosesLog, let pod = visibleLogTarget?.pod {
+                HStack {
+                    Picker(studioText("容器"), selection: $logContainer) {
+                        if !previousLog, pod.containers.count > 1 { Text(studioText("所有容器")).tag("") }
+                        ForEach(pod.containers, id: \.name) { Text($0.name).tag($0.name) }
+                    }
+                    .accessibilityIdentifier("desktopLogTargetContainer")
+                    Picker(studioText("实例"), selection: $previousLog) {
+                        Text(studioText("当前")).tag(false)
+                        Text(studioText("上次")).tag(true)
+                    }
+                    .accessibilityIdentifier("desktopLogTargetInstance")
+                    .onChange(of: previousLog) {
+                        if previousLog && logContainer.isEmpty { logContainer = pod.defaultContainer ?? pod.containers.first?.name ?? "" }
+                    }
+                }
+                .disabled(scopeIssue != nil)
+            }
             HStack {
                 Spacer()
                 Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                if choosesLog {
+                    Button(studioText("打开日志会话")) {
+                        guard let logTarget = visibleLogTarget, scopeIssue == nil else { return }
+                        choose(.logs(container: logContainer, previous: previousLog), logTarget)
+                        dismiss()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(visibleLogTarget == nil || loading || error != nil || scopeIssue != nil)
+                    .accessibilityIdentifier("desktopLogTargetConfirm")
+                }
             }
         }
         .padding(20).frame(width: 500)
@@ -586,6 +655,7 @@ private struct DesktopSessionTargetPicker: View {
         loading = true
         error = nil
         rows = []
+        logTarget = nil
         defer { if !Task.isCancelled { loading = false } }
         guard scopeIssue == nil else { return }
         do {
@@ -593,10 +663,19 @@ private struct DesktopSessionTargetPicker: View {
             try Task.checkCancellation()
             guard scopeIssue == nil else { return }
             rows = resources.filter(choice.launch.supports).sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
+            if choosesLog, let preferred = workspace.selectedSessionTarget(for: choice.launch),
+               let row = rows.first(where: { $0.reference == preferred.reference }) { selectLogTarget(row) }
         } catch {
             guard !Task.isCancelled else { return }
             self.error = error.localizedDescription
         }
+    }
+
+    private func selectLogTarget(_ row: DesktopResourceRow) {
+        guard logTarget?.reference != row.reference, let pod = row.pod else { return }
+        logTarget = row
+        logContainer = pod.defaultContainer ?? pod.containers.first?.name ?? ""
+        previousLog = false
     }
 }
 
@@ -613,7 +692,7 @@ struct DesktopSessionPane: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.pixelLength) private var pixelLength
     @State private var choosingTarget: DesktopSessionTargetChoice?
-    @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopResourceRow)?
+    @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopSessionLaunch, DesktopResourceRow)?
     @State private var launchError: String?
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
@@ -680,8 +759,8 @@ struct DesktopSessionPane: View {
         .onChange(of: workspace.connection) { launchError = nil }
         .onChange(of: workspace.namespace) { launchError = nil }
         .sheet(item: $choosingTarget, onDismiss: presentChosenTarget) { choice in
-            DesktopSessionTargetPicker(choice: choice, workspace: workspace, workbench: workbench) { row in
-                pendingTarget = (choice, row)
+            DesktopSessionTargetPicker(choice: choice, workspace: workspace, workbench: workbench) { launch, row in
+                pendingTarget = (choice, launch, row)
             }
         }
     }
@@ -690,26 +769,20 @@ struct DesktopSessionPane: View {
         VStack(spacing: 0) {
             switch workspace.sessionTab {
             case .terminal:
-                launchBar([.container(.shell), .container(.attach)])
-                DesktopContainerPane(workspace: workspace)
+                DesktopContainerPane(workspace: workspace, launchError: launchError) { start(.container($0)) }
             case .localTerminal:
                 DesktopLocalTerminalPane(workspace: workspace)
             case .logs:
-                if workspace.logs.isEmpty {
-                    ContentUnavailableView(studioText("暂无容器日志"), systemImage: "text.alignleft",
-                                           description: Text(studioText("从 Pod 检查器打开当前或上次容器日志。")))
-                } else {
-                    DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider?.brand, colorMode: Binding(
-                        get: { workbench.podLogColor }, set: workbench.setPodLogColor
-                    ))
-                }
+                DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider?.brand,
+                               colorMode: Binding(get: { workbench.podLogColor }, set: workbench.setPodLogColor),
+                               launchIssue: workspace.sessionLaunchIssue(requiresWritableContext: false), launchError: launchError,
+                               open: { start(.logs(), alwaysChooseTarget: true) })
             case .forwards:
-                launchBar([.forward])
-                DesktopForwardPresets(workspace: workspace, workbench: workbench)
+                DesktopForwardToolbar(workspace: workspace, workbench: workbench, launchError: launchError) { start(.forward) }
                 DesktopForwardSessionList(workspace: workspace, maintenance: maintenance)
             case .activity:
                 MaintenanceActivity(maintenance: maintenance, findRequest: workspace.activityFindRequest,
-                                    requestedDetail: requestedActivityDetail,
+                                    requestedDetail: workspace.activityDetailRequest,
                                     searchFocusChanged: { workspace.activitySearchFocused = $0 })
             }
         }
@@ -732,11 +805,6 @@ struct DesktopSessionPane: View {
         .frame(height: DesktopSessionBarButtonStyle.controlSize + 10)
         .background(palette.surface)
         .overlay(alignment: .bottom) { Divider().accessibilityHidden(true) }
-    }
-
-    private var requestedActivityDetail: MaintenanceRecord.ID? {
-        guard case .activity(let id)? = workspace.sessionIssueDetail else { return nil }
-        return id
     }
 
     private var sessionBar: some View {
@@ -814,47 +882,57 @@ struct DesktopSessionPane: View {
             ForEach(DesktopSessionTab.allCases) { tab in
                 let selected = workspace.sessionTab == tab && !(showsAssistantTab && workspace.assistantTabSelected)
                 let showsTitle = titles == .all || selected || (showsAssistantTab && tab == .logs)
-                Button { workspace.sessionTab = tab } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: tab.symbol)
-                            .foregroundStyle(tab.tint(in: palette))
-                            .accessibilityLabel(tab.title)
-                            .accessibilityHidden(showsTitle)
-                        if showsTitle {
-                            Text(titles == .compact ? tab.compactTitle : tab.shortTitle)
+                let hasFailureBadge = tab == .activity && failedRecords > 0
+                HStack(spacing: 0) {
+                    Button { workspace.sessionTab = tab } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: tab.symbol)
+                                .foregroundStyle(tab.tint(in: palette))
                                 .accessibilityLabel(tab.title)
-                        }
-                        if tab == .logs, let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
-                            DesktopLogConnectionMark(session: log, compact: true)
-                        }
-                        if tab == .terminal,
-                           let terminal = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
-                            DesktopTerminalTabMark(session: terminal, status: { $0.presentationStatus })
-                        }
-                        if tab == .localTerminal, let terminal = workspace.localTerminal {
-                            DesktopTerminalTabMark(session: terminal, status: { $0.scopeWarning ?? $0.presentationStatus })
-                        }
-                        if tab == .forwards {
-                            if maintenance.activeCount > 0 {
-                                DesktopSessionStatusMark(title: studioText("活动转发（\(maintenance.activeCount)）"),
-                                                         tint: palette.reference, count: maintenance.activeCount, compact: true)
+                                .accessibilityHidden(showsTitle)
+                            if showsTitle {
+                                Text(titles == .compact ? tab.compactTitle : tab.shortTitle)
+                                    .accessibilityLabel(tab.title)
                             }
-                            if failedCount > 0 { DesktopForwardFailureMark(count: failedCount) }
+                            if tab == .logs, let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
+                                DesktopLogConnectionMark(session: log, compact: true)
+                            }
+                            if tab == .terminal,
+                               let terminal = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
+                                DesktopTerminalTabMark(session: terminal, status: { $0.presentationStatus })
+                            }
+                            if tab == .localTerminal, let terminal = workspace.localTerminal {
+                                DesktopTerminalTabMark(session: terminal, status: { $0.scopeWarning ?? $0.presentationStatus })
+                            }
+                            if tab == .forwards {
+                                if maintenance.activeCount > 0 {
+                                    DesktopSessionStatusMark(title: studioText("活动转发（\(maintenance.activeCount)）"),
+                                                             tint: palette.reference, count: maintenance.activeCount, compact: true)
+                                }
+                                if failedCount > 0 { DesktopForwardFailureMark(count: failedCount) }
+                            }
                         }
-                        if tab == .activity, failedRecords > 0 {
-                            DesktopSessionStatusMark(title: studioText("失败记录（\(failedRecords)）"), tint: palette.critical,
-                                                     symbol: "exclamationmark.octagon.fill", count: failedRecords, compact: true)
-                        }
+                        .foregroundStyle(selected ? palette.ink : palette.muted)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, titles == .all ? 7 : 5)
                     }
-                    .foregroundStyle(selected ? palette.ink : palette.muted)
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, titles == .all ? 7 : 5)
+                    .buttonStyle(DesktopSessionBarButtonStyle(selected: selected && !hasFailureBadge))
+                    .help(tab.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("desktopSessionTab.\(tab.symbol)")
+                    if hasFailureBadge { activityFailureBadge(count: failedRecords) }
                 }
-                .buttonStyle(DesktopSessionBarButtonStyle(selected: selected))
-                .help(tab.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("desktopSessionTab.\(tab.symbol)")
+                .background {
+                    if hasFailureBadge && selected {
+                        let outline = RoundedRectangle(cornerRadius: 7)
+                        outline.fill(palette.reference.opacity(0.13))
+                            .overlay {
+                                outline.strokeBorder(palette.reference.opacity(contrast == .increased ? 0.8 : 0.32))
+                            }
+                            .allowsHitTesting(false)
+                    }
+                }
                 .id(tab.rawValue)
             }
             if showsAssistantTab {
@@ -877,38 +955,37 @@ struct DesktopSessionPane: View {
         .accessibilityLabel(studioText("会话"))
     }
 
-    private func launchBar(_ launches: [DesktopSessionLaunch]) -> some View {
-        let issue = workspace.sessionLaunchIssue()
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                ForEach(launches, id: \.title) { launch in
-                    Button(launch.title + "…") { start(launch) }
-                        .disabled(issue != nil)
-                }
-                Spacer()
-            }
-            if let detail = issue ?? launchError {
-                Text(detail).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-            }
+    private func activityFailureBadge(count: Int) -> some View {
+        let title = studioText("定位最近一次失败")
+        let countLabel = studioText("失败记录（\(count)）")
+        return Button(action: workspace.showLatestActivityFailure) {
+            DesktopSessionStatusMark(title: title, tint: palette.critical, symbol: "exclamationmark.octagon.fill",
+                                     count: count, compact: true)
+                .accessibilityHidden(true)
+                .padding(.horizontal, 4)
         }
-        .controlSize(.small)
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        .buttonStyle(DesktopSessionBarButtonStyle())
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(countLabel)
+        .accessibilityIdentifier("desktopActivityLatestFailure")
     }
 
-    private func start(_ launch: DesktopSessionLaunch) {
+    private func start(_ launch: DesktopSessionLaunch, alwaysChooseTarget: Bool = false) {
         launchError = nil
-        guard workspace.sessionLaunchIssue() == nil, let connection = workspace.connection else { return }
+        guard workspace.sessionLaunchIssue(requiresWritableContext: launch.requiresWritableContext) == nil,
+              let connection = workspace.connection else { return }
         let namespace = workspace.namespace
-        if let row = workspace.selectedSessionTarget(for: launch),
+        if !alwaysChooseTarget, let row = workspace.selectedSessionTarget(for: launch),
            workspace.presentSession(launch, for: row, connection: connection, namespace: namespace) { return }
         choosingTarget = .init(launch: launch, connection: connection, namespace: namespace)
     }
 
     private func presentChosenTarget() {
-        guard let (choice, row) = pendingTarget else { return }
+        guard let (choice, launch, row) = pendingTarget else { return }
         pendingTarget = nil
         guard workspace.matches(choice.connection, workbench: workbench),
-              workspace.presentSession(choice.launch, for: row, connection: choice.connection, namespace: choice.namespace) else {
+              workspace.presentSession(launch, for: row, connection: choice.connection, namespace: choice.namespace) else {
             launchError = ResourceMutationFailure.changedScope.localizedDescription
             return
         }
@@ -1240,118 +1317,218 @@ private struct DesktopForwardFailureMark: View {
     }
 }
 
+private enum ForwardSessionColumns {
+    static let mapping: CGFloat = 174
+    static let status: CGFloat = 105
+    static let actions: CGFloat = 172
+    static let spacing: CGFloat = 12
+    static let wideThreshold: CGFloat = 655
+}
+
 private struct DesktopForwardSessionList: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var maintenance: MaintenanceSessions
+    @Environment(\.colorScheme) private var scheme
     @State private var scrollPosition = ScrollPosition(idType: ForwardSession.ID.self)
+    @State private var stopConfirmationID: ForwardSession.ID?
 
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var visibleDetailID: ForwardSession.ID? {
         workspace.sessionsVisible && !workspace.showingCommandHistory ? workspace.forwardDetailID : nil
     }
 
     var body: some View {
-        if maintenance.forwards.isEmpty {
-            ContentUnavailableView(studioText("暂无转发会话"), systemImage: "arrow.left.arrow.right")
-        } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(maintenance.forwards) { session in
-                        ForwardSessionRow(
-                            session: session,
-                            retryIssue: workspace.sessionLaunchIssue(for: session.target),
-                            showingDetails: workspace.forwardDetailID == session.id,
-                            toggleDetails: {
-                                workspace.forwardDetailID = workspace.forwardDetailID == session.id ? nil : session.id
-                            },
-                            retry: { workspace.retryForwardSession(session) },
-                            remove: { maintenance.remove(session) }
-                        )
-                        .id(session.id)
+        VStack(spacing: 0) {
+            Divider()
+            if maintenance.forwards.isEmpty {
+                ContentUnavailableView(studioText("暂无转发会话"), systemImage: "arrow.left.arrow.right")
+                    .frame(maxHeight: .infinity)
+            } else {
+                GeometryReader { geometry in
+                    let wide = geometry.size.width >= ForwardSessionColumns.wideThreshold
+                    VStack(spacing: 0) {
+                        if wide { tableHeader }
+                        list(wide: wide)
                     }
                 }
-                .scrollTargetLayout()
             }
-            .scrollPosition($scrollPosition)
-            .onChange(of: visibleDetailID, initial: true) { _, id in
-                if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
-            }
-            .accessibilityIdentifier("desktopForwardSessionList")
+            Divider()
+            footer
         }
+    }
+
+    private var tableHeader: some View {
+        HStack(spacing: ForwardSessionColumns.spacing) {
+            Text(studioText("资源")).frame(maxWidth: .infinity, alignment: .leading)
+            Text(studioText("本机地址 → 目标端口")).frame(width: ForwardSessionColumns.mapping, alignment: .leading)
+            Text(studioText("状态")).frame(width: ForwardSessionColumns.status, alignment: .leading)
+            Text(studioText("操作")).frame(width: ForwardSessionColumns.actions, alignment: .trailing)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(palette.muted)
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .background(palette.surface)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityHidden(true)
+    }
+
+    private func list(wide: Bool) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(maintenance.forwards) { session in
+                    ForwardSessionRow(
+                        session: session, wide: wide, retryIssue: workspace.sessionLaunchIssue(for: session.target),
+                        showingDetails: workspace.forwardDetailID == session.id,
+                        stopConfirmationID: $stopConfirmationID,
+                        toggleDetails: {
+                            workspace.forwardDetailID = workspace.forwardDetailID == session.id ? nil : session.id
+                        },
+                        retry: { workspace.retryForwardSession(session) },
+                        remove: {
+                            if workspace.forwardDetailID == session.id { workspace.forwardDetailID = nil }
+                            maintenance.remove(session)
+                        }
+                    )
+                    .id(session.id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollPosition($scrollPosition)
+        .onChange(of: visibleDetailID, initial: true) { _, id in
+            if let id { scrollPosition.scrollTo(id: id, anchor: .top) }
+        }
+        .onChange(of: stopConfirmationID) { _, id in
+            if let id { scrollPosition.scrollTo(id: id, anchor: .bottom) }
+        }
+        .accessibilityIdentifier("desktopForwardSessionList")
+    }
+
+    private var footer: some View {
+        let active = maintenance.activeCount
+        let failed = maintenance.failedForwards.count
+        let stopped = maintenance.forwards.count - active - failed
+        return HStack(spacing: 6) {
+            Text(studioText("\(active) 活动"))
+            Text("·").accessibilityHidden(true)
+            Text(studioText("\(failed) 失败"))
+                .foregroundStyle(failed > 0 ? palette.critical : palette.muted)
+            Text("·").accessibilityHidden(true)
+            Text(studioText("\(stopped) 已停止"))
+        }
+        .font(.caption)
+        .monospacedDigit()
+        .foregroundStyle(palette.muted)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(palette.surface)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("desktopForwardCounts")
     }
 }
 
 private struct ForwardSessionRow: View {
     @ObservedObject var session: ForwardSession
+    let wide: Bool
     let retryIssue: String?
     let showingDetails: Bool
+    @Binding var stopConfirmationID: ForwardSession.ID?
     let toggleDetails: () -> Void
     let retry: () -> Void
     let remove: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.openURL) private var openURL
+    @State private var browserOpenFailed = false
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
+    private var confirmingStop: Bool { stopConfirmationID == session.id }
 
-    private var status: (symbol: String, tint: Color) {
+    private var status: (title: String, symbol: String, tint: Color) {
         switch session.state {
-        case .starting: ("circle.dotted", palette.reference)
-        case .listening: ("checkmark.circle", palette.positive)
-        case .stopping: ("clock", palette.reference)
-        case .stopped where session.stopReason != nil: ("exclamationmark.triangle", palette.warning)
-        case .stopped: ("stop.circle", palette.muted)
-        case .bindingFailed, .failed: ("exclamationmark.octagon", palette.critical)
+        case .starting: (studioText("启动中"), "circle.dotted", palette.reference)
+        case .listening: (session.state.text, "checkmark.circle", palette.positive)
+        case .stopping: (session.state.text, "clock", palette.reference)
+        case .stopped where session.stopReason != nil: (session.state.text, "exclamationmark.triangle", palette.warning)
+        case .stopped: (session.state.text, "stop.circle", palette.muted)
+        case .bindingFailed, .failed: (studioText("失败"), "exclamationmark.octagon", palette.critical)
         }
     }
 
     private var mapping: String {
         let local = session.address ?? session.ports.local.map { "127.0.0.1:\($0)" } ?? studioText("自动端口")
         let remote = session.binding.map { String($0.remote) } ?? session.ports.remote
-        if session.target.resource.kind == .pods {
-            return local + " → " + session.target.argument + ":" + remote
+        return local + " → " + remote
+    }
+
+    private var issue: String? {
+        if browserOpenFailed { return studioText("无法打开默认浏览器，可复制地址后手动打开。") }
+        if session.state == .bindingFailed {
+            return studioText("无法绑定本机端口，请更换端口或选择自动分配。")
         }
-        return local + " → " + (session.binding == nil ? remote : studioText("Pod 端口 \(remote)"))
+        return session.state.failed ? session.statusText : session.stopReason
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                let status = status
-                DesktopSessionStatusMark(title: session.statusText, tint: status.tint, symbol: status.symbol)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        target.frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
-                        portMapping.fixedSize(horizontal: true, vertical: false)
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        target
-                        portMapping
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                actions
+            rowContent
+                .padding(.horizontal, 12).padding(.vertical, 7)
+            if let issue {
+                Text(issue)
+                    .font(.caption)
+                    .foregroundStyle(session.state.failed || browserOpenFailed ? palette.critical : palette.warning)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+                    .accessibilityIdentifier("desktopForwardIssue")
             }
-            .padding(.horizontal, 12).padding(.vertical, 5)
-            .frame(minHeight: 42)
-            if showingDetails {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(session.statusText).font(.callout.weight(.medium)).foregroundStyle(status.tint)
-                    if !session.diagnostics.isEmpty {
-                        let diagnostics = Text(session.diagnostics).font(.caption.monospaced()).foregroundStyle(palette.ink)
-                        ViewThatFits(in: .vertical) {
-                            diagnostics.fixedSize(horizontal: false, vertical: true)
-                            ScrollView { diagnostics.frame(maxWidth: .infinity, alignment: .leading) }
-                        }
-                        .frame(maxHeight: 132)
-                    }
-                }
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
-                .accessibilityIdentifier("desktopForwardDetails")
-            }
+            if showingDetails { details }
+            if confirmingStop, session.active, session.state != .stopping { stopConfirmation }
             Divider()
         }
-        .background(session.state.failed ? palette.critical.opacity(0.05) : .clear)
+        .onChange(of: session.state) {
+            if confirmingStop, !session.active || session.state == .stopping { stopConfirmationID = nil }
+            browserOpenFailed = false
+        }
+    }
+
+    @ViewBuilder private var rowContent: some View {
+        if wide {
+            HStack(spacing: ForwardSessionColumns.spacing) {
+                target.frame(maxWidth: .infinity, alignment: .leading)
+                portMapping.frame(width: ForwardSessionColumns.mapping, alignment: .leading)
+                statusLabel.frame(width: ForwardSessionColumns.status, alignment: .leading)
+                actions.frame(width: ForwardSessionColumns.actions, alignment: .trailing)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    target
+                    Spacer(minLength: 0)
+                    statusLabel
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        portMapping.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                        actions
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        portMapping
+                        actions.frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+            }
+        }
+    }
+
+    private var statusLabel: some View {
+        let status = status
+        return Label(status.title, systemImage: status.symbol)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(status.tint)
+            .fixedSize()
+            .help(session.statusText)
+            .accessibilityIdentifier("desktopForwardState")
     }
 
     private var target: some View {
@@ -1368,13 +1545,41 @@ private struct ForwardSessionRow: View {
     }
 
     private var portMapping: some View {
-        Text(mapping).font(.caption.monospaced()).foregroundStyle(palette.ink)
+        Text(mapping).font(.caption.monospacedDigit()).foregroundStyle(palette.ink)
             .textSelection(.enabled)
             .help(mapping)
     }
 
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if issue != session.statusText {
+                Text(session.statusText).font(.callout.weight(.medium)).foregroundStyle(status.tint)
+            }
+            if !session.diagnostics.isEmpty {
+                let diagnostics = Text(session.diagnostics).font(.caption.monospaced()).foregroundStyle(palette.ink)
+                ViewThatFits(in: .vertical) {
+                    diagnostics.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { diagnostics.frame(maxWidth: .infinity, alignment: .leading) }
+                }
+                .frame(maxHeight: 132)
+            }
+        }
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.bottom, 8)
+        .accessibilityIdentifier("desktopForwardDetails")
+    }
+
     private var actions: some View {
         HStack(spacing: 3) {
+            if let url = session.browserURL {
+                action(studioText("在默认浏览器中打开"), symbol: "arrow.up.right.square", hint: url.absoluteString) {
+                    guard let currentURL = session.browserURL else { return }
+                    openURL(currentURL) { accepted in browserOpenFailed = !accepted && session.state == .listening }
+                }
+                .accessibilityIdentifier("desktopForwardOpenBrowser")
+            }
             if session.state == .listening, let address = session.address {
                 action(studioText("复制地址"), symbol: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
@@ -1382,138 +1587,377 @@ private struct ForwardSessionRow: View {
                 }
             }
             action(showingDetails ? studioText("收起转发详情") : studioText("查看详情"),
-                   symbol: showingDetails ? "chevron.up" : "info.circle", perform: toggleDetails)
+                   symbol: showingDetails ? "chevron.up" : "chevron.down", perform: toggleDetails)
             if session.active {
-                action(studioText("停止"), symbol: "stop.fill", role: .destructive) { session.stop() }
-                    .disabled(session.state == .stopping)
+                action(studioText("停止"), symbol: "stop.fill", iconOnly: false, role: .destructive) {
+                    stopConfirmationID = session.id
+                }
+                    .foregroundStyle(confirmingStop || session.state == .stopping ? palette.muted : palette.critical)
+                    .disabled(confirmingStop || session.state == .stopping)
+                    .accessibilityIdentifier("desktopForwardStop")
             } else {
                 if session.state.failed {
-                    action(studioText("重试"), symbol: "arrow.clockwise", hint: retryIssue, perform: retry)
+                    action(studioText("重试"), symbol: "arrow.clockwise", iconOnly: false, hint: retryIssue, perform: retry)
                         .disabled(retryIssue != nil)
+                        .accessibilityIdentifier("desktopForwardRetry")
                 }
-                action(studioText("移除"), symbol: "xmark", perform: remove)
+                action(studioText("移除转发记录"), symbol: "xmark", perform: remove)
+                    .accessibilityIdentifier("desktopForwardRemove")
             }
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.bordered)
         .controlSize(.small)
         .fixedSize()
     }
 
-    private func action(_ title: String, symbol: String, role: ButtonRole? = nil,
+    private var stopConfirmation: some View {
+        let message = Text(studioText("停止 \(mapping) 的转发？使用此转发的连接将断开。"))
+            .font(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                message.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                confirmationActions
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                message
+                confirmationActions.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.critical.opacity(0.07))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopForwardStopConfirmation")
+    }
+
+    private var confirmationActions: some View {
+        HStack(spacing: 6) {
+            Button(studioText("取消"), role: .cancel) { stopConfirmationID = nil }
+                .keyboardShortcut(.cancelAction)
+            Button(role: .destructive) {
+                stopConfirmationID = nil
+                session.stop()
+            } label: {
+                Label(studioText("停止转发"), systemImage: "stop.fill")
+                    .labelStyle(.titleAndIcon)
+                    .foregroundStyle(palette.critical)
+            }
+            .accessibilityIdentifier("desktopForwardConfirmStop")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+    }
+
+    private func action(_ title: String, symbol: String, iconOnly: Bool = true, role: ButtonRole? = nil,
                         hint: String? = nil, perform: @escaping () -> Void) -> some View {
         Button(role: role, action: perform) {
-            Label(title, systemImage: symbol)
-                .labelStyle(.iconOnly)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+            if iconOnly {
+                Label(title, systemImage: symbol)
+                    .labelStyle(.iconOnly)
+            } else {
+                Label(title, systemImage: symbol)
+                    .labelStyle(.titleAndIcon)
+            }
         }
-        .help(hint ?? title)
+        .help(hint.map { title + " · " + $0 } ?? title)
         .accessibilityHint(hint ?? "")
     }
 }
 
+private enum MaintenanceActivityColumns {
+    static let status: CGFloat = 96
+    static let time: CGFloat = 85
+    static let disclosure: CGFloat = 16
+    static let spacing: CGFloat = 12
+}
+
 private struct MaintenanceActivity: View {
+    private enum Filter: Hashable { case all, failed }
+
     @ObservedObject var maintenance: MaintenanceSessions
     let findRequest: Int
-    let requestedDetail: MaintenanceRecord.ID?
+    let requestedDetail: DesktopActivityDetailRequest?
     let searchFocusChanged: (Bool) -> Void
+    @Environment(\.colorScheme) private var scheme
     @FocusState private var searchFocused: Bool
     @State private var query = ""
+    @State private var filter = Filter.all
     @State private var expandedRecordID: MaintenanceRecord.ID?
     @State private var scrollPosition = ScrollPosition(idType: MaintenanceRecord.ID.self)
+    @State private var copyFeedback: String?
+
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     var body: some View {
-        let term = query.trimmed
-        let filtered = maintenance.records.filter { item in
-            term.isEmpty || [item.action, item.target, item.detail].contains { $0.localizedStandardContains(term) }
-        }
-        VStack(alignment: .leading, spacing: 5) {
-            TextField(studioText("搜索操作、Context、资源或结果"), text: $query)
-                .textFieldStyle(.roundedBorder).focused($searchFocused)
-                .accessibilityIdentifier("desktopMaintenanceSearch")
-                .padding(.horizontal, 12).padding(.top, 6)
-            if filtered.isEmpty {
-                ContentUnavailableView(studioText("暂无匹配记录"), systemImage: "clock.arrow.circlepath")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(filtered) { item in
-                            MaintenanceActivityRow(item: item, expanded: expandedRecordID == item.id) {
-                                expandedRecordID = expandedRecordID == item.id ? nil : item.id
-                            }
-                            .id(item.id)
-                        }
-                    }
-                    .scrollTargetLayout()
+        let filtered = maintenance.records
+            .filter { (filter == .all || $0.failed) && $0.matches(query) }
+            .sorted { $0.date > $1.date }
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 485
+            VStack(spacing: 0) {
+                toolbar(stacked: geometry.size.width < 355)
+                Divider()
+                if wide { tableHeader }
+                if filtered.isEmpty {
+                    ContentUnavailableView(studioText("暂无匹配记录"), systemImage: "clock.arrow.circlepath")
+                        .frame(maxHeight: .infinity)
+                } else {
+                    list(filtered, wide: wide)
                 }
-                .scrollPosition($scrollPosition)
-                .onChange(of: expandedRecordID, initial: true) { _, id in
-                    if let id { scrollPosition.scrollTo(id: id, anchor: .center) }
-                }
+                Divider()
+                footer(count: filtered.count, failed: filtered.count(where: \.failed))
             }
         }
         .onChange(of: findRequest) { searchFocused = true }
-        .onChange(of: requestedDetail, initial: true) { _, id in
-            if let id {
-                query = ""
-                expandedRecordID = id
-            }
+        .onChange(of: requestedDetail, initial: true) { _, request in
+            if let request { reveal(request.recordID) }
         }
         .onChange(of: searchFocused) { searchFocusChanged(searchFocused) }
+        .onChange(of: query) { copyFeedback = nil }
+        .onChange(of: filter) { copyFeedback = nil }
         .onDisappear { searchFocusChanged(false) }
+    }
+
+    private func toolbar(stacked: Bool) -> some View {
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(palette.muted)
+                    .accessibilityHidden(true)
+                TextField(studioText("搜索操作、Context、资源或结果"), text: $query)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .accessibilityIdentifier("desktopMaintenanceSearch")
+            }
+            .padding(.horizontal, 7).padding(.vertical, 4)
+            .background(palette.well, in: RoundedRectangle(cornerRadius: 5))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5).strokeBorder(searchFocused ? palette.reference : palette.border)
+                    .allowsHitTesting(false)
+            }
+            Picker(studioText("结果"), selection: $filter) {
+                Text(studioText("全部")).tag(Filter.all)
+                Text(studioText("仅失败")).tag(Filter.failed)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+            .accessibilityIdentifier("desktopActivityFilter")
+        }
+        .font(.callout)
+        .controlSize(.small)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private var tableHeader: some View {
+        HStack(spacing: MaintenanceActivityColumns.spacing) {
+            Text(studioText("操作与目标")).frame(maxWidth: .infinity, alignment: .leading)
+            Text(studioText("结果")).frame(width: MaintenanceActivityColumns.status, alignment: .leading)
+            Text(studioText("时间")).frame(width: MaintenanceActivityColumns.time, alignment: .leading)
+            Color.clear.frame(width: MaintenanceActivityColumns.disclosure, height: 1)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(palette.muted)
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .background(palette.surface)
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityHidden(true)
+    }
+
+    private func list(_ records: [MaintenanceRecord], wide: Bool) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(records) { item in
+                    MaintenanceActivityRow(item: item, wide: wide, expanded: expandedRecordID == item.id,
+                                           toggleDetails: { toggle(item.id) }, copyDetails: { copyDetails(item) })
+                        .id(item.id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollPosition($scrollPosition)
+        .accessibilityIdentifier("desktopActivityList")
+    }
+
+    private func footer(count: Int, failed: Int) -> some View {
+        HStack(spacing: 8) {
+            Text(studioText("显示 \(count) 条 · \(failed) 失败"))
+                .foregroundStyle(palette.muted)
+                .monospacedDigit()
+                .accessibilityIdentifier("desktopActivityCounts")
+            Spacer(minLength: 0)
+            if let copyFeedback {
+                Text(copyFeedback).foregroundStyle(palette.ink)
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .background(palette.surface)
+    }
+
+    private func reveal(_ id: MaintenanceRecord.ID) {
+        guard let item = maintenance.records.first(where: { $0.id == id }) else { return }
+        if filter == .failed, !item.failed { filter = .all }
+        if !item.matches(query) { query = "" }
+        searchFocused = false
+        copyFeedback = nil
+        expandedRecordID = id
+        scrollPosition.scrollTo(id: id, anchor: .center)
+    }
+
+    private func toggle(_ id: MaintenanceRecord.ID) {
+        copyFeedback = nil
+        if expandedRecordID == id {
+            expandedRecordID = nil
+        } else {
+            expandedRecordID = id
+            scrollPosition.scrollTo(id: id, anchor: .center)
+        }
+    }
+
+    private func copyDetails(_ item: MaintenanceRecord) {
+        let timestamp = item.date.formatted(date: .abbreviated, time: .standard)
+        let summary = [timestamp, item.action, item.outcome.title].joined(separator: " · ")
+        let content = [summary, item.scope, item.resource, item.detail].filter { !$0.isEmpty }.joined(separator: "\n")
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        copyFeedback = pasteboard.setString(content, forType: .string) ? studioText("已复制详情") : studioText("无法复制详情")
     }
 }
 
 private struct MaintenanceActivityRow: View {
     let item: MaintenanceRecord
+    let wide: Bool
     let expanded: Bool
     let toggleDetails: () -> Void
+    let copyDetails: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
     var body: some View {
-        let palette = WorkbenchPalette(scheme: scheme)
-        let (title, symbol, tint) = appearance(in: palette)
-        let disclosure = expanded ? studioText("收起操作详情") : studioText("查看详情")
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Button(action: toggleDetails) {
-                    DesktopSessionStatusMark(title: title + " · " + disclosure, tint: tint, symbol: symbol)
-                        .contentShape(Rectangle())
+            Button(action: toggleDetails) {
+                VStack(alignment: .leading, spacing: 4) {
+                    rowContent
+                    if let reason = item.failureReason {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(palette.critical)
+                            .lineLimit(expanded ? nil : 1)
+                            .accessibilityIdentifier("desktopActivityFailureReason")
+                    }
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(title)
-                .accessibilityHint(disclosure)
-                .accessibilityIdentifier("desktopActivityStatus")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.action).font(.callout.weight(.semibold)).foregroundStyle(palette.ink)
-                    Text(item.target).font(.caption.monospaced()).foregroundStyle(palette.muted)
-                        .lineLimit(1).truncationMode(.middle).help(item.target)
-                }
-                .textSelection(.enabled)
-                Spacer(minLength: 0)
-                Text(item.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(expanded ? palette.reference.opacity(0.12) : .clear)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).padding(.vertical, 5)
-            .frame(minHeight: 42)
-            if expanded {
-                Text(item.detail).font(.callout).foregroundStyle(tint)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 44).padding(.trailing, 12).padding(.bottom, 8)
-                    .accessibilityIdentifier("desktopActivityDetail")
-            }
+            .buttonStyle(.plain)
+            .accessibilityHint(expanded ? studioText("收起操作详情") : studioText("查看详情"))
+            .accessibilityIdentifier("desktopActivityStatus")
+            if expanded { details }
             Divider()
         }
-        .background(item.outcome == .failed || item.outcome == .attention ? tint.opacity(0.05) : .clear)
     }
 
-    private func appearance(in palette: WorkbenchPalette) -> (String, String, Color) {
-        switch item.outcome {
-        case .succeeded: (studioText("成功"), "checkmark.circle", palette.positive)
-        case .inProgress: (studioText("进行中"), "circle.dotted", palette.reference)
-        case .stopped: (studioText("已停止"), "stop.circle", palette.muted)
-        case .attention: (studioText("需要关注"), "exclamationmark.triangle", palette.warning)
-        case .failed: (studioText("失败"), "exclamationmark.octagon", palette.critical)
+    @ViewBuilder private var rowContent: some View {
+        if wide {
+            HStack(spacing: MaintenanceActivityColumns.spacing) {
+                identity.frame(maxWidth: .infinity, alignment: .leading)
+                statusLabel.frame(width: MaintenanceActivityColumns.status, alignment: .leading)
+                timeLabel.frame(width: MaintenanceActivityColumns.time, alignment: .leading)
+                disclosure
+            }
+        } else {
+            HStack(spacing: 8) {
+                identity.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .trailing, spacing: 2) {
+                    statusLabel
+                    timeLabel
+                }
+                disclosure
+            }
         }
+    }
+
+    private var identity: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            layout {
+                Text(item.action)
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: wide, vertical: false)
+                Text(item.resource)
+                    .font(.caption.monospaced())
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(palette.ink)
+            Text(item.scope).font(.caption).foregroundStyle(palette.muted)
+        }
+        .lineLimit(1)
+        .help(item.target)
+    }
+
+    private var statusLabel: some View {
+        let (symbol, tint): (String, Color) = switch item.outcome {
+        case .submitted: ("paperplane", palette.reference)
+        case .succeeded: ("checkmark.circle", palette.positive)
+        case .inProgress: ("circle.dotted", palette.reference)
+        case .stopped: ("stop.circle", palette.muted)
+        case .attention: ("exclamationmark.triangle", palette.warning)
+        case .failed: ("exclamationmark.octagon", palette.critical)
+        }
+        return Label(item.outcome.title, systemImage: symbol)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(tint)
+            .fixedSize()
+    }
+
+    private var timeLabel: some View {
+        let format = Date.FormatStyle().hour().minute().second()
+        return Text(item.date, format: format)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(palette.muted)
+            .help(item.date.formatted(date: .abbreviated, time: .standard))
+    }
+
+    private var disclosure: some View {
+        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+            .font(.caption)
+            .foregroundStyle(palette.muted)
+            .frame(width: MaintenanceActivityColumns.disclosure)
+            .accessibilityHidden(true)
+    }
+
+    private var details: some View {
+        let detail = item.detail.trimmed
+        let body = item.failureReason.map { String(detail.dropFirst($0.count)).trimmed } ?? detail
+        return VStack(alignment: .leading, spacing: 6) {
+            if !body.isEmpty {
+                Text(body)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if item.failed {
+                Button(action: copyDetails) {
+                    Label(studioText("复制详情"), systemImage: "doc.on.doc")
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("desktopActivityCopyDetail")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(palette.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(palette.surface)
+        .accessibilityIdentifier("desktopActivityDetail")
     }
 }

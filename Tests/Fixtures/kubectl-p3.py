@@ -40,10 +40,10 @@ def control():
 
 
 if "config" in args:
-    emit({"current-context": "dev-fixture", "contexts": [
-        {"name": name, "context": {"cluster": name, "user": "test", "namespace": "qa"}}
-        for name in ("dev-fixture", "prod-fixture")
-    ]})
+    names = ("dev-fixture", "prod-fixture")
+    emit({"current-context": "dev-fixture",
+          "contexts": [{"name": name, "context": {"cluster": name, "user": "test", "namespace": "qa"}} for name in names],
+          "clusters": [{"name": name, "cluster": {"server": f"https://{name}.example.invalid"}} for name in names]})
     raise SystemExit()
 
 context = flag("--context")
@@ -86,6 +86,15 @@ def inventory(items):
     return {"metadata": {"resourceVersion": "20"}, "items": items}
 
 
+def configuration_file(resource, scope):
+    return root / f"{context}-{scope}-{resource}.json"
+
+
+def created_configurations(resource, scope):
+    path = configuration_file(resource, scope)
+    return json.loads(path.read_text()) if path.exists() else []
+
+
 def resources(resource, scope=""):
     if resource == "pods":
         return [] if scope == "ops" else [pod(), pod("dev-baseline" if dev else "prod-baseline")]
@@ -120,10 +129,13 @@ def resources(resource, scope=""):
         item["metadata"]["labels"] = {"kubernetes.io/service-name": "web"}
         duplicate["metadata"]["labels"] = item["metadata"]["labels"]
         return [item, duplicate]
-    if resource == "configmaps":
-        return [obj("ConfigMap", "config")]
-    if resource == "secrets":
-        return [obj("Secret", "tls", type="Opaque")]
+    if resource in ("configmaps", "secrets"):
+        items = []
+        if scope != "ops":
+            items = [obj("ConfigMap", "config")] if resource == "configmaps" else [obj("Secret", "tls", type="Opaque")]
+        for name in ((scope,) if scope else ("qa", "ops")):
+            items.extend(created_configurations(resource, name))
+        return items
     if resource == "persistentvolumeclaims":
         return [obj("PersistentVolumeClaim", "data", status={"phase": "Bound"})]
     if resource == "serviceaccounts":
@@ -230,16 +242,36 @@ elif op == "get":
             else:
                 emit(row)
         elif resource == "secrets":
+            template = flag("-o")
+            assert template.startswith("go-template=") and "{{len .data}}" in template
+            exact_name = flag("--field-selector").removeprefix("metadata.name=")
             for row in rows:
                 meta = row["metadata"]
+                if exact_name and meta["name"] != exact_name:
+                    continue
                 print("\t".join((meta["uid"], meta["namespace"], meta["name"], row["type"], meta["creationTimestamp"],
-                                 meta["resourceVersion"])))
+                                 meta["resourceVersion"], f"#keys={len(row.get('data', {}))}")))
         else:
             emit(inventory(rows))
 elif op == "create":
     payload = json.load(sys.stdin)
+    path = flag("--raw")
+    if payload["kind"] in ("ConfigMap", "Secret"):
+        resource = "configmaps" if payload["kind"] == "ConfigMap" else "secrets"
+        assert namespace and path == f"/api/v1/namespaces/{namespace}/{resource}"
+        target = payload["metadata"]
+        assert target["namespace"] == namespace
+        if any(row["metadata"]["name"] == target["name"] for row in resources(resource, namespace)):
+            fail("Error from server (AlreadyExists): resource already exists")
+        fields = {key: payload[key] for key in ("type", "data", "binaryData") if key in payload}
+        row = obj(payload["kind"], target["name"], ns=namespace, **fields)
+        saved = created_configurations(resource, namespace)
+        configuration_file(resource, namespace).write_text(json.dumps([*saved, row]))
+        record("configuration-created", resource=resource, name=target["name"])
+        emit(row)
+        raise SystemExit()
     assert payload["kind"] in ("SubjectAccessReview", "SelfSubjectAccessReview")
-    record("access-review", payload=payload, path=flag("--raw"))
+    record("access-review", payload=payload, path=path)
     if not dev:
         fail("Error from server (Forbidden): cannot create access review")
     allowed = payload["spec"]["resourceAttributes"]["verb"] == "get"

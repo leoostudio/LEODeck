@@ -39,8 +39,6 @@ struct DesktopHelmBrowser: View {
             } else if executable == nil {
                 ContentUnavailableView(studioText("未找到 Helm"), systemImage: "shippingbox",
                     description: Text(studioText("Helm 查看需要 PATH 中有可执行的 helm。")))
-            } else {
-                ContentUnavailableView(studioText("未连接集群"), systemImage: "server.rack")
             }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

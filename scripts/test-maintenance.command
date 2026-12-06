@@ -12,7 +12,7 @@ run_directory="$(mktemp -d "${TMPDIR:-/tmp}/leostudio-maintenance.XXXXXX")"
 trap 'rm -rf -- "$run_directory"' EXIT
 cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4}.py "$run_directory/"
 xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
-xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -o "$run_directory/ai-agent-cli"
+xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$run_directory/ai-agent-cli"
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
 cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Resources/"

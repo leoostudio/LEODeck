@@ -19,6 +19,8 @@ struct ConsoleTextView: NSViewRepresentable {
     var selectionChanged: ((Selection?) -> Void)? = nil
     var citationID: UUID? = nil
     var citationRanges: [NSRange] = []
+    var restoreScrollOrigin: CGPoint? = nil
+    var saveScrollOrigin: ((CGPoint) -> Void)? = nil
     var scrolledAway: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
 
@@ -62,6 +64,9 @@ struct ConsoleTextView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.scrolledAway = scrolledAway
         coordinator.selectionChanged = selectionChanged
+        coordinator.saveScrollOrigin = saveScrollOrigin
+        let firstUpdate = !coordinator.initialized
+        coordinator.initialized = true
         if coordinator.wraps != wraps {
             coordinator.wraps = wraps
             scroll.hasHorizontalScroller = !wraps
@@ -114,15 +119,36 @@ struct ConsoleTextView: NSViewRepresentable {
             highlight(search, in: view)
         }
         coordinator.citationID = citationID
-        if citationChanged, let first = citationRanges.first {
+        if firstUpdate, let origin = restoreScrollOrigin, !followsTail {
+            coordinator.nextMatch = nextMatch
+            coordinator.jump = jump
+            DispatchQueue.main.async { [weak scroll, weak view, weak coordinator] in
+                guard let scroll, let view, let coordinator, scroll.superview != nil,
+                      coordinator.jump == jump, coordinator.nextMatch == nextMatch,
+                      coordinator.search == search, coordinator.citationID == citationID,
+                      let container = view.textContainer else { return }
+                scroll.layoutSubtreeIfNeeded()
+                view.layoutManager?.ensureLayout(for: container)
+                let clip = scroll.contentView
+                let destination = clip.constrainBoundsRect(CGRect(origin: origin, size: clip.bounds.size)).origin
+                clip.scroll(to: destination)
+                scroll.reflectScrolledClipView(clip)
+            }
+        } else if citationChanged, let first = citationRanges.first {
             view.scrollRangeToVisible(NSRange(location: first.location, length: 0))
+        } else if coordinator.jump != jump {
+            coordinator.jump = jump
+            view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
         } else if searchChanged || coordinator.nextMatch != nextMatch {
             coordinator.nextMatch = nextMatch
             coordinator.match = find(search, in: view, from: searchChanged ? 0 : NSMaxRange(coordinator.match))
-        } else if (changed && followsTail) || coordinator.jump != jump {
-            coordinator.jump = jump
+        } else if changed && followsTail {
             view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
         }
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.saveScrollOrigin?(scroll.contentView.bounds.origin)
     }
 
     private func colorLogs(_ source: NSString, storage: NSTextStorage, from start: Int) {
@@ -196,6 +222,8 @@ struct ConsoleTextView: NSViewRepresentable {
         var match = NSRange(location: 0, length: 0)
         var citationID: UUID?
         var citationRanges: [NSRange] = []
+        var initialized = false
+        var saveScrollOrigin: ((CGPoint) -> Void)?
         var scrolledAway: (() -> Void)?
         var selectionChanged: ((Selection?) -> Void)?
         var observer: NSObjectProtocol?

@@ -29,14 +29,15 @@ struct DesktopResourceRelations: Sendable {
     static let endpointSlice = DesktopResourceKind.discovered(.init(name: "endpointslices",
         kind: "EndpointSlice", group: "discovery.k8s.io", version: "v1", namespaced: true))
 
-    static func inventoryScope(for source: DesktopResourceReference) -> DesktopInventoryAccess.Scope? {
+    static func inventoryScope(for source: DesktopResourceReference,
+                               crossNamespaceScope: DesktopNamespace = .all) -> DesktopInventoryAccess.Scope? {
         let kind: DesktopResourceKind
         switch source.kind {
         case .pods: kind = .services
         case .services: kind = endpointSlice
         case .deployments: kind = .replicasets
         case .cronjobs: kind = .jobs
-        case .nodes: return .list(.pods, namespace: .all)
+        case .nodes: return .list(.pods, namespace: crossNamespaceScope)
         case .replicasets, .jobs, .statefulsets, .daemonsets, .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts:
             kind = .pods
         default: return nil
@@ -80,6 +81,12 @@ struct DesktopResourceRelations: Sendable {
     }
 
     struct CronJobRunHistory: Sendable {
+        enum Latest {
+            case job(DesktopResourceRow)
+            case unavailable(Date?)
+            case empty
+        }
+
         let runs: [DesktopResourceRow]
         let lastStarted: Date?
         let lastManuallyTriggered: Date?
@@ -87,9 +94,27 @@ struct DesktopResourceRelations: Sendable {
         init(runs: [DesktopResourceRow]) {
             self.runs = DesktopBatchOutline.recentFirst(runs)
             lastStarted = runs.compactMap { $0.jobRun?.started }.max()
-            lastManuallyTriggered = runs.lazy
-                .filter { $0.annotations["cronjob.kubernetes.io/instantiate"] == "manual" }
+            lastManuallyTriggered = runs.lazy.filter(\.isManuallyTriggeredJob)
                 .compactMap { DesktopCronJobTiming.timestamp($0.created) }.max()
+        }
+
+        func latest(for timing: DesktopCronJobTiming) -> Latest {
+            let visibleUIDs = Set(runs.compactMap(\.reference.uid))
+            guard timing.activeJobUIDs.isSubset(of: visibleUIDs) else { return .unavailable(timing.lastScheduled) }
+            guard let latest = runs.first else {
+                return timing.lastScheduled.map { .unavailable($0) } ?? .empty
+            }
+            if let scheduled = timing.lastScheduled {
+                let automatic = runs.filter { !$0.isManuallyTriggeredJob }
+                if !automatic.contains(where: { $0.jobScheduledAt == scheduled }) {
+                    // Older clusters omit the scheduled timestamp. Only an automatically
+                    // created Job can account for a recorded automatic schedule.
+                    let mayBeLegacy = !automatic.contains { $0.jobScheduledAt != nil }
+                        && automatic.contains { DesktopCronJobTiming.timestamp($0.created).map { $0 >= scheduled } ?? false }
+                    if !mayBeLegacy { return .unavailable(scheduled) }
+                }
+            }
+            return .job(latest)
         }
     }
 
@@ -118,17 +143,17 @@ struct DesktopResourceRelations: Sendable {
     }
 
     static func load(for row: DesktopResourceRow, in connection: DesktopConnection, tree: Bool = false,
-                     inventory: Inventory? = nil) async throws -> Self {
+                     crossNamespaceScope: DesktopNamespace = .all, inventory: Inventory? = nil) async throws -> Self {
         let source = row.reference
         if source.kind.group == .access && source.kind != .serviceaccounts {
-            return try await DesktopRBACDetails.relations(for: row, in: connection)
+            return try await DesktopRBACDetails.relations(for: row, in: connection, crossNamespaceScope: crossNamespaceScope)
         }
         var links = directLinks(for: row)
         var issues: [String] = []
         var workloadChildren: [DesktopResourceRow] = []
         var inventoryFailure: InventoryFailure?
         if source.kind == .serviceaccounts && !tree {
-            let access = try await DesktopRBACDetails.relations(for: row, in: connection)
+            let access = try await DesktopRBACDetails.relations(for: row, in: connection, crossNamespaceScope: crossNamespaceScope)
             links += access.links
             if let issue = access.issue { issues.append(issue) }
         }
@@ -171,7 +196,7 @@ struct DesktopResourceRelations: Sendable {
                 targets = slice.backends(namespace: source.namespace)
                 label = "服务后端"
             case .nodes:
-                let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: .all,
+                let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: crossNamespaceScope,
                                                                  fieldSelector: "spec.nodeName=" + source.name)
                 targets = pods.filter { $0.node == source.name }.map(\.reference)
                 label = "节点上的 Pod"
@@ -245,11 +270,13 @@ struct DesktopResourceRelations: Sendable {
         }
     }
 
-    private static func deploymentOwner(of row: DesktopResourceRow, in connection: DesktopConnection)
+    static func deploymentOwner(of row: DesktopResourceRow, in connection: DesktopConnection)
         async throws -> DesktopResourceReference? {
-        guard let replicaSet = row.owner, replicaSet.kind == .replicasets, replicaSet.uid != nil else { return nil }
+        guard let replicaSet = row.controllerOwner, replicaSet.kind == .replicasets,
+              replicaSet.uid?.isEmpty == false else { return nil }
         let parent = try await DesktopResourceReader.row(replicaSet, in: connection)
-        return parent.owner?.kind == .deployments ? parent.owner : nil
+        guard let deployment = parent.deploymentController, deployment.uid?.isEmpty == false else { return nil }
+        return deployment
     }
 
     private static func matchingServices(for row: DesktopResourceRow, in connection: DesktopConnection, inventory: Inventory?)
@@ -299,6 +326,30 @@ struct DesktopResourceRelations: Sendable {
         guard owner.uid?.isEmpty == false else { return [] }
         return rows.filter { $0.namespace == owner.namespace && $0.controllerOwner == owner }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func deploymentPods(of owner: DesktopResourceReference, replicas: [DesktopResourceRow],
+                               pods: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        let controllers = Set(workloadChildren(of: owner, among: replicas).map(\.reference))
+        return pods.filter { pod in
+            pod.namespace == owner.namespace && pod.controllerOwner.map(controllers.contains) == true
+        }
+    }
+
+    static func prioritizedPods(_ pods: [DesktopResourceRow]) -> [DesktopResourceRow] {
+        func priority(_ pod: DesktopResourceRow) -> Int {
+            switch DesktopPodState(pod) {
+            case .failure: 0
+            case .unready, .waiting: 1
+            case .terminating, .unknown: 2
+            case .ready, .completed: 3
+            }
+        }
+        return pods.sorted {
+            let lhs = priority($0)
+            let rhs = priority($1)
+            return lhs == rhs ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : lhs < rhs
+        }
     }
 
     private static func owned(_ kind: DesktopResourceKind, by owner: DesktopResourceReference, in connection: DesktopConnection,

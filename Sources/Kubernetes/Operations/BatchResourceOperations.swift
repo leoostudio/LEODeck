@@ -60,7 +60,7 @@ enum BatchPreparedItem: Sendable {
 enum BatchResourceOperations {
     static func prepare(_ reference: DesktopResourceReference, request: BatchResourceRequest) async throws -> BatchPreparedItem {
         guard request.resources.contains(reference), request.action.supports(reference.kind),
-              reference.kind.clusterScoped || request.namespace == .all || request.namespace == .named(reference.namespace) else {
+              reference.kind.clusterScoped || request.namespace.contains(reference.namespace) else {
             throw ResourceMutationFailure.targetChanged
         }
         let target = MaintenanceTarget(connection: request.connection, resource: reference)

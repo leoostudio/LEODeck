@@ -1,19 +1,119 @@
 import AppKit
 import SwiftUI
 
+struct DesktopConfigurationAppearance {
+    let palette: WorkbenchPalette
+    let namespace: DesktopScopeAppearance
+    let isSecret: Bool
+
+    var kindColor: Color { isSecret ? palette.configuration : palette.reference }
+    var namespaceColor: Color { namespace.color?.foreground ?? kindColor }
+    var headerFill: LinearGradient {
+        LinearGradient(colors: [namespaceColor.opacity(0.14), kindColor.opacity(0.035)],
+                       startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+struct DesktopConfigurationValuePreview: View {
+    let entry: ConfigurationEntry
+    var wraps = true
+
+    var body: some View {
+        Group {
+            if entry.value.isEmpty {
+                Text(studioText("空值")).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            } else if entry.format == .text && entry.configurationKey.syntax == .yaml {
+                YAMLDocumentView(text: entry.value, wraps: wraps)
+            } else {
+                ConsoleTextView(text: entry.value, search: "", wraps: wraps)
+            }
+        }
+        .id(entry.id)
+        .background(Color(nsColor: .textBackgroundColor))
+        .accessibilityIdentifier("desktopConfigurationKeyValue")
+    }
+}
+
+struct DesktopConfigurationValueSheet: View {
+    @ObservedObject var model: WorkbenchModel
+    let edit: DesktopConfigurationEdit
+    let entry: ConfigurationEntry
+    let isCurrent: () -> Bool
+    let onClose: () -> Void
+    let onSaved: (DesktopResourceReference, ConfigurationKey) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var editing = false
+
+    private var appearance: DesktopConfigurationAppearance {
+        .init(palette: .init(scheme: scheme),
+              namespace: model.preferences.namespaceAppearance(for: edit.reference?.namespace, in: DesktopContextKey(edit.connection)),
+              isSecret: false)
+    }
+
+    var body: some View {
+        Group {
+            if editing {
+                DesktopConfigurationEditor(model: model, edit: edit, namespaceChoices: [], isCurrent: isCurrent,
+                                           onCancel: { editing = false }, onSaved: { reference, key, _ in
+                    if let key { onSaved(reference, key) }
+                })
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(entry.key, systemImage: "doc.text")
+                            .font(.system(.headline, design: .monospaced)).foregroundStyle(appearance.kindColor)
+                            .textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Text(edit.connection.context.name)
+                            if let reference = edit.reference {
+                                DesktopScopeLabel(title: reference.namespace, appearance: appearance.namespace, defaultIcon: .grid)
+                                Text(reference.name)
+                            }
+                            Text(entry.configurationKey.syntax.title)
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                    .background(appearance.headerFill)
+                    Divider()
+                    DesktopConfigurationValuePreview(entry: entry).padding(16)
+                        .frame(maxHeight: .infinity, alignment: .topLeading)
+                    Divider()
+                    HStack {
+                        Button(studioText("完成"), action: onClose).keyboardShortcut(.cancelAction)
+                        Spacer()
+                        Button(studioText("编辑")) { editing = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!isCurrent())
+                            .accessibilityIdentifier("desktopConfigurationDocumentEdit")
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                }
+            }
+        }
+        .tint(appearance.kindColor)
+        .frame(minWidth: 540, idealWidth: 690, minHeight: 430, idealHeight: 535)
+        .accessibilityIdentifier("desktopConfigurationDocumentSheet")
+    }
+}
+
 struct DesktopConfigurationEditor: View {
     @ObservedObject var model: WorkbenchModel
     let edit: DesktopConfigurationEdit
     let namespaceChoices: [String]
     let isCurrent: () -> Bool
     let onCancel: () -> Void
-    let onSaved: (DesktopResourceReference, ConfigurationKey) -> Void
+    let onSaved: (DesktopResourceReference, ConfigurationKey?, Bool) -> Void
 
     @Environment(\.colorScheme) private var scheme
     @State private var document: KubernetesConfiguration?
     @State private var staged: Staged?
     @State private var name = ""
     @State private var namespace = ""
+    @State private var secretType = SecretType.opaque
+    @State private var entries: [ConfigurationEntry] = [.init(section: .data, format: .text, key: "", value: "")]
     @State private var keyName = ""
     @State private var value = ""
     @State private var format = ConfigurationFormat.text
@@ -27,8 +127,12 @@ struct DesktopConfigurationEditor: View {
     @State private var failedWrite = false
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable { case key, value, name }
+    private enum Field: Hashable {
+        case key, value, name
+        case creationKey(UUID)
+    }
     private enum TLSField { case certificate, privateKey }
+    private enum SecretType { case opaque, tls }
     private struct Material {
         let name: String
         let bytes: Data
@@ -39,12 +143,20 @@ struct DesktopConfigurationEditor: View {
         let scope: KubernetesLookupScope
         let resource: KubernetesResource
         let review: ConfigurationReview
-        let key: ConfigurationKey
+        let key: ConfigurationKey?
     }
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var creating: Bool { edit.reference == nil }
-    private var isSecret: Bool { creating || edit.reference?.kind == .secrets }
+    private var creating: Bool { edit.creationKind != nil }
+    private var isSecret: Bool { edit.kind == .secrets }
+    private var creatingTLS: Bool { creating && isSecret && secretType == .tls }
+    private var appearance: DesktopConfigurationAppearance {
+        let name = edit.reference?.namespace ?? namespace.trimmed
+        return .init(palette: palette,
+                     namespace: model.preferences.namespaceAppearance(for: name.isEmpty ? nil : name,
+                                                                       in: DesktopContextKey(edit.connection)),
+                     isSecret: isSecret)
+    }
     private var existingKey: ConfigurationKey? {
         if case .changeKey(let key) = edit.action { return key }
         return nil
@@ -54,14 +166,15 @@ struct DesktopConfigurationEditor: View {
         guard !busy, canWrite else { return false }
         if creating {
             return KubernetesConfiguration.validObjectName(name.trimmed)
-                && DesktopWorkspace.validNamespace(namespace.trimmed) && certificate != nil && privateKey != nil
+                && DesktopWorkspace.validNamespace(namespace.trimmed) && edit.workspaceNamespace.contains(namespace.trimmed)
+                && (!creatingTLS || (certificate != nil && privateKey != nil))
         }
         return document != nil && document?.immutable != true
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header.padding(16)
+            header.padding(16).background(appearance.headerFill)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -70,11 +183,13 @@ struct DesktopConfigurationEditor: View {
                             .font(.callout).foregroundStyle(palette.warning)
                             .accessibilityIdentifier("desktopConfigurationQuickError")
                     }
-                    if let staged {
+                    if staged != nil, isSecret, let existingKey {
+                        secretReplacementReview(existingKey)
+                    } else if let staged {
                         ConfigurationDiffView(document: staged.document, review: staged.review,
                                               submitting: busy, masksAllSecretValues: true)
                     } else if creating {
-                        tlsFields
+                        creationFields
                     } else if let document {
                         if document.immutable == true {
                             Label(ConfigurationFailure.immutable.localizedDescription, systemImage: "lock")
@@ -94,10 +209,10 @@ struct DesktopConfigurationEditor: View {
             Divider()
             footer.padding(.horizontal, 16).padding(.vertical, 10)
         }
+        .tint(appearance.kindColor)
         .task {
             if creating {
-                if case .named(let current) = edit.workspaceNamespace { namespace = current }
-                else { namespace = edit.connection.context.context.namespace ?? "" }
+                namespace = edit.workspaceNamespace.name ?? ""
                 focusedField = .name
             } else {
                 await load()
@@ -108,17 +223,21 @@ struct DesktopConfigurationEditor: View {
     }
 
     private var header: some View {
-        let title = if staged != nil { studioText("确认改动") }
-            else if creating { studioText("新建 TLS Secret") }
+        let title = if let kind = edit.creationKind?.configurationKind {
+                (staged == nil ? studioText("新建 ") : studioText("确认新建 "))
+                    + (creatingTLS ? "TLS Secret" : kind.title)
+            }
+            else if staged != nil { studioText("确认改动") }
             else if existingKey == nil { studioText("添加配置项") }
             else { studioText(isSecret ? "替换 Secret 值" : "修改配置项") }
         let scope = [edit.connection.context.name, edit.reference?.namespace ?? namespace.trimmed,
                      edit.reference?.name ?? name.trimmed].filter { !$0.isEmpty }.joined(separator: " / ")
         return VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: isSecret ? "key.fill" : "list.bullet.rectangle")
-                .font(.headline).foregroundStyle(isSecret ? palette.configuration : palette.reference)
+            Label(title, systemImage: isSecret ? "lock.fill" : "list.bullet.rectangle")
+                .font(.headline).foregroundStyle(appearance.kindColor)
                 .accessibilityAddTraits(.isHeader)
-            Text(scope).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Label(scope, systemImage: "square.stack.3d.up")
+                .font(.caption).foregroundStyle(appearance.namespaceColor).textSelection(.enabled)
             if let existingKey { Text(existingKey.name).font(.system(.callout, design: .monospaced)).textSelection(.enabled) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -139,7 +258,11 @@ struct DesktopConfigurationEditor: View {
                 .accessibilityIdentifier("desktopConfigurationQuickFormat")
             }
             if isSecret { secretValueField }
-            else {
+            else if existingKey?.syntax == .yaml {
+                YAMLCodeEditor(text: $value, editable: !busy && canWrite, label: studioText("新值"))
+                    .frame(minHeight: 280)
+                    .accessibilityIdentifier("desktopConfigurationQuickValue")
+            } else {
                 Text(studioText(existingKey == nil ? "值" : "新值")).font(.caption)
                 TextEditor(text: $value)
                     .font(.system(.callout, design: .monospaced)).autocorrectionDisabled()
@@ -175,29 +298,116 @@ struct DesktopConfigurationEditor: View {
         }
     }
 
-    private var tlsFields: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField(studioText("资源名称"), text: $name)
-                .textFieldStyle(.roundedBorder).focused($focusedField, equals: .name)
-                .accessibilityIdentifier("desktopTLSSecretName")
-            if case .all = edit.workspaceNamespace {
-                HStack {
-                    TextField(studioText("命名空间"), text: $namespace).textFieldStyle(.roundedBorder)
-                        .accessibilityIdentifier("desktopTLSSecretNamespace")
-                    Menu {
-                        ForEach(namespaceChoices, id: \.self) { item in Button(item) { namespace = item } }
-                    } label: {
-                        Image(systemName: "chevron.down").accessibilityLabel(studioText("选择命名空间"))
-                    }
-                    .fixedSize()
-                }
+    private func secretReplacementReview(_ key: ConfigurationKey) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(studioText("替换") + " " + key.name, systemImage: "lock.shield")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(palette.warning)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(9)
+                .background(palette.warning.opacity(0.11), in: .rect(cornerRadius: 7))
+            HStack(spacing: 8) {
+                maskedSecretValue(studioText("原值"))
+                maskedSecretValue(studioText("新值"))
             }
-            Text(ConfigurationTLSMaterial.type).font(.system(.caption, design: .monospaced)).foregroundStyle(palette.configuration)
-            fileRow(.certificate, title: studioText("证书") + " · tls.crt", material: certificate, icon: "checkmark.seal")
-            fileRow(.privateKey, title: studioText("私钥") + " · tls.key", material: privateKey, icon: "key")
-            Text(studioText("选择 PEM 证书和对应的未加密私钥。")).font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("desktopSecretReplacementReview")
+    }
+
+    private func maskedSecretValue(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Label(studioText("值已隐藏"), systemImage: "lock")
+                .font(.caption.weight(.medium)).foregroundStyle(appearance.kindColor)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(palette.well, in: .rect(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.border))
+    }
+
+    private var creationFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if isSecret {
+                Picker(studioText("Secret 类型"), selection: $secretType) {
+                    Text("Opaque").tag(SecretType.opaque)
+                    Text("TLS").tag(SecretType.tls)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("desktopConfigurationCreateSecretType")
+            }
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(studioText("资源名称")).font(.caption)
+                    TextField(studioText("资源名称"), text: $name)
+                        .textFieldStyle(.roundedBorder).focused($focusedField, equals: .name)
+                        .accessibilityIdentifier(creatingTLS ? "desktopTLSSecretName" : "desktopConfigurationCreateName")
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(studioText("命名空间")).font(.caption)
+                    if let fixed = edit.workspaceNamespace.name {
+                        Text(fixed).font(.callout.monospaced()).padding(.vertical, 2)
+                    } else {
+                        Picker(studioText("命名空间"), selection: $namespace) {
+                            Text(studioText("选择命名空间")).tag("")
+                            ForEach(namespaceChoices, id: \.self) { item in Text(item).tag(item) }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier(creatingTLS ? "desktopTLSSecretNamespace" : "desktopConfigurationCreateNamespace")
+                    }
+                }
+                .frame(minWidth: 145, alignment: .leading)
+            }
+            if !name.trimmed.isEmpty && !KubernetesConfiguration.validObjectName(name.trimmed) {
+                Text(ConfigurationFailure.invalidName.localizedDescription).font(.caption).foregroundStyle(palette.warning)
+            }
+            if creatingTLS {
+                fileRow(.certificate, title: studioText("证书") + " · tls.crt", material: certificate, icon: "checkmark.seal")
+                fileRow(.privateKey, title: studioText("私钥") + " · tls.key", material: privateKey, icon: "key")
+                Text(studioText("选择 PEM 证书和对应的未加密私钥。")).font(.caption).foregroundStyle(.secondary)
+            } else {
+                creationEntryFields
+            }
         }
         .disabled(busy || !canWrite)
+    }
+
+    private var creationEntryFields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(studioText("配置项")).font(.subheadline.weight(.medium))
+                Spacer()
+                Button {
+                    let entry = ConfigurationEntry(section: .data, format: .text, key: "", value: "")
+                    entries.append(entry)
+                    focusedField = .creationKey(entry.id)
+                } label: { Label(studioText("添加键"), systemImage: "plus") }
+                .accessibilityIdentifier("desktopConfigurationCreateAddKey")
+            }
+            ForEach($entries) { $entry in
+                let id = entry.id
+                HStack(alignment: .top, spacing: 8) {
+                    TextField(studioText("键名"), text: $entry.key)
+                        .textFieldStyle(.roundedBorder).frame(minWidth: 95, idealWidth: 145)
+                        .focused($focusedField, equals: .creationKey(id))
+                        .accessibilityIdentifier("desktopConfigurationCreateKey")
+                    if isSecret {
+                        SecureField(studioText("值"), text: $entry.value).textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("desktopConfigurationCreateValue")
+                    } else {
+                        TextEditor(text: $entry.value)
+                            .font(.system(.callout, design: .monospaced)).autocorrectionDisabled()
+                            .frame(minHeight: 52, maxHeight: 88)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(palette.border))
+                            .accessibilityLabel(studioText("值")).accessibilityIdentifier("desktopConfigurationCreateValue")
+                    }
+                    Button {
+                        entries.removeAll { $0.id == id }
+                    } label: { Image(systemName: "minus.circle") }
+                    .help(studioText("移除配置项")).accessibilityLabel(studioText("移除配置项"))
+                }
+            }
+        }
     }
 
     private func fileRow(_ field: TLSField, title: String, material: Material?, icon: String) -> some View {
@@ -227,6 +437,7 @@ struct DesktopConfigurationEditor: View {
                     else { failure = nil }
                 }
             }
+            .keyboardShortcut(.cancelAction)
             .disabled(busy)
             Spacer()
             if busy { ProgressView().controlSize(.small) }
@@ -239,7 +450,7 @@ struct DesktopConfigurationEditor: View {
                     .buttonStyle(.borderedProminent).disabled(busy || !canWrite || failedWrite)
                     .accessibilityIdentifier("desktopConfigurationQuickSave")
             } else {
-                Button(studioText("预览改动")) { Task { await prepareReview() } }
+                Button(studioText(creating ? "预览创建" : "预览改动")) { Task { await prepareReview() } }
                     .buttonStyle(.borderedProminent).disabled(!canReview)
                     .accessibilityIdentifier("desktopConfigurationQuickPreview")
             }
@@ -247,7 +458,7 @@ struct DesktopConfigurationEditor: View {
     }
 
     private func scope(for namespace: String) throws -> KubernetesLookupScope {
-        guard canWrite, DesktopWorkspace.validNamespace(namespace),
+        guard canWrite, DesktopWorkspace.validNamespace(namespace), edit.workspaceNamespace.contains(namespace),
               let scope = model.lookupScope(for: edit.connection.context, namespace: namespace),
               scope.connection == edit.connection else { throw ConfigurationFailure.environmentChanged }
         return scope
@@ -291,20 +502,26 @@ struct DesktopConfigurationEditor: View {
         failedWrite = false
         defer { busy = false }
         do {
-            if creating {
-                guard let certificate, let privateKey else { return }
+            if let kind = edit.creationKind?.configurationKind {
                 let scope = try scope(for: namespace.trimmed)
-                let resource = KubernetesResource(kind: .secret, name: name.trimmed)
-                try await ConfigurationTLSMaterial.validate(certificate: certificate.bytes, key: privateKey.bytes)
-                guard canWrite else { throw ConfigurationFailure.environmentChanged }
+                let resource = KubernetesResource(kind: kind, name: name.trimmed)
+                let draftEntries: [ConfigurationEntry]
+                if creatingTLS {
+                    guard let certificate, let privateKey else { return }
+                    try await ConfigurationTLSMaterial.validate(certificate: certificate.bytes, key: privateKey.bytes)
+                    guard canWrite else { throw ConfigurationFailure.environmentChanged }
+                    draftEntries = [(ConfigurationTLSMaterial.certificate, certificate), (ConfigurationTLSMaterial.privateKey, privateKey)]
+                        .map { key, file in
+                            ConfigurationEntry(section: key.section, format: .base64, key: key.name, value: file.bytes.base64EncodedString())
+                        }
+                } else {
+                    draftEntries = entries.filter { !$0.key.isEmpty || !$0.value.isEmpty }
+                }
                 let draft = KubernetesConfiguration.newDraft(for: resource, in: scope)
-                let entries = [(ConfigurationTLSMaterial.certificate, certificate), (ConfigurationTLSMaterial.privateKey, privateKey)]
-                    .map { key, file in
-                        ConfigurationEntry(section: key.section, format: .base64, key: key.name, value: file.bytes.base64EncodedString())
-                    }
-                let review = try draft.review(entries, operation: .create, secretType: ConfigurationTLSMaterial.type)
-                staged = .init(document: draft, scope: scope, resource: resource, review: review.hidingSecretValues(),
-                               key: ConfigurationTLSMaterial.certificate)
+                let review = try draft.review(draftEntries, operation: .create,
+                                              secretType: creatingTLS ? ConfigurationTLSMaterial.type : "Opaque")
+                staged = .init(document: draft, scope: scope, resource: resource,
+                               review: isSecret ? review.hidingSecretValues() : review, key: draftEntries.first?.configurationKey)
             } else if let document, let ref = edit.reference, let kind = ref.kind.configurationKind {
                 guard !isSecret || !value.isEmpty || writeEmpty else {
                     focusedField = .value
@@ -326,14 +543,14 @@ struct DesktopConfigurationEditor: View {
     }
 
     private func save(_ staged: Staged) async {
-        guard !busy, !failedWrite, canWrite else { return }
+        guard !busy, !failedWrite, canWrite, let kind = edit.kind else { return }
         busy = true
         defer { busy = false }
         do {
             let saved = try await model.saveConfiguration(staged.review, resource: staged.resource, in: staged.scope, validate: isCurrent)
-            let ref = DesktopResourceReference(kind: edit.reference?.kind ?? .secrets, name: saved.metadata.name,
+            let ref = DesktopResourceReference(kind: kind, name: saved.metadata.name,
                                                namespace: saved.metadata.namespace, uid: saved.metadata.uid)
-            onSaved(ref, staged.key)
+            onSaved(ref, staged.key, creatingTLS)
         } catch {
             failedWrite = true
             failure = (error as? ConfigurationFailure) ?? .uncertainWrite

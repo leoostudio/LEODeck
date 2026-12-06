@@ -60,7 +60,7 @@ struct DesktopPodTroubleshooting {
         let content: (StudioMessage, StudioMessage, StudioMessage) = switch issue {
         case .restartLoop:
             ("容器反复退出，Kubernetes 正在延长每次重试的间隔。",
-             "先看上次日志里退出前的错误。如果日志不可读，先在事件中查看最近的重启记录。",
+             "先检查最近的重启事件和容器退出记录。需要更多上下文时，在 Pod 列表双击该行，再切到上次日志。",
              "刷新后确认容器已就绪，再观察一段时间，确认重启次数没有继续增加。")
         case .memory:
             ("Kubernetes 记录了容器因内存不足被终止（OOMKilled）。",
@@ -92,11 +92,11 @@ struct DesktopPodTroubleshooting {
              "确认容器完成启动并就绪，再观察是否仍有启动检查失败或反复重启。")
         case .notReady:
             ("Pod 里的容器可能已经运行，当前整个 Pod 仍未就绪。",
-             "先看事件有没有就绪检查失败，再在「容器」中确认哪个容器还未就绪。",
+             "先看事件有没有就绪检查失败，再在「资源需求与容器」中确认哪个容器还未就绪。",
              "刷新后确认 Pod 已就绪。如果它是 Service 的后端，再确认端点已就绪。")
         case .pending:
             ("Pod 还在等待启动，可能正在分配节点、下载镜像或准备存储。",
-             "先看事件里卡在哪一步。如果事件不可读，回到概览查看节点和 Pod 条件。",
+             "先看事件里卡在哪一步。如果事件不可读，查看本页的节点和 Pod 条件。",
              "刷新后确认 Pod 已分配节点，容器已启动并就绪。")
         case .terminating:
             ("Kubernetes 正在结束这个 Pod，应用可能仍在处理退出。",

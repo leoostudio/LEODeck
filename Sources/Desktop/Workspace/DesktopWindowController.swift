@@ -22,19 +22,19 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private var finderColorUpdates: AnyCancellable?
     private var inputMonitor: Any?
     private var doubleShift = DesktopDoubleShift()
-    private var lastResourceClick: DesktopResourceRow.ID?
+    private var lastResourceClick: (request: DesktopListRequest, row: DesktopResourceRow.ID)?
     private var inspectorClick: Task<Void, Never>?
 
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
-         openSettings: @escaping () -> Void, openToolsSettings: @escaping () -> Void,
+         openToolsSettings: @escaping () -> Void,
          openAISettings: @escaping () -> Void,
          openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
         self.didClose = didClose
         self.openEnvironmentSettings = openEnvironmentSettings
-        let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences)
+        let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences, startsOnPulse: true)
         self.workspace = workspace
         let visibleFrame = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
         let minimum = Self.minimumWindowSize(in: visibleFrame)
@@ -54,8 +54,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         let layout = DesktopSplitLayout(workspace: workspace, workbench: workbench,
                                         openQuickCommands: { [weak workspace] in
                                             if let workspace { openQuickCommands(workspace) }
-                                        }, openSettings: openSettings,
-                                        openToolsSettings: openToolsSettings,
+                                        }, openToolsSettings: openToolsSettings,
                                         openAISettings: openAISettings,
                                         refreshResources: { [weak self] in self?.refreshResources() })
         self.layout = layout
@@ -69,6 +68,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         window.contentViewController = content
         layoutUpdates = Publishers.MergeMany(
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$connection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingInspector.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingAssistant.map { _ in () }.eraseToAnyPublisher(),
             workspace.$sessionsVisible.map { _ in () }.eraseToAnyPublisher(),
@@ -79,8 +79,10 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             workspace.$showingCommandHistory.map { _ in () }.eraseToAnyPublisher(),
             workspace.$auxiliaryPage.map { _ in () }.eraseToAnyPublisher(),
             workspace.$xrayRequest.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$xraySelection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$rbacSubjectRequest.map { _ in () }.eraseToAnyPublisher(),
-            workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher()
+            workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$relationInspection.map { _ in () }.eraseToAnyPublisher()
         )
             .receive(on: DispatchQueue.main)
             .sink { [weak layout] _ in layout?.updateVisibility() }
@@ -253,16 +255,20 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleResourceClick(_ event: NSEvent) {
-        let previousRow = lastResourceClick
+        let previousClick = lastResourceClick
         lastResourceClick = nil
         inspectorClick?.cancel()
         guard event.type == .leftMouseDown, event.clickCount <= 2,
               event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers).isEmpty,
               workspace.hasResourceBrowser,
-              !workspace.usesPodList,
               !(workspace.compactResourceLayout && workspace.isInspectorVisible),
               let request = workspace.request,
               let hit = layout?.resourceRow(at: event.locationInWindow) else { return }
+        let previousRow = previousClick?.request == request ? previousClick?.row : nil
+        if workspace.usesPodList {
+            handlePodListClick(event, hit: hit, request: request, previousRow: previousRow)
+            return
+        }
         if workspace.isBatchPage || workspace.kind.hasReplicaWorkbench {
             if workspace.batchMode { window?.makeFirstResponder(hit.table) }
             return
@@ -276,7 +282,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             window?.makeFirstResponder(hit.table)
         }
         let row = rows[hit.index]
-        lastResourceClick = row.id
+        lastResourceClick = (request, row.id)
         let doubleClick = event.clickCount == 2 && previousRow == row.id
         let configuration = row.reference.kind.configurationKind != nil
         let openYAML = doubleClick && configuration && !workspace.batchMode
@@ -286,7 +292,30 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             guard !Task.isCancelled, let self, window?.isKeyWindow == true, window?.attachedSheet == nil,
                   workspace.request == request, let selected = workspace.selectedRow, selected.id == row.id else { return }
             if openYAML { workspace.inspectSelection(tab: .yaml) }
-            else { workspace.openLog(selected) }
+            else { workspace.openPodRowLog(selected) }
+        }
+    }
+
+    private func handlePodListClick(_ event: NSEvent, hit: (index: Int, table: NSTableView), request: DesktopListRequest,
+                                    previousRow: DesktopResourceRow.ID?) {
+        // A native List row can be a workload header. Read the identity from the
+        // actual cell, so collapse, sorting and filtering cannot shift the target.
+        guard let nativeRow = hit.table.rowView(atRow: hit.index, makeIfNecessary: false),
+              let id = DesktopPodRowIdentity.podID(in: nativeRow) else { return }
+        lastResourceClick = (request, id)
+        let opensLog = event.clickCount == 2 && previousRow == id
+        inspectorClick = Task { @MainActor [weak self] in
+            // Opening the inspector can resize or replace the List. Keep the mouse
+            // target in place until AppKit can deliver the second click.
+            if !opensLog {
+                do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+            }
+            guard !Task.isCancelled, let self, window?.isKeyWindow == true, window?.attachedSheet == nil,
+                  workspace.request == request, workspace.usesPodList, workspace.hasResourceBrowser,
+                  workspace.resourceFinder == nil, let selected = workspace.selectedRow, selected.id == id,
+                  workspace.visibleRows.contains(where: { $0.id == id }) else { return }
+            if opensLog { workspace.openPodRowLog(selected) }
+            else { workspace.inspectSelection(tab: .overview) }
         }
     }
 
@@ -485,16 +514,13 @@ private final class DesktopResourceFinderOverlay: NSView {
 
 @MainActor
 private final class DesktopSplitLayout {
-    private static let inspectorMinimum: CGFloat = 380
-    private static let compactInspectorMinimum: CGFloat = 320
     private static let tableMinimum: CGFloat = 250
-    private static let compactWidth: CGFloat = 670
-    private static let workloadListMinimum: CGFloat = 310
-    private static let workloadListMaximum: CGFloat = 620
     let controller = NSSplitViewController()
     private let rows = DesktopSessionSplitController()
     private let columns = DesktopInspectorSplitController()
+    private let resourceSplit = DesktopInspectorSplitView()
     private let sidebar: NSSplitViewItem
+    private let table: NSSplitViewItem
     private let inspector: NSSplitViewItem
     private let console: NSSplitViewItem
     private let expandedSessions: NSViewController
@@ -502,20 +528,18 @@ private final class DesktopSplitLayout {
     private weak var workspace: DesktopWorkspace?
     private var widthUpdates: AnyCancellable?
     private var sessionHeight: CGFloat = 285
-    private var preferredResourceWidth: CGFloat = 280
-    private var preferredWorkloadResourceWidth: CGFloat?
-    private var showingWorkloadLayout = false
+    private var preferredInspectorWidths: [DesktopInspectorSplitView.WidthMode: CGFloat] = [:]
     private var centerWidth: CGFloat = 0
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
-         openQuickCommands: @escaping () -> Void, openSettings: @escaping () -> Void,
+         openQuickCommands: @escaping () -> Void,
          openToolsSettings: @escaping () -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
                                                            openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openSettings: openSettings, openToolsSettings: openToolsSettings))
-        let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace))
+                                                       openToolsSettings: openToolsSettings))
+        let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
         let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
                                                        maintenance: workspace.maintenance, openAISettings: openAISettings))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
@@ -529,18 +553,17 @@ private final class DesktopSplitLayout {
         sidebar.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
 
         inspector = NSSplitViewItem(inspectorWithViewController: inspectorHost)
-        inspector.minimumThickness = Self.inspectorMinimum
+        inspector.minimumThickness = DesktopInspectorSplitView.minimumInspectorWidth
         inspector.holdingPriority = .defaultLow
         inspector.canCollapse = true
         inspector.canCollapseFromWindowResize = true
         inspector.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
         inspector.isCollapsed = true
 
-        let resourceSplit = DesktopInspectorSplitView()
         resourceSplit.isVertical = true
         resourceSplit.dividerStyle = .thin
         columns.splitView = resourceSplit
-        let table = NSSplitViewItem(viewController: resourceHost)
+        table = NSSplitViewItem(viewController: resourceHost)
         table.minimumThickness = Self.tableMinimum
         columns.addSplitViewItem(table)
         columns.addSplitViewItem(inspector)
@@ -596,11 +619,11 @@ private final class DesktopSplitLayout {
         ])
         expandedSessions.view.isHidden = true
         controller.addSplitViewItem(NSSplitViewItem(viewController: center))
-        resourceSplit.didDragDivider = { [weak self] width in
+        resourceSplit.didResizeInspector = { [weak self] width in
             guard let self else { return }
-            if self.showingWorkloadLayout { self.preferredWorkloadResourceWidth = width }
-            else { self.preferredResourceWidth = width }
+            preferredInspectorWidths[resourceSplit.widthMode] = width
         }
+        resourceSplit.didRequestInspectorCollapse = { [weak workspace] in workspace?.closeRightPane() }
         center.view.postsFrameChangedNotifications = true
         widthUpdates = NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: center.view)
             .receive(on: DispatchQueue.main)
@@ -660,7 +683,7 @@ private final class DesktopSplitLayout {
         guard visible == sidebar.isCollapsed else { return }
         let split = controller.splitView
         let remainingWidth = split.bounds.width - (visible ? DesktopResourceSidebar.width + split.dividerThickness : 0)
-        if remainingWidth > 0 && remainingWidth < compactThreshold(at: remainingWidth) {
+        if remainingWidth > 0 && remainingWidth < compactThreshold {
             updateCompactMode(remainingWidth)
             set(inspector, collapsed: true)
         }
@@ -677,25 +700,13 @@ private final class DesktopSplitLayout {
         updateInspector(restoreWidth: true)
     }
 
-    private func compactThreshold(at width: CGFloat) -> CGFloat {
-        guard let workspace else { return Self.compactWidth }
-        let workload = workspace.usesWorkloadFilters && workspace.hasResourceBrowser
-        guard workload || workspace.isAssistantOpen else { return Self.compactWidth }
-        let listMinimum = workload ? Self.workloadListMinimum : Self.tableMinimum
-        return listMinimum + inspectorMinimum(at: width) + columns.splitView.dividerThickness
-    }
-
-    private func inspectorMinimum(at width: CGFloat) -> CGFloat {
-        let regularWidth = Self.workloadListMinimum + Self.inspectorMinimum + columns.splitView.dividerThickness
-        if workspace?.isAssistantOpen == true && width < regularWidth {
-            return Self.compactInspectorMinimum
-        }
-        return Self.inspectorMinimum
+    private var compactThreshold: CGFloat {
+        2 * DesktopInspectorSplitView.minimumInspectorWidth + resourceSplit.dividerThickness
     }
 
     private func updateCompactMode(_ width: CGFloat) {
         guard let workspace else { return }
-        let compact = width < compactThreshold(at: width)
+        let compact = width < compactThreshold
         guard compact != workspace.compactResourceLayout else { return }
         workspace.compactInspectorOpen = compact && workspace.showingInspector && workspace.hasInspectorContent
         workspace.compactResourceLayout = compact
@@ -703,37 +714,29 @@ private final class DesktopSplitLayout {
 
     private func updateInspector(restoreWidth: Bool = false) {
         guard let workspace else { return }
-        let workloadLayout = workspace.usesWorkloadFilters && workspace.hasResourceBrowser
-        let minimum = inspectorMinimum(at: centerWidth)
-        let changedLayout = showingWorkloadLayout != workloadLayout || inspector.minimumThickness != minimum
-        showingWorkloadLayout = workloadLayout
         let wasCollapsed = inspector.isCollapsed
-        let split = columns.splitView
-        let table = columns.splitViewItems[0]
-        let available = centerWidth - split.dividerThickness
-        let capWorkloadList = showingWorkloadLayout
-        let listMinimum = capWorkloadList ? Self.workloadListMinimum : Self.tableMinimum
-        guard workspace.isInspectorVisible, !workspace.compactResourceLayout,
-              available >= listMinimum + minimum else {
+        let available = centerWidth - resourceSplit.dividerThickness
+        guard workspace.isInspectorVisible, !workspace.compactResourceLayout, centerWidth >= compactThreshold else {
             set(inspector, collapsed: true)
-            table.maximumThickness = NSSplitViewItem.unspecifiedDimension
-            table.minimumThickness = Self.tableMinimum
+            if table.minimumThickness != Self.tableMinimum { table.minimumThickness = Self.tableMinimum }
             return
         }
-        let maximumList = available - minimum
-        let listLimit = capWorkloadList ? max(listMinimum, min(Self.workloadListMaximum, available * 0.58, maximumList)) : maximumList
-        table.maximumThickness = capWorkloadList ? listLimit : NSSplitViewItem.unspecifiedDimension
-        table.minimumThickness = listMinimum
-        if minimum < inspector.minimumThickness { inspector.minimumThickness = minimum }
-        inspector.maximumThickness = capWorkloadList ? NSSplitViewItem.unspecifiedDimension : available - listMinimum
-        inspector.minimumThickness = minimum
+        let kind = workspace.relationInspection?.target.kind ?? workspace.foundInspection?.target.kind
+            ?? workspace.xraySelection?.kind ?? workspace.kind
+        let mode: DesktopInspectorSplitView.WidthMode = kind.configurationKind == nil ? .standard : .configuration
+        let changedMode = resourceSplit.widthMode != mode
+        resourceSplit.widthMode = mode
+        let maximum = mode.maximumWidth(available: available)
+        let tableMinimum = min(Self.tableMinimum, available - maximum)
+        if table.minimumThickness != tableMinimum { table.minimumThickness = tableMinimum }
+        if inspector.maximumThickness != maximum { inspector.maximumThickness = maximum }
         set(inspector, collapsed: false)
-        if restoreWidth || wasCollapsed || changedLayout {
-            split.layoutSubtreeIfNeeded()
-            let preferredWidth = if showingWorkloadLayout { preferredWorkloadResourceWidth ?? available * 0.48 }
-                else { preferredResourceWidth }
-            let width = min(max(preferredWidth, listMinimum), listLimit)
-            split.setPosition(width, ofDividerAt: 0)
+        if restoreWidth || wasCollapsed || changedMode {
+            resourceSplit.layoutSubtreeIfNeeded()
+            let preferred = preferredInspectorWidths[mode] ?? preferredInspectorWidths[.standard]
+                ?? mode.defaultWidth(available: available)
+            let width = min(preferred, maximum)
+            resourceSplit.setInspectorWidth(width)
         }
     }
 
@@ -749,18 +752,76 @@ private final class DesktopSplitLayout {
 }
 
 private final class DesktopInspectorSplitController: NSSplitViewController {
-    override func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool { false }
+    override func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        _ = super.splitView(splitView, canCollapseSubview: subview)
+        return false
+    }
 }
 
 private final class DesktopInspectorSplitView: NSSplitView {
-    var didDragDivider: ((CGFloat) -> Void)?
+    enum WidthMode {
+        case standard, configuration
+
+        func maximumWidth(available: CGFloat) -> CGFloat {
+            floor(available * (self == .configuration ? 0.70 : 0.618034))
+        }
+
+        func defaultWidth(available: CGFloat) -> CGFloat {
+            self == .configuration ? floor(available / 2) : maximumWidth(available: available)
+        }
+    }
+
+    static let minimumInspectorWidth: CGFloat = 380
+    private static let collapseDragDistance: CGFloat = 12
+    var widthMode: WidthMode = .standard
+    var didResizeInspector: ((CGFloat) -> Void)?
+    var didRequestInspectorCollapse: (() -> Void)?
+
+    func setInspectorWidth(_ width: CGFloat) {
+        let panes = arrangedSubviews
+        guard panes.count == 2 else { return }
+        let position = panes[0].frame.maxX + (panes[1].frame.width - width)
+        setPosition(position, ofDividerAt: 0)
+    }
 
     override func mouseDown(with event: NSEvent) {
-        let browser = arrangedSubviews.first
-        let oldWidth = browser?.frame.width
-        super.mouseDown(with: event)
-        if let width = browser?.frame.width, width > 0, width != oldWidth {
-            didDragDivider?(width)
+        let panes = arrangedSubviews
+        let pointer = convert(event.locationInWindow, from: nil)
+        guard let window, panes.count == 2, !isSubviewCollapsed(panes[1]),
+              abs(pointer.x - panes[0].frame.maxX) <= 5 else {
+            super.mouseDown(with: event)
+            return
+        }
+
+        let startingWidth = panes[1].frame.width
+        var dragged = false
+        // Track the pointer beyond the divider's stop so the inspector stays at its readable width during the drag.
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .greatestFiniteMagnitude, mode: .eventTracking) {
+            dragEvent, stop in
+            guard let dragEvent else {
+                stop.pointee = true
+                return
+            }
+            let released = dragEvent.type == .leftMouseUp
+            if released { stop.pointee = true }
+            else { dragged = true }
+            guard dragged, !isSubviewCollapsed(panes[1]) else { return }
+
+            let available = bounds.width - dividerThickness
+            let maximum = widthMode.maximumWidth(available: available)
+            guard maximum >= Self.minimumInspectorWidth else { return }
+            let distance = convert(dragEvent.locationInWindow, from: nil).x - pointer.x
+            let proposedWidth = startingWidth - distance
+            if released, proposedWidth <= Self.minimumInspectorWidth - Self.collapseDragDistance {
+                didRequestInspectorCollapse?()
+                return
+            }
+
+            let width = min(max(proposedWidth, Self.minimumInspectorWidth), maximum)
+            setInspectorWidth(width)
+            if released, panes[1].frame.width != startingWidth {
+                didResizeInspector?(panes[1].frame.width)
+            }
         }
     }
 }
@@ -902,40 +963,25 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         case refresh
         case namespace(DesktopNamespace)
         case useEnvironmentDefaultNamespace
-        case namespaceEntry
-        case editNamespaceName
         case manageEnvironment
-    }
-
-    private enum EditTarget: Equatable {
-        case context(DesktopContextKey)
-        case namespace(DesktopContextKey, String)
     }
 
     private let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let openEnvironmentSettings: (DesktopContextKey?) -> Void
     private let scopeEditor = NSPopover()
-    private var editingTarget: EditTarget?
+    private var editingContext: DesktopContextKey?
     private var updates: AnyCancellable?
 
     private var selectedContext: KubernetesContext? {
         workbench.contexts.first { $0.name == workspace.contextName }
     }
-    private var namespaceEditTarget: EditTarget? {
-        guard let connection = workspace.connection, case .named(let namespace) = workspace.namespace else { return nil }
-        return .namespace(DesktopContextKey(connection), namespace)
-    }
-
     private var currentNamespacePresentation: NamespacePresentation {
-        let title = workspace.namespace.title
-        let alias: String?
-        if case .namespace(let scope, let name) = namespaceEditTarget {
-            alias = workbench.preferences.namespaceAlias(for: name, in: scope)
-        } else {
-            alias = nil
+        if let connection = workspace.connection, let name = workspace.namespace.name {
+            let alias = workbench.preferences.namespaceAlias(for: name, in: DesktopContextKey(connection))
+            return NamespacePresentation(name: name, alias: alias, source: workspace.namespaceSource)
         }
-        return NamespacePresentation(name: title, alias: alias, source: workspace.namespaceSource)
+        return NamespacePresentation(name: workspace.namespace.title, alias: nil, source: workspace.namespaceSource)
     }
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel, openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void) {
@@ -971,35 +1017,41 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         let context = selectedContext
         let contextAppearance = context.map { workbench.preferences.contextAppearance(in: workbench.contextScope(for: $0)) }
             ?? DesktopScopeAppearance()
+        let hasNamespaces = !workspace.configuredNamespaces.isEmpty
         let namespaceAppearance = workspace.connection.map {
-            workbench.preferences.namespaceAppearance(for: workspace.namespace.name, in: DesktopContextKey($0))
-        } ?? DesktopScopeAppearance()
+            workbench.preferences.namespaceAppearance(for: hasNamespaces ? workspace.namespace.name : nil, in: DesktopContextKey($0))
+        } ?? contextAppearance
         let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label } ?? contextName
         let contextPrompt = studioText("选择 Context")
         let contextHelp = contextName.map { "\(contextPrompt)\n\(scopeTitle($0, displayName: contextLabel))" } ?? contextPrompt
         contextButton.present(value: contextLabel ?? studioText("选择 Context…"), help: contextHelp,
                               appearance: contextAppearance, placeholder: contextLabel == nil)
 
-        if scopeEditor.isShown, let editingTarget {
-            let currentTarget: EditTarget? = switch editingTarget {
-            case .context: context.map { .context(workbench.contextScope(for: $0)) }
-            case .namespace: namespaceEditTarget
-            }
-            if editingTarget != currentTarget { scopeEditor.performClose(nil) }
+        if scopeEditor.isShown, editingContext != context.map(workbench.contextScope(for:)) {
+            scopeEditor.performClose(nil)
         }
 
-        namespaceButton.isEnabled = workspace.connection != nil
+        namespaceButton.isEnabled = context != nil
         let current = currentNamespacePresentation
         let namespaceHelp: String
-        if namespaceButton.isEnabled {
-            namespaceHelp = [current.help, workspace.namespaceError].compactMap { $0 }.joined(separator: "\n")
-        } else if context != nil && workbench.tools.kubectl == nil {
-            namespaceHelp = studioText("未找到 kubectl")
-        } else {
+        let namespaceValue: String
+        if context == nil {
+            namespaceValue = studioText("命名空间")
             namespaceHelp = studioText("请先选择 Context")
+        } else if workspace.isShowingPulse, workspace.namespace.isAggregate {
+            namespaceValue = studioText("选择一个命名空间")
+            namespaceHelp = namespaceValue
+        } else if workspace.isShowingPulse, let namespace = workspace.namespace.name {
+            namespaceValue = current.alias ?? namespace
+            namespaceHelp = current.help
+        } else if !hasNamespaces {
+            namespaceValue = studioText("配置命名空间…")
+            namespaceHelp = studioText("请在设置 → 环境中添加命名空间。")
+        } else {
+            namespaceValue = current.alias ?? current.name
+            namespaceHelp = current.help
         }
-        namespaceButton.present(value: namespaceButton.isEnabled ? (current.alias ?? current.name) : studioText("命名空间"),
-                                help: namespaceHelp, appearance: namespaceAppearance)
+        namespaceButton.present(value: namespaceValue, help: namespaceHelp, appearance: namespaceAppearance, placeholder: !hasNamespaces)
         updateSize(from: previousSize)
         needsLayout = true
     }
@@ -1027,65 +1079,70 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         let editor = DesktopContextEditor(workbench: workbench, context: context) { [weak self] in
             self?.scopeEditor.performClose(nil)
         }
-        showEditor(editor, target: .context(workbench.contextScope(for: context)), from: contextButton)
-    }
-
-    private func showNamespaceEditor() {
-        guard let target = namespaceEditTarget, case .namespace(let scope, let namespace) = target else { return }
-        let editor = StudioNamespaceAliasEditor(workbench: workbench, scope: scope, namespace: namespace) { [weak self] in
-            self?.scopeEditor.performClose(nil)
-        }
-        showEditor(editor, target: target, from: namespaceButton)
-    }
-
-    private func showEditor(_ editor: some View, target: EditTarget, from button: DesktopScopeButton) {
-        guard button.window != nil else { return }
+        let target = workbench.contextScope(for: context)
+        guard contextButton.window != nil else { return }
         if scopeEditor.isShown {
             scopeEditor.performClose(nil)
-            if target == editingTarget { return }
+            if target == editingContext { return }
         }
-        editingTarget = target
+        editingContext = target
         scopeEditor.contentViewController = NSHostingController(rootView: editor.studioLocalized())
-        scopeEditor.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        scopeEditor.show(relativeTo: contextButton.bounds, of: contextButton, preferredEdge: .minY)
     }
 
     @objc private func showNamespaces() {
-        guard let connection = workspace.connection else { return }
+        guard let context = selectedContext else { return }
+        workspace.synchronize(with: workbench)
         let menu = NSMenu()
-        let scope = DesktopContextKey(connection)
-        let names = workbench.namespaceDisplayNames(in: scope)
-        let configured = workbench.preferences.workspaceNamespace(for: connection.context, kubeconfig: scope.kubeconfig).name
-        let current = currentNamespacePresentation
-        menu.addNamespaceHeader(current, hasRealName: workspace.namespace != .all)
-
-        let target = scopeTitle(configured, displayName: names[configured])
-        let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(configured) ? nil : target),
-                             action: .useEnvironmentDefaultNamespace)
-        reset.setScopeAppearance(workbench.preferences.namespaceAppearance(for: configured, in: scope), defaultIcon: .grid)
-        reset.toolTip = target
-        menu.addItem(reset)
-        menu.addItem(.separator())
-        let known = Set(workspace.namespaceChoices).union(names.keys).union([configured])
-            .union(workbench.preferences.styledNamespaceNames(in: scope)).sorted()
-        let choices = [DesktopNamespace.all] + known.map(DesktopNamespace.named)
-        for choice in choices {
-            let title: String
-            switch choice {
-            case .all: title = choice.title
-            case .named(let name): title = scopeTitle(name, displayName: names[name])
-            }
+        menu.autoenablesItems = false
+        let scope = workbench.contextScope(for: context)
+        let preferences = workbench.preferences
+        let aliases = workbench.namespaceDisplayNames(in: scope)
+        let configured = workspace.configuredNamespaces
+        let canSwitch = workspace.connection != nil && !configured.isEmpty
+        if configured.isEmpty {
+            let hint = NSMenuItem(title: studioText("请在设置 → 环境中添加命名空间。"), action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        } else {
+            menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
+            let preferred = preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig, configuredNamespaces: configured).name
+            let title = scopeTitle(preferred, displayName: aliases[preferred])
+            let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(preferred) ? nil : title),
+                                 action: .useEnvironmentDefaultNamespace)
+            reset.isEnabled = canSwitch
+            applyNamespaceAppearance(to: reset, name: preferred, in: scope, detail: title)
+            menu.addItem(reset)
+            menu.addItem(.separator())
+        }
+        if !workspace.isShowingPulse {
+            let all = menuItem(DesktopNamespace.all.title, action: .namespace(.all), checked: workspace.namespace.isAggregate)
+            all.isEnabled = canSwitch
+            applyNamespaceAppearance(to: all, name: nil, in: scope,
+                                     detail: studioText("仅查询在设置中保存的命名空间。"))
+            menu.addItem(all)
+        }
+        for name in configured {
+            let choice = DesktopNamespace.named(name)
+            let title = scopeTitle(name, displayName: aliases[name])
             let item = menuItem(title, action: .namespace(choice), checked: workspace.namespace == choice)
-            item.setScopeAppearance(workbench.preferences.namespaceAppearance(for: choice.name, in: scope), defaultIcon: .grid)
-            item.toolTip = title
+            item.isEnabled = canSwitch
+            applyNamespaceAppearance(to: item, name: name, in: scope, detail: title)
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(menuItem(studioText("输入命名空间…"), action: .namespaceEntry))
-        if namespaceEditTarget != nil {
-            menu.addItem(menuItem(studioText("编辑 Namespace…"), action: .editNamespaceName))
-        }
-        menu.addItem(menuItem(studioText("在设置中管理环境…"), action: .manageEnvironment))
+        let manage = menuItem(studioText("在设置中管理命名空间…"), action: .manageEnvironment)
+        manage.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
+        menu.addItem(manage)
         namespaceButton.show(menu)
+    }
+
+    private func applyNamespaceAppearance(to item: NSMenuItem, name: String?, in scope: DesktopContextKey, detail: String) {
+        let appearance = workbench.preferences.namespaceAppearance(for: name, in: scope)
+        item.setScopeAppearance(appearance, defaultIcon: .grid)
+        let color = appearance.color?.title ?? studioText("无颜色")
+        let icon = (appearance.icon ?? .grid).title
+        item.toolTip = detail + "\n" + studioText("颜色：\(color) · 图标：\(icon)")
     }
 
     private func scopeTitle(_ name: String, displayName: String?) -> String {
@@ -1112,13 +1169,12 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         case .refresh:
             Task { await workbench.refresh() }
         case .namespace(let namespace):
+            workspace.synchronize(with: workbench)
+            guard !workspace.isShowingPulse || namespace.name != nil else { return }
             workspace.setNamespace(namespace)
         case .useEnvironmentDefaultNamespace:
+            workspace.synchronize(with: workbench)
             workspace.useEnvironmentDefaultNamespace(workbench: workbench)
-        case .namespaceEntry:
-            workspace.showingNamespaceEntry = true
-        case .editNamespaceName:
-            DispatchQueue.main.async { [weak self] in self?.showNamespaceEditor() }
         case .manageEnvironment:
             let scope = selectedContext.map(workbench.contextScope(for:))
             DispatchQueue.main.async { [weak self] in self?.openEnvironmentSettings(scope) }

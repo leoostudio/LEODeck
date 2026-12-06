@@ -73,13 +73,16 @@ def object_for(kind, ns=namespace):
         spec = pod
     else:
         spec = {"payload": ["array", {"safe": True}]}
-    return {"apiVersion": {"Deployment": "apps/v1", "CronJob": "batch/v1", "Pod": "v1",
+    result = {"apiVersion": {"Deployment": "apps/v1", "CronJob": "batch/v1", "Pod": "v1",
                            "Widget": "example.test/v1"}[kind],
             "kind": kind, "metadata": {"name": "worker", "namespace": ns, "uid": uid(kind, ns),
                 "resourceVersion": str(version), "creationTimestamp": "2026-11-26T00:00:00Z",
                 "annotations": {"app.example/note": "fixture",
                                 "kubectl.kubernetes.io/last-applied-configuration": "preserve-me"}},
             "spec": spec, "status": {"phase": "Running"}}
+    if kind == "Pod":
+        result["metadata"]["ownerReferences"] = [{"kind": "ReplicaSet", "name": "worker-75f", "controller": True}]
+    return result
 
 
 if command == "api-resources":

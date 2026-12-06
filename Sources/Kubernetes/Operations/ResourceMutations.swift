@@ -61,6 +61,7 @@ struct ResourceMutationPreview: Sendable {
     let job: Data?
     let jobName: String?
     var schedule: String? = nil
+    var podController: String? = nil
 }
 
 struct ResourceMutationIdentity: Sendable, Equatable {
@@ -81,6 +82,11 @@ struct ResourceYAMLReview: Sendable {
 
 enum ResourceMutationFailure: LocalizedError {
     case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
+    case schedulePermissionDenied, scheduleUnverified
+
+    var maintenanceOutcome: MaintenanceRecord.Outcome {
+        self == .scheduleUnverified ? .attention : .failed
+    }
 
     var errorDescription: String? {
         switch self {
@@ -90,6 +96,8 @@ enum ResourceMutationFailure: LocalizedError {
         case .noChanges: studioText("没有需要保存的改动。")
         case .invalidJob: studioText("CronJob 缺少有效的 Job 模板。")
         case .changedScope: studioText("环境已切换，请重新选择资源。")
+        case .schedulePermissionDenied: studioText("权限不足")
+        case .scheduleUnverified: studioText("已提交调度变更，暂未能核实状态。请刷新资源。")
         }
     }
 }
@@ -117,6 +125,17 @@ enum ResourceMutations {
             return .init(requestID: request.id, identity: identity, yaml: yaml, original: original, job: nil, jobName: nil)
         case .delete:
             try await WorkloadMaintenance.requireAccess("delete", resource: resource.authorizedName, target: target)
+            if resource.kind == .pods {
+                let object = try await readObject(target)
+                let identity = try matchingIdentity(object, resource: resource)
+                let references = fields(object["metadata"])["ownerReferences"] as? [[String: Any]] ?? []
+                let controller = references.first { $0["controller"] as? Bool == true }
+                let qualified = (controller?["kind"] as? String).flatMap { kind in
+                    (controller?["name"] as? String).map { kind + "/" + $0 }
+                }
+                return .init(requestID: request.id, identity: identity, yaml: nil, original: nil,
+                             job: nil, jobName: nil, podController: qualified)
+            }
             let identity = try await readIdentity(target)
             return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: nil, jobName: nil)
         case .triggerCronJob:
@@ -128,7 +147,9 @@ enum ResourceMutations {
             let job = try jobManifest(object, target: resource, identity: identity, name: jobName)
             return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: job, jobName: jobName)
         case .suspendCronJob, .resumeCronJob:
-            try await WorkloadMaintenance.requireAccess("patch", resource: resource.authorizedName, target: target)
+            guard try await WorkloadMaintenance.canAccess("patch", resource: resource.authorizedName, target: target) else {
+                throw ResourceMutationFailure.schedulePermissionDenied
+            }
             let object = try await readObject(target)
             let identity = try matchingIdentity(object, resource: resource)
             let spec = fields(object["spec"])
@@ -221,7 +242,8 @@ enum ResourceMutations {
 
     @MainActor
     static func execute(_ request: ResourceMutationRequest, preview: ResourceMutationPreview,
-                        review: ResourceYAMLReview?, validate: () throws -> Void) async throws -> String {
+                        review: ResourceYAMLReview?, onVerifiedSchedule: (DesktopResourceRow) -> Void = { _ in },
+                        validate: () throws -> Void) async throws -> String {
         guard request.id == preview.requestID, request.target.resource.uid == preview.identity.uid else {
             throw ResourceMutationFailure.targetChanged
         }
@@ -267,13 +289,16 @@ enum ResourceMutations {
                 ["op": "add", "path": "/spec/suspend", "value": suspended]
             ])
             let name = target.resource.versionedName(preview.identity.apiVersion)
-            try await WorkloadMaintenance.runWrite(target.command(["patch", name, "--type=json", "--patch-file=/dev/stdin"]), input: patch)
-            guard let updated = try? await readObject(target),
-                  let identity = try? matchingIdentity(updated, resource: target.resource),
-                  identity.uid == preview.identity.uid,
-                  fields(updated["spec"])["suspend"] as? Bool == suspended else {
-                throw DesktopReadError(studioText("已提交调度变更，暂未能核实状态。请刷新资源。"))
+            do {
+                try await WorkloadMaintenance.runWrite(target.command(["patch", name, "--type=json", "--patch-file=/dev/stdin"]), input: patch)
+            } catch is WorkloadMaintenance.WriteUnverified {
+                // The server may have applied the change before the reply was lost.
             }
+            guard let updated = try? await DesktopResourceReader.row(target.resource, in: target.connection),
+                  updated.reference == target.resource, updated.cronTiming != nil, updated.cronSuspended == suspended else {
+                throw ResourceMutationFailure.scheduleUnverified
+            }
+            onVerifiedSchedule(updated)
             return studioText(suspended ? "已暂停 CronJob 调度" : "已恢复 CronJob 调度")
         }
     }

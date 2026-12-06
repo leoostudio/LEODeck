@@ -33,7 +33,7 @@ struct DesktopBatchSheet: View {
     }
 
     private enum Status {
-        case checking, ready(BatchPreparedItem), blocked(String), running, success(String), failed(String), skipped(String)
+        case checking, ready(BatchPreparedItem), blocked(String), running, success(String), unverified(String), failed(String), skipped(String)
 
         var label: String {
             switch self {
@@ -44,7 +44,7 @@ struct DesktopBatchSheet: View {
             case .ready(.restart(_, let preview)):
                 studioText("待确认") + " · " + studioText("资源版本") + " " + preview.version
             case .running: studioText("正在提交…")
-            case .success(let detail), .failed(let detail), .blocked(let detail), .skipped(let detail): detail
+            case .success(let detail), .unverified(let detail), .failed(let detail), .blocked(let detail), .skipped(let detail): detail
             }
         }
 
@@ -54,6 +54,7 @@ struct DesktopBatchSheet: View {
             case .ready: "circle"
             case .blocked: "nosign"
             case .success: "checkmark.circle.fill"
+            case .unverified: "exclamationmark.triangle"
             case .failed: "exclamationmark.circle"
             case .skipped: "forward.end"
             }
@@ -61,7 +62,7 @@ struct DesktopBatchSheet: View {
 
         var color: Color {
             switch self {
-            case .blocked, .failed: .orange
+            case .blocked, .unverified, .failed: .orange
             case .success: .green
             default: .secondary
             }
@@ -70,6 +71,7 @@ struct DesktopBatchSheet: View {
         var ready: Bool { if case .ready = self { return true }; return false }
         var succeeded: Bool { if case .success = self { return true }; return false }
         var failed: Bool { if case .failed = self { return true }; return false }
+        var unverified: Bool { if case .unverified = self { return true }; return false }
     }
 
     var body: some View {
@@ -93,7 +95,12 @@ struct DesktopBatchSheet: View {
             if finished {
                 let succeeded = entries.count(where: { $0.status.succeeded })
                 let failed = entries.count(where: { $0.status.failed })
-                Text(studioText("\(succeeded) 项成功，\(failed) 项失败，\(entries.count - succeeded - failed) 项跳过"))
+                let unverified = entries.count(where: { $0.status.unverified })
+                let skipped = entries.count - succeeded - failed - unverified
+                let summary = unverified == 0
+                    ? studioText("\(succeeded) 项成功，\(failed) 项失败，\(skipped) 项跳过")
+                    : studioText("\(succeeded) 项成功，\(failed) 项失败，\(skipped) 项跳过，\(unverified) 项待确认")
+                Text(summary)
                     .font(.headline).accessibilityIdentifier("desktopBatchResult")
             }
             List(entries) { entry in
@@ -164,17 +171,21 @@ struct DesktopBatchSheet: View {
                 if case .ready(let item) = entries[index].status {
                     if let resultIssue {
                         entries[index].status = .skipped(resultIssue)
-                        record(target, detail: resultIssue, failed: true)
+                        record(target, detail: resultIssue, outcome: .failed)
                         continue
                     }
                     entries[index].status = .running
                     do {
                         let detail = try await BatchResourceOperations.execute(item, validate: validate)
                         entries[index].status = .success(detail)
-                        record(target, detail: detail, failed: false)
+                        let outcome: MaintenanceRecord.Outcome = request.action == .restart || request.action == .delete
+                            ? .submitted : .succeeded
+                        record(target, detail: detail, outcome: outcome)
                     } catch {
-                        entries[index].status = .failed(error.localizedDescription)
-                        record(target, detail: error.localizedDescription, failed: true)
+                        let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
+                        let detail = error.localizedDescription
+                        entries[index].status = outcome == .attention ? .unverified(detail) : .failed(detail)
+                        record(target, detail: detail, outcome: outcome)
                     }
                 }
             }
@@ -188,9 +199,9 @@ struct DesktopBatchSheet: View {
         }
     }
 
-    private func record(_ target: MaintenanceTarget, detail: String, failed: Bool) {
+    private func record(_ target: MaintenanceTarget, detail: String, outcome: MaintenanceRecord.Outcome) {
         workspace.maintenance.record(request.action.title, target: target,
-            detail: detail.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? detail, failed: failed)
+            detail: detail.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? detail, outcome: outcome)
     }
 }
 

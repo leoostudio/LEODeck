@@ -31,14 +31,17 @@ struct DesktopContainerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(request.action.title).font(.headline)
+            Text(request.choosesRunningContainers ? studioText("进入容器") : DesktopSessionLaunch.container(request.action).title)
+                .font(.headline)
+            Text(request.action.sessionDescription).font(.callout).foregroundStyle(.secondary)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
             LabeledContent("Pod", value: target.resource.name)
             Picker(studioText("容器"), selection: $container) {
-                ForEach(containers.isEmpty ? request.containers : containers.map(\.name), id: \.self) { Text($0).tag($0) }
+                ForEach(preparing ? request.containers : containers.map(\.name), id: \.self) { Text($0).tag($0) }
             }
             .disabled(preparing || submitting)
+            .accessibilityIdentifier("desktopTerminalContainer")
             if let problem = scopeIssue ?? problem ?? containerIssue {
                 StudioStatusLabel(StudioStatus(title: problem, severity: .attention)).textSelection(.enabled)
                     .accessibilityIdentifier("desktopTerminalError")
@@ -66,12 +69,14 @@ struct DesktopContainerSheet: View {
             defer { preparing = false }
             do {
                 try validateScope()
-                let row = try await loadAndAuthorize()
+                let row = try await request.readAuthorizedPod()
                 try Task.checkCancellation()
                 try validateScope()
-                containers = row.pod?.containers ?? []
+                let current = row.pod?.containers ?? []
+                containers = request.choosesRunningContainers ? current.filter(\.isRunning) : current
                 if !containers.contains(where: { $0.name == container }), let first = containers.first {
-                    container = containers.first(where: \.isRunning)?.name ?? first.name
+                    container = containers.first(where: { $0.isRunning && $0.name == row.pod?.defaultContainer })?.name
+                        ?? containers.first(where: \.isRunning)?.name ?? first.name
                 }
             } catch is CancellationError { return }
             catch { fail(error) }
@@ -90,11 +95,6 @@ struct DesktopContainerSheet: View {
               workspace.matches(target.connection, workbench: workbench) else { throw ResourceMutationFailure.changedScope }
     }
 
-    private func loadAndAuthorize() async throws -> DesktopResourceRow {
-        try await WorkloadMaintenance.requirePodStreamAccess(request.action.subresource, target: target)
-        return try await DesktopResourceReader.row(target.resource, in: target.connection)
-    }
-
     private func launch() {
         let chosen = container
         guard !preparing, !submitting, scopeIssue == nil, problem == nil, containerIssue == nil else { return }
@@ -102,15 +102,7 @@ struct DesktopContainerSheet: View {
         task = Task {
             defer { submitting = false }
             do {
-                let row = try await loadAndAuthorize()
-                try Task.checkCancellation()
-                try validateScope()
-                guard let current = row.pod?.containers.first(where: { $0.name == chosen }), current.isRunning else {
-                    throw DesktopReadError(studioText("目标容器未运行或已被替换。"))
-                }
-                let session = DesktopContainerSession(request: request, container: chosen, maintenance: workspace.maintenance)
-                try session.start(in: current)
-                workspace.addContainerSession(session)
+                try await workspace.startContainerSession(request, container: chosen, validate: validateScope)
                 dismiss()
             } catch is CancellationError { return }
             catch { fail(error) }
@@ -125,29 +117,168 @@ struct DesktopContainerSheet: View {
 
 struct DesktopContainerPane: View {
     @ObservedObject var workspace: DesktopWorkspace
+    let launchError: String?
+    let launch: (DesktopContainerOperation) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var closingSession: DesktopContainerSession?
+
+    private var launchIssue: String? { workspace.sessionLaunchIssue() }
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     var body: some View {
-        if let session = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
-            VStack(spacing: 8) {
-                Picker(studioText("终端会话"), selection: $workspace.activeContainerSession) {
-                    ForEach(workspace.containerSessions) { item in
-                        Text(item.title).tag(Optional(item.id))
+        VStack(alignment: .leading, spacing: 0) {
+            sessionBar
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                terminalContent
+                connectionNotices
+                if let detail = launchIssue ?? launchError {
+                    Text(detail).font(.caption).foregroundStyle(palette.warning).textSelection(.enabled)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .alert(studioText("关闭终端会话？"), isPresented: Binding(
+            get: { closingSession != nil }, set: { if !$0 { closingSession = nil } }
+        ), presenting: closingSession) { session in
+            Button(studioText("取消"), role: .cancel) { closingSession = nil }
+            Button(studioText("关闭"), role: .destructive) { workspace.removeContainerSession(session) }
+        } message: { session in
+            Text(session.title + "\n" + studioText("关闭会断开终端连接并清除该会话的输出。"))
+        }
+    }
+
+    private var sessionBar: some View {
+        HStack(spacing: 6) {
+            if !workspace.containerSessions.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    sessionTabs.fixedSize(horizontal: true, vertical: false)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal) { sessionTabs }
+                        .scrollIndicators(.hidden)
+                        .onChange(of: workspace.activeContainerSession, initial: true) { _, id in
+                            if let id { proxy.scrollTo(id) }
+                        }
                     }
                 }
-                .labelsHidden().accessibilityLabel(studioText("终端会话"))
-                DesktopContainerConsole(session: session,
-                                        isVisible: workspace.sessionsVisible,
-                                        retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
-                                        revealsIssue: workspace.sessionIssueDetail == .container(session.id),
-                                        dismissIssue: workspace.dismissSessionIssue,
-                                        retry: { workspace.retryContainerSession(session) },
-                                        close: { workspace.removeContainerSession(session) })
-                    .id(session.id)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(10)
-        } else {
+            Menu {
+                ForEach(DesktopContainerOperation.allCases, id: \.self) { operation in
+                    Button {
+                        launch(operation)
+                    } label: {
+                        Text(DesktopSessionLaunch.container(operation).title + "…")
+                        Text(operation.sessionDescription)
+                    }
+                }
+            } label: {
+                Label(studioText("新建终端会话"), systemImage: "plus").labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(launchIssue != nil)
+            .help(launchIssue ?? studioText("新建终端会话"))
+            .accessibilityIdentifier("desktopContainerSessionAdd")
+            Spacer(minLength: 0)
+        }
+        .font(.caption)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(palette.surface)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(studioText("终端会话"))
+    }
+
+    private var sessionTabs: some View {
+        HStack(spacing: 4) {
+            ForEach(workspace.containerSessions) { session in
+                sessionTab(session).id(session.id)
+            }
+        }
+    }
+
+    private func sessionTab(_ session: DesktopContainerSession) -> some View {
+        let selected = workspace.activeContainerSession == session.id
+        let mode = session.request.action
+        let target = session.request.target
+        let detail = [target.connection.context.name, target.resource.namespace, session.title,
+                      DesktopSessionLaunch.container(mode).title].joined(separator: " · ")
+        return HStack(spacing: 4) {
+            Button { workspace.activeContainerSession = session.id } label: {
+                HStack(spacing: 4) {
+                    DesktopTerminalTabMark(session: session, status: { $0.presentationStatus })
+                    if mode == .attach {
+                        Image(systemName: "link").foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                    Text(target.resource.name).fontWeight(selected ? .semibold : .regular).truncationMode(.middle)
+                    Text(session.container).foregroundStyle(.secondary).truncationMode(.middle)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: 210, alignment: .leading)
+                .padding(.vertical, 4)
+            }
+            .accessibilityLabel(detail)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(detail)
+            Button {
+                if session.running { closingSession = session }
+                else { workspace.removeContainerSession(session) }
+            } label: {
+                Label(studioText("关闭"), systemImage: "xmark").labelStyle(.iconOnly)
+                    .padding(3)
+            }
+            .foregroundStyle(.secondary)
+            .accessibilityLabel(studioText("关闭") + " · " + session.title)
+            .accessibilityIdentifier("desktopContainerSessionClose")
+            .help(studioText("关闭") + " · " + session.title)
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 5)
+        .background(selected ? palette.reference.opacity(0.14) : .clear, in: .rect(cornerRadius: 5))
+    }
+
+    @ViewBuilder private var connectionNotices: some View {
+        if let request = workspace.pendingPodTerminal {
+            ProgressView(request.target.title + " / " + request.initialContainer)
+                .controlSize(.small)
+                .accessibilityIdentifier("desktopPodTerminalConnecting")
+        }
+        if let issue = workspace.podTerminalIssue {
+            let retryIssue = workspace.sessionLaunchIssue(for: issue.request.target)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Label(issue.message, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(palette.critical).textSelection(.enabled)
+                    .accessibilityIdentifier("desktopPodTerminalIssue")
+                Spacer(minLength: 0)
+                Button(studioText("重试"), action: workspace.retryFailedPodTerminal)
+                    .disabled(retryIssue != nil)
+                    .help(retryIssue ?? studioText("重试"))
+                Button(action: workspace.dismissPodTerminalIssue) {
+                    Label(studioText("关闭"), systemImage: "xmark").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+            }
+            .font(.caption)
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder private var terminalContent: some View {
+        if let session = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
+            DesktopContainerConsole(session: session,
+                                     isVisible: workspace.sessionsVisible,
+                                     retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
+                                     revealsIssue: workspace.sessionIssueDetail == .container(session.id),
+                                     dismissIssue: workspace.dismissSessionIssue,
+                                     retry: { workspace.retryContainerSession(session) })
+                .id(session.id)
+        } else if workspace.pendingPodTerminal == nil && workspace.podTerminalIssue == nil {
             ContentUnavailableView(studioText("暂无终端会话"), systemImage: "terminal")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Spacer(minLength: 0)
         }
     }
 }
@@ -159,31 +290,41 @@ private struct DesktopContainerConsole: View {
     let revealsIssue: Bool
     let dismissIssue: () -> Void
     let retry: () -> Void
-    let close: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var scope: String {
+        let target = session.request.target
+        return target.connection.context.name + " / " + target.resource.namespace
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                DesktopTerminalStatusMark(status: session.presentationStatus)
-                    .accessibilityIdentifier("desktopTerminalStatus")
-                Spacer()
-                if session.running {
-                    Button(studioText("停止")) { session.stop() }.accessibilityIdentifier("desktopTerminalStop")
-                } else {
-                    if session.failed {
-                        Button(studioText("重试"), action: retry)
-                            .disabled(retryIssue != nil)
-                            .help(retryIssue ?? studioText("重试"))
-                    }
-                    Button(studioText("关闭")) { close() }
-                }
-            }
-            .font(.caption)
-            if revealsIssue {
-                DesktopTerminalIssueDetails(status: session.presentationStatus, dismiss: dismissIssue)
-            }
+            let status = session.presentationStatus
             DesktopTerminalSurface(display: session.display, running: session.running, interactive: session.interactive,
-                                   isVisible: isVisible, send: session.send, resize: session.resize)
+                                   isVisible: isVisible, send: session.send, resize: session.resize, scope: scope,
+                                   endedHint: session.failed ? nil : status.title)
+            if session.failed {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if revealsIssue {
+                        DesktopTerminalIssueDetails(status: status, dismiss: dismissIssue)
+                    } else {
+                        Label(status.title, systemImage: "exclamationmark.octagon")
+                            .foregroundStyle(WorkbenchPalette(scheme: scheme).critical)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("desktopTerminalStatus")
+                    }
+                    Spacer(minLength: 0)
+                    Button(studioText("重试"), action: retry)
+                        .fixedSize()
+                        .disabled(retryIssue != nil)
+                        .help(retryIssue ?? studioText("重试"))
+                        .accessibilityIdentifier("desktopTerminalRetry")
+                }
+                .font(.caption)
+                .controlSize(.small)
+            } else if revealsIssue {
+                DesktopTerminalIssueDetails(status: status, dismiss: dismissIssue)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -196,51 +337,139 @@ struct DesktopLocalTerminalPane: View {
         if let session = workspace.localTerminal {
             DesktopLocalTerminalConsole(session: session, isVisible: workspace.sessionsVisible,
                                         revealedIssue: workspace.sessionIssueDetail, dismissIssue: workspace.dismissSessionIssue,
-                                        start: workspace.startLocalTerminal)
+                                        start: workspace.startLocalTerminal, restart: workspace.restartLocalTerminal)
         } else {
             DesktopTerminalStatusMark(status: .init(phase: .connecting, title: studioText("正在启动本地终端…")))
                 .padding(10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .task { workspace.startLocalTerminal() }
         }
     }
 }
 
 private struct DesktopLocalTerminalConsole: View {
+    private enum SessionAction {
+        case close, restart
+
+        var title: String { self == .close ? studioText("关闭会话") : studioText("重启终端") }
+        var icon: String { self == .close ? "xmark" : "arrow.clockwise" }
+        var confirmation: String { self == .close ? studioText("关闭本地终端会话？") : studioText("重启本地终端？") }
+        var message: String {
+            self == .close
+                ? studioText("关闭会结束当前 Shell，可能中断正在运行的命令。屏幕输出会保留。")
+                : studioText("重启会结束当前 Shell，可能中断正在运行的命令，并清空屏幕输出。")
+        }
+    }
+
     @ObservedObject var session: DesktopLocalTerminalSession
     let isVisible: Bool
     let revealedIssue: DesktopSessionIssueTarget?
     let dismissIssue: () -> Void
     let start: () -> Void
+    let restart: () -> Void
+    @State private var pendingAction: SessionAction?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                DesktopTerminalStatusMark(status: session.presentationStatus)
-                    .accessibilityIdentifier("desktopLocalTerminalStatus")
-                if let warning = session.scopeWarning {
-                    DesktopTerminalStatusMark(status: warning, detail: session.scopeIssue)
-                        .accessibilityIdentifier("desktopLocalTerminalScopeIssue")
-                }
-                Spacer()
-                if session.running {
-                    Button(studioText("停止"), action: session.stop).disabled(session.stopping)
-                } else {
-                    Button(studioText("启动会话"), action: start)
-                }
-            }
-            .font(.caption)
+            DesktopTerminalSurface(display: session.display, running: session.running && !session.stopping,
+                                   interactive: true, isVisible: isVisible, send: session.send, resize: session.resize,
+                                   showsInputHint: false)
+            footer
             if revealedIssue == .localTerminal {
                 DesktopTerminalIssueDetails(status: session.presentationStatus, dismiss: dismissIssue)
             } else if revealedIssue == .localScope, let warning = session.scopeWarning {
                 DesktopTerminalIssueDetails(status: warning, detail: session.scopeIssue, dismiss: dismissIssue)
             }
-            DesktopTerminalSurface(display: session.display, running: session.running && !session.stopping,
-                                   interactive: true, isVisible: isVisible, send: session.send, resize: session.resize)
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("desktopLocalTerminalPane")
+        .alert(pendingAction?.confirmation ?? "", isPresented: Binding(
+            get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }
+        ), presenting: pendingAction) { action in
+            Button(studioText("取消"), role: .cancel) { pendingAction = nil }
+            Button(action.title, role: .destructive) {
+                pendingAction = nil
+                if action == .close { session.stop() }
+                else { restart() }
+            }
+        } message: { action in
+            Text(action.message)
+        }
+    }
+
+    private var footer: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                statusAndScope.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                sessionActions(compact: false)
+            }
+            HStack(spacing: 6) {
+                statusAndScope
+                Spacer(minLength: 0)
+                sessionActions(compact: true)
+            }
+        }
+        .font(.caption)
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopLocalTerminalFooter")
+    }
+
+    private var statusAndScope: some View {
+        let status = session.presentationStatus
+        let title = status.phase == .running ? studioText("运行中") : status.title
+        return HStack(spacing: 5) {
+            DesktopTerminalStatusMark(status: status)
+                .accessibilityIdentifier("desktopLocalTerminalStatus")
+            Text(title).foregroundStyle(.secondary).lineLimit(1).help(status.title)
+            if let warning = session.scopeWarning {
+                DesktopTerminalStatusMark(status: warning, detail: session.scopeIssue)
+                    .accessibilityIdentifier("desktopLocalTerminalScopeIssue")
+            } else if let scope = session.scopeTitle {
+                Text("·").accessibilityHidden(true)
+                Text(scope).lineLimit(1).truncationMode(.middle).help(scope)
+                    .accessibilityIdentifier("desktopLocalTerminalScope")
+            }
+        }
+    }
+
+    @ViewBuilder private func sessionActions(compact: Bool) -> some View {
+        if session.running {
+            HStack(spacing: 5) {
+                actionButton(.close, iconOnly: compact)
+                if compact {
+                    Menu {
+                        actionButton(.restart, iconOnly: false)
+                    } label: {
+                        Label(studioText("终端操作"), systemImage: "ellipsis").labelStyle(.iconOnly)
+                    }
+                    .menuIndicator(.hidden)
+                    .help(studioText("终端操作"))
+                    .accessibilityIdentifier("desktopLocalTerminalActions")
+                } else {
+                    actionButton(.restart, iconOnly: false)
+                }
+            }
+            .fixedSize()
+            .disabled(session.stopping)
+        } else {
+            Button(action: start) { Label(studioText("启动会话"), systemImage: "play") }
+                .fixedSize()
+                .accessibilityIdentifier("desktopLocalTerminalStart")
+        }
+    }
+
+    private func actionButton(_ action: SessionAction, iconOnly: Bool) -> some View {
+        Button { pendingAction = action } label: {
+            if iconOnly {
+                Label(action.title, systemImage: action.icon).labelStyle(.iconOnly)
+            } else {
+                Label(action.title, systemImage: action.icon)
+            }
+        }
+        .help(action.title)
+        .accessibilityIdentifier(action == .close ? "desktopLocalTerminalClose" : "desktopLocalTerminalRestart")
     }
 }
 
@@ -305,6 +534,9 @@ private struct DesktopTerminalSurface: View {
     let isVisible: Bool
     let send: (String) -> Void
     let resize: (Int, Int) -> Void
+    var scope: String? = nil
+    var endedHint: String? = nil
+    var showsInputHint = true
     @State private var inputFocused = false
 
     private var acceptsInput: Bool { running && interactive }
@@ -313,6 +545,11 @@ private struct DesktopTerminalSurface: View {
         guard running else { return nil }
         if !interactive { return studioText("仅显示输出 · 容器未启用输入") }
         return inputFocused ? studioText("可键入命令 · ⌘V 粘贴") : studioText("点击终端输入 · ⌘V 粘贴")
+    }
+
+    private var shortInputHint: String {
+        if !interactive { return studioText("仅显示输出") }
+        return inputFocused ? studioText("可键入命令") : studioText("点击终端输入")
     }
 
     var body: some View {
@@ -329,7 +566,19 @@ private struct DesktopTerminalSurface: View {
                     let rows = max(4, min(160, Int((size.height - 14) / max(1, lineHeight))))
                     resize(columns, rows)
                 }
-            if let inputHint {
+            if let scope {
+                let hint = inputHint ?? endedHint
+                let compactHint = running ? shortInputHint : endedHint
+                ViewThatFits(in: .horizontal) {
+                    statusLine(hint, scope: scope).fixedSize(horizontal: true, vertical: false)
+                    statusLine(compactHint, scope: scope)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel([hint, scope].compactMap { $0 }.joined(separator: " · "))
+                .accessibilityIdentifier("desktopTerminalInputHint")
+            } else if showsInputHint, let inputHint {
                 Text(inputHint)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .help(inputHint)
@@ -337,6 +586,17 @@ private struct DesktopTerminalSurface: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func statusLine(_ hint: String?, scope: String) -> some View {
+        HStack(spacing: 4) {
+            if let hint {
+                Text(hint).help(hint)
+                Text("·").accessibilityHidden(true)
+            }
+            Text(scope).truncationMode(.middle).layoutPriority(1).help(scope)
+        }
+        .lineLimit(1)
     }
 }
 
@@ -347,6 +607,7 @@ private struct DesktopTTYView: NSViewRepresentable {
     let help: String?
     let send: (String) -> Void
     let focusChanged: (Bool) -> Void
+    @Environment(\.colorScheme) private var scheme
 
     func makeNSView(context: Context) -> TerminalScrollView {
         TerminalScrollView()
@@ -359,10 +620,7 @@ private struct DesktopTTYView: NSViewRepresentable {
         terminal.setAccessibilityHelp(help)
         terminal.setAutoFocus(autoFocus)
         terminal.cursor = acceptsInput ? display.cursor : nil
-        if terminal.string != display.text {
-            terminal.string = display.text
-            terminal.scrollRangeToVisible(NSRange(location: display.text.utf16.count, length: 0))
-        }
+        terminal.render(display, dark: scheme == .dark)
     }
 }
 
@@ -393,6 +651,14 @@ private final class TerminalScrollView: NSScrollView {
 }
 
 private final class TerminalTextView: NSTextView {
+    private static let regularFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private static let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+    private static let lightPalette: [UInt32] = [0x1b1d24, 0xa12637, 0x27663c, 0x755600, 0x2858a4, 0x803a8e, 0x136671, 0x565d6c,
+                                                 0x626a7b, 0xba3347, 0x147248, 0x846000, 0x275db9, 0x9133a1, 0x087381, 0x39414e]
+    private static let darkPalette: [UInt32] = [0x171a20, 0xf68c95, 0x82d8a5, 0xf2c678, 0x8ab4ff, 0xd7a0f5, 0x80d4df, 0xcad1df,
+                                                0x8590a3, 0xffa1a8, 0x9ce8b8, 0xffd98e, 0xa5c9ff, 0xe5b4ff, 0x9ee7f0, 0xf4f6fc]
+    private var rendered: DesktopTerminalScreen.Display?
+    private var renderedInDarkMode = false
     var send: ((String) -> Void)?
     var focusChanged: ((Bool) -> Void)?
     var cursor: DesktopTerminalScreen.Cursor? {
@@ -400,6 +666,47 @@ private final class TerminalTextView: NSTextView {
     }
     private var autoFocus = false
     private var focusPending = false
+
+    func render(_ display: DesktopTerminalScreen.Display, dark: Bool) {
+        let textChanged = rendered?.text != display.text
+        guard textChanged || rendered?.styledRuns != display.styledRuns || renderedInDarkMode != dark,
+              let textStorage else { return }
+        let text = NSMutableAttributedString(string: display.text, attributes: [.font: Self.regularFont, .foregroundColor: NSColor.textColor])
+        for run in display.styledRuns {
+            if run.style.bold { text.addAttribute(.font, value: Self.boldFont, range: run.range) }
+            if let color = run.style.foreground { text.addAttribute(.foregroundColor, value: Self.color(color, dark: dark), range: run.range) }
+            if let color = run.style.background { text.addAttribute(.backgroundColor, value: Self.color(color, dark: dark), range: run.range) }
+        }
+        let selection = selectedRanges
+        textStorage.setAttributedString(text)
+        rendered = display
+        renderedInDarkMode = dark
+        if textChanged { scrollRangeToVisible(NSRange(location: text.length, length: 0)) }
+        else { selectedRanges = selection }
+    }
+
+    private static func color(_ color: DesktopTerminalScreen.Color, dark: Bool) -> NSColor {
+        switch color {
+        case .rgb(let red, let green, let blue): return rgb(Int(red), Int(green), Int(blue))
+        case .indexed(let index):
+            switch Int(index) {
+            case 0..<16:
+                let value = (dark ? darkPalette : lightPalette)[Int(index)]
+                return rgb(Int(value >> 16), Int((value >> 8) & 0xff), Int(value & 0xff))
+            case 16..<232:
+                let value = Int(index) - 16
+                let levels = [0, 95, 135, 175, 215, 255]
+                return rgb(levels[value / 36], levels[(value / 6) % 6], levels[value % 6])
+            default:
+                let level = 8 + (Int(index) - 232) * 10
+                return rgb(level, level, level)
+            }
+        }
+    }
+
+    private static func rgb(_ red: Int, _ green: Int, _ blue: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

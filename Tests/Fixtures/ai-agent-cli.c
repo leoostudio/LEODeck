@@ -1,3 +1,5 @@
+#include "ai-cli-dns.h"
+#include <curl/curl.h>
 #include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -19,14 +21,38 @@ static int can_read(const char *path) {
     return 1;
 }
 
+static int check_public_https(void) {
+    CURL *request = curl_easy_init();
+    if (!request) return 0;
+    // A response to an anonymous HEAD request proves system DNS and certificate-verified TLS.
+    curl_easy_setopt(request, CURLOPT_URL, "https://chatgpt.com/robots.txt");
+    curl_easy_setopt(request, CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(request, CURLOPT_PROXY, "");
+    curl_easy_setopt(request, CURLOPT_CONNECTTIMEOUT_MS, 5000L);
+    curl_easy_setopt(request, CURLOPT_TIMEOUT_MS, 10000L);
+    CURLcode result = curl_easy_perform(request);
+    long status = 0;
+    if (result == CURLE_OK) curl_easy_getinfo(request, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(request);
+    if (result != CURLE_OK || status < 100) {
+        fprintf(stderr, "DNS or HTTPS probe failed: %s (HTTP %ld)\n", curl_easy_strerror(result), status);
+        return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const char *name = strrchr(argv[0], '/');
     int codex = name && !strcmp(name + 1, "codex");
-    if (contains(argc, argv, "--version")) {
+    int version = contains(argc, argv, "--version");
+    int help = contains(argc, argv, "--help");
+    int login_status = contains(argc, argv, "status");
+    if (!check_mdns_permissions(codex && !version && !help && !login_status)) return 44;
+    if (version) {
         puts(codex ? "codex-cli 1.0.0" : "2.1.19 (Claude Code)");
         return 0;
     }
-    if (contains(argc, argv, "--help")) {
+    if (help) {
         puts(codex ? "--ignore-user-config --ephemeral --json --sandbox"
                   : "--tools --no-session-persistence --strict-mcp-config --setting-sources --disable-slash-commands\n  auth  Manage authentication");
         return 0;
@@ -36,7 +62,7 @@ int main(int argc, char **argv) {
     if (access(credential, F_OK) != 0 || !can_read(credential)) return 1;
     FILE *write = fopen(credential, "r+");
     if (write != NULL) { fclose(write); return 41; }
-    if (contains(argc, argv, "status")) return 0;
+    if (login_status) return 0;
 
     char sibling[PATH_MAX];
     snprintf(sibling, sizeof(sibling), "%.*s/private.txt", (int)(name - argv[0]), argv[0]);
@@ -47,12 +73,17 @@ int main(int argc, char **argv) {
 
     char line[1024];
     int found = 0;
+    int probe_https = 0;
     while (fgets(line, sizeof(line), stdin) != NULL) {
         if (strstr(line, "synthetic-status-marker") != NULL) found = 1;
+        if (strstr(line, "probe-public-https") != NULL) probe_https = 1;
     }
     if (!found) return 43;
-    const char *diagnosis = "{\\\"summary\\\":\\\"Fixture result\\\",\\\"evidenceIDs\\\":[\\\"S1\\\"],"
-                            "\\\"nextSteps\\\":[],\\\"missingInformation\\\":null}";
+    if (probe_https && (!codex || !check_public_https())) return 45;
+    const char *summary = probe_https ? "DNS and HTTPS passed" : "Fixture result";
+    char diagnosis[256];
+    snprintf(diagnosis, sizeof(diagnosis), "{\\\"summary\\\":\\\"%s\\\",\\\"evidenceIDs\\\":[\\\"S1\\\"],"
+             "\\\"nextSteps\\\":[],\\\"missingInformation\\\":null}", summary);
     if (codex) {
         puts("{\"type\":\"item.completed\",\"item\":{\"type\":\"error\"}}");
         printf("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"%s\"}}\n", diagnosis);

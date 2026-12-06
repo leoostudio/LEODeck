@@ -1,7 +1,12 @@
 import Foundation
 
 struct DesktopCronJobTiming: Sendable {
+    enum Prediction: Equatable {
+        case scheduled(Date), paused, unknownTimeZone, invalidTimeZone, unavailable
+    }
+
     let lastScheduled: Date?
+    let activeJobUIDs: Set<String>
     let suspended: Bool
     let timeZoneName: String?
     let expression: String
@@ -10,6 +15,8 @@ struct DesktopCronJobTiming: Sendable {
 
     init(spec: [String: Any], status: [String: Any], created: String) {
         lastScheduled = Self.timestamp(status["lastScheduleTime"] as? String)
+        let active = status["active"] as? [[String: Any]] ?? []
+        activeJobUIDs = Set(active.compactMap { $0["uid"] as? String }.filter { !$0.isEmpty })
         self.created = Self.timestamp(created)
         suspended = spec["suspend"] as? Bool == true
         var expression = (spec["schedule"] as? String ?? "").split(whereSeparator: \.isWhitespace)
@@ -17,7 +24,7 @@ struct DesktopCronJobTiming: Sendable {
             timeZoneName = first.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).last.map(String.init)
             expression.removeFirst()
         } else {
-            timeZoneName = spec["timeZone"] as? String
+            timeZoneName = (spec["timeZone"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         }
         self.expression = expression.joined(separator: " ")
         schedule = DesktopCronSchedule(self.expression)
@@ -28,15 +35,15 @@ struct DesktopCronJobTiming: Sendable {
         guard fields.count == 5, fields.suffix(3).allSatisfy({ $0 == "*" }) else { return expression }
         if fields[0].hasPrefix("*/"), fields[1] == "*", let minutes = Int(fields[0].dropFirst(2)),
            (1...59).contains(minutes), 60.isMultiple(of: minutes) {
-            return studioText("每 \(minutes.formatted()) 分钟")
+            return studioText("每 \(minutes.formatted()) 分钟", language: .english)
         }
         if fields[0] == "0", fields[1].hasPrefix("*/"), let hours = Int(fields[1].dropFirst(2)),
            (1...23).contains(hours), 24.isMultiple(of: hours) {
-            return studioText("每 \(hours.formatted()) 小时")
+            return studioText("每 \(hours.formatted()) 小时", language: .english)
         }
         if let minute = Int(fields[0]), let hour = Int(fields[1]), (0...59).contains(minute), (0...23).contains(hour) {
             let time = String(format: "%02d:%02d", hour, minute)
-            return studioText("每天 \(time)")
+            return studioText("每天 \(time)", language: .english)
         }
         return expression
     }
@@ -51,6 +58,13 @@ struct DesktopCronJobTiming: Sendable {
     }
 
     var refreshInterval: TimeInterval { !suspended && schedule?.isCalendarBased == false ? 1 : 60 }
+
+    func prediction(after date: Date) -> Prediction {
+        if suspended { return .paused }
+        if timeZone == nil { return .invalidTimeZone }
+        if estimatesInUTC { return .unknownTimeZone }
+        return nextScheduled(after: date).map(Prediction.scheduled) ?? .unavailable
+    }
 
     func nextScheduled(after date: Date) -> Date? {
         guard !suspended, let schedule, let timeZone else { return nil }
@@ -70,6 +84,38 @@ struct DesktopCronJobTiming: Sendable {
         guard let value else { return nil }
         return (try? Date(value, strategy: .iso8601))
             ?? (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+}
+
+extension DesktopCronJobTiming.Prediction {
+    var date: Date? {
+        if case .scheduled(let date) = self { return date }
+        return nil
+    }
+
+    var unavailableTitle: String {
+        switch self {
+        case .scheduled: ""
+        case .paused: studioText("调度已暂停")
+        case .unknownTimeZone: studioText("调度时区未知")
+        case .invalidTimeZone: studioText("调度时区无效")
+        case .unavailable: studioText("无法计算下次执行时间")
+        }
+    }
+}
+
+struct DesktopBatchDisplayTime {
+    let timeZone: TimeZone
+    let locale: Locale
+
+    func compact(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(locale: locale, timeZone: timeZone)
+            .month(.twoDigits).day(.twoDigits).hour().minute())
+    }
+
+    func full(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timeZone)
+            .timeZone(.localizedGMT(.long)))
     }
 }
 

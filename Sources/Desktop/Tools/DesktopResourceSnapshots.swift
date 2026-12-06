@@ -101,7 +101,7 @@ actor DesktopSnapshotStore {
                   let data = try? Data(contentsOf: entry.appendingPathComponent("snapshot.json")),
                   let record = try? JSONDecoder().decode(DesktopResourceSnapshot.self, from: data),
                   record.id == id, record.scope == scope,
-                  record.namespace.isEmpty || namespace == .all || namespace == .named(record.namespace) else { return nil }
+                  record.namespace.isEmpty || namespace.contains(record.namespace) else { return nil }
             return record
         }.sorted { $0.date > $1.date }
     }

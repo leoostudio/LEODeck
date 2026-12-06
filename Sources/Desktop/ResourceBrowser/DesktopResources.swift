@@ -264,6 +264,7 @@ enum DesktopResourceKind: Hashable, Identifiable, Sendable {
 enum DesktopNamespace: Codable, Hashable, Sendable {
     case named(String)
     case all
+    case configured([String])
 
     var name: String? {
         if case .named(let name) = self { return name }
@@ -273,7 +274,22 @@ enum DesktopNamespace: Codable, Hashable, Sendable {
     var title: String {
         switch self {
         case .named(let name): name
-        case .all: studioText("全部命名空间")
+        case .all, .configured: studioText("全部命名空间")
+        }
+    }
+
+    var isAggregate: Bool { name == nil }
+
+    var configuredNames: [String]? {
+        if case .configured(let names) = self { return names }
+        return nil
+    }
+
+    func contains(_ name: String) -> Bool {
+        switch self {
+        case .named(let selected): name == selected
+        case .all: true
+        case .configured(let names): names.contains(name)
         }
     }
 
@@ -281,7 +297,15 @@ enum DesktopNamespace: Codable, Hashable, Sendable {
         switch self {
         case .named(let name): ["--namespace", name]
         case .all: ["--all-namespaces"]
+        case .configured: preconditionFailure("Read each configured namespace separately.")
         }
+    }
+}
+
+extension DesktopResourceKind {
+    func inventoryNamespace(_ namespace: DesktopNamespace) -> DesktopNamespace {
+        if !clusterScoped || (self == .namespaces && namespace.configuredNames != nil) { return namespace }
+        return .all
     }
 }
 
@@ -383,7 +407,7 @@ struct DesktopBatchOutline {
     }
 
     static func recentFirst(_ jobs: [DesktopResourceRow]) -> [DesktopResourceRow] {
-        jobs.map { ($0, $0.jobRun?.started ?? DesktopCronJobTiming.timestamp($0.created) ?? .distantPast) }
+        jobs.map { ($0, DesktopCronJobTiming.timestamp($0.created) ?? .distantPast) }
             .sorted { ($0.1, $0.0.id) > ($1.1, $1.0.id) }.map(\.0)
     }
 }
@@ -617,6 +641,7 @@ enum DesktopWorkloadDetails: Sendable {
         let images: [String]
         let failureReason: String?
         let failureMessage: String?
+        var failureTarget = false
 
         var completion: String {
             let count = (succeeded ?? 0).formatted()
@@ -664,7 +689,9 @@ enum DesktopWorkloadDetails: Sendable {
                 succeeded: status["succeeded"] as? Int, active: status["active"] as? Int, failed: status["failed"] as? Int,
                 started: DesktopCronJobTiming.timestamp(status["startTime"] as? String),
                 finished: DesktopCronJobTiming.timestamp(status["completionTime"] as? String ?? terminalFailure?["lastTransitionTime"] as? String),
-                images: Self.images(in: spec), failureReason: failure?["reason"] as? String, failureMessage: failure?["message"] as? String))
+                images: Self.images(in: spec), failureReason: (failure?["reason"] as? String)?.trimmed,
+                failureMessage: (failure?["message"] as? String)?.trimmed,
+                failureTarget: conditions.contains { $0["type"] as? String == "FailureTarget" }))
         case .cronjobs:
             self = .cronJob(.init(active: (status["active"] as? [[String: Any]])?.count,
                 concurrencyPolicy: spec["concurrencyPolicy"] as? String,
@@ -687,6 +714,33 @@ enum DesktopWorkloadDetails: Sendable {
     }
 }
 
+struct DesktopNodeStatus: Sendable {
+    enum Readiness: Sendable { case ready, notReady, unknown }
+
+    let readiness: Readiness
+    let schedulingDisabled: Bool
+    let conditions: [String]
+    let allocatable: DesktopCompute
+
+    init(spec: [String: Any], status: [String: Any]) {
+        let reported = status["conditions"] as? [[String: Any]] ?? []
+        let ready = reported.first { $0["type"] as? String == "Ready" }?["status"] as? String
+        switch ready {
+        case "True": readiness = .ready
+        case "False": readiness = .notReady
+        default: readiness = .unknown
+        }
+        schedulingDisabled = spec["unschedulable"] as? Bool == true
+        let pressureTypes: Set<String> = ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"]
+        conditions = reported.compactMap { condition in
+            guard condition["status"] as? String == "True", let type = condition["type"] as? String,
+                  pressureTypes.contains(type) else { return nil }
+            return type
+        }.sorted()
+        allocatable = .init(resources: status["allocatable"] as? [String: String] ?? [:])
+    }
+}
+
 struct DesktopResourceRow: Identifiable, Sendable {
     let reference: DesktopResourceReference
     let resourceVersion: String?
@@ -697,6 +751,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     let warning: Bool
     let labels: [String: String]
     let annotations: [String: String]
+    private(set) var configurationKeyCount: Int?
     var pod: PodResult? = nil
     var owner: DesktopResourceReference? = nil
     var controllerOwner: DesktopResourceReference? = nil
@@ -705,7 +760,9 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var configurationReferences: Set<DesktopResourceReference> = []
     var serviceSelector: [String: String] = [:]
     var containerResources: [String: (requests: DesktopCompute, limits: DesktopCompute)] = [:]
+    var podResources: (requests: DesktopCompute, limits: DesktopCompute)?
     var node: String? = nil
+    private(set) var nodeStatus: DesktopNodeStatus?
     var ready = ""
     var restarts = 0
     var cronTiming: DesktopCronJobTiming?
@@ -717,6 +774,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     private(set) var batchStatus: DesktopBatchStatus?
     private var reportedStatus: StudioStatus?
     private var reportedPodPhase: String?
+    private var reportedSchedulingBlocked = false
 
     var id: String {
         let prefix = [.jobs, .cronjobs].contains(reference.kind) ? reference.kind.rawValue + "/" : ""
@@ -730,14 +788,19 @@ struct DesktopResourceRow: Identifiable, Sendable {
         return nil
     }
     var cronJobOwner: DesktopResourceReference? { controllerOwner?.kind == .cronjobs ? controllerOwner : nil }
+    var isManuallyTriggeredJob: Bool { annotations["cronjob.kubernetes.io/instantiate"] == "manual" }
+    var jobScheduledAt: Date? {
+        DesktopCronJobTiming.timestamp(annotations["batch.kubernetes.io/cronjob-scheduled-timestamp"])
+    }
     var jobSource: String {
-        if annotations["cronjob.kubernetes.io/instantiate"] == "manual" { return studioText("手动触发") }
+        if isManuallyTriggeredJob { return studioText("手动触发") }
         return studioText(cronJobOwner == nil ? "独立 Job" : "定时调度")
     }
     var presentationStatus: StudioStatus {
         pod?.presentationStatus ?? reportedStatus ?? .resource(status, warning: warning)
     }
     var podPhase: String? { pod?.health?.phase ?? pod?.phase ?? reportedPodPhase }
+    var podSchedulingBlocked: Bool { pod?.schedulingBlocked ?? reportedSchedulingBlocked }
 
     var workloadStatus: DesktopWorkloadStatus { workloadHealth?.status ?? .unknown }
 
@@ -752,19 +815,24 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var sharedSummary: Self {
         var sharedAnnotations: [String: String] = [:]
         if let revision = workloadRevision { sharedAnnotations["deployment.kubernetes.io/revision"] = String(revision) }
-        if annotations["cronjob.kubernetes.io/instantiate"] == "manual" {
+        if isManuallyTriggeredJob {
             sharedAnnotations["cronjob.kubernetes.io/instantiate"] = "manual"
         }
+        sharedAnnotations["batch.kubernetes.io/cronjob-scheduled-timestamp"] =
+            annotations["batch.kubernetes.io/cronjob-scheduled-timestamp"]
         var summary = Self(reference: reference, name: name, status: status, summary: "", created: created,
                            warning: warning, labels: labels, annotations: sharedAnnotations, resourceVersion: resourceVersion)
+        summary.configurationKeyCount = configurationKeyCount
         summary.reportedStatus = presentationStatus
         summary.reportedPodPhase = podPhase
+        summary.reportedSchedulingBlocked = podSchedulingBlocked
         summary.owner = owner
         summary.controllerOwner = controllerOwner
         summary.hasUnresolvedController = hasUnresolvedController
         summary.configurationReferences = configurationReferences
         summary.serviceSelector = serviceSelector
         summary.node = node
+        summary.nodeStatus = nodeStatus
         summary.ready = ready
         summary.restarts = restarts
         summary.eventDetail = eventDetail?.sharedSummary
@@ -773,7 +841,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
         summary.batchStatus = batchStatus
         if let job = jobRun {
             summary.workloadDetails = .job(.init(completions: job.completions, succeeded: job.succeeded, active: job.active,
-                failed: job.failed, started: job.started, finished: job.finished, images: [], failureReason: nil, failureMessage: nil))
+                failed: job.failed, started: job.started, finished: job.finished, images: [],
+                failureReason: job.failureReason, failureMessage: job.failureMessage, failureTarget: job.failureTarget))
         }
         return summary
     }
@@ -787,14 +856,23 @@ struct DesktopResourceRow: Identifiable, Sendable {
             let rows: [Self] = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line in
                 let values = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
                 guard values.count >= 6, !values[2].isEmpty else { return nil }
-                let labels = values.dropFirst(6).reduce(into: [String: String]()) { result, label in
+                let fields = values.dropFirst(6)
+                // "#" cannot be part of a Kubernetes label key. Older inventory rows may omit the count.
+                let countPrefix = "#keys="
+                let labels = fields.reduce(into: [String: String]()) { result, label in
+                    guard !label.hasPrefix(countPrefix) else { return }
                     let pair = label.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                     if pair.count == 2 { result[String(pair[0])] = String(pair[1]) }
                 }
-                return Self(reference: .init(kind: kind, name: values[2], namespace: values[1],
-                                             uid: values[0].isEmpty ? nil : values[0]),
-                            name: values[2], status: values[3], summary: "", created: values[4],
-                            warning: false, labels: labels, annotations: [:], resourceVersion: values[5])
+                var row = Self(reference: .init(kind: kind, name: values[2], namespace: values[1],
+                                                uid: values[0].isEmpty ? nil : values[0]),
+                               name: values[2], status: values[3], summary: "", created: values[4],
+                               warning: false, labels: labels, annotations: [:], resourceVersion: values[5])
+                if let field = fields.first, field.hasPrefix(countPrefix),
+                   let count = Int(field.dropFirst(countPrefix.count)), count >= 0 {
+                    row.configurationKeyCount = count
+                }
+                return row
             }
             return .init(rows: rows, version: nil)
         }
@@ -837,6 +915,10 @@ struct DesktopResourceRow: Identifiable, Sendable {
                   annotations: (metadata["annotations"] as? [String: String] ?? [:])
                       .filter { $0.key != "kubectl.kubernetes.io/last-applied-configuration" },
                   resourceVersion: metadata["resourceVersion"] as? String)
+        if kind == .configmaps {
+            configurationKeyCount = ((object["data"] as? [String: String])?.count ?? 0)
+                + ((object["binaryData"] as? [String: String])?.count ?? 0)
+        }
         pod = rendered?.pod
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
@@ -849,6 +931,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
         ready = pod?.ready ?? ""
         restarts = pod?.restartCount ?? 0
         node = kind == .pods ? spec["nodeName"] as? String : nil
+        if kind == .nodes { nodeStatus = .init(spec: spec, status: state) }
         if kind == .cronjobs { cronTiming = .init(spec: spec, status: state, created: created) }
         if kind != .secrets {
             Self.collectTableFields(spec, path: "spec", depth: 0, into: &tableFields)
@@ -862,14 +945,14 @@ struct DesktopResourceRow: Identifiable, Sendable {
         if kind == .services { serviceSelector = spec["selector"] as? [String: String] ?? [:] }
         if kind == .pods {
             configurationReferences = Self.configurationReferences(in: spec, namespace: namespace)
+            if let resources = spec["resources"] as? [String: [String: String]] {
+                podResources = Self.computeResources(resources)
+            }
             for key in ["containers", "initContainers", "ephemeralContainers"] {
                 for container in spec[key] as? [[String: Any]] ?? [] {
                     guard let name = container["name"] as? String else { continue }
                     let values = container["resources"] as? [String: [String: String]] ?? [:]
-                    let requests = values["requests"]
-                    let limits = values["limits"]
-                    containerResources[name] = (.init(cpu: requests?["cpu"], memory: requests?["memory"]),
-                                                .init(cpu: limits?["cpu"], memory: limits?["memory"]))
+                    containerResources[name] = Self.computeResources(values)
                 }
             }
         }
@@ -887,6 +970,10 @@ struct DesktopResourceRow: Identifiable, Sendable {
             hasUnresolvedController = controller != nil && controllerOwner == nil
             owner = (controller ?? references.first).flatMap { Self.ownerReference($0, namespace: namespace) }
         }
+    }
+
+    private static func computeResources(_ resources: [String: [String: String]]) -> (requests: DesktopCompute, limits: DesktopCompute) {
+        (.init(resources: resources["requests"] ?? [:]), .init(resources: resources["limits"] ?? [:]))
     }
 
     private static func ownerReference(_ value: [String: Any], namespace: String) -> DesktopResourceReference? {
@@ -1078,11 +1165,78 @@ enum DesktopPodState: String, CaseIterable, Hashable {
 
 struct DesktopPodGroup: Identifiable {
     let owner: DesktopResourceReference
-    let pods: [DesktopResourceRow]
-    let totalCount: Int
-    let imageVersions: [ImageVersion]
+    let members: Members
+    let revisions: [Revision]
+    let deploymentOwnershipUnknown: Bool
 
     var id: DesktopResourceReference { owner }
+
+    struct ReplicaSetInfo: Equatable {
+        let deployment: DesktopResourceReference?
+        let revision: Int?
+        let deploymentOwnershipUnknown: Bool
+    }
+
+    struct Members {
+        let pods: [DesktopResourceRow]
+        let totalCount: Int
+        let imageVersions: [ImageVersion]
+
+        init(visible: [DesktopResourceRow], all: [DesktopResourceRow]) {
+            pods = visible
+            totalCount = all.count
+            let imageCounts = all.reduce(into: [PodImageReference?: Int]()) { counts, pod in
+                counts[pod.pod?.primaryApplicationContainer?.declaredImage, default: 0] += 1
+            }
+            imageVersions = ImageVersion.distribution(imageCounts)
+        }
+
+        var states: [DesktopPodState: Int] {
+            pods.reduce(into: [:]) { $0[DesktopPodState($1), default: 0] += 1 }
+        }
+
+        var hasFailure: Bool {
+            pods.contains { DesktopPodState($0) == .failure }
+        }
+
+        var prioritizedPods: [DesktopResourceRow] {
+            pods.filter { DesktopPodState($0) == .failure } + pods.filter { DesktopPodState($0) != .failure }
+        }
+    }
+
+    struct Revision: Identifiable {
+        let id: DesktopResourceReference
+        let number: Int?
+        let members: Members
+
+        var title: String { number.map { studioText("修订 #\($0.formatted())") } ?? id.name }
+        var disclosure: Disclosure { .init(id: id, hasFailure: members.hasFailure) }
+    }
+
+    struct Disclosure {
+        let id: DesktopResourceReference
+        let hasFailure: Bool
+
+        func isExpanded(whenFiltering: Bool, override: Bool?) -> Bool {
+            override ?? (whenFiltering || hasFailure)
+        }
+    }
+
+    var disclosure: Disclosure { .init(id: id, hasFailure: members.hasFailure) }
+
+    func disclosurePath(to pod: DesktopResourceRow.ID) -> [Disclosure]? {
+        guard members.pods.contains(where: { $0.id == pod }) else { return nil }
+        if let revision = revisions.first(where: { $0.members.pods.contains { $0.id == pod } }) {
+            return [disclosure, revision.disclosure]
+        }
+        return [disclosure]
+    }
+
+    var directPods: [DesktopResourceRow] {
+        let pods = members.prioritizedPods
+        guard !revisions.isEmpty else { return pods }
+        return pods.filter { Self.controller(for: $0)?.kind != .replicasets }
+    }
 
     struct ImageVersion {
         let image: PodImageReference?
@@ -1109,15 +1263,7 @@ struct DesktopPodGroup: Identifiable {
         }
     }
 
-    var states: [DesktopPodState: Int] {
-        pods.reduce(into: [:]) { $0[DesktopPodState($1), default: 0] += 1 }
-    }
-
-    var prioritizedPods: [DesktopResourceRow] {
-        pods.filter { DesktopPodState($0) == .failure } + pods.filter { DesktopPodState($0) != .failure }
-    }
-
-    enum Section: Identifiable {
+    enum Item: Identifiable {
         case group(DesktopPodGroup), pod(DesktopResourceRow)
 
         enum ID: Hashable { case group(DesktopResourceReference), pod(DesktopResourceRow.ID) }
@@ -1130,50 +1276,108 @@ struct DesktopPodGroup: Identifiable {
         }
     }
 
-    static func deploymentOwners(_ replicas: [DesktopResourceRow]) -> [DesktopResourceReference: DesktopResourceReference] {
-        replicas.reduce(into: [:]) { owners, replica in
-            guard replica.reference.kind == .replicasets, replica.reference.uid?.isEmpty == false,
-                  let deployment = replica.controllerOwner, deployment.kind == .deployments,
-                  deployment.uid?.isEmpty == false, deployment.namespace == replica.namespace else { return }
-            owners[replica.reference] = deployment
+    enum Category: CaseIterable {
+        case deployments, statefulSets, daemonSets, jobs, replicaSets, otherControllers, independent
+
+        init(_ kind: DesktopResourceKind?) {
+            switch kind {
+            case .deployments: self = .deployments
+            case .statefulsets: self = .statefulSets
+            case .daemonsets: self = .daemonSets
+            case .jobs: self = .jobs
+            case .replicasets: self = .replicaSets
+            case nil: self = .independent
+            default: self = .otherControllers
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .deployments: DesktopResourceKind.deployments.title
+            case .statefulSets: DesktopResourceKind.statefulsets.title
+            case .daemonSets: DesktopResourceKind.daemonsets.title
+            case .jobs: DesktopResourceKind.jobs.title
+            case .replicaSets: DesktopResourceKind.replicasets.title
+            case .otherControllers: studioText("其他控制器")
+            case .independent: studioText("独立 Pods")
+            }
         }
     }
 
-    static func owner(for pod: DesktopResourceRow, deployments: [DesktopResourceReference: DesktopResourceReference])
-        -> DesktopResourceReference? {
-        guard let owner = pod.controllerOwner, owner.uid?.isEmpty == false, owner.namespace == pod.namespace else { return nil }
-        return deployments[owner] ?? owner
+    struct Section: Identifiable {
+        let id: Category
+        let items: [Item]
+    }
+
+    static func replicaSetInfo(_ replicas: [DesktopResourceRow]) -> [DesktopResourceReference: ReplicaSetInfo] {
+        replicas.reduce(into: [:]) { info, replica in
+            guard replica.reference.kind == .replicasets, replica.reference.uid?.isEmpty == false else { return }
+            let owner = controller(for: replica)
+            let deployment = owner?.kind == .deployments ? owner : nil
+            info[replica.reference] = .init(deployment: deployment, revision: replica.workloadRevision,
+                deploymentOwnershipUnknown: replica.hasUnresolvedController || (replica.deploymentController != nil && deployment == nil))
+        }
+    }
+
+    private static func controller(for row: DesktopResourceRow) -> DesktopResourceReference? {
+        guard let owner = row.controllerOwner, owner.uid?.isEmpty == false, owner.namespace == row.namespace else { return nil }
+        return owner
+    }
+
+    static func owner(for pod: DesktopResourceRow, replicaSets: [DesktopResourceReference: ReplicaSetInfo]) -> DesktopResourceReference? {
+        guard let owner = controller(for: pod) else { return nil }
+        return replicaSets[owner]?.deployment ?? owner
+    }
+
+    private static func revisions(visible: [DesktopResourceRow], all: [DesktopResourceRow],
+                                  replicaSets: [DesktopResourceReference: ReplicaSetInfo]) -> [Revision] {
+        let byReplica: (DesktopResourceRow) -> DesktopResourceReference? = { pod in
+            guard let replica = controller(for: pod), replica.kind == .replicasets else { return nil }
+            return replica
+        }
+        let allByReplica = Dictionary(grouping: all, by: byReplica)
+        guard allByReplica.keys.compactMap({ $0 }).count > 1 else { return [] }
+        return Dictionary(grouping: visible, by: byReplica).compactMap { key, pods -> Revision? in
+            guard let replica = key, let allPods = allByReplica[replica] else { return nil }
+            return .init(id: replica, number: replicaSets[replica]?.revision, members: .init(visible: pods, all: allPods))
+        }.sorted {
+            if $0.number != $1.number { return ($0.number ?? Int.min) > ($1.number ?? Int.min) }
+            return ($0.id.name, $0.id.uid ?? "") < ($1.id.name, $1.id.uid ?? "")
+        }
     }
 
     static func sections(visible: [DesktopResourceRow], all: [DesktopResourceRow],
-                         deployments: [DesktopResourceReference: DesktopResourceReference]) -> [Section] {
-        let totals = all.reduce(into: [DesktopResourceReference: [PodImageReference?: Int]]()) { counts, pod in
-            if let owner = owner(for: pod, deployments: deployments) {
-                let image = pod.pod?.primaryApplicationContainer?.declaredImage
-                counts[owner, default: [:]][image, default: 0] += 1
-            }
-        }
-        var members: [DesktopResourceReference: [DesktopResourceRow]] = [:]
-        let keyed = visible.map { pod in
-            let owner = owner(for: pod, deployments: deployments)
-            if let owner { members[owner, default: []].append(pod) }
-            return (pod, owner)
-        }
+                         replicaSets: [DesktopResourceReference: ReplicaSetInfo]) -> [Section] {
+        let groupOwner: (DesktopResourceRow) -> DesktopResourceReference? = { owner(for: $0, replicaSets: replicaSets) }
+        let inventory = Dictionary(grouping: all, by: groupOwner)
+        let visibleWithOwners = visible.map { ($0, groupOwner($0)) }
+        let visibleByOwner = Dictionary(grouping: visibleWithOwners, by: \.1)
+        var categories: [Category: [Item]] = [:]
         var visited: Set<DesktopResourceReference> = []
-        return keyed.compactMap { pod, owner in
-            guard let owner, let imageCounts = totals[owner], let pods = members[owner] else { return .pod(pod) }
-            guard visited.insert(owner).inserted else { return nil }
-            let count = imageCounts.values.reduce(0, +)
-            if count == 1 { return .pod(pod) }
-            return .group(.init(owner: owner, pods: pods, totalCount: count, imageVersions: ImageVersion.distribution(imageCounts)))
+        for (pod, owner) in visibleWithOwners {
+            guard let owner else {
+                let category: Category = pod.controllerOwner != nil || pod.hasUnresolvedController ? .otherControllers : .independent
+                categories[category, default: []].append(.pod(pod))
+                continue
+            }
+            guard visited.insert(owner).inserted, let pods = visibleByOwner[owner]?.map(\.0) else { continue }
+            let allPods = inventory[owner] ?? pods
+            let revisions = owner.kind == .deployments ? revisions(visible: pods, all: allPods, replicaSets: replicaSets) : []
+            let unknown = owner.kind == .replicasets && (replicaSets[owner]?.deploymentOwnershipUnknown ?? true)
+            let group = DesktopPodGroup(owner: owner, members: .init(visible: pods, all: allPods), revisions: revisions,
+                                        deploymentOwnershipUnknown: unknown)
+            categories[Category(owner.kind), default: []].append(.group(group))
+        }
+        return Category.allCases.compactMap { kind in
+            categories[kind].map { Section(id: kind, items: $0) }
         }
     }
 }
 
 enum DesktopResourceReader {
-    // Types and metadata only. The version lets the inspector discard stale Secret key and reveal state.
+    // Emit only identity, type, metadata and a count. Never emit Secret keys or values in the list.
     private static let secretTemplate = #"""
-    {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{.metadata.resourceVersion}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
+    {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{.metadata.resourceVersion}}{{"\t#keys="}}{{if .data}}{{len .data}}{{else}}0{{end}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
     """#
 
     static func row(_ target: DesktopResourceReference, in connection: DesktopConnection) async throws -> DesktopResourceRow {
@@ -1203,6 +1407,27 @@ enum DesktopResourceReader {
 
     static func listSnapshot(_ kind: DesktopResourceKind, in connection: DesktopConnection,
                              namespace: DesktopNamespace, selector: String = "", fieldSelector: String = "") async throws -> DesktopResourceList {
+        if case .configured(let names) = namespace, !kind.clusterScoped || kind == .namespaces {
+            var rows: [DesktopResourceRow] = []
+            for name in names {
+                try Task.checkCancellation()
+                let fields = kind == .namespaces
+                    ? [fieldSelector, "metadata.name=" + name].filter { !$0.isEmpty }.joined(separator: ",")
+                    : fieldSelector
+                let scope: DesktopNamespace = kind == .namespaces ? .all : .named(name)
+                let list = try await readList(kind, in: connection, namespace: scope, selector: selector, fieldSelector: fields)
+                if kind == .namespaces, list.rows.contains(where: { $0.name != name }) {
+                    throw DesktopReadError(studioText("资源的命名空间与请求不一致。"))
+                }
+                rows += list.rows
+            }
+            return .init(rows: rows, version: nil)
+        }
+        return try await readList(kind, in: connection, namespace: namespace, selector: selector, fieldSelector: fieldSelector)
+    }
+
+    private static func readList(_ kind: DesktopResourceKind, in connection: DesktopConnection,
+                                 namespace: DesktopNamespace, selector: String, fieldSelector: String) async throws -> DesktopResourceList {
         let format = kind == .secrets ? "go-template=" + secretTemplate : "json"
         let resource = kind.group == .access && !kind.apiGroup.isEmpty ? kind.rawValue + "." + kind.apiGroup : kind.rawValue
         let arguments = ["get", resource, "-o", format] + (selector.isEmpty ? [] : ["--selector", selector])
@@ -1301,12 +1526,29 @@ enum DesktopResourceReader {
         try await eventOutput(for: resource, in: connection).rows
     }
 
-    static func eventOutput(for resource: DesktopResourceReference, in connection: DesktopConnection)
+    static func eventOutput(for resource: DesktopResourceReference, in connection: DesktopConnection,
+                            crossNamespaceScope: DesktopNamespace = .all)
         async throws -> (rows: [DesktopResourceRow], raw: String) {
         guard let uid = resource.uid, !uid.isEmpty else { return ([], "") }
         let arguments = ["get", "events", "--field-selector", "involvedObject.uid=" + uid, "-o", "json"]
-        let namespace = resource.namespace.isEmpty ? DesktopNamespace.all : .named(resource.namespace)
-        let data = try await read(connection.command(arguments, namespace: namespace.listArguments))
+        let namespace = resource.namespace.isEmpty ? crossNamespaceScope : .named(resource.namespace)
+        let data: Data
+        if let names = namespace.configuredNames {
+            var items: [[String: Any]] = []
+            for name in names {
+                let response = try await read(connection.command(arguments, namespace: DesktopNamespace.named(name).listArguments))
+                guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any],
+                      let events = object["items"] as? [[String: Any]],
+                      events.allSatisfy({ ($0["metadata"] as? [String: Any])?["namespace"] as? String == name }) else {
+                    throw DesktopReadError(studioText("资源的命名空间与请求不一致。"))
+                }
+                items += events
+            }
+            data = try JSONSerialization.data(withJSONObject: ["apiVersion": "v1", "kind": "List", "items": items],
+                                              options: [.prettyPrinted, .sortedKeys])
+        } else {
+            data = try await read(connection.command(arguments, namespace: namespace.listArguments))
+        }
         return try await Task.detached {
             let rows = try DesktopResourceRow.decode(data, kind: .events).sorted {
                 let left = $0.eventDetail?.lastObserved ?? .distantPast

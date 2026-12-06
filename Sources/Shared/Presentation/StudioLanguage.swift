@@ -68,8 +68,8 @@ struct StudioMessage: ExpressibleByStringInterpolation {
         }
     }
 
-    fileprivate func localized() -> String {
-        let template = StudioTranslations.lookup(key)
+    fileprivate func localized(language: StudioLanguage = .preference) -> String {
+        let template = StudioTranslations.lookup(key, language: language)
         guard !arguments.isEmpty else { return template }
         let output = NSMutableString(string: template)
         let fullRange = NSRange(template.startIndex..<template.endIndex, in: template)
@@ -98,3 +98,5 @@ enum StudioTranslations {
 }
 
 func studioText(_ message: StudioMessage) -> String { message.localized() }
+
+func studioText(_ message: StudioMessage, language: StudioLanguage) -> String { message.localized(language: language) }

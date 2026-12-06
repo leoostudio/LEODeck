@@ -24,7 +24,8 @@ struct DesktopResourceMutationSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(action.title, systemImage: action.icon).font(.headline)
+            Label(action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : action.title,
+                  systemImage: action.icon).font(.headline)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
             LabeledContent(studioText("资源"), value: target.argument)
@@ -124,6 +125,11 @@ struct DesktopResourceMutationSheet: View {
         case .delete:
             Text(studioText("由集群按普通删除流程处理此资源及其依赖对象。"))
                 .foregroundStyle(.secondary)
+            if let controller = preview.podController {
+                LabeledContent(studioText("上级控制器"), value: controller)
+                Text(studioText("控制器可能创建替代 Pod。"))
+                    .foregroundStyle(.secondary)
+            }
         case .triggerCronJob:
             if let jobName = preview.jobName {
                 LabeledContent(studioText("将创建 Job"), value: jobName)
@@ -134,7 +140,7 @@ struct DesktopResourceMutationSheet: View {
         case .suspendCronJob, .resumeCronJob:
             if let schedule = preview.schedule { LabeledContent(studioText("调度表达式"), value: schedule) }
             let suspending = action == .suspendCronJob
-            Text(studioText(suspending ? "暂停后停止后续调度，已启动的 Job 继续运行。"
+            Text(studioText(suspending ? "暂停期间停止自动创建新 Job，已创建的 Job 保持原有执行流程。"
                           : "恢复后，集群可能立即补跑符合条件的错过任务。"))
                 .foregroundStyle(.secondary)
         }
@@ -170,6 +176,20 @@ struct DesktopResourceMutationSheet: View {
             draft = result.yaml ?? ""
         } catch is CancellationError {
             return
+        } catch ResourceMutationFailure.noChanges where action.scheduleSuspended != nil {
+            do {
+                let row = try await DesktopResourceReader.row(target.resource, in: target.connection)
+                try Task.checkCancellation()
+                try validate()
+                guard row.cronSuspended == action.scheduleSuspended else { throw ResourceMutationFailure.conflict }
+                workspace.applyVerifiedCronSchedule(row, in: target.connection)
+                workspace.maintenance.workloadChanged.send(target)
+                dismiss()
+            } catch is CancellationError {
+                return
+            } catch {
+                showFailure(error, record: true)
+            }
         } catch {
             showFailure(error, record: true)
         }
@@ -204,12 +224,20 @@ struct DesktopResourceMutationSheet: View {
         Task {
             defer { working = false }
             do {
-                let detail = try await ResourceMutations.execute(request, preview: preview, review: review, validate: validate)
-                workspace.maintenance.record(action.title, target: target, detail: detail, failed: false)
+                let detail = try await ResourceMutations.execute(request, preview: preview, review: review,
+                    onVerifiedSchedule: { row in
+                        if current { workspace.applyVerifiedCronSchedule(row, in: target.connection) }
+                    }, validate: validate)
+                workspace.maintenance.record(action.title, target: target, detail: detail,
+                                             outcome: action == .delete ? .submitted : .succeeded)
                 workspace.maintenance.workloadChanged.send(target)
-                workspace.showSessions(.activity)
+                if action.scheduleSuspended == nil { workspace.showSessions(.activity) }
                 dismiss()
             } catch {
+                if action.scheduleSuspended != nil {
+                    if case ResourceMutationFailure.scheduleUnverified = error { workspace.cronScheduleChangeUnverified(target) }
+                    else { workspace.resourceDidChange(target) }
+                }
                 showFailure(error, record: true)
             }
         }
@@ -217,10 +245,15 @@ struct DesktopResourceMutationSheet: View {
 
     private func showFailure(_ error: any Error, record: Bool) {
         problem = error.localizedDescription
+        if action.scheduleSuspended != nil,
+           (error as? ResourceMutationFailure) == .schedulePermissionDenied || (error as? DesktopReadError)?.accessDenial == .forbidden {
+            workspace.denyCronScheduleChange(target)
+        }
         if record {
             requiresReload = true
+            let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
             workspace.maintenance.record(action.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
-                                             ?? studioText("提交失败。"), failed: true)
+                                             ?? studioText("提交失败。"), outcome: outcome)
         }
     }
 }

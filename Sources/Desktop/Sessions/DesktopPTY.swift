@@ -13,13 +13,71 @@ enum DesktopContainerOperation: String, CaseIterable {
 
     var subresource: String { self == .shell ? "exec" : "attach" }
 
-    func command(for target: MaintenanceTarget, container: PodResult.Container) -> Command {
+    var sessionDescription: String {
+        switch self {
+        case .shell: studioText("在容器内启动一个新的 /bin/sh，供你输入命令。")
+        case .attach: studioText("连接容器已有进程的输入和输出，输入取决于容器配置。")
+        }
+    }
+
+    func canUseDefaultPrompt(for target: MaintenanceTarget, container: PodResult.Container) async throws -> Bool {
+        guard self == .shell else { return false }
+        // Bash can unset an inherited PS1 in a noninteractive shell. Check it before running any shell.
+        let invocation = target.command(["exec", target.argument, "--container", container.name, "--", "printenv", "PS1"],
+                                        requestTimeout: "3s")
+        // Absence is the expected exit status. Keep this internal check out of command history.
+        let probe = Command(executable: invocation.executable, arguments: invocation.arguments, environment: invocation.environment)
+        do {
+            let result = try await CommandRunner.runInMemory(probe, timeout: 3, outputLimit: 256)
+            return result.exitCode == 1 && !result.timedOut && !result.truncated && result.stdout.isEmpty
+                && result.errorText.split(whereSeparator: \.isNewline).contains("command terminated with exit code 1")
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return false
+        }
+    }
+
+    func command(for target: MaintenanceTarget, container: PodResult.Container, useDefaultPrompt: Bool = false) -> Command {
         var arguments = [subresource, target.argument, "--container", container.name]
         if self == .shell || container.stdin { arguments.append("-i") }
         if self == .shell || (container.stdin && container.tty) { arguments.append("-t") }
-        if self == .shell { arguments += ["--", "/bin/sh"] }
+        if self == .shell {
+            arguments += ["--", "/bin/sh"]
+            if useDefaultPrompt {
+                arguments += ["-c", Self.defaultPromptScript, "leo-deck", target.resource.name]
+            }
+        }
         return target.command(arguments, requestTimeout: "0")
     }
+
+    private static let defaultPromptScript = #"""
+    if [ "${ENV:+x}${PROMPT_COMMAND+x}" ]; then
+        exec /bin/sh -i
+    fi
+
+    prompt_uid=$(id -u 2>/dev/null) || prompt_uid=
+    LEODECK_PROMPT_USER=$(id -un 2>/dev/null) || LEODECK_PROMPT_USER=${prompt_uid:-${USER:-${LOGNAME:-?}}}
+    LEODECK_PROMPT_POD=$1
+    export LEODECK_PROMPT_USER LEODECK_PROMPT_POD
+    prompt_sign='$'
+    if [ "$prompt_uid" = 0 ]; then prompt_sign='#'; fi
+
+    # Bash and BusyBox's line editor need their ANSI sequences marked as zero-width.
+    shell_path=$(readlink /bin/sh 2>/dev/null) || shell_path=
+    case ${BASH_VERSION:+bash}$shell_path in
+        *bash*|*busybox*|*/ash|ash) sgr='\[\033[%sm\]' ;;
+        *) sgr='\033[%sm' ;;
+    esac
+    green=$(printf "$sgr" 32)
+    blue=$(printf "$sgr" 34)
+    purple=$(printf "$sgr" 35)
+    reset=$(printf "$sgr" 0)
+    PS1=$(printf '%s${LEODECK_PROMPT_USER}%s@%s${LEODECK_PROMPT_POD}%s:%s${PWD}%s %s ' \
+            "$green" "$reset" "$blue" "$reset" "$purple" "$reset" "$prompt_sign")
+    export PS1
+    exec /bin/sh -i
+    """#
 }
 
 final class DesktopPTY: @unchecked Sendable {
@@ -190,6 +248,24 @@ final class DesktopPTY: @unchecked Sendable {
 }
 
 struct DesktopTerminalScreen {
+    enum Color: Equatable, Sendable {
+        case indexed(UInt8)
+        case rgb(UInt8, UInt8, UInt8)
+    }
+
+    struct Style: Equatable, Sendable {
+        var foreground: Color?
+        var background: Color?
+        var bold = false
+
+        static let plain = Self()
+    }
+
+    struct StyledRun: Equatable, Sendable {
+        let range: NSRange
+        let style: Style
+    }
+
     struct Cursor: Equatable, Sendable {
         let utf16Offset: Int
         let virtualColumns: Int
@@ -197,10 +273,16 @@ struct DesktopTerminalScreen {
 
     struct Display: Equatable, Sendable {
         let text: String
+        let styledRuns: [StyledRun]
         let cursor: Cursor?
     }
 
-    private var lines: [[Character]] = [[]]
+    private struct Cell {
+        var character: Character = " "
+        var style: Style = .plain
+    }
+
+    private var lines: [[Cell]] = [[]]
     private var row = 0
     private var column = 0
     private var columns = 80
@@ -208,16 +290,41 @@ struct DesktopTerminalScreen {
     private var saved = (0, 0)
     private var sequence: String?
     private var pendingUTF8 = Data()
-    private var primary: (lines: [[Character]], row: Int, column: Int)?
+    private var primary: (lines: [[Cell]], row: Int, column: Int)?
     private var cursorVisible = true
+    private var style = Style.plain
 
     var display: Display {
-        let renderedLines = lines.map { String($0) }
-        let text = renderedLines.joined(separator: "\n")
-        guard cursorVisible, lines.indices.contains(row) else { return Display(text: text, cursor: nil) }
-        let offset = renderedLines.prefix(row).reduce(0) { $0 + $1.utf16.count + 1 }
-            + String(lines[row].prefix(column)).utf16.count
-        return Display(text: text, cursor: Cursor(utf16Offset: offset, virtualColumns: max(0, column - lines[row].count)))
+        var text = ""
+        var offset = 0
+        var cursor: Cursor?
+        var runs: [StyledRun] = []
+        for (lineIndex, line) in lines.enumerated() {
+            if lineIndex > 0 { text.append("\n"); offset += 1 }
+            var runStart = offset
+            var runStyle = Style.plain
+            for (cellIndex, cell) in line.enumerated() {
+                if cursorVisible, lineIndex == row, cellIndex == column {
+                    cursor = Cursor(utf16Offset: offset, virtualColumns: 0)
+                }
+                if cell.style != runStyle {
+                    if runStyle != .plain {
+                        runs.append(.init(range: NSRange(location: runStart, length: offset - runStart), style: runStyle))
+                    }
+                    runStart = offset
+                    runStyle = cell.style
+                }
+                text.append(cell.character)
+                offset += cell.character.utf16.count
+            }
+            if runStyle != .plain {
+                runs.append(.init(range: NSRange(location: runStart, length: offset - runStart), style: runStyle))
+            }
+            if cursorVisible, lineIndex == row, column >= line.count {
+                cursor = Cursor(utf16Offset: offset, virtualColumns: column - line.count)
+            }
+        }
+        return Display(text: text, styledRuns: runs, cursor: cursor)
     }
 
     mutating func resize(columns: Int, rows: Int) {
@@ -259,6 +366,7 @@ struct DesktopTerminalScreen {
                     row = 0
                     column = 0
                     cursorVisible = true
+                    style = .plain
                 default: break
                 }
                 sequence = nil
@@ -285,8 +393,8 @@ struct DesktopTerminalScreen {
         case 32...126, 160...0x10FFFF:
             if column >= columns { column = 0; step() }
             ensureRow()
-            if column >= lines[row].count { lines[row] += Array(repeating: " ", count: column - lines[row].count + 1) }
-            lines[row][column] = Character(scalar)
+            if column >= lines[row].count { lines[row] += Array(repeating: Cell(), count: column - lines[row].count + 1) }
+            lines[row][column] = Cell(character: Character(scalar), style: style)
             column += 1
         default: break
         }
@@ -307,6 +415,7 @@ struct DesktopTerminalScreen {
     }
 
     private mutating func control(_ code: Character, arguments: String) {
+        if code == "m" { applyStyle(arguments); return }
         let numbers = arguments.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
         let value = min(max(1, numbers.first ?? 1), max(240, height))
         let top = max(0, lines.count - height)
@@ -326,7 +435,7 @@ struct DesktopTerminalScreen {
             ensureRow()
             if numbers.first == 2 { lines[row] = [] }
             else if numbers.first == 1 {
-                for index in 0..<min(column + 1, lines[row].count) { lines[row][index] = " " }
+                for index in 0..<min(column + 1, lines[row].count) { lines[row][index] = Cell() }
             } else { lines[row] = Array(lines[row].prefix(column)) }
         case "J":
             if numbers.first == 2 { lines = [[]]; row = 0; column = 0 }
@@ -342,6 +451,39 @@ struct DesktopTerminalScreen {
         case "l" where ["?47", "?1047", "?1049"].contains(arguments):
             if let old = primary { (lines, row, column) = old; primary = nil }
         default: break
+        }
+    }
+
+    private mutating func applyStyle(_ arguments: String) {
+        let parameters: [Substring] = arguments.isEmpty ? [""] : arguments.split(separator: ";", omittingEmptySubsequences: false)
+        var index = 0
+        while index < parameters.count {
+            let parameter = parameters[index]
+            index += 1
+            guard let code = parameter.isEmpty ? 0 : Int(parameter) else { continue }
+            switch code {
+            case 0: style = .plain
+            case 1: style.bold = true
+            case 22: style.bold = false
+            case 30...37: style.foreground = .indexed(UInt8(code - 30))
+            case 39: style.foreground = nil
+            case 40...47: style.background = .indexed(UInt8(code - 40))
+            case 49: style.background = nil
+            case 90...97: style.foreground = .indexed(UInt8(code - 82))
+            case 100...107: style.background = .indexed(UInt8(code - 92))
+            case 38, 48:
+                guard index < parameters.count else { return }
+                let mode = parameters[index]
+                index += 1
+                let componentCount = mode == "5" ? 1 : mode == "2" ? 3 : 0
+                guard componentCount > 0, index + componentCount <= parameters.count else { return }
+                let components = parameters[index..<(index + componentCount)].compactMap { UInt8($0) }
+                index += componentCount
+                guard components.count == componentCount else { continue }
+                let color: Color = componentCount == 1 ? .indexed(components[0]) : .rgb(components[0], components[1], components[2])
+                if code == 38 { style.foreground = color } else { style.background = color }
+            default: break
+            }
         }
     }
 }

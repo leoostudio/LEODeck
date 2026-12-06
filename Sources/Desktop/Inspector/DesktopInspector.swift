@@ -1,7 +1,9 @@
+import AppKit
 import SwiftUI
 
 struct DesktopInspector: View {
     @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
     let row: DesktopResourceRow
     let connection: DesktopConnection
     let width: CGFloat
@@ -15,16 +17,26 @@ struct DesktopInspector: View {
     @State private var wrapsText = true
     @State private var outputMode = OutputMode.structured
     @State private var configurationMode = ConfigurationDataMode.table
+    @GestureState private var configurationKeyResizeOffset: CGFloat = 0
     @State private var configurationQuery = ""
     @State private var configurationKey: ConfigurationKey?
+    @State private var savedConfigurationKey: ConfigurationKey?
+    @State private var configurationDocument: ConfigurationDocument?
+    @State private var inlineConfiguration: InlineConfiguration?
+    @FocusState private var inlineConfigurationFocused: Bool
     @State private var secretReveal: SecretReveal?
     @State private var secretValue: ConfigurationEntry?
     @State private var secretError: String?
     @State private var warningsOnly = false
     @State private var expandedEvents: Set<DesktopResourceRow.ID> = []
-    @State private var podLogSelection = DesktopPodLogSelection()
+    @State private var showsPodEvents = false
+    @State private var showsPodRelations = false
+    @State private var podOutput: DesktopInspectorTab?
     @State private var podContainerExpansion: [String: Bool] = [:]
     @State private var showsPodTroubleshooting = false
+    @State private var pendingDeploymentAnchor: DeploymentAnchor?
+    @State private var workloadLogTarget: DesktopResourceReference?
+    @State private var workloadLogError: String?
 
     private enum OutputMode: Hashable { case structured, raw }
 
@@ -83,24 +95,28 @@ struct DesktopInspector: View {
         }
     }
 
+    private struct ConfigurationDocument: Identifiable {
+        let edit: DesktopConfigurationEdit
+        let entry: ConfigurationEntry
+        var id: UUID { edit.id }
+    }
+
+    private struct InlineConfiguration {
+        let edit: DesktopConfigurationEdit
+        let key: ConfigurationKey
+        var original: String
+        var value: String
+        var busy = false
+        var failure: ConfigurationFailure?
+        var needsReload = false
+
+        var id: UUID { edit.id }
+        var changed: Bool { !original.utf8.elementsEqual(value.utf8) }
+    }
+
     private struct SecretReveal: Equatable {
         let request: Request
         let key: String
-    }
-
-    private struct RolloutCommand: Sendable {
-        let text: String
-        let succeeded: Bool
-    }
-
-    private struct RolloutOutput {
-        let status: RolloutCommand
-        let history: RolloutCommand
-
-        var raw: String {
-            [studioText("发布状态") + "\n" + status.text,
-             studioText("发布历史") + "\n" + history.text].joined(separator: "\n\n")
-        }
     }
 
     private struct Request: Equatable {
@@ -111,6 +127,9 @@ struct DesktopInspector: View {
         let inventoryIdentity: UUID
         let configurationVersion: String?
         let overviewWarning: Bool
+        let inlineEvents: Bool
+        let podRelations: Bool
+        let jobPods: Bool
         let lastCronSchedule: Date?
         let jobVersion: String?
         let usesBatchRuns: Bool
@@ -129,8 +148,10 @@ struct DesktopInspector: View {
         var relations = DesktopResourceRelations()
         var error: String?
         var podMetric: DesktopPodMetric?
-        var podDescribe: PodDescribe?
-        var rollout: RolloutOutput?
+        var podDeployment: DesktopResourceReference?
+        var inlineEventsError: String?
+        var podRelationsError: String?
+        var jobPodsError: String?
         var endpointReadiness: DesktopResourceRelations.EndpointReadiness?
         var cronJobRunHistory: DesktopResourceRelations.CronJobRunHistory?
         var jobPods: [DesktopResourceRow] = []
@@ -139,29 +160,48 @@ struct DesktopInspector: View {
         var isPreview = false
         var eventsAccess: DesktopInventoryAccess.Stamp?
         var relationsAccess: DesktopInventoryAccess.Stamp?
+        var deploymentPodsAccess: DesktopInventoryAccess.Stamp?
+        var deploymentPods: [DesktopResourceRow]?
+        var deploymentPodsError: String?
         var metricsAccess: DesktopInventoryAccess.Stamp?
     }
 
-    @State private var showsWorkloadHistory = false
+    private var isDeployment: Bool { row.reference.kind == .deployments }
+    private var isBatchWorkload: Bool { row.reference.kind == .cronjobs || row.reference.kind == .jobs }
+    private var workloadState: DesktopWorkloadInspectorState { workspace.workloadInspector(for: row.reference) }
+    private var showsBatchEvents: Bool { isBatchWorkload && workloadState.openSections.contains(.events) }
+    private var showsJobPods: Bool { row.reference.kind == .jobs && workloadState.openSections.contains(.relations) }
+    private var usesBatchRunInventory: Bool {
+        isListSelection && workspace.usesBatchRunInventory(for: row.reference, in: connection)
+            && (!workspace.namespace.isAggregate || workspace.batchJobHistoryIssue == nil)
+    }
 
     private var request: Request {
         Request(tab: tab, resource: row.reference, connection: connection, revision: inspectionRevision ?? workspace.revision,
                 inventoryIdentity: workspace.inventoryAccess.identity,
                 configurationVersion: tab.configurationVersion(for: row),
-                overviewWarning: tab == .overview && row.pod != nil && row.presentationStatus.needsAttention,
+                overviewWarning: row.pod != nil && row.presentationStatus.needsAttention,
+                inlineEvents: tab == .overview && row.reference.kind.hasReplicaWorkbench || showsBatchEvents
+                    || row.pod != nil && (showsPodEvents || row.presentationStatus.needsAttention),
+                podRelations: row.pod != nil && showsPodRelations,
+                jobPods: showsJobPods,
                 lastCronSchedule: tab == .overview ? row.cronTiming?.lastScheduled : nil,
-                jobVersion: tab == .relations && row.jobRun != nil ? row.resourceVersion : nil,
-                usesBatchRuns: [.overview, .relations].contains(tab) && isListSelection
-                    && workspace.hasBatchRuns(for: row.reference, in: connection),
+                jobVersion: showsJobPods ? row.resourceVersion : nil,
+                usesBatchRuns: usesBatchRunInventory,
                 refreshSeconds: refreshSeconds)
     }
 
     private var refreshSeconds: Int? {
         guard workspace.autoRefresh else { return nil }
-        if tab == .events { return 10 }
-        if tab == .overview && row.reference.kind == .pods && !isListSelection { return workspace.refreshIntervals[.podMetrics] }
+        if tab == .events || showsBatchEvents { return 10 }
+        if tab == .overview && row.reference.kind == .pods {
+            let metrics = isListSelection ? nil : workspace.refreshIntervals[.podMetrics]
+            let relations = showsPodRelations ? workspace.refreshIntervals[.workloadRelations] : nil
+            let events: Int? = showsPodEvents ? 10 : nil
+            return [metrics, relations, events].compactMap { $0 }.min()
+        }
         if tab == .relations && DesktopResourceRelations.inventoryScope(for: row.reference) != nil
-            || tab == .overview && (row.reference.kind.hasReplicaWorkbench || row.reference.kind == .cronjobs) {
+            || tab == .overview && (row.reference.kind.hasReplicaWorkbench || row.reference.kind == .cronjobs || showsJobPods) {
             return workspace.refreshIntervals[.workloadRelations]
         }
         return nil
@@ -169,21 +209,35 @@ struct DesktopInspector: View {
 
     private var tab: DesktopInspectorTab {
         let selected = workspace.inspectorTab
-        if row.pod == nil && [.containers, .logs].contains(selected) {
-            return row.reference.kind.configurationKind == nil ? .overview : .data
-        }
+        if row.pod != nil || isDeployment || isBatchWorkload { return .overview }
         if row.reference.kind.configurationKind != nil { return selected == .overview ? .data : selected }
-        return [.data, .metadata].contains(selected) ? .overview : selected
+        return [.data, .metadata, .rollout].contains(selected) ? .overview : selected
     }
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+    private var isSecret: Bool { row.reference.kind == .secrets }
+    private var configurationAppearance: DesktopConfigurationAppearance {
+        .init(palette: palette,
+              namespace: workbench.preferences.namespaceAppearance(for: row.namespace, in: DesktopContextKey(connection)),
+              isSecret: isSecret)
+    }
+    private var canEditConfiguration: Bool {
+        isListSelection && !workbench.isReadOnly(connection) && activeContent?.configurationImmutable != true
+            && workspace.canEditSelectedConfiguration(row.reference, in: connection, namespace: workspace.namespace)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                header
-                tabBar
+                if let pod = row.pod { podHeader(pod) }
+                else if isDeployment { deploymentHeader }
+                else if isBatchWorkload { batchHeader }
+                else if row.reference.kind.configurationKind != nil { configurationHeader; tabBar }
+                else { header; tabBar }
             }
             .padding(12)
+            .background {
+                if row.reference.kind.configurationKind != nil { configurationAppearance.headerFill }
+            }
             Divider()
             if activeContent?.isPreview == true && activeContent?.error != nil {
                 Text(studioText("显示上次结果"))
@@ -191,17 +245,14 @@ struct DesktopInspector: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
             }
             switch tab {
-            case .overview:
-                if let pod = row.pod { podOverview(pod) } else { overview }
-            case .containers: podContainers
-            case .logs: podLogs
+            case .overview, .rollout:
+                if let pod = row.pod { podOverview(pod) }
+                else if isDeployment { deploymentOverview }
+                else if isBatchWorkload { batchOverview }
+                else { overview }
             case .events: events
-            case .relations:
-                if row.reference.kind == .cronjobs { batchRelations }
-                else if row.reference.kind == .jobs { batchPods }
-                else { relations }
+            case .relations: relations
             case .describe, .yaml: formattedOutput
-            case .rollout: rolloutPanel
             case .data: configurationData
             case .metadata: configurationMetadata
             }
@@ -223,7 +274,19 @@ struct DesktopInspector: View {
         .task(id: secretReveal) {
             if let secretReveal { await loadSecretValue(secretReveal) }
         }
-        .onDisappear { hideSecretValue() }
+        .task(id: workloadLogTarget) {
+            guard let target = workloadLogTarget else { return }
+            do { try await workspace.openWorkloadPodLog(target, from: row.reference, in: connection) }
+            catch is CancellationError {}
+            catch {
+                if !Task.isCancelled, workloadLogTarget == target { workloadLogError = error.localizedDescription }
+            }
+            if !Task.isCancelled, workloadLogTarget == target { workloadLogTarget = nil }
+        }
+        .onDisappear {
+            hideSecretValue()
+            inlineConfiguration = nil
+        }
         .onChange(of: workspace.showingInspector) { _, showing in
             if !showing { hideSecretValue() }
         }
@@ -237,6 +300,7 @@ struct DesktopInspector: View {
         }
         .onChange(of: workspace.configurationFocus?.id, initial: true) {
             guard isListSelection, let key = workspace.takeConfigurationFocus(for: row.reference, in: connection) else { return }
+            savedConfigurationKey = key
             selectConfigurationKey(key)
             if !configurationKeyMatches(key, query: configurationQuery.trimmed) { configurationQuery = "" }
         }
@@ -245,13 +309,15 @@ struct DesktopInspector: View {
             if previous.tab != current.tab || previous.resource != current.resource || previous.connection != current.connection {
                 outputMode = .structured
                 expanded = false
+                inlineConfiguration = nil
+                configurationDocument = nil
             }
             if previous.resource != current.resource || previous.connection != current.connection {
                 warningsOnly = false
                 expandedEvents = []
                 configurationKey = nil
+                savedConfigurationKey = nil
                 configurationQuery = ""
-                podLogSelection = .init()
                 podContainerExpansion = [:]
                 showsPodTroubleshooting = false
             }
@@ -269,6 +335,69 @@ struct DesktopInspector: View {
             .padding()
             .frame(minWidth: 600, idealWidth: 820, minHeight: 420, idealHeight: 580)
         }
+        .sheet(item: $configurationDocument) { document in
+            DesktopConfigurationValueSheet(model: workbench, edit: document.edit, entry: document.entry,
+                isCurrent: {
+                    configurationDocument?.id == document.id && isCurrentConfigurationEdit(document.edit)
+                },
+                onClose: { configurationDocument = nil },
+                onSaved: { reference, key in
+                    guard configurationDocument?.id == document.id, isCurrentConfigurationEdit(document.edit) else { return }
+                    configurationDocument = nil
+                    workspace.configurationDidSave(reference, in: connection, key: key)
+                })
+        }
+    }
+
+    private var configurationHeader: some View {
+        let appearance = configurationAppearance
+        let type = isSecret ? (row.status.isEmpty ? "Secret" : "Secret · " + row.status) : "ConfigMap"
+        return HStack(alignment: .top, spacing: 9) {
+            Image(systemName: isSecret ? "lock.fill" : "list.bullet.rectangle")
+                .font(.system(size: 16, weight: .medium)).foregroundStyle(appearance.kindColor)
+                .frame(width: 33, height: 33)
+                .background(appearance.kindColor.opacity(0.12), in: .rect(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                resourceTitle
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        configurationKindBadge(type)
+                        configurationNamespaceLabel
+                        Text(connection.context.name).foregroundStyle(.secondary)
+                    }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) {
+                        configurationKindBadge(type)
+                        configurationNamespaceLabel
+                        Text(connection.context.name).foregroundStyle(.secondary)
+                    }
+                }
+                if activeContent?.configurationImmutable == true {
+                    Label(studioText("不可变"), systemImage: "lock").foregroundStyle(.secondary)
+                } else if workspace.readOnly {
+                    Label(studioText("只读"), systemImage: "lock").foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 5) {
+                locateResourceButton
+                if isListSelection { resourceActions }
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func configurationKindBadge(_ type: String) -> some View {
+        Text(type).fontWeight(.medium).foregroundStyle(configurationAppearance.kindColor)
+            .lineLimit(1).truncationMode(.middle).help(type)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(configurationAppearance.kindColor.opacity(0.10), in: .rect(cornerRadius: 4))
+    }
+
+    private var configurationNamespaceLabel: some View {
+        DesktopScopeLabel(title: row.namespace, appearance: configurationAppearance.namespace, defaultIcon: .grid)
+            .lineLimit(1).truncationMode(.middle).help(row.namespace)
     }
 
     private var header: some View {
@@ -279,7 +408,6 @@ struct DesktopInspector: View {
         default: kind.configurationKind != nil ? palette.configuration : palette.reference
         }
         let typeTitle: String = switch kind {
-        case .pods: "Pod"
         case .jobs: "Job"
         case .cronjobs: "CronJob"
         case .deployments: "Deployment"
@@ -287,7 +415,7 @@ struct DesktopInspector: View {
         default: kind.presetKind?.title ?? kind.title
         }
         return HStack(alignment: .top, spacing: 9) {
-            Image(systemName: kind == .pods ? "shippingbox" : kind == .jobs ? "checklist" : kind == .cronjobs ? "calendar" : kind.symbol)
+            Image(systemName: kind == .jobs ? "checklist" : kind == .cronjobs ? "calendar" : kind.symbol)
                 .font(.system(size: 16, weight: .medium)).foregroundStyle(color)
                 .frame(width: 33, height: 33)
                 .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
@@ -305,8 +433,7 @@ struct DesktopInspector: View {
                         Label(scope, systemImage: "square.stack.3d.up")
                         if let revision = row.workloadRevision, kind.hasReplicaWorkbench { Text(studioText("修订 #\(revision)")) }
                         if row.batchStatus != nil { Text(connection.context.name) }
-                        if let phase = row.pod?.phase { Text(phase).monospaced().help(studioText("Pod 阶段")) }
-                        if row.pod == nil, let node = row.node { Label(node, systemImage: "server.rack") }
+                        if let node = row.node { Label(node, systemImage: "server.rack") }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading, spacing: 3) {
@@ -314,8 +441,7 @@ struct DesktopInspector: View {
                         Label(scope, systemImage: "square.stack.3d.up")
                         if let revision = row.workloadRevision, kind.hasReplicaWorkbench { Text(studioText("修订 #\(revision)")) }
                         if row.batchStatus != nil { Text(connection.context.name) }
-                        if let phase = row.pod?.phase { Text(phase).monospaced().help(studioText("Pod 阶段")) }
-                        if row.pod == nil, let node = row.node { Label(node, systemImage: "server.rack") }
+                        if let node = row.node { Label(node, systemImage: "server.rack") }
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
@@ -323,14 +449,6 @@ struct DesktopInspector: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 5) {
-                if row.pod != nil {
-                    if canOpenLog {
-                        Button { inspectLog() } label: { Label(studioText("查看日志"), systemImage: "terminal").labelStyle(.iconOnly) }
-                            .help(studioText("查看日志"))
-                            .accessibilityLabel(studioText("查看日志"))
-                            .accessibilityIdentifier("desktopInspectorOpenLog")
-                    }
-                }
                 locateResourceButton
                 if isListSelection { resourceActions }
             }
@@ -351,38 +469,6 @@ struct DesktopInspector: View {
         }
     }
 
-    private var canOpenLog: Bool { workspace.connection == connection && workspace.canOpenLog(row) }
-
-    private func openLog(container: String? = nil, previous: Bool = false) {
-        guard workspace.connection == connection else { return }
-        workspace.openLog(row, container: container, previous: previous)
-    }
-
-    private func inspectLog(container: String? = nil, previous: Bool = false) {
-        guard canOpenLog else { return }
-        podLogSelection = .init(container: container, previous: previous)
-        workspace.inspectorTab = .logs
-    }
-
-    private struct PodLogIdentity: Hashable {
-        let connection: DesktopConnection
-        let resource: DesktopResourceReference
-        let containers: [String]
-    }
-
-    @ViewBuilder private var podLogs: some View {
-        if canOpenLog, let pod = row.pod, let first = pod.containers.first?.name {
-            let containers = pod.containers.map(\.name)
-            DesktopPodInspectorLogs(connection: connection, target: row.reference, containers: containers,
-                                    preferredContainer: pod.defaultContainer ?? first, selection: $podLogSelection) { container, previous in
-                openLog(container: container, previous: previous)
-            }
-            .id(PodLogIdentity(connection: connection, resource: row.reference, containers: containers))
-        } else {
-            ContentUnavailableView(studioText("容器日志不可用"), systemImage: "terminal")
-        }
-    }
-
     private var resourceTitle: some View {
         Text(row.reference.name)
             .font(.headline).lineLimit(2).truncationMode(.middle)
@@ -392,15 +478,7 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private var headerStatus: some View {
-        if let pod = row.pod {
-            let state = DesktopPodState(row)
-            let reason = row.presentationStatus.title
-            DesktopPodStatusMark(state: state, detail: reason == pod.phase ? nil : reason, showsLabel: true)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 6).frame(minHeight: 24)
-                .background(state.color(palette).opacity(0.12), in: .rect(cornerRadius: 6))
-                .accessibilityIdentifier("desktopOverviewResourceStatus")
-        } else if row.reference.kind.hasReplicaWorkbench {
+        if row.reference.kind.hasReplicaWorkbench {
             DesktopWorkloadStatusMark(status: row.workloadStatus, reason: row.workloadHealth?.reason, showsTitle: true)
                 .accessibilityIdentifier("desktopOverviewResourceStatus")
         } else if let status = row.batchStatus {
@@ -409,7 +487,7 @@ struct DesktopInspector: View {
         } else if row.reference.kind == .secrets, !row.status.isEmpty {
             Text(row.status).font(.caption).foregroundStyle(palette.configuration)
                 .lineLimit(1).truncationMode(.middle).help(row.status)
-        } else if row.reference.kind.configurationKind == nil && (!row.status.isEmpty || row.pod != nil) {
+        } else if row.reference.kind.configurationKind == nil && !row.status.isEmpty {
             StudioStatusLabel(row.presentationStatus)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("desktopOverviewResourceStatus")
@@ -419,18 +497,17 @@ struct DesktopInspector: View {
     private var resourceActions: some View {
         Menu {
             Button(studioText("复制资源名称")) { copy(row.reference.name) }
-            if workspace.shows(.tools) {
+            if isListSelection && workspace.shows(.tools) {
                 Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }.disabled(row.reference.uid == nil)
             }
             if workspace.shows(.rbac) {
                 Button(studioText("检查权限")) { workspace.openRBACSubjects(checkResource: row.reference) }
             }
             if !row.namespace.isEmpty { Button(studioText("复制命名空间")) { copy(row.namespace) } }
-            if canOpenLog {
-                Button(studioText("查看日志")) { inspectLog() }
-                Button(studioText("查看上次日志")) { inspectLog(previous: true) }
+            if isListSelection {
+                if isDeployment && workspace.readOnly { Text(studioText("此 Context 已启用只读模式。")) }
+                DesktopResourceActions(workspace: workspace, row: row)
             }
-            DesktopResourceActions(workspace: workspace, row: row)
         } label: {
             Image(systemName: "ellipsis.circle")
         }
@@ -452,24 +529,13 @@ struct DesktopInspector: View {
         let yaml = InspectorSection(tabs: [.yaml, .describe], title: "YAML", icon: "doc.text")
         let primary: [InspectorSection]
         let extra: [InspectorSection]
-        if row.pod != nil {
-            primary = [overview, InspectorSection(tabs: [.containers], title: DesktopInspectorTab.containers.title(), icon: "shippingbox"),
-                       InspectorSection(tabs: [.logs], title: DesktopInspectorTab.logs.title(), icon: "terminal"), events]
-            extra = [related, InspectorSection(tabs: [.yaml, .describe], title: studioText("原始信息"), icon: "doc.text")]
-        } else if row.batchStatus != nil {
-            let cron = row.reference.kind == .cronjobs
-            primary = [overview, InspectorSection(tabs: [.relations], title: studioText(cron ? "执行记录" : "关联 Pods"),
-                                                  icon: cron ? "clock.arrow.circlepath" : "shippingbox"),
-                       events]
-            extra = [yaml]
-        } else if configuration {
+        if configuration {
             primary = [InspectorSection(tabs: [.data], title: studioText(row.reference.kind == .secrets ? "键与值" : "数据"),
                                         icon: row.reference.kind == .secrets ? "key" : "list.bullet.rectangle"),
                        related, InspectorSection(tabs: [.metadata, .yaml], title: studioText("元数据"), icon: "info.circle")]
             extra = [events, InspectorSection(tabs: [.describe], title: DesktopInspectorTab.describe.title(), icon: "doc.text")]
-        } else if row.reference.kind.hasReplicaWorkbench {
-            let release = InspectorSection(tabs: [.rollout], title: studioText("发布"), icon: "arrow.up.right.circle")
-            primary = row.reference.kind == .deployments ? [overview, related, events, release] : [overview, related, events]
+        } else if row.reference.kind == .replicasets {
+            primary = [overview, related, events]
             extra = [yaml]
         } else {
             primary = [overview, related, events, raw]
@@ -502,11 +568,12 @@ struct DesktopInspector: View {
     }
 
     private var usesWorkloadTabs: Bool {
-        row.pod != nil || row.reference.kind.hasReplicaWorkbench || row.batchStatus != nil
+        row.reference.kind.hasReplicaWorkbench
     }
 
     private func tabMenu(_ sections: [InspectorSection]) -> some View {
         let selected = sections.first { $0.tabs.contains(tab) }
+        let color = isSecret ? palette.configuration : palette.reference
         return Menu {
             ForEach(sections) { section in
                 Button { selectSection(section) } label: {
@@ -518,11 +585,11 @@ struct DesktopInspector: View {
                 Text(selected?.title ?? studioText("更多"))
                     .fontWeight(selected == nil ? .regular : .semibold)
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(selected == nil ? .clear : palette.reference.opacity(0.14), in: .rect(cornerRadius: 5))
-                    .foregroundStyle(selected == nil ? palette.ink : palette.reference)
+                    .background(selected == nil ? .clear : color.opacity(0.14), in: .rect(cornerRadius: 5))
+                    .foregroundStyle(selected == nil ? palette.ink : color)
             } else {
                 Image(systemName: selected?.icon ?? "ellipsis.circle")
-                    .foregroundStyle(selected == nil ? palette.ink : palette.reference)
+                    .foregroundStyle(selected == nil ? palette.ink : color)
             }
         }
         .menuStyle(.borderlessButton)
@@ -534,6 +601,7 @@ struct DesktopInspector: View {
 
     private func tabButton(_ section: InspectorSection) -> some View {
         let selected = section.tabs.contains(tab)
+        let color = isSecret ? palette.configuration : palette.reference
         return Button { selectSection(section) } label: {
             Group {
                 if usesWorkloadTabs { Text(section.title) }
@@ -543,10 +611,10 @@ struct DesktopInspector: View {
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 5).fill(palette.reference.opacity(0.14))
+                        RoundedRectangle(cornerRadius: 5).fill(color.opacity(0.14))
                     }
                 }
-                .foregroundStyle(selected ? palette.reference : palette.ink)
+                .foregroundStyle(selected ? color : palette.ink)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -564,6 +632,7 @@ struct DesktopInspector: View {
         let access = workspace.inventoryAccess
         if let stamp = content.eventsAccess, !stamp.isVisible(in: access) {
             content.events = []
+            content.inlineEventsError = access.authenticationIssue ?? studioText("权限不足")
             if request.tab == .events {
                 content.text = ""
                 content.error = access.authenticationIssue ?? studioText("权限不足")
@@ -574,8 +643,15 @@ struct DesktopInspector: View {
             content.relations = content.relations.visible(for: request.resource, stamp: stamp, access: access)
             content.cronJobRunHistory = nil
             content.jobPods = []
+            if request.jobPods { content.jobPodsError = studioText("权限不足") }
             content.endpointReadiness = nil
+            if request.podRelations { content.podRelationsError = studioText("权限不足") }
             if [.cronjobs, .jobs].contains(request.resource.kind) { content.error = studioText("权限不足") }
+        }
+        if let stamp = content.deploymentPodsAccess,
+           !stamp.isVisible(in: access) || content.relationsAccess?.isVisible(in: access) != true {
+            content.deploymentPods = nil
+            content.deploymentPodsError = access.authenticationIssue ?? studioText("权限不足")
         }
         return content
     }
@@ -587,34 +663,27 @@ struct DesktopInspector: View {
             } else if tab == .yaml {
                 formatPicker(tabs: [.metadata, .yaml], identifier: "desktopConfigurationFormat")
             }
-            if tab == .describe, let content = activeContent, let describe = content.podDescribe {
-                structuredPanel(raw: content.text, identifier: "desktopPodDescribe") {
-                    DesktopPodDescribeView(describe: describe)
-                }
-            } else {
-                textPanel
-            }
+            textPanel
         }
     }
 
-    private func formatPicker(tabs: [DesktopInspectorTab], identifier: String) -> some View {
-        Picker(studioText("输出格式"), selection: $workspace.inspectorTab) {
-            ForEach(tabs) { item in Text(item.title()).tag(item) }
+    private func formatPicker(tabs: [DesktopInspectorTab], selection: Binding<DesktopInspectorTab>? = nil,
+                              identifier: String) -> some View {
+        Picker(studioText("输出格式"), selection: selection ?? $workspace.inspectorTab) {
+            ForEach(tabs) { item in Text(item == .rollout ? studioText("发布输出") : item.title()).tag(item) }
         }
         .pickerStyle(.segmented)
         .labelsHidden()
         .controlSize(.small)
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
+        .padding(.horizontal, selection == nil ? 12 : 0)
+        .padding(.top, selection == nil ? 10 : 0)
         .accessibilityIdentifier(identifier)
     }
 
     private var overview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if let timing = row.cronTiming {
-                    cronJobOverview(timing)
-                } else if let details = row.workloadDetails {
+                if let details = row.workloadDetails {
                     workloadOverview(details)
                 } else {
                     overviewSummary
@@ -644,77 +713,662 @@ struct DesktopInspector: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .background { replicaScrollTracker }
         }
     }
 
-    private func podOverview(_ pod: PodResult) -> some View {
-        let applications = pod.applicationContainers
-        let owner = DesktopPodGroup.owner(for: row, deployments: workspace.podDeploymentOwners)
-        let address = pod.fields.first { $0.name == "Pod IP" }?.value
-        let conditions = pod.fields.first { $0.name == studioText("条件") }?.value
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                podSummary
-                if request.overviewWarning { podAttention(pod) }
-                if !applications.isEmpty {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            sectionTitle(studioText("应用容器"), symbol: "shippingbox")
-                            Spacer(minLength: 6)
-                            Button(studioText("查看全部容器")) { workspace.inspectorTab = .containers }.buttonStyle(.link)
-                        }
-                        ForEach(applications) { container in
-                            Divider()
-                            HStack(spacing: 8) {
-                                Image(systemName: "shippingbox").foregroundStyle(palette.muted).accessibilityHidden(true)
-                                Text(container.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(container.name)
-                                Spacer(minLength: 4)
-                                podContainerState(container)
-                            }
-                        }
-                    }
+    private var deploymentHeader: some View {
+        let scope = ["Deployment", row.namespace, connection.context.name].filter { !$0.isEmpty }.joined(separator: " / ")
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: DesktopResourceKind.deployments.symbol)
+                    .font(.system(size: 18, weight: .medium)).foregroundStyle(palette.configuration)
+                    .frame(width: 40, height: 40)
+                    .background(palette.configuration.opacity(0.12), in: .rect(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    resourceTitle
+                    Text(scope).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(scope)
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle(studioText("运行位置"), symbol: "point.3.connected.trianglepath.dotted")
-                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                        podFact(studioText("节点")) {
-                            if let node = row.node, !node.isEmpty {
-                                resourceLinkValue(.init(kind: .nodes, name: node, namespace: "", uid: nil))
-                            } else { Text(pod.phase == "Pending" ? studioText("待调度") : "—").foregroundStyle(.secondary) }
-                        }
-                        podFact("Pod IP") {
-                            Text(address ?? (pod.phase == "Pending" ? studioText("待分配") : "—"))
-                                .foregroundStyle(address == nil ? Color.secondary : palette.network).textSelection(.enabled)
-                        }
-                        if let owner, owner != row.owner {
-                            podFact(studioText("所属工作负载")) { resourceLinkValue(owner, qualified: true) }
-                        }
-                        if let direct = row.owner {
-                            podFact(studioText("上级控制器")) { resourceLinkValue(direct, qualified: true) }
-                        }
-                        if let podMetric {
-                            podFact(studioText("Pod CPU／内存")) { Text(podMetric.total.title).textSelection(.enabled) }
-                        }
-                    }
-                }
-                if let conditions {
-                    DisclosureGroup(studioText("Pod 条件")) {
-                        Text(conditions).font(.caption.monospaced()).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
-                    }
-                }
-                metadata("Labels", row.labels)
-                metadata("Annotations", row.annotations)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                locateResourceButton
+                resourceActions
             }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                if row.workloadProgress?.currentGeneration != false {
+                    headerStatus
+                } else {
+                    StudioStatusLabel(.init(title: studioText("等待控制器同步"), severity: .attention))
+                        .accessibilityIdentifier("desktopOverviewResourceStatus")
+                }
+                if let revision = row.workloadRevision {
+                    Text(studioText("修订 #\(revision)")).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .font(.caption)
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopDeploymentInspectorHeader")
+    }
+
+    private var deploymentReplicas: some View {
+        let progress = row.workloadProgress
+        let observed = progress?.currentGeneration != false
+        let desired = progress?.desired?.formatted() ?? "—"
+        return podSection(studioText("副本状态"), symbol: "square.stack") {
+            VStack(alignment: .leading, spacing: 7) {
+                deploymentReplicaMetric("就绪 / 目标", value: observed ? progress?.ready : nil, desired: desired)
+                deploymentReplicaMetric("可用 / 目标", value: observed ? progress?.available : nil, desired: desired)
+                deploymentReplicaMetric("已更新 / 目标", value: observed ? progress?.updated : nil, desired: desired)
+                podCaption(studioText("当前副本"), (observed ? progress?.current : nil)?.formatted() ?? "—")
+            }
+        }
+        .accessibilityIdentifier("desktopWorkloadProgress")
+    }
+
+    private func deploymentReplicaMetric(_ title: StudioMessage, value: Int?, desired: String) -> some View {
+        podCaption(studioText(title), "\(value?.formatted() ?? "—") / \(desired)")
+            .accessibilityElement(children: .combine)
+    }
+
+    private var deploymentOverview: some View {
+        let contentReady = activeContent.map { !$0.isPreview || $0.error != nil } ?? false
+        let state = workloadState
+        let output = state.openSections.contains(.raw) ? state.output : nil
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    deploymentAttention { scrollToDeployment(.events, using: proxy, contentReady: contentReady) }
+                    deploymentReplicas
+                    deploymentBasics
+                    deploymentEvents.id(DeploymentAnchor.events)
+                    deploymentRevisions
+                    workloadPodsSection(preview: false)
+                    deploymentRelations.id(DeploymentAnchor.relations)
+                    if !row.labels.isEmpty || !row.annotations.isEmpty {
+                        podSection(studioText("标签与注解"), symbol: "tag") {
+                            metadataFields("Labels", row.labels)
+                            metadataFields("Annotations", row.annotations)
+                        }
+                    }
+                    deploymentRawOutput.id(DeploymentAnchor.raw)
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background { workloadScrollTracker(contentReady: contentReady) }
+            }
+            .accessibilityIdentifier("desktopDeploymentInspectorDetails")
+            .onChange(of: contentReady) { _, ready in
+                guard ready, let anchor = pendingDeploymentAnchor else { return }
+                scrollToDeployment(anchor, using: proxy, contentReady: true)
+            }
+            .onChange(of: output) { _, format in
+                if format != nil { scrollToDeployment(.raw, using: proxy, contentReady: contentReady) }
+            }
+            .onChange(of: workspace.inspectorTab, initial: true) { _, selected in
+                switch selected {
+                case .events:
+                    scrollToDeployment(.events, using: proxy, contentReady: contentReady)
+                case .relations:
+                    scrollToDeployment(.relations, using: proxy, contentReady: contentReady)
+                case .yaml, .describe, .rollout:
+                    state.output = selected
+                    state.openSections.insert(.raw)
+                    scrollToDeployment(.raw, using: proxy, contentReady: contentReady)
+                default: return
+                }
+                workspace.inspectorTab = .overview
+            }
+        }
+    }
+
+    private enum DeploymentAnchor: Hashable { case events, relations, raw }
+
+    @ViewBuilder private func deploymentAttention(showEvents: @escaping () -> Void) -> some View {
+        if let health = row.workloadHealth, health.status == .failed || health.status == .attention {
+            let reason = health.reason ?? health.status.title
+            let tint = health.status.color(palette)
+            VStack(alignment: .leading, spacing: 6) {
+                Label(reason == "ProgressDeadlineExceeded" ? studioText("发布进度超时") : reason, systemImage: health.status.symbol)
+                    .font(.callout.weight(.semibold)).foregroundStyle(tint).textSelection(.enabled).help(reason)
+                if let message = health.message, !message.isEmpty {
+                    Text(message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { deploymentAttentionActions(showEvents: showEvents) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 5) { deploymentAttentionActions(showEvents: showEvents) }
+                }
+                .buttonStyle(.link)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(tint.opacity(0.10), in: .rect(cornerRadius: 8))
+            .accessibilityIdentifier("desktopWorkloadCondition")
+        }
+    }
+
+    @ViewBuilder private func deploymentAttentionActions(showEvents: @escaping () -> Void) -> some View {
+        Button(studioText("查看事件"), action: showEvents)
+            .accessibilityIdentifier("desktopDeploymentRevealEvents")
+        if workspace.showsResource(.replicasets), let revision = row.workloadRevision,
+           let replica = activeContent?.relations.workloadChildren.first(where: { $0.workloadRevision == revision }) {
+            Button(studioText("检查当前 ReplicaSet")) {
+                workspace.inspectRelation(replica.reference, from: row.reference, in: connection)
+            }
+            .accessibilityIdentifier("desktopDeploymentInspectCurrentReplicaSet")
+        }
+    }
+
+    private func scrollToDeployment(_ anchor: DeploymentAnchor, using proxy: ScrollViewProxy, contentReady: Bool) {
+        pendingDeploymentAnchor = contentReady ? nil : anchor
+        proxy.scrollTo(anchor, anchor: .top)
+    }
+
+    @ViewBuilder private var deploymentBasics: some View {
+        if case .deployment(let rollout) = row.workloadDetails {
+            podSection(studioText("发布配置"), symbol: "slider.horizontal.3") {
+                podCaption(studioText("更新策略"), rollout.strategy ?? "—")
+                if let surge = rollout.maxSurge { podCaption(studioText("最大额外副本"), surge) }
+                if let unavailable = rollout.maxUnavailable { podCaption(studioText("最大不可用副本"), unavailable) }
+                field(studioText("模板镜像"), nonemptyList(rollout.images) ?? "—")
+                if !row.created.isEmpty { podCaption(studioText("创建时间"), row.created) }
+            }
+        }
+    }
+
+    private func workloadSection<SectionContent: View>(_ section: DesktopWorkloadInspectorState.Section,
+        title: StudioMessage, symbol: String, @ViewBuilder content: @escaping () -> SectionContent) -> some View {
+        DisclosureGroup(isExpanded: workloadDisclosure(section)) {
+            VStack(alignment: .leading, spacing: 8, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 7)
+        } label: {
+            sectionTitle(studioText(title), symbol: symbol)
+        }
+    }
+
+    private func workloadDisclosure(_ section: DesktopWorkloadInspectorState.Section) -> Binding<Bool> {
+        let state = workloadState
+        return Binding(get: { state.openSections.contains(section) }, set: { expanded in
+            if expanded { state.openSections.insert(section) } else { state.openSections.remove(section) }
+        })
+    }
+
+    private var deploymentEvents: some View {
+        @Bindable var state = workloadState
+        return podSection(studioText("最近事件"), symbol: "clock.arrow.circlepath") {
+            inlineEventTimeline(warningsOnly: $state.warningsOnly, expandedEvents: $state.expandedEvents,
+                                showsMessages: true)
+        }
+        .accessibilityIdentifier("desktopDeploymentEventsSection")
+    }
+
+    private var replicaRecentEvents: some View {
+        @Bindable var state = workloadState
+        let limit = 3
+        return workloadPanel {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                sectionTitle(studioText("最近事件"), symbol: "clock.arrow.circlepath")
+                Spacer(minLength: 0)
+                if (activeContent?.events.count ?? 0) > limit {
+                    Button(studioText("查看全部事件")) {
+                        workspace.inspectorTab = .events
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+            inlineEventTimeline(warningsOnly: $state.warningsOnly, expandedEvents: $state.expandedEvents,
+                                previewLimit: limit)
+        }
+        .accessibilityIdentifier("desktopReplicaSetRecentEvents")
+    }
+
+    private var deploymentRelations: some View {
+        podSection(studioText("关联资源"), symbol: "link") {
+            let links = (activeContent?.relations.links ?? DesktopResourceRelations.preview(for: row, relatedRows: []).links)
+                .filter { $0.label != "下级资源" }
+            if links.isEmpty { emptyInventory("没有关联资源", preview: false) }
+            else { relationGroups(links) }
+            if isListSelection {
+                Button { workspace.openXRay(row) } label: {
+                    Label(studioText("展开依赖树"), systemImage: "point.3.connected.trianglepath.dotted")
+                }
+                .accessibilityIdentifier("desktopOpenXRay")
+            }
+        }
+        .accessibilityIdentifier("desktopDeploymentRelationsSection")
+    }
+
+    private var deploymentRawOutput: some View {
+        let state = workloadState
+        return podSection(studioText("原始输出"), symbol: "doc.text") {
+            HStack(spacing: 8) {
+                ForEach([DesktopInspectorTab.yaml, .describe, .rollout]) { format in
+                    let selected = Binding(get: { state.openSections.contains(.raw) && state.output == format }, set: { enabled in
+                        if enabled {
+                            state.output = format
+                            state.openSections.insert(.raw)
+                        } else if state.output == format {
+                            state.openSections.remove(.raw)
+                        }
+                    })
+                    Toggle(format == .rollout ? studioText("发布输出") : format.title(), isOn: selected)
+                        .toggleStyle(.button).controlSize(.small)
+                }
+            }
+            .accessibilityIdentifier("desktopInspectorOutputFormat")
+            if state.openSections.contains(.raw) {
+                DesktopInspectorRawOutput(connection: connection, target: row.reference, format: state.output,
+                                          revision: request.revision, inventoryIdentity: request.inventoryIdentity,
+                                          isAuthorized: workspace.inventoryAccess.authenticationIssue == nil, copy: copy)
+                    .frame(minHeight: 270, alignment: .topLeading)
+            }
+        }
+        .accessibilityIdentifier("desktopDeploymentRawSection")
+    }
+
+    private func podHeader(_ pod: PodResult) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "shippingbox")
+                    .font(.system(size: 18, weight: .medium)).foregroundStyle(palette.reference)
+                    .frame(width: 40, height: 40)
+                    .background(palette.reference.opacity(0.12), in: .rect(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    resourceTitle
+                    Text(podScope).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(podScope)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                locateResourceButton
+                Menu {
+                    DesktopPodActions(workspace: workspace, row: row, pod: pod, connection: connection, copy: copy)
+                } label: {
+                    Label(studioText("Pod 操作"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help(studioText("Pod 操作"))
+                .accessibilityLabel(studioText("Pod 操作"))
+                .accessibilityIdentifier("desktopInspectorActions")
+            }
+            podSummary(pod)
+            let issue = workspace.podTerminalLaunchIssue(for: row, in: connection)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { podHeaderActions(pod, issue: issue) }.fixedSize()
+                VStack(alignment: .leading, spacing: 5) { podHeaderActions(pod, issue: issue) }
+            }
+            if let issue {
+                Text(issue).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).help(issue)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func podSummary(_ pod: PodResult) -> some View {
+        let statusWidth: CGFloat = 128
+        let readinessWidth: CGFloat = 96
+        let restartsWidth: CGFloat = 72
+        let spacing: CGFloat = 10
+        let state = DesktopPodState(row)
+        let readiness = pod.ready.isEmpty || state == .completed ? nil : pod.ready
+        let status = podMetricValue(studioText("状态")) {
+            DesktopPodStatusMark(state: state, detail: row.presentationStatus.title, showsLabel: true)
+                .minimumScaleFactor(1)
+                .accessibilityIdentifier("desktopOverviewResourceStatus")
+        }
+        let ready = podMetricValue(studioText("容器就绪")) {
+            Text(readiness ?? "—").lineLimit(1)
+                .accessibilityLabel(readiness ?? studioText("就绪不适用"))
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("desktopOverviewPodReadiness")
+        let restarts = podMetricValue(studioText("重启次数")) {
+            Text(pod.restartCount.formatted()).lineLimit(1)
+                .foregroundStyle(pod.restartCount > 0 ? palette.warning : palette.ink)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("desktopOverviewPodRestarts")
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .lastTextBaseline, spacing: spacing) {
+                status.frame(width: statusWidth, alignment: .leading)
+                ready.frame(width: readinessWidth, alignment: .leading)
+                restarts.frame(width: restartsWidth, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: spacing) {
+                status
+                HStack(alignment: .lastTextBaseline, spacing: spacing) {
+                    ready
+                    restarts
+                }
+                .frame(maxWidth: 2 * readinessWidth + spacing, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(palette.well.opacity(0.65), in: .rect(cornerRadius: 8))
+    }
+
+    @ViewBuilder private func podHeaderActions(_ pod: PodResult, issue: String?) -> some View {
+        Button(studioText("进入容器"), systemImage: "terminal") { workspace.enterPod(row, in: connection) }
+            .disabled(issue != nil || workspace.pendingPodTerminal != nil)
+            .help(issue ?? studioText("在底部容器终端打开 Shell"))
+            .accessibilityIdentifier("desktopEnterPod")
+        if workspace.canOpenLog(row) {
+            Button(studioText("查看日志"), systemImage: "doc.text") {
+                workspace.openLog(row, container: pod.defaultContainer ?? pod.containers.first?.name)
+            }
+            .accessibilityIdentifier("desktopInspectorOpenPodLog")
+        }
+    }
+
+    private var podScope: String {
+        ["Pod", row.namespace, connection.context.name].filter { !$0.isEmpty }.joined(separator: " / ")
+    }
+
+    private enum PodSection: Hashable { case resources, events, raw }
+
+    private func podOverview(_ pod: PodResult) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if request.overviewWarning { podAttention(pod, proxy: proxy) }
+                    podBasics(pod)
+                    podLocation(pod)
+                    podPorts(pod)
+                    podResources(pod).id(PodSection.resources)
+                    podConditions(pod)
+                    podEventsSection.id(PodSection.events)
+                    podRelationsSection
+                    metadata("Labels", row.labels)
+                    metadata("Annotations", row.annotations)
+                    podRawSection.id(PodSection.raw)
+                }
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityIdentifier("desktopPodInspectorDetails")
+            .onChange(of: workspace.inspectorTab, initial: true) { _, target in
+                switch target {
+                case .events: revealPodEvents(proxy)
+                case .yaml, .describe:
+                    podOutput = target
+                    proxy.scrollTo(PodSection.raw, anchor: .top)
+                default: return
+                }
+                workspace.inspectorTab = .overview
+            }
+        }
+    }
+
+    private func podBasics(_ pod: PodResult) -> some View {
+        let primary = pod.primaryApplicationContainer
+        let image = primary?.declaredImage
+        let created = DesktopCronJobTiming.timestamp(row.created)
+        return podSection(studioText("基本信息"), symbol: "info.circle") {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                if pod.applicationContainers.count > 1, let primary {
+                    podFact(studioText("主应用容器")) { Text(primary.name).textSelection(.enabled) }
+                }
+                podFact(studioText("镜像标签 / 摘要")) { Text(image?.compactVersion ?? "—").help(image?.digest ?? image?.tag ?? "") }
+                podFact(studioText("镜像地址")) { Text(image?.fullName ?? "—").foregroundStyle(palette.configuration).textSelection(.enabled) }
+                podFact(studioText("创建时间")) {
+                    Text(created?.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute().second().locale(locale))
+                         ?? (row.created.isEmpty ? "—" : row.created))
+                        .textSelection(.enabled).help(row.created)
+                }
+                podFact(studioText("存续时间")) {
+                    if let created {
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            let duration = (created..<max(created, context.date)).formatted(
+                                .components(style: .abbreviated, fields: [.day, .hour, .minute]).locale(locale))
+                            Text(duration)
+                        }
+                    } else { Text("—") }
+                }
+            }
+        }
+    }
+
+    private var podWorkload: DesktopResourceReference? {
+        let grouped = DesktopPodGroup.owner(for: row, replicaSets: workspace.podReplicaSets)
+        let discovered = activeContent?.relations.links.first { $0.label == "上级资源" && $0.target.kind == .deployments }?.target
+        return activeContent?.podDeployment ?? discovered ?? grouped
+    }
+
+    private func podLocation(_ pod: PodResult) -> some View {
+        podSection(studioText("运行位置"), symbol: "point.3.connected.trianglepath.dotted") {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+                podFact(studioText("节点")) {
+                    if let node = row.node, !node.isEmpty {
+                        resourceLinkValue(.init(kind: .nodes, name: node, namespace: "", uid: nil))
+                    } else { Text(pod.phase == "Pending" ? studioText("待调度") : "—").foregroundStyle(.secondary) }
+                }
+                podFact("Pod IP") {
+                    if pod.addresses.isEmpty {
+                        Text(pod.phase == "Pending" ? studioText("待分配") : "—").foregroundStyle(.secondary)
+                    } else {
+                        Text(pod.addresses.joined(separator: "\n")).foregroundStyle(palette.network).textSelection(.enabled)
+                    }
+                }
+                podFact(studioText("所属工作负载")) {
+                    if let podWorkload { resourceLinkValue(podWorkload, qualified: true) }
+                    else { Text("—").foregroundStyle(.secondary) }
+                }
+                podFact(studioText("上级控制器")) {
+                    if let direct = row.controllerOwner { resourceLinkValue(direct, qualified: true) }
+                    else { Text(pod.controllerDisplayName ?? "—").foregroundStyle(.secondary).textSelection(.enabled) }
+                }
+            }
+        }
+    }
+
+    private func podResources(_ pod: PodResult) -> some View {
+        podSection(studioText("资源需求与容器"), symbol: "cpu") {
+            if let budget = row.podResources, !budget.requests.title.isEmpty || !budget.limits.title.isEmpty {
+                Text(studioText("Pod 级资源配置")).font(.callout.weight(.semibold))
+                resourceBudget(budget.requests, limits: budget.limits)
+            }
+            if let metric = podMetric, !metric.total.title.isEmpty {
+                podCaption(studioText("当前用量"), metric.total.title)
+            }
+            if pod.containers.isEmpty { Text(studioText("暂无容器")).font(.caption).foregroundStyle(.secondary) }
+            ForEach(pod.containers) { container in
+                podContainerCard(container)
+            }
+        }
+        .accessibilityIdentifier("desktopPodContainers")
+    }
+
+    private func podPorts(_ pod: PodResult) -> some View {
+        let issue = workspace.podOperationIssue(for: row, in: connection)
+        return podSection(studioText("声明端口"), symbol: "network") {
+            if pod.declaredPorts.isEmpty {
+                Text(studioText("Pod 未声明端口。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(studioText("手动转发…")) { workspace.presentPodForward(row, in: connection) }
+                    .buttonStyle(.link).disabled(issue != nil)
+                    .help(issue ?? studioText("手动转发…"))
+            }
+            ForEach(pod.declaredPorts) { port in
+                if port.canForward {
+                    Button { workspace.presentPodForward(row, in: connection, port: port) } label: {
+                        podPortLabel(port, action: studioText("转发…"))
+                    }
+                    .buttonStyle(.bordered).disabled(issue != nil)
+                    .help(issue ?? studioText("预选此端口进行转发"))
+                    .accessibilityIdentifier("desktopPodForward-\(port.container)-\(port.number)")
+                } else {
+                    podPortLabel(port, action: studioText("不可转发"))
+                }
+            }
+        }
+        .accessibilityIdentifier("desktopPodDeclaredPorts")
+    }
+
+    private func podPortLabel(_ port: PodResult.DeclaredPort, action: String) -> some View {
+        HStack(spacing: 8) {
+            Text("\(port.number)/\(port.transport)").font(.callout.monospaced().weight(.medium)).fixedSize()
+            Text([port.name, port.container].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            Spacer(minLength: 0)
+            Text(action).font(.caption).foregroundStyle(port.canForward ? palette.reference : palette.muted).fixedSize()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func podConditions(_ pod: PodResult) -> some View {
+        podSection(studioText("Pod 条件"), symbol: "checklist") {
+            if pod.conditions.isEmpty {
+                Text(studioText("暂无 Pod 条件")).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(pod.conditions) { condition in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(condition.type).font(.caption.monospaced().weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        let color = condition.status == "True" ? palette.positive : condition.status == "False" ? palette.warning : palette.muted
+                        Label(condition.status, systemImage: condition.status == "True" ? "checkmark.circle" : condition.status == "False" ? "exclamationmark.circle" : "questionmark.circle")
+                            .font(.caption.monospaced()).foregroundStyle(color).fixedSize()
+                    }
+                    if let reason = condition.reason, !reason.isEmpty {
+                        Text(reason).font(.caption.weight(.medium)).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    if let message = condition.message, !message.isEmpty {
+                        Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+            }
+        }
+    }
+
+    private func podSection<Section: View>(_ title: String, symbol: String, @ViewBuilder content: () -> Section) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Divider()
+            sectionTitle(title, symbol: symbol)
+            content()
         }
     }
 
     private func podFact<Value: View>(_ title: String, @ViewBuilder value: () -> Value) -> some View {
         GridRow(alignment: .firstTextBaseline) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            value().font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+            value().font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func podCaption(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var podEventsSection: some View {
+        DisclosureGroup(isExpanded: $showsPodEvents) {
+            inlineEventTimeline(warningsOnly: $warningsOnly, expandedEvents: $expandedEvents).padding(.top, 7)
+        } label: {
+            sectionTitle(studioText("事件"), symbol: "clock.arrow.circlepath")
+        }
+    }
+
+    private func inlineEventTimeline(warningsOnly: Binding<Bool>, expandedEvents: Binding<Set<DesktopResourceRow.ID>>,
+                                     previewLimit: Int? = nil, showsMessages: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let content = activeContent, content.request.inlineEvents {
+                if let issue = content.inlineEventsError { errorLabel(issue) }
+                if content.events.isEmpty && content.inlineEventsError == nil {
+                    emptyInventory("没有相关事件", preview: content.isPreview)
+                } else if !content.events.isEmpty {
+                    if previewLimit == nil {
+                        Toggle(studioText("仅 Warning"), isOn: warningsOnly).toggleStyle(.button).controlSize(.small)
+                            .accessibilityIdentifier("desktopEventWarningsOnly")
+                    }
+                    let events = previewLimit != nil || showsMessages
+                        ? content.events.filter(\.warning) + content.events.filter { !$0.warning } : content.events
+                    let shown: [DesktopResourceRow] = if let previewLimit {
+                        Array(events.prefix(previewLimit))
+                    } else {
+                        warningsOnly.wrappedValue ? events.filter(\.warning) : events
+                    }
+                    if shown.isEmpty { emptyInventory("没有 Warning 事件", preview: content.isPreview) }
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(shown) { event in
+                            Divider()
+                            eventTimelineItem(event, allowNavigation: false, expansion: expandedEvents,
+                                              showsMessage: showsMessages)
+                        }
+                    }
+                }
+            } else {
+                ProgressView(studioText("正在读取事件…")).controlSize(.small)
+            }
+        }
+        .accessibilityIdentifier("desktopEventTimeline")
+    }
+
+    private var podRelationsSection: some View {
+        DisclosureGroup(isExpanded: $showsPodRelations) {
+            VStack(alignment: .leading, spacing: 8) {
+                if isListSelection {
+                    Button { workspace.openXRay(row) } label: {
+                        Label(studioText("展开依赖树"), systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .accessibilityIdentifier("desktopOpenXRay")
+                }
+                if let content = activeContent, content.request.podRelations {
+                    if let issue = content.relations.issue ?? content.podRelationsError ?? content.error { errorLabel(issue) }
+                    let links = content.relations.links.filter {
+                        $0.label != "运行节点" && !($0.label == "上级资源" && ($0.target == row.controllerOwner || $0.target == podWorkload))
+                    }
+                    if links.isEmpty && content.relations.issue == nil && content.podRelationsError == nil && content.error == nil {
+                        emptyInventory("没有关联资源", preview: content.isPreview)
+                    }
+                    let groups = Dictionary(grouping: links, by: \.label)
+                    ForEach(groups.keys.sorted(), id: \.self) { label in
+                        sectionTitle(StudioTranslations.lookup(label))
+                        ForEach(groups[label] ?? []) { link in
+                            relationRow(link.target, color: DesktopRelationCategory(label: label).color(in: palette))
+                        }
+                    }
+                } else {
+                    ProgressView(studioText("正在读取…")).controlSize(.small)
+                }
+            }
+            .padding(.top, 7)
+        } label: {
+            sectionTitle(studioText("关联资源"), symbol: "link")
+        }
+    }
+
+    private var podRawSection: some View {
+        DisclosureGroup(isExpanded: Binding(get: { podOutput != nil }, set: { podOutput = $0 ? .yaml : nil })) {
+            if let podOutput {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker(studioText("输出格式"), selection: Binding(get: { podOutput }, set: { self.podOutput = $0 })) {
+                        Text("YAML").tag(DesktopInspectorTab.yaml)
+                        Text(DesktopInspectorTab.describe.title()).tag(DesktopInspectorTab.describe)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+                    .accessibilityIdentifier("desktopInspectorOutputFormat")
+                    DesktopInspectorRawOutput(connection: connection, target: row.reference, format: podOutput,
+                                              revision: request.revision, inventoryIdentity: request.inventoryIdentity,
+                                              isAuthorized: workspace.inventoryAccess.authenticationIssue == nil, copy: copy)
+                }
+                .padding(.top, 5)
+            }
+        } label: {
+            sectionTitle(studioText("原始信息"), symbol: "doc.text")
+        }
+    }
+
+    private func revealPodEvents(_ proxy: ScrollViewProxy) {
+        showsPodEvents = true
+        proxy.scrollTo(PodSection.events, anchor: .top)
     }
 
     private func podContainerState(_ container: PodResult.Container) -> some View {
@@ -732,7 +1386,7 @@ struct DesktopInspector: View {
         }
     }
 
-    private func podAttention(_ pod: PodResult) -> some View {
+    private func podAttention(_ pod: PodResult, proxy: ScrollViewProxy) -> some View {
         let warning = activeContent?.events.first(where: \.warning)
         let container = pod.containers.first { $0.name == pod.health?.blockingContainer }
         let color = palette.color(for: row.presentationStatus.severity)
@@ -754,15 +1408,15 @@ struct DesktopInspector: View {
             if let observed = warning?.eventDetail?.lastObserved {
                 Text(observed, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
-            if !showsPodTroubleshooting {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) { podAttentionActions(container) }.fixedSize(horizontal: true, vertical: false)
-                    VStack(alignment: .leading, spacing: 6) { podAttentionActions(container) }
-                }
+            Button(studioText("查看事件")) { revealPodEvents(proxy) }.buttonStyle(.link)
+            if let container, container.restarts > 0, workspace.canOpenLog(row) {
+                Button(studioText("查看上次日志")) { workspace.openLog(row, container: container.name, previous: true) }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("desktopInspectorOpenPreviousPodLog")
             }
             if let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: warning) {
                 DisclosureGroup(isExpanded: $showsPodTroubleshooting) {
-                    podTroubleshooting(guide)
+                    podTroubleshooting(guide, proxy: proxy)
                         .padding(.top, 8)
                 } label: {
                     Text(studioText("查看排查步骤")).font(.callout.weight(.semibold))
@@ -776,29 +1430,20 @@ struct DesktopInspector: View {
         .accessibilityIdentifier("desktopPodRecentWarning")
     }
 
-    @ViewBuilder private func podAttentionActions(_ container: PodResult.Container?) -> some View {
-        if canOpenLog, let container, container.restarts > 0 {
-            Button(studioText("查看上次日志")) { inspectLog(container: container.name, previous: true) }.buttonStyle(.link)
-        }
-        Button(studioText("查看事件")) { workspace.inspectorTab = .events }.buttonStyle(.link)
-    }
-
-    private func podTroubleshooting(_ guide: DesktopPodTroubleshooting) -> some View {
+    private func podTroubleshooting(_ guide: DesktopPodTroubleshooting, proxy: ScrollViewProxy) -> some View {
         let instructions = guide.instructions
         return VStack(alignment: .leading, spacing: 12) {
             troubleshootingStep("这意味着什么", instructions.meaning)
             VStack(alignment: .leading, spacing: 4) {
                 troubleshootingStep("先查哪里", instructions.firstCheck)
                 switch guide.check {
-                case .previousLog(let container) where canOpenLog:
-                    Button(studioText("查看上次日志")) { inspectLog(container: container, previous: true) }
                 case .containers(let container):
                     Button(studioText("查看容器详情")) {
                         podContainerExpansion[container] = true
-                        workspace.inspectorTab = .containers
+                        proxy.scrollTo(PodSection.resources, anchor: .top)
                     }
                 default:
-                    Button(studioText("查看事件")) { workspace.inspectorTab = .events }
+                    Button(studioText("查看事件")) { revealPodEvents(proxy) }
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -818,159 +1463,345 @@ struct DesktopInspector: View {
         }
     }
 
-    @ViewBuilder private var podContainers: some View {
-        if let pod = row.pod, !pod.containers.isEmpty {
+    private func podContainerCard(_ container: PodResult.Container) -> some View {
+        let resources = row.containerResources[container.name]
+        return VStack(alignment: .leading, spacing: 7) {
+            DisclosureGroup(isExpanded: Binding(get: {
+                podContainerExpansion[container.id] ?? (container.presentationStatus.severity == .failure)
+            }, set: { podContainerExpansion[container.id] = $0 })) {
+                containerOverview(container).padding(.top, 6)
+            } label: {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        podContainerName(container)
+                        Spacer(minLength: 0)
+                        podContainerState(container)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 4) {
+                        podContainerName(container)
+                        podContainerState(container)
+                    }
+                }
+            }
+            let usage = podMetric?.containers.first { $0.name == container.name }?.usage
+            resourceBudget(resources?.requests ?? .init(), limits: resources?.limits ?? .init(), usage: usage)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.well.opacity(0.55), in: .rect(cornerRadius: 7))
+    }
+
+    private func podContainerName(_ container: PodResult.Container) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(container.name).fontWeight(.semibold).lineLimit(2).truncationMode(.middle).help(container.name)
+            Text(container.role).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func resourceBudget(_ requests: DesktopCompute, limits: DesktopCompute, usage: DesktopCompute? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            podCaption(studioText("资源请求"), budgetDescription(requests, usage: usage))
+            podCaption(studioText("资源限制"), budgetDescription(limits, usage: usage))
+        }
+    }
+
+    private func budgetDescription(_ budget: DesktopCompute, usage: DesktopCompute?) -> String {
+        let title = budget.title
+        guard !title.isEmpty else { return studioText("未配置") }
+        let ratio = usage?.percentages(of: budget) ?? ""
+        return ratio.isEmpty ? title : "\(title) (\(ratio))"
+    }
+
+    private var batchDisplayTime: DesktopBatchDisplayTime {
+        .init(timeZone: workbench.batchDisplayTimeZone(for: connection), locale: locale)
+    }
+
+    private var batchHeader: some View {
+        let kind = row.reference.kind
+        let cron = kind == .cronjobs
+        let tint = cron ? palette.configuration : palette.reference
+        let scope = [cron ? "CronJob" : "Job", row.namespace, connection.context.name].joined(separator: " / ")
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: cron ? "calendar" : "checklist")
+                    .font(.system(size: 18, weight: .medium)).foregroundStyle(tint)
+                    .frame(width: 40, height: 40)
+                    .background(tint.opacity(0.12), in: .rect(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    resourceTitle
+                    Text(scope).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(scope)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                locateResourceButton
+                resourceActions
+            }
+            if let timing = row.cronTiming {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { cronScheduleControls }.fixedSize()
+                    VStack(alignment: .leading, spacing: 6) { cronScheduleControls }
+                }
+                if workspace.compactResourceLayout || !isListSelection {
+                    DesktopBatchTimeZonePicker(workbench: workbench, connection: connection)
+                        .id(DesktopContextKey(connection))
+                }
+                cronTimeSummary(timing)
+            } else if let job = row.jobRun {
+                headerStatus
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 82), alignment: .topLeading)], spacing: 6) {
+                    jobMetric("完成数", value: job.completion, status: .succeeded)
+                    jobMetric("活动 Pod", value: (job.active ?? 0).formatted(), status: .running)
+                    jobMetric("失败 Pod", value: (job.failed ?? 0).formatted(), status: .failed)
+                }
+            }
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopBatchInspectorHeader")
+    }
+
+    @ViewBuilder private var cronScheduleControls: some View {
+        DesktopCronScheduleSwitch(workspace: workspace, row: row, connection: connection)
+        if isListSelection {
+            Button { workspace.presentResourceMutation(.triggerCronJob, for: row) } label: {
+                Label(studioText("立即执行…"), systemImage: ResourceMutation.triggerCronJob.icon)
+            }
+            .buttonStyle(.bordered)
+            .tint(palette.reference)
+            .disabled(workspace.readOnly || row.reference.uid == nil || workspace.resourceMutation != nil)
+            .accessibilityIdentifier("desktopCronJobRunNow")
+        }
+    }
+
+    private func cronTimeSummary(_ timing: DesktopCronJobTiming) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 146), alignment: .topLeading)], spacing: 6) {
+            DesktopCronNextTime(timing: timing, time: batchDisplayTime, compact: false,
+                               unverified: workspace.unverifiedCronSchedules.contains(row.reference))
+            DesktopCronRecentTime(latest: cronHistory?.latest(for: timing), time: batchDisplayTime,
+                                  compact: false, issue: cronHistoryIssue)
+                .accessibilityIdentifier("desktopCronJobLastStart")
+        }
+    }
+
+    private enum BatchAnchor: Hashable { case relations, events, raw }
+
+    private var batchOverview: some View {
+        ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(pod.containers) { container in
-                        DisclosureGroup(isExpanded: Binding(get: {
-                            podContainerExpansion[container.id] ?? (container.presentationStatus.severity == .failure)
-                        }, set: { podContainerExpansion[container.id] = $0 })) {
-                            containerOverview(container).padding(.top, 6)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "shippingbox").foregroundStyle(palette.muted).accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(container.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle).help(container.name)
-                                    Text(container.role).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                                podContainerState(container)
+                VStack(alignment: .leading, spacing: 14) {
+                    if let timing = row.cronTiming {
+                        if case .job(let latest) = cronHistory?.latest(for: timing), latest.batchStatus != .succeeded {
+                            if latest.batchStatus == .failed || latest.jobRun?.failureTarget == true {
+                                batchFailure(latest, latestRun: true)
+                            } else {
+                                cronRunLink(latest)
                             }
                         }
-                        .padding(.vertical, 5)
-                        if container.id != pod.containers.last?.id { Divider() }
+                        workloadSection(.parameters, title: "调度设置", symbol: "calendar") { cronSettings(timing) }
+                        workloadSection(.history, title: "执行记录", symbol: "clock.arrow.circlepath") { cronRuns }
+                            .id(BatchAnchor.relations)
+                            .accessibilityIdentifier("desktopBatchRunHistory")
+                    } else if let job = row.jobRun {
+                        if row.batchStatus == .failed || (row.batchStatus != .succeeded && job.failureTarget) {
+                            batchFailure(row, latestRun: false)
+                        }
+                        jobExecutionTime(job)
+                        workloadSection(.relations, title: "关联 Pods", symbol: "shippingbox") { batchPodLinks }
+                            .id(BatchAnchor.relations)
+                            .accessibilityIdentifier("desktopBatchPods")
+                        workloadSection(.parameters, title: "来源及配置", symbol: "point.3.connected.trianglepath.dotted") {
+                            field(studioText("来源"), row.jobSource)
+                            if let owner = row.owner {
+                                resourceLink(studioText(owner.kind == .cronjobs ? "上级 CronJob" : "上级资源"), target: owner)
+                            }
+                            if let images = nonemptyList(job.images) { field(studioText("容器镜像"), images) }
+                        }
                     }
+                    batchEvents.id(BatchAnchor.events)
+                    if !row.labels.isEmpty || !row.annotations.isEmpty {
+                        workloadSection(.metadata, title: "标签与注解", symbol: "tag") {
+                            metadataFields("Labels", row.labels)
+                            metadataFields("Annotations", row.annotations)
+                        }
+                    }
+                    batchRawOutput.id(BatchAnchor.raw)
                 }
-                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                .background { workloadScrollTracker(contentReady: request.usesBatchRuns
+                    ? cronHistory != nil || cronHistoryIssue != nil : loaded?.request == request) }
             }
-            .accessibilityIdentifier("desktopPodContainers")
-        } else {
-            ContentUnavailableView(studioText("暂无容器"), systemImage: "shippingbox")
+            .accessibilityIdentifier("desktopBatchInspectorDetails")
+            .onChange(of: workspace.inspectorTab, initial: true) { _, target in
+                switch target {
+                case .events:
+                    workloadState.openSections.insert(.events)
+                    proxy.scrollTo(BatchAnchor.events, anchor: .top)
+                case .relations:
+                    workloadState.openSections.insert(row.reference.kind == .cronjobs ? .history : .relations)
+                    proxy.scrollTo(BatchAnchor.relations, anchor: .top)
+                case .yaml, .describe:
+                    workloadState.output = target
+                    workloadState.openSections.insert(.raw)
+                    proxy.scrollTo(BatchAnchor.raw, anchor: .top)
+                default: return
+                }
+                workspace.inspectorTab = .overview
+            }
         }
     }
 
-    private func cronJobOverview(_ timing: DesktopCronJobTiming) -> some View {
-        let cadence = timing.refreshInterval
-        let now = Date.now.timeIntervalSince1970
-        let tick = Date(timeIntervalSince1970: floor(now / cadence) * cadence)
-        let format = Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale, timeZone: timing.timeZone ?? .gmt)
-            .timeZone(.specificName(.short))
-        let history = cronHistory
-        return VStack(alignment: .leading, spacing: 14) {
-            TimelineView(.periodic(from: tick, by: cadence)) { _ in
-                let next = timing.nextScheduled(after: .now)
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(studioText("下次预计调度"), systemImage: "clock")
-                        .font(.caption.weight(.semibold)).foregroundStyle(palette.configuration)
-                    Text(next?.formatted(format) ?? studioText(timing.suspended ? "调度已暂停" : "无法计算下次执行时间"))
-                        .font(.title3.weight(.semibold)).monospacedDigit()
-                        .accessibilityIdentifier("desktopCronJobNextSchedule")
-                    if let timeZone = timing.timeZoneName {
-                        Text(timeZone).font(.caption).foregroundStyle(.secondary)
-                    } else if next != nil && timing.estimatesInUTC {
-                        Text(studioText("未设置调度时区，按 UTC 估算。"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+    private func cronSettings(_ timing: DesktopCronJobTiming) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if !timing.expression.isEmpty { field(studioText("调度表达式"), timing.expression).monospaced() }
+            if let zone = timing.timeZoneName { field(studioText("调度时区"), zone) }
+            if case .cronJob(let schedule) = row.workloadDetails {
+                field(studioText("运行中 Job"), (schedule.active ?? 0).formatted()).monospacedDigit()
+                field(studioText("并发策略"), schedule.concurrencyPolicy ?? "Allow")
+                field(studioText("历史保留"), studioText("成功 \(schedule.successfulHistoryLimit.formatted()) 条 · 失败 \(schedule.failedHistoryLimit.formatted()) 条"))
+                if let successful = schedule.lastSuccessful {
+                    field(studioText("最近一次成功"), batchDisplayTime.full(successful)).monospacedDigit()
                 }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                .background(palette.configuration.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
             }
-            if isListSelection {
-                Button { workspace.presentResourceMutation(.triggerCronJob, for: row) } label: {
-                    Label(studioText("立即执行…"), systemImage: ResourceMutation.triggerCronJob.icon)
-                        .foregroundStyle(palette.filledText)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.reference)
-                .disabled(workspace.readOnly || row.reference.uid == nil)
-                .accessibilityIdentifier("desktopCronJobRunNow")
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle(studioText("调度计划"), symbol: "calendar")
-                if !timing.expression.isEmpty { field(studioText("调度表达式"), timing.expression).monospaced() }
-                if case .cronJob(let schedule) = row.workloadDetails {
-                    field(studioText("运行中 Job"), (schedule.active ?? 0).formatted()).monospacedDigit()
-                    field(studioText("并发策略"), schedule.concurrencyPolicy ?? "Allow")
-                    field(studioText("历史保留"), studioText("成功 \(schedule.successfulHistoryLimit.formatted()) 条 · 失败 \(schedule.failedHistoryLimit.formatted()) 条"))
-                    if let successful = schedule.lastSuccessful {
-                        field(studioText("最近一次成功"), successful.formatted(format)).monospacedDigit()
-                    }
-                }
-                if let started = history?.lastStarted {
-                    field(studioText("最近一次 Job 启动"), started.formatted(format)).monospacedDigit()
-                        .accessibilityIdentifier("desktopCronJobLastStart")
-                }
-                field(studioText("最近一次调度"), timing.lastScheduled?.formatted(format) ?? studioText("暂无调度记录"))
+            if let scheduled = timing.lastScheduled {
+                field(studioText("最近一次调度"), batchDisplayTime.full(scheduled))
                     .monospacedDigit().accessibilityIdentifier("desktopCronJobLastSchedule")
-                if let manual = history?.lastManuallyTriggered {
-                    field(studioText("最近一次手动触发"), manual.formatted(format)).monospacedDigit()
-                }
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    sectionTitle(studioText("最近执行"), symbol: "clock.arrow.circlepath")
-                    Spacer()
-                    Button(studioText("查看记录")) { workspace.inspectorTab = .relations }.buttonStyle(.link)
-                }
-                cronRuns(history, limit: 3)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var cachedCronRuns: [DesktopResourceRow]? {
-        isListSelection ? workspace.batchRuns(for: row.reference, in: connection) : nil
     }
 
     private var cronHistory: DesktopResourceRelations.CronJobRunHistory? {
-        cachedCronRuns.map { .init(runs: $0) } ?? activeContent?.cronJobRunHistory
-    }
-
-    private var batchRelations: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle(studioText("当前保留的记录"), symbol: "clock.arrow.circlepath")
-                cronRuns(cronHistory)
-            }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        if request.usesBatchRuns { return workspace.batchRunHistory(for: row.reference, in: connection) }
+        guard let content = activeContent, !content.isPreview, content.request.lastCronSchedule == row.cronTiming?.lastScheduled else {
+            return nil
         }
-        .accessibilityIdentifier("desktopBatchRunHistory")
+        return content.cronJobRunHistory
     }
 
-    @ViewBuilder private func cronRuns(_ history: DesktopResourceRelations.CronJobRunHistory?, limit: Int = .max) -> some View {
-        if let history {
+    private var cronHistoryIssue: String? {
+        request.usesBatchRuns ? workspace.batchJobHistoryIssue : activeContent?.error
+    }
+
+    @ViewBuilder private var cronRuns: some View {
+        if let history = cronHistory {
             if history.runs.isEmpty { Text(studioText("暂无保留的执行记录")).foregroundStyle(.secondary) }
-            ForEach(history.runs.prefix(limit)) { run in
-                let timestamp = run.jobRun?.started ?? DesktopCronJobTiming.timestamp(run.created)
-                let format = Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale,
-                                              timeZone: row.cronTiming?.timeZone ?? .current)
-                Button {
-                    workspace.inspectBatchRelation(run.reference, from: row.reference, in: connection)
-                } label: {
-                    HStack(spacing: 8) {
-                        if let status = run.batchStatus { DesktopBatchStatusGlyph(status: status) }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(run.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                            Text([run.jobSource, timestamp?.formatted(format)].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 3)
-                        if let job = run.jobRun, let duration = jobDuration(job) {
-                            Text(duration).font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.vertical, 5).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).help(run.name)
-                .accessibilityIdentifier("desktopBatchRun-" + run.id)
-            }
-        } else if let issue = activeContent?.error {
+            ForEach(history.runs) { cronRunLink($0) }
+        } else if let issue = cronHistoryIssue {
             errorLabel(issue)
         } else {
             ProgressView(studioText("正在读取…")).controlSize(.small)
+        }
+    }
+
+    private func openCronRun(_ run: DesktopResourceRow, events: Bool = false) {
+        workspace.inspectRelation(run.reference, from: row.reference, in: connection)
+        if events && workspace.relationInspection?.target == run.reference {
+            workspace.inspectorTab = .events
+        }
+    }
+
+    private func cronRunLink(_ run: DesktopResourceRow) -> some View {
+        let started = run.jobRun?.started
+        let time = started ?? DesktopCronJobTiming.timestamp(run.created)
+        let detail = time.map { (started == nil ? studioText("创建于") + " " : "") + batchDisplayTime.full($0) }
+        return Button { openCronRun(run) } label: {
+            HStack(spacing: 8) {
+                if let status = run.batchStatus { DesktopBatchStatusGlyph(status: status, showsTitle: true) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(run.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    Text([run.jobSource, detail].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 3)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
+                    .accessibilityHidden(true)
+            }
+            .padding(8).background(.quaternary.opacity(0.40), in: .rect(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help(run.name)
+        .accessibilityIdentifier("desktopBatchRun-" + run.id)
+    }
+
+    private func batchFailure(_ run: DesktopResourceRow, latestRun: Bool) -> some View {
+        let failed = run.batchStatus == .failed
+        let tint = failed ? palette.critical : palette.warning
+        let title: StudioMessage = failed ? (latestRun ? "最近执行失败" : "Job 失败") : "失败收尾中"
+        let reason = run.jobRun?.failureReason
+        let message = run.jobRun?.failureMessage
+        return VStack(alignment: .leading, spacing: 6) {
+            Label(studioText(title), systemImage: failed ? "xmark.octagon" : "exclamationmark.triangle")
+                .font(.callout.weight(.semibold)).foregroundStyle(tint)
+            if latestRun {
+                Text(run.name).font(.callout.weight(.medium)).textSelection(.enabled)
+            }
+            if let reason, !reason.isEmpty { Text(reason).font(.callout.monospaced()).textSelection(.enabled) }
+            if let message, !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
+            if reason?.isEmpty != false && message?.isEmpty != false {
+                Text(studioText("控制器未提供失败原因")).font(.callout).foregroundStyle(.secondary)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { batchFailureActions(run, latestRun: latestRun) }.fixedSize()
+                VStack(alignment: .leading, spacing: 5) { batchFailureActions(run, latestRun: latestRun) }
+            }
+            .buttonStyle(.link)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+        .background(tint.opacity(0.12), in: .rect(cornerRadius: 8))
+        .accessibilityIdentifier(latestRun ? "desktopCronLatestJobFailure" : "desktopBatchJobFailure")
+    }
+
+    @ViewBuilder private func batchFailureActions(_ run: DesktopResourceRow, latestRun: Bool) -> some View {
+        if latestRun {
+            Button(studioText("查看 Job")) { openCronRun(run) }
+            Button(studioText("查看该 Job 的事件")) { openCronRun(run, events: true) }
+        } else {
+            Button(studioText("查看事件")) { workspace.inspectorTab = .events }
+            Button(studioText("关联 Pods")) { workspace.inspectorTab = .relations }
+        }
+    }
+
+    @ViewBuilder private var batchPodLinks: some View {
+        if let content = activeContent, content.request.jobPods {
+            if let issue = content.jobPodsError { errorLabel(issue) }
+            else if content.jobPods.isEmpty { emptyInventory("暂无关联 Pod", preview: content.isPreview) }
+            ForEach(content.jobPods) { pod in
+                Button { workspace.inspectRelation(pod.reference, from: row.reference, in: connection) } label: {
+                    HStack(spacing: 8) {
+                        Text(pod.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        StudioStatusLabel(pod.presentationStatus)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.reference)
+                    }
+                    .padding(8).background(.quaternary.opacity(0.40), in: .rect(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(pod.name)
+                .accessibilityIdentifier("desktopBatchPod-" + pod.id)
+            }
+        } else {
+            ProgressView(studioText("正在读取…")).controlSize(.small)
+        }
+    }
+
+    private var batchEvents: some View {
+        @Bindable var state = workloadState
+        return workloadSection(.events, title: row.reference.kind == .cronjobs ? "CronJob 事件" : "Job 事件",
+                               symbol: "clock.arrow.circlepath") {
+            inlineEventTimeline(warningsOnly: $state.warningsOnly, expandedEvents: $state.expandedEvents)
+        }
+    }
+
+    private var batchRawOutput: some View {
+        @Bindable var state = workloadState
+        return workloadSection(.raw, title: "原始输出", symbol: "doc.text") {
+            formatPicker(tabs: [.yaml, .describe], selection: $state.output, identifier: "desktopInspectorOutputFormat")
+            if state.openSections.contains(.raw) {
+                DesktopInspectorRawOutput(connection: connection, target: row.reference, format: state.output,
+                                          revision: request.revision, inventoryIdentity: request.inventoryIdentity,
+                                          isAuthorized: workspace.inventoryAccess.authenticationIssue == nil, copy: copy)
+                    .frame(height: 280, alignment: .topLeading)
+            }
         }
     }
 
@@ -979,39 +1810,8 @@ struct DesktopInspector: View {
         else { Text(studioText(title)).foregroundStyle(.secondary) }
     }
 
-    private var batchPods: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle(studioText("关联 Pods"), symbol: "shippingbox")
-                if let content = activeContent {
-                    if let issue = content.error { errorLabel(issue) }
-                    else if content.jobPods.isEmpty { emptyInventory("暂无关联 Pod", preview: content.isPreview) }
-                    ForEach(content.jobPods) { pod in
-                        Button { workspace.inspectRelation(pod.reference, from: row.reference, in: connection) } label: {
-                            HStack(spacing: 8) {
-                                Text(pod.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                StudioStatusLabel(pod.presentationStatus)
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.reference)
-                            }
-                            .padding(8).background(.quaternary.opacity(0.40), in: .rect(cornerRadius: 6))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).help(pod.name)
-                        .accessibilityIdentifier("desktopBatchPod-" + pod.id)
-                    }
-                } else {
-                    ProgressView(studioText("正在读取…")).controlSize(.small)
-                }
-            }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityIdentifier("desktopBatchPods")
-    }
-
     @ViewBuilder private var overviewSummary: some View {
-        if !row.status.isEmpty || !row.summary.isEmpty
-            || row.reference.kind == .namespaces || row.reference.kind == .deployments {
+        if !row.status.isEmpty || !row.summary.isEmpty || row.reference.kind == .namespaces {
             VStack(alignment: .leading, spacing: 8) {
                 if let progress = row.workloadProgress {
                     workloadCounts(progress)
@@ -1023,41 +1823,21 @@ struct DesktopInspector: View {
                     field(studioText("可用端点"), available ?? "—", color: available == nil ? palette.muted : palette.network)
                         .monospacedDigit()
                 }
-                if row.reference.kind == .deployments, row.reference.uid != nil {
-                    Button(studioText("查看关联 Pods")) { workspace.showPods(for: row.reference) }.buttonStyle(.link)
-                }
                 if row.reference.kind == .namespaces {
+                    let name = row.reference.name
+                    let canSelect = workspace.canSelectNamespace(name)
                     Button(studioText("使用此命名空间")) {
-                        workspace.setNamespace(.named(row.reference.name))
+                        guard workspace.setNamespace(.named(name)) else { return }
                         workspace.setKind(.pods)
                     }
                     .buttonStyle(.link)
+                    .disabled(!canSelect)
+                    .help(canSelect ? "" : studioText("此命名空间不在当前 Context 的配置中。"))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
-        }
-    }
-
-    private var podSummary: some View {
-        VStack(spacing: 7) {
-            Divider()
-            HStack(alignment: .top, spacing: 10) {
-                podMetricValue(studioText("容器就绪")) {
-                    Text(row.ready.isEmpty || DesktopPodState(row) == .completed ? "—" : row.ready)
-                }
-                podMetricValue(studioText("重启次数")) {
-                    Text(row.restarts.formatted()).foregroundStyle(row.restarts > 0 ? palette.warning : palette.ink)
-                }
-                podMetricValue(studioText("存续时间")) {
-                    if let created = DesktopCronJobTiming.timestamp(row.created) {
-                        Text(created, format: .relative(presentation: .numeric, unitsStyle: .abbreviated).locale(locale))
-                            .help(created.formatted())
-                    } else { Text("—") }
-                }
-            }
-            Divider()
         }
     }
 
@@ -1082,47 +1862,32 @@ struct DesktopInspector: View {
 
     @ViewBuilder private func workloadOverview(_ details: DesktopWorkloadDetails) -> some View {
         switch details {
-        case .deployment(let rollout):
-            workloadCallout
-            workloadOverviewLayout {
-                workloadProgressPanel
-                VStack(alignment: .leading, spacing: 12) {
-                    deploymentRevisions
-                    workloadFacts(studioText("发布配置"), symbol: "slider.horizontal.3", fields: [
-                        (studioText("更新策略"), rollout.strategy),
-                        (studioText("最大额外副本"), rollout.maxSurge),
-                        (studioText("最大不可用副本"), rollout.maxUnavailable),
-                        (studioText("容器镜像"), nonemptyList(rollout.images))
-                    ])
-                    if isListSelection, row.reference.uid != nil {
-                        Button(studioText("查看关联 Pods")) { workspace.showPods(for: row.reference) }.buttonStyle(.link)
-                    }
-                }
-            }
         case .replicaSet(let template):
             workloadCallout
+            workloadProgressPanel
+            workloadPodsSection()
             workloadOverviewLayout {
-                workloadProgressPanel
-                VStack(alignment: .leading, spacing: 12) {
-                    replicaController
-                    replicaPods(preview: true)
-                    workloadFacts(studioText("Pod 模板"), symbol: "square.on.square", fields: [
-                        (studioText("标签选择器"), nonemptyList(template.selectors)),
-                        (studioText("容器镜像"), nonemptyList(template.images))
-                    ])
+                replicaController
+                workloadPanel {
+                    sectionTitle(studioText("Pod 模板"), symbol: "square.on.square")
+                    if let images = nonemptyList(template.images) { field(studioText("容器镜像"), images) }
+                    if let selector = nonemptyList(template.selectors) { field(studioText("标签选择器"), selector) }
+                    if template.images.isEmpty && template.selectors.isEmpty { Text("—").foregroundStyle(.secondary) }
                 }
+                .accessibilityIdentifier("desktopReplicaSetTemplate")
             }
+            replicaRecentEvents
         case .job(let job):
-            batchJobOverview(job)
-        case .cronJob:
+            jobExecutionTime(job)
+        case .deployment, .cronJob:
             EmptyView()
         }
     }
 
     private func workloadOverviewLayout<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        let layout = width >= 700 ? AnyLayout(HStackLayout(alignment: .top, spacing: 14))
-            : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-        return layout(content)
+        let column = GridItem(.flexible(minimum: 0), spacing: 14, alignment: .topLeading)
+        return LazyVGrid(columns: Array(repeating: column, count: width >= 700 ? 2 : 1),
+                         alignment: .leading, spacing: 12, content: content)
     }
 
     @ViewBuilder private var workloadCallout: some View {
@@ -1142,16 +1907,11 @@ struct DesktopInspector: View {
 
     @ViewBuilder private var workloadProgressPanel: some View {
         if let progress = row.workloadProgress {
-            let deployment = row.reference.kind == .deployments
             workloadPanel {
-                sectionTitle(studioText(deployment ? "发布进度" : "副本概况"), symbol: "waveform.path")
-                if deployment, let current = progress.current {
-                    Text(studioText("当前 \(current.formatted()) 个副本")).font(.caption).foregroundStyle(.secondary)
-                }
+                sectionTitle(studioText("副本概况"), symbol: "waveform.path")
                 let fields: [(String, Int?, Color)] = [
                     (studioText("目标"), progress.desired, palette.ink),
-                    (studioText(deployment ? "已更新" : "当前"), deployment ? progress.updated : progress.current,
-                     deployment ? palette.configuration : palette.ink),
+                    (studioText("当前"), progress.current, palette.ink),
                     (studioText("就绪"), progress.ready, palette.ink),
                     (studioText("可用"), progress.available, palette.positive)
                 ]
@@ -1201,8 +1961,7 @@ struct DesktopInspector: View {
     }
 
     private var deploymentRevisions: some View {
-        workloadPanel {
-            sectionTitle(studioText("管理的 ReplicaSet"), symbol: "point.3.connected.trianglepath.dotted")
+        podSection(studioText("管理的 ReplicaSet"), symbol: "point.3.connected.trianglepath.dotted") {
             if let content = activeContent {
                 let revisions = DesktopDeploymentRevisions(deployment: row, replicas: content.relations.workloadChildren)
                 if let issue = content.error ?? content.relations.issue { errorLabel(issue) }
@@ -1211,12 +1970,9 @@ struct DesktopInspector: View {
                 }
                 ForEach(revisions.active) { replica in workloadRelation(replica, deployment: row) }
                 if !revisions.history.isEmpty {
-                    DisclosureGroup(isExpanded: $showsWorkloadHistory) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            ForEach(revisions.history) { replica in workloadRelation(replica, deployment: row) }
-                        }.padding(.top, 5)
-                    } label: {
-                        Text(studioText("历史修订") + " · " + revisions.history.count.formatted()).font(.callout)
+                    LazyVStack(alignment: .leading, spacing: 5) {
+                        sectionTitle(studioText("历史修订") + " · " + revisions.history.count.formatted())
+                        ForEach(revisions.history) { replica in workloadRelation(replica, deployment: row) }
                     }
                     .accessibilityIdentifier("desktopDeploymentRevisionHistory")
                 }
@@ -1243,25 +1999,118 @@ struct DesktopInspector: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .accessibilityIdentifier("desktopReplicaSetController")
     }
 
-    private func replicaPods(preview: Bool) -> some View {
-        workloadPanel {
-            sectionTitle(studioText("关联 Pods"), symbol: "shippingbox")
-            if let content = activeContent {
-                let pods = content.relations.workloadChildren
-                if let issue = content.error ?? content.relations.issue { errorLabel(issue) }
-                else if pods.isEmpty { emptyInventory("没有关联资源", preview: content.isPreview).font(.caption) }
-                ForEach(preview ? Array(pods.prefix(2)) : pods) { pod in workloadRelation(pod) }
-                if preview && pods.count > 2 {
-                    Button(studioText("查看全部 \(pods.count.formatted()) 个 Pod")) { workspace.inspectorTab = .relations }
-                        .buttonStyle(.link)
+    private func workloadPodsSection(preview: Bool = true) -> some View {
+        let content = activeContent
+        let pods = isDeployment ? content?.deploymentPods : content?.relations.workloadChildren
+        let issue = content?.error ?? content?.relations.issue ?? content?.deploymentPodsError
+        return VStack(alignment: .leading, spacing: 7) {
+            if isDeployment { Divider() }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                let title = studioText("关联 Pods")
+                sectionTitle(isDeployment && pods != nil ? title + " · " + (pods?.count ?? 0).formatted() : title,
+                             symbol: "shippingbox")
+                Spacer(minLength: 0)
+                if workspace.showsResource(.pods), row.reference.uid?.isEmpty == false {
+                    let action = isDeployment ? studioText("在资源列表中打开")
+                        : pods.map { studioText("查看全部 \($0.count.formatted()) 个 Pod") } ?? studioText("查看关联 Pods")
+                    Button(action) {
+                        workspace.showPods(for: row.reference, from: row.reference)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier(isDeployment ? "desktopDeploymentRelatedPods" : "desktopReplicaSetRelatedPods")
                 }
-            } else {
+            }
+            if let issue { errorLabel(issue) }
+            if let workloadLogError { errorLabel(workloadLogError) }
+            if let pods {
+                if pods.isEmpty && issue == nil { emptyInventory("暂无关联 Pod", preview: content?.isPreview == true).font(.caption) }
+                let sorted = DesktopResourceRelations.prioritizedPods(pods)
+                let replicas = isDeployment ? content?.relations.workloadChildren ?? [] : []
+                let revisions = Dictionary(replicas.compactMap { replica in
+                    replica.workloadRevision.map { (replica.reference, $0) }
+                }, uniquingKeysWith: { first, _ in first })
+                LazyVStack(alignment: .leading, spacing: 7) {
+                    ForEach(preview ? Array(sorted.prefix(5)) : sorted) { pod in
+                        workloadPodRow(pod, revision: pod.controllerOwner.flatMap { revisions[$0] })
+                    }
+                }
+            } else if issue == nil {
                 ProgressView(studioText("正在读取…")).controlSize(.small)
             }
         }
-        .accessibilityIdentifier("desktopReplicaSetPods")
+        .padding(isDeployment ? 0 : 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if !isDeployment { RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.36)) }
+        }
+        .accessibilityIdentifier(isDeployment ? "desktopDeploymentPods" : "desktopReplicaSetPods")
+    }
+
+    private func workloadPodRow(_ pod: DesktopResourceRow, revision: Int?) -> some View {
+        let enabled = workspace.showsResource(.pods) && pod.reference.uid?.isEmpty == false
+        let logIssue = workspace.sessionLaunchIssue(for: .init(connection: connection, resource: pod.reference),
+                                                   requiresWritableContext: false)
+        let canOpenLogs = enabled && logIssue == nil
+        let status = HStack(spacing: 6) {
+            DesktopPodStatusMark(state: .init(pod), detail: pod.presentationStatus.title, showsLabel: true)
+            if !pod.ready.isEmpty {
+                Text(pod.ready).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        let title = VStack(alignment: .leading, spacing: 2) {
+            Text(pod.name).lineLimit(isDeployment ? nil : 1).truncationMode(.middle).help(pod.name)
+                .fixedSize(horizontal: false, vertical: true)
+            if isDeployment, let revision {
+                Text(studioText("修订 #\(revision)")).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        let openPod = {
+            guard enabled, workspace.connection == connection else { return }
+            workspace.showPods(for: row.deploymentController ?? row.reference, selecting: pod.reference, from: row.reference)
+        }
+        let openLogs = {
+            guard canOpenLogs else { return }
+            workloadLogError = nil
+            workloadLogTarget = pod.reference
+        }
+        return HStack(spacing: 8) {
+            Button(action: openPod) {
+                Group {
+                    if width >= 520 {
+                        HStack(spacing: 8) {
+                            title.frame(maxWidth: .infinity, alignment: .leading)
+                            status
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) { title; status }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .highPriorityGesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { click in
+                switch click {
+                case .first where canOpenLogs: openLogs()
+                case .first, .second: openPod()
+                }
+            }, including: enabled ? .all : .none)
+            .accessibilityHint(canOpenLogs ? studioText("单击定位 Pod，双击查看日志") : "")
+            .accessibilityIdentifier("desktopWorkloadPod-" + pod.id)
+            Button(action: openLogs) {
+                Label(studioText("查看日志"), systemImage: "doc.text").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canOpenLogs)
+            .help(logIssue ?? studioText("查看日志"))
+            .accessibilityIdentifier("desktopWorkloadPodLogs-" + pod.id)
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(.quaternary.opacity(0.40), in: .rect(cornerRadius: 6))
     }
 
     private func workloadRelation(_ target: DesktopResourceRow, deployment: DesktopResourceRow? = nil) -> some View {
@@ -1269,7 +2118,14 @@ struct DesktopInspector: View {
         let tint = kind == .replicasets ? palette.network : palette.reference
         let revision = target.workloadRevision.map { "#" + String($0) }
         let role = deployment.flatMap { DesktopDeploymentRevisions.role(of: target, in: $0) }
-        return relationRow(target.reference, color: tint, subtitle: [role, revision, target.namespace].compactMap { $0 }.joined(separator: " · ")) {
+        let images: String? = if case .replicaSet(let template) = target.workloadDetails {
+            template.images.isEmpty ? nil : template.images.map { PodImageReference($0)?.compactName ?? $0 }.joined(separator: ", ")
+        } else { nil }
+        let revisionLabel = [role, revision].compactMap { $0 }.joined(separator: " ")
+        let scope = kind == .replicasets && deployment != nil ? images : target.namespace
+        return relationRow(target.reference, color: tint,
+                           subtitle: [revisionLabel, scope ?? ""].filter { !$0.isEmpty }.joined(separator: " · "),
+                           lineLimit: deployment == nil ? 2 : nil) {
             if kind == .replicasets {
                 if let progress = target.workloadProgress {
                     Text(progress.readiness).font(.caption.monospacedDigit())
@@ -1288,45 +2144,12 @@ struct DesktopInspector: View {
             .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated).locale(locale))
     }
 
-    private func batchJobOverview(_ job: DesktopWorkloadDetails.JobRun) -> some View {
-        let format = Date.FormatStyle(date: .abbreviated, time: .standard, locale: locale).timeZone(.specificName(.short))
-        return VStack(alignment: .leading, spacing: 14) {
-            if row.batchStatus == .failed || job.failureReason != nil || job.failureMessage != nil {
-                let tint = row.batchStatus == .failed ? palette.critical : palette.warning
-                VStack(alignment: .leading, spacing: 5) {
-                    Label(job.failureReason ?? studioText(row.batchStatus == .failed ? "Job 失败" : "收尾中"), systemImage: "exclamationmark.octagon")
-                        .font(.callout.weight(.semibold)).foregroundStyle(tint)
-                    if let message = job.failureMessage, !message.isEmpty {
-                        Text(message).font(.callout).textSelection(.enabled)
-                    }
-                    Button(studioText("查看事件")) { workspace.inspectorTab = .events }.buttonStyle(.link)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(9)
-                .background(tint.opacity(0.12), in: .rect(cornerRadius: 7))
-                .accessibilityIdentifier("desktopBatchJobFailure")
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                sectionTitle(studioText("执行结果"), symbol: "checklist")
-                HStack(alignment: .top, spacing: 6) {
-                    jobMetric("完成数", value: job.completion, status: .succeeded)
-                    jobMetric("运行中 Pod", value: (job.active ?? 0).formatted(), status: .running)
-                    jobMetric("失败 Pod", value: (job.failed ?? 0).formatted(), status: .failed)
-                }
-            }
-            workloadFacts(studioText("执行时间"), symbol: "clock", fields: [
-                (studioText("开始时间"), job.started?.formatted(format) ?? studioText("尚未启动")),
-                (studioText("完成时间"), job.finished?.formatted(format) ?? "—"),
-                (studioText("持续时间"), jobDuration(job) ?? "—")
-            ])
-            VStack(alignment: .leading, spacing: 7) {
-                sectionTitle(studioText("来源及配置"), symbol: "point.3.connected.trianglepath.dotted")
-                field(studioText("来源"), row.jobSource)
-                if let owner = row.owner {
-                    resourceLink(studioText(owner.kind == .cronjobs ? "上级 CronJob" : "上级资源"), target: owner)
-                }
-                if let images = nonemptyList(job.images) { field(studioText("容器镜像"), images) }
-            }
-        }
+    private func jobExecutionTime(_ job: DesktopWorkloadDetails.JobRun) -> some View {
+        workloadFacts(studioText("执行时间"), symbol: "clock", fields: [
+            (studioText("开始时间"), job.started.map(batchDisplayTime.full) ?? studioText("启动时间未记录")),
+            (studioText("完成时间"), job.finished.map(batchDisplayTime.full) ?? "—"),
+            (studioText("持续时间"), jobDuration(job) ?? "—")
+        ])
     }
 
     private func jobMetric(_ label: String, value: String, status: DesktopBatchStatus) -> some View {
@@ -1434,15 +2257,27 @@ struct DesktopInspector: View {
             field(studioText("重启次数"), container.restarts.formatted())
             if let termination = container.termination { field(studioText("退出记录"), termination) }
             if let usage { Text(usage.title).monospacedDigit() }
-            if let resources = row.containerResources[container.name] {
-                containerBudget(studioText("资源请求"), budget: resources.requests, usage: usage)
-                containerBudget(studioText("资源限制"), budget: resources.limits, usage: usage)
+            if workspace.canOpenLog(row) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { containerLogActions(container) }.fixedSize()
+                    VStack(alignment: .leading, spacing: 5) { containerLogActions(container) }
+                }
+                .buttonStyle(.link)
             }
-            if canOpenLog { containerActions(container) }
+            if isListSelection && !workspace.readOnly { containerActions(container) }
         }
         .font(.caption)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private func containerLogActions(_ container: PodResult.Container) -> some View {
+        Button(studioText("查看日志")) { workspace.openLog(row, container: container.name) }
+            .accessibilityIdentifier("desktopInspectorContainerLog-\(container.name)")
+        if container.restarts > 0 {
+            Button(studioText("查看上次日志")) { workspace.openLog(row, container: container.name, previous: true) }
+                .accessibilityIdentifier("desktopInspectorContainerPreviousLog-\(container.name)")
+        }
     }
 
     private func containerImageID(_ imageID: String?) -> some View {
@@ -1465,37 +2300,16 @@ struct DesktopInspector: View {
     }
 
     private func containerActions(_ container: PodResult.Container) -> some View {
-        HStack(spacing: 10) {
-            Button(studioText("查看日志")) { inspectLog(container: container.name) }
-                .buttonStyle(.link)
-            if container.restarts > 0 {
-                Button(studioText("上次日志")) { inspectLog(container: container.name, previous: true) }
-                    .buttonStyle(.link)
+        Menu {
+            ForEach(DesktopContainerOperation.allCases, id: \.self) { operation in
+                Button(operation.title) { workspace.presentContainer(operation, for: row, container: container.name) }
             }
-            if isListSelection && !workspace.readOnly {
-                Menu {
-                    ForEach(DesktopContainerOperation.allCases, id: \.self) { operation in
-                        Button(operation.title) { workspace.presentContainer(operation, for: row, container: container.name) }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden)
-                .help(studioText("容器操作"))
-                .accessibilityLabel(studioText("容器操作") + " · " + container.name)
-            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
         }
-    }
-
-    @ViewBuilder private func containerBudget(_ label: String, budget: DesktopCompute, usage: DesktopCompute?) -> some View {
-        let budgetTitle = budget.title
-        if !budgetTitle.isEmpty {
-            let ratio = usage?.percentages(of: budget) ?? ""
-            let summary = "\(label) · \(budgetTitle)"
-            let text = ratio.isEmpty ? summary : "\(summary) (\(ratio))"
-            Text(verbatim: text)
-                .foregroundStyle(.secondary).monospacedDigit()
-        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .help(studioText("容器操作"))
+        .accessibilityLabel(studioText("容器操作") + " · " + container.name)
     }
 
     private var relations: some View {
@@ -1507,10 +2321,9 @@ struct DesktopInspector: View {
                     }
                     .accessibilityIdentifier("desktopOpenXRay")
                 }
-                if row.reference.kind == .deployments { deploymentRevisions }
                 if row.reference.kind == .replicasets {
                     replicaController
-                    replicaPods(preview: false)
+                    workloadPodsSection(preview: false)
                 }
                 if let content = activeContent {
                     if !row.reference.kind.hasReplicaWorkbench, let issue = content.relations.issue ?? content.error { errorLabel(issue) }
@@ -1523,31 +2336,50 @@ struct DesktopInspector: View {
                     }
                     let links = content.relations.links.filter { link in
                         if row.reference.kind == .replicasets { return link.label != "上级资源" && link.label != "下级资源" }
-                        if row.reference.kind == .deployments { return link.label != "下级资源" }
                         return true
                     }
-                    let groups = Dictionary(grouping: links, by: \.label)
-                    ForEach(groups.keys.sorted {
-                        relationOrder($0) == relationOrder($1) ? $0 < $1 : relationOrder($0) < relationOrder($1)
-                    }, id: \.self) { label in
-                        let category = DesktopRelationCategory(label: label)
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label(relationGroupTitle(label), systemImage: category.symbol)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(category.color(in: palette))
-                                .accessibilityAddTraits(.isHeader)
-                            ForEach(groups[label] ?? []) { link in
-                                relationRow(link.target, color: category.color(in: palette))
-                            }
-                        }
-                    }
+                    relationGroups(links)
                 } else if !row.reference.kind.hasReplicaWorkbench {
                     ProgressView(studioText("正在读取…")).controlSize(.small)
                 }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background { replicaScrollTracker }
         }
         .accessibilityIdentifier("desktopRelations")
+    }
+
+    @ViewBuilder private var replicaScrollTracker: some View {
+        if row.reference.kind == .replicasets {
+            workloadScrollTracker(contentReady: activeContent.map { !$0.isPreview || $0.error != nil } ?? false)
+        }
+    }
+
+    private func workloadScrollTracker(contentReady: Bool) -> some View {
+        let state = workloadState
+        let tab = self.tab
+        return DesktopResourceScrollTracker(offset: state.scrollOffsets[tab], ready: contentReady, canClampOffset: true,
+                                            findsNearbyTable: false) { offset in
+            workspace.saveWorkloadInspectorScroll(offset, tab: tab, state: state)
+        }
+    }
+
+    private func relationGroups(_ links: [DesktopResourceRelation]) -> some View {
+        let groups = Dictionary(grouping: links, by: \.label)
+        return ForEach(groups.keys.sorted {
+            relationOrder($0) == relationOrder($1) ? $0 < $1 : relationOrder($0) < relationOrder($1)
+        }, id: \.self) { label in
+            let category = DesktopRelationCategory(label: label)
+            VStack(alignment: .leading, spacing: 6) {
+                Label(relationGroupTitle(label), systemImage: category.symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(category.color(in: palette))
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(groups[label] ?? []) { link in
+                    relationRow(link.target, color: category.color(in: palette))
+                }
+            }
+        }
     }
 
     private func relationOrder(_ label: String) -> Int {
@@ -1575,6 +2407,7 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private func relationRow<Trailing: View>(_ target: DesktopResourceReference, color: Color, subtitle: String,
+                                                          lineLimit: Int? = 2,
                                                           @ViewBuilder trailing: () -> Trailing) -> some View {
         let linksEnabled = workspace.showsResource(target.kind)
         let details = HStack(alignment: .center, spacing: 8) {
@@ -1582,10 +2415,10 @@ struct DesktopInspector: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(target.name).font(.callout.weight(.medium))
-                    .lineLimit(2).truncationMode(.middle).help(target.name)
+                    .lineLimit(lineLimit).truncationMode(.middle).help(target.name)
                 Text(subtitle)
                     .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).truncationMode(.middle)
+                    .lineLimit(lineLimit).truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             trailing()
@@ -1650,7 +2483,10 @@ struct DesktopInspector: View {
         .accessibilityIdentifier("desktopEventTimeline")
     }
 
-    private func eventTimelineItem(_ event: DesktopResourceRow, allowNavigation: Bool) -> some View {
+    private func eventTimelineItem(_ event: DesktopResourceRow, allowNavigation: Bool,
+                                   expansion: Binding<Set<DesktopResourceRow.ID>>? = nil,
+                                   showsMessage: Bool = false) -> some View {
+        let expansion = expansion ?? $expandedEvents
         let detail = event.eventDetail
         let message = detail?.message ?? event.summary
         let time = detail?.lastObserved?.formatted(date: .abbreviated, time: .standard) ?? event.created
@@ -1659,14 +2495,22 @@ struct DesktopInspector: View {
             detail?.count.map { studioText("发生 \($0.formatted()) 次") } ?? "",
             detail?.source ?? ""
         ].filter { !$0.isEmpty }.joined(separator: " · ")
+        let status = StudioStatusLabel(event.presentationStatus, prominent: true).font(.caption.weight(.medium))
+        let title = Text(event.name).font(.callout.weight(.semibold)).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
 
         return VStack(alignment: .leading, spacing: 6) {
-            StudioStatusLabel(event.presentationStatus, prominent: true)
-                .font(.caption.weight(.medium))
-            Text(event.name).font(.callout.weight(.semibold))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-            if let detail, !detail.targetName.isEmpty {
+            if showsMessage {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) { status; title }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 6) { status; title }
+                }
+            } else {
+                status
+                title
+            }
+            if let detail, !detail.targetName.isEmpty, !showsMessage || detail.target?.uid != row.reference.uid {
                 if allowNavigation, let target = detail.target {
                     resourceLink(studioText("关联资源"), target: target)
                 } else {
@@ -1680,17 +2524,20 @@ struct DesktopInspector: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if !message.isEmpty {
-                DisclosureGroup(isExpanded: Binding(get: { expandedEvents.contains(event.id) }, set: {
-                    if $0 { expandedEvents.insert(event.id) }
-                    else { expandedEvents.remove(event.id) }
+            if !message.isEmpty && showsMessage {
+                Text(message).font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !message.isEmpty {
+                DisclosureGroup(isExpanded: Binding(get: { expansion.wrappedValue.contains(event.id) }, set: {
+                    if $0 { expansion.wrappedValue.insert(event.id) }
+                    else { expansion.wrappedValue.remove(event.id) }
                 })) {
                     Text(message).font(.caption).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 4)
                 } label: {
-                    if expandedEvents.contains(event.id) {
+                    if expansion.wrappedValue.contains(event.id) {
                         Text(studioText("事件消息")).font(.caption)
                     } else {
                         Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
@@ -1710,21 +2557,7 @@ struct DesktopInspector: View {
                 ContentUnavailableView(studioText("暂无输出"), systemImage: "doc")
             } else {
                 VStack(spacing: 4) {
-                    if tab == .describe && row.reference.kind == .pods {
-                        ViewThatFits(in: .horizontal) {
-                            HStack {
-                                copyRawButton(content.text, identifier: "desktopPodDescribe")
-                                textControls
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            VStack(alignment: .leading, spacing: 4) {
-                                copyRawButton(content.text, identifier: "desktopPodDescribe")
-                                HStack { textControls }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .controlSize(.small)
-                    } else if tab == .yaml && row.reference.kind.configurationKind != nil {
+                    if tab == .yaml && row.reference.kind.configurationKind != nil {
                         ViewThatFits(in: .horizontal) {
                             HStack {
                                 Button(studioText("复制")) { copy(content.text) }
@@ -1760,10 +2593,10 @@ struct DesktopInspector: View {
 
     @ViewBuilder private var configurationData: some View {
         if let content = activeContent {
-            let isSecret = row.reference.kind == .secrets
-            if let error = content.error {
+            let items = configurationRows(in: content)
+            if let error = content.error, inlineConfiguration == nil {
                 ScrollView { errorLabel(error).padding(12) }
-            } else if content.configurationRows.isEmpty {
+            } else if items.isEmpty {
                 VStack(spacing: 8) {
                     ContentUnavailableView(studioText("没有数据键。"), systemImage: isSecret ? "key" : "doc")
                     configurationAddButton
@@ -1771,10 +2604,11 @@ struct DesktopInspector: View {
                 .padding(12)
             } else {
                 let query = configurationQuery.trimmed
-                let rows = content.configurationRows.filter { configurationKeyMatches($0.id, query: query) }
-                let groups = Set(content.configurationRows.map { $0.id.section }).count > 1
+                let rows = items.filter { configurationKeyMatches($0.id, query: query) }
+                let groups = Set(items.map { $0.id.section }).count > 1
                 VStack(alignment: .leading, spacing: 8) {
-                    configurationDataControls(total: content.configurationRows.count, matches: rows.count, filtering: !query.isEmpty)
+                    configurationDataControls(total: items.count, matches: rows.count, filtering: !query.isEmpty)
+                    if let error = content.error { errorLabel(error) }
                     if rows.isEmpty {
                         ContentUnavailableView(studioText("没有匹配的键名"), systemImage: "magnifyingglass")
                     } else if configurationMode == .table {
@@ -1783,29 +2617,43 @@ struct DesktopInspector: View {
                         configurationSplitView(rows, selected: current, isSecret: isSecret)
                     }
                 }
-                .padding(12)
+                .padding(Self.configurationInset)
+                .tint(configurationAppearance.kindColor)
             }
         } else {
             ProgressView(studioText("正在读取…")).controlSize(.small).padding(12)
         }
     }
 
+    private func configurationRows(in content: Content) -> [ConfigurationDataRow] {
+        guard let draft = inlineConfiguration,
+              !content.configurationRows.contains(where: { $0.id == draft.key }) else { return content.configurationRows }
+        let entry = ConfigurationEntry(section: draft.key.section, format: .text, key: draft.key.name, value: draft.original)
+        return content.configurationRows + [.init(entry: entry)]
+    }
+
     private func configurationDataControls(total: Int, matches: Int, filtering: Bool) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                Picker(studioText("数据视图"), selection: Binding(get: { configurationMode }, set: { mode in
-                    if configurationMode != mode { hideSecretValue() }
-                    configurationMode = mode
-                })) {
-                    ForEach(ConfigurationDataMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+                Text(filtering ? studioText("匹配 \(matches.formatted())/\(total.formatted())") : studioText("\(total.formatted()) 个键"))
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if total > 1 {
+                    Picker(studioText("数据视图"), selection: Binding(get: { configurationMode }, set: { mode in
+                        if configurationMode != mode { hideSecretValue() }
+                        configurationMode = mode
+                    })) {
+                        ForEach(ConfigurationDataMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    .disabled(inlineConfiguration != nil)
+                    .accessibilityIdentifier("desktopConfigurationDataMode")
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("desktopConfigurationDataMode")
-
                 configurationAddButton
             }
-            HStack(spacing: 8) {
+            if total > 1 || filtering {
                 HStack(spacing: 5) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                     TextField(studioText("按键名筛选"), text: Binding(get: { configurationQuery }, set: updateConfigurationQuery))
@@ -1822,9 +2670,7 @@ struct DesktopInspector: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 5)
                 .background(palette.well, in: .rect(cornerRadius: 6))
-                Text(filtering ? studioText("匹配 \(matches.formatted())/\(total.formatted())") : studioText("\(total.formatted()) 个键"))
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                    .fixedSize()
+                .disabled(inlineConfiguration != nil)
             }
         }
         .controlSize(.small)
@@ -1838,27 +2684,69 @@ struct DesktopInspector: View {
             } label: {
                 Label(studioText("添加键"), systemImage: "plus")
             }
-            .disabled(workspace.readOnly || row.reference.uid == nil || activeContent?.configurationImmutable == true)
+            .disabled(!canEditConfiguration || inlineConfiguration != nil)
             .accessibilityIdentifier("desktopConfigurationAddKey")
         }
     }
 
-    private var configurationKeyColumnWidth: CGFloat { max(0, (width - 68) * 0.49) }
+    private static let configurationInset: CGFloat = 12
+    private static let configurationRowInset: CGFloat = 9
+    private static let configurationColumnDividerWidth: CGFloat = 16
+    private static let configurationActionSpacing: CGFloat = 8
+    private static let configurationMinimumKeyWidth: CGFloat = 100
+    private static let configurationMinimumValueWidth: CGFloat = 110
+    private static let configurationKeyIconWidth: CGFloat = 16
+    private static let configurationKeyIconSpacing: CGFloat = 5
+
+    private var configurationTableContentWidth: CGFloat {
+        max(0, width - 2 * (Self.configurationInset + Self.configurationRowInset))
+    }
+    private var configurationActionColumnWidth: CGFloat { isSecret ? 216 : 128 }
+    private var compactConfigurationRows: Bool {
+        configurationTableContentWidth < Self.configurationMinimumKeyWidth + Self.configurationColumnDividerWidth
+            + Self.configurationMinimumValueWidth + configurationActionColumnWidth + Self.configurationActionSpacing
+    }
+    private var configurationKeyWidthLimits: ClosedRange<CGFloat> {
+        let actionWidth = compactConfigurationRows ? 0 : configurationActionColumnWidth + Self.configurationActionSpacing
+        let available = configurationTableContentWidth - Self.configurationColumnDividerWidth
+            - Self.configurationMinimumValueWidth - actionWidth
+        let maximum = max(0, available)
+        return min(Self.configurationMinimumKeyWidth, maximum)...maximum
+    }
+    private var configurationKeyBaseWidth: CGFloat {
+        clampedConfigurationKeyWidth(workspace.preferredConfigurationKeyWidth
+            ?? min(220, configurationTableContentWidth * 0.34))
+    }
+    private var configurationKeyColumnWidth: CGFloat {
+        clampedConfigurationKeyWidth(configurationKeyBaseWidth + configurationKeyResizeOffset)
+    }
+    private var configurationKeyFont: NSFont {
+        .monospacedSystemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .medium)
+    }
+
+    private func clampedConfigurationKeyWidth(_ value: CGFloat) -> CGFloat {
+        let limits = configurationKeyWidthLimits
+        return min(max(value, limits.lowerBound), limits.upperBound)
+    }
+
+    private func resizeConfigurationKeyColumn(to value: CGFloat) {
+        let adjusted = clampedConfigurationKeyWidth(value)
+        if adjusted != configurationKeyBaseWidth { workspace.preferredConfigurationKeyWidth = adjusted }
+    }
+
+    private func fitConfigurationKeyColumn(to rows: [ConfigurationDataRow]) {
+        let attributes: [NSAttributedString.Key: Any] = [.font: configurationKeyFont]
+        let longest = rows.lazy.map { ($0.id.name as NSString).size(withAttributes: attributes).width }.max() ?? 0
+        // Keep the requested width when the current inspector is too narrow to show it.
+        workspace.preferredConfigurationKeyWidth = ceil(longest) + Self.configurationKeyIconWidth
+            + Self.configurationKeyIconSpacing + 2
+    }
 
     private func configurationTable(_ rows: [ConfigurationDataRow], groups: Bool) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(studioText("键名")).frame(width: configurationKeyColumnWidth, alignment: .leading)
-                Text(studioText("值")).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(palette.well, in: .rect(cornerRadius: 5))
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    Section {
                         if groups {
                             ForEach(ConfigurationSection.allCases, id: \.self) { section in
                                 let entries = rows.filter { $0.id.section == section }
@@ -1873,71 +2761,225 @@ struct DesktopInspector: View {
                         } else {
                             ForEach(rows) { configurationTableRow($0) }
                         }
+                    } header: {
+                        configurationTableHeader(rows)
                     }
                 }
-                .onAppear {
-                    if let configurationKey { scroll.scrollTo(configurationKey, anchor: .center) }
-                }
+                .background(palette.surface)
+                .clipShape(.rect(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(palette.border).allowsHitTesting(false))
+            }
+            .onAppear {
+                if let configurationKey { scroll.scrollTo(configurationKey, anchor: .center) }
+            }
+            .onChange(of: configurationKey) { _, key in
+                if let key { scroll.scrollTo(key, anchor: .center) }
             }
         }
         .accessibilityIdentifier("desktopConfigurationKeyValueTable")
     }
 
-    private func configurationTableRow(_ item: ConfigurationDataRow) -> some View {
-        let opened = item.id == configurationKey
-        let (symbol, color, format): (String, Color, String) = switch item.summary {
-        case .hidden: ("lock.fill", palette.configuration, "")
-        case .binary: ("01.square", palette.reference, "")
-        default: ("text.alignleft", palette.network, studioText("文本"))
+    private func configurationTableHeader(_ rows: [ConfigurationDataRow]) -> some View {
+        HStack(spacing: 0) {
+            Text(studioText("键名")).frame(width: configurationKeyColumnWidth, alignment: .leading)
+            configurationKeyColumnDivider(rows)
+            Text(studioText(isSecret ? "值状态" : "值")).frame(maxWidth: .infinity, alignment: .leading)
+            if !compactConfigurationRows {
+                Spacer(minLength: 0).frame(width: Self.configurationActionSpacing)
+                Text(studioText("操作")).frame(width: configurationActionColumnWidth, alignment: .trailing)
+            }
         }
-        return VStack(spacing: 0) {
-            Button {
-                selectConfigurationKey(opened ? nil : item.id)
-            } label: {
-                HStack(spacing: 8) {
-                    HStack(spacing: 5) {
-                        Image(systemName: symbol).foregroundStyle(color).frame(width: 14)
-                        Text(item.id.name)
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .lineLimit(1).truncationMode(.middle)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(configurationAppearance.kindColor)
+        .padding(.horizontal, Self.configurationRowInset).padding(.vertical, 3)
+        .background(configurationAppearance.kindColor.opacity(0.11))
+        .background(palette.surface)
+    }
+
+    private func configurationKeyColumnDivider(_ rows: [ConfigurationDataRow]) -> some View {
+        Color.clear
+            .frame(width: Self.configurationColumnDividerWidth, height: 24)
+            .overlay {
+                Rectangle().fill(configurationAppearance.kindColor.opacity(0.45))
+                    .frame(width: 1, height: 18).allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .pointerStyle(.columnResize)
+            .gesture(
+                DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                    .updating($configurationKeyResizeOffset) { value, offset, _ in
+                        offset = value.translation.width
                     }
-                    .frame(width: configurationKeyColumnWidth, alignment: .leading)
-                    configurationSummary(item.summary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Image(systemName: opened ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
+                    .onEnded { value in
+                        resizeConfigurationKeyColumn(to: configurationKeyBaseWidth + value.translation.width)
+                    }
+                    .simultaneously(with: TapGesture(count: 2).onEnded { fitConfigurationKeyColumn(to: rows) })
+            )
+            .help(studioText("拖动调整键名列宽，双击自动适配。"))
+            .accessibilityElement()
+            .accessibilityLabel(studioText("键名列宽"))
+            .accessibilityValue(Int(configurationKeyColumnWidth.rounded()).formatted())
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: resizeConfigurationKeyColumn(to: configurationKeyBaseWidth + 20)
+                case .decrement: resizeConfigurationKeyColumn(to: configurationKeyBaseWidth - 20)
+                @unknown default: break
                 }
-                .padding(.horizontal, 8)
-                .frame(minHeight: 30)
-                .background(opened ? palette.reference.opacity(0.13) : .clear, in: .rect(cornerRadius: 5))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help(item.id.name)
-            .accessibilityLabel(item.id.name)
-            .accessibilityValue([format, item.summary.title].filter { !$0.isEmpty }.joined(separator: " · "))
-            .accessibilityHint(studioText(opened ? "折叠键值" : "展开键值"))
-            .accessibilityAddTraits(opened ? .isSelected : [])
-            .accessibilityIdentifier("desktopConfigurationKeyRow")
-            if opened {
-                configurationValue(item, inline: true)
-                    .padding(8)
-                    .background(palette.well.opacity(0.5), in: .rect(cornerRadius: 6))
-                    .padding(.vertical, 4)
+            .accessibilityAction(named: Text(studioText("自动适配键名列宽"))) { fitConfigurationKeyColumn(to: rows) }
+            .accessibilityIdentifier("desktopConfigurationKeyColumnResize")
+    }
+
+    private func configurationTableRow(_ item: ConfigurationDataRow) -> some View {
+        let draft = inlineConfiguration.flatMap { $0.key == item.id ? $0 : nil }
+        let revealing = isSecret && secretReveal == SecretReveal(request: request, key: item.id.name)
+        let visible = revealing && secretValue != nil
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 0) {
+                configurationRowKey(item)
+                    .frame(width: configurationKeyColumnWidth, alignment: .leading)
+                Spacer(minLength: 0).frame(width: Self.configurationColumnDividerWidth)
+                Group {
+                    if let draft {
+                        inlineConfigurationField(draft)
+                    } else if isSecret {
+                        Label(studioText(visible ? "当前可见" : "值已隐藏"), systemImage: visible ? "eye" : "lock")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(visible ? palette.network : configurationAppearance.kindColor)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background((visible ? palette.network : configurationAppearance.kindColor).opacity(0.10),
+                                        in: .rect(cornerRadius: 4))
+                    } else {
+                        configurationSummary(item)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !compactConfigurationRows {
+                    Spacer(minLength: 0).frame(width: Self.configurationActionSpacing)
+                    configurationRowActions(item, draft: draft)
+                        .frame(width: configurationActionColumnWidth, alignment: .trailing)
+                }
             }
-            Divider()
+            if compactConfigurationRows {
+                configurationRowActions(item, draft: draft).frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if let draft { inlineConfigurationStatus(draft) }
+            if item.id == savedConfigurationKey {
+                Label(studioText("已保存"), systemImage: "checkmark.circle")
+                    .font(.caption).foregroundStyle(palette.positive)
+            }
+            if revealing { secretRevealContent }
         }
+        .padding(.horizontal, Self.configurationRowInset).padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(visible ? palette.network.opacity(0.10)
+                    : draft != nil || item.id == configurationKey ? configurationAppearance.namespaceColor.opacity(0.10) : .clear)
+        .overlay(alignment: .bottom) { Divider() }
+        .contextMenu {
+            Button(studioText("复制键名")) { copy(item.id.name) }
+            if let entry = item.entry {
+                Button(studioText("复制")) { copy(entry.value) }
+                if entry.supportsInlineEditing {
+                    Button(studioText("在弹窗中打开…")) { openConfigurationDocument(entry) }
+                        .disabled(inlineConfiguration != nil)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopConfigurationKeyRow")
         .id(item.id)
     }
 
-    private func configurationSummary(_ summary: ConfigurationValueSummary) -> some View {
-        let isText: Bool = if case .text = summary { true } else { false }
-        return Text(verbatim: summary.title)
-            .font(.system(size: 12, design: isText ? .monospaced : .default))
-            .foregroundStyle(isText ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+    private func configurationRowKey(_ item: ConfigurationDataRow) -> some View {
+        let symbol = switch item.summary {
+        case .hidden: "key"
+        case .binary: "01.square"
+        default: "doc.text"
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: Self.configurationKeyIconSpacing) {
+            Image(systemName: symbol).frame(width: Self.configurationKeyIconWidth, alignment: .leading)
+                .accessibilityHidden(true)
+            Text(verbatim: item.id.name)
+                .lineLimit(compactConfigurationRows ? 2 : 1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(Font(configurationKeyFont))
+        .help(item.id.name)
+    }
+
+    private func configurationSummary(_ item: ConfigurationDataRow) -> some View {
+        let syntax = item.id.syntax
+        let structured = syntax == .yaml || syntax == .json
+        let summary: String
+        if structured {
+            let lines = item.entry.flatMap { entry in entry.value.isEmpty ? nil : entry.value.lazy.filter(\.isNewline).count + 1 }
+            summary = [syntax.title, lines.map { studioText("\($0.formatted()) 行") } ?? item.summary.title].joined(separator: " · ")
+        } else {
+            summary = item.summary.title
+        }
+        return Text(verbatim: summary)
+            .font(.system(.callout, design: structured ? .default : .monospaced))
+            .foregroundStyle(structured ? AnyShapeStyle(configurationAppearance.kindColor) : AnyShapeStyle(.secondary))
             .lineLimit(1)
+            .help(summary)
+    }
+
+    private func configurationRowActions(_ item: ConfigurationDataRow, draft: InlineConfiguration?) -> some View {
+        HStack(spacing: 5) {
+            if let draft {
+                Button(studioText("取消")) { inlineConfiguration = nil }.disabled(draft.busy)
+                Button(studioText("保存")) { Task { await submitInlineConfiguration() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draft.busy || draft.needsReload || !draft.changed || !canEditConfiguration)
+                    .accessibilityIdentifier("desktopConfigurationInlineSave")
+            } else if isSecret {
+                secretRevealButton(item.id)
+                configurationKeyEditButton(item.id)
+            } else if let entry = item.entry {
+                if entry.supportsInlineEditing {
+                    if isListSelection {
+                        Button(studioText("编辑")) { beginInlineConfiguration(entry) }
+                            .disabled(!canEditConfiguration || inlineConfiguration != nil)
+                            .accessibilityIdentifier("desktopConfigurationInlineEdit")
+                    }
+                } else {
+                    configurationDocumentButton(entry)
+                }
+            }
+        }
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func inlineConfigurationField(_ draft: InlineConfiguration) -> some View {
+        TextField(studioText("新值"), text: Binding(get: { inlineConfiguration?.value ?? draft.value },
+            set: { inlineConfiguration?.value = $0 }))
+            .textFieldStyle(.roundedBorder)
+            .font(.system(.callout, design: .monospaced))
+            .autocorrectionDisabled()
+            .focused($inlineConfigurationFocused)
+            .onAppear { inlineConfigurationFocused = true }
+            .disabled(draft.busy)
+            .onSubmit { Task { await submitInlineConfiguration() } }
+            .accessibilityIdentifier("desktopConfigurationInlineValue")
+    }
+
+    private func inlineConfigurationStatus(_ draft: InlineConfiguration) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(studioText("原值") + " · " + (draft.original.isEmpty ? studioText("空值") : draft.original))
+                .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
+            if let failure = draft.failure {
+                Label(failure.localizedDescription, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(palette.warning)
+                    .accessibilityIdentifier("desktopConfigurationInlineError")
+            }
+            if draft.needsReload {
+                Button(studioText("重新读取并保留输入")) { Task { await submitInlineConfiguration(reloading: true) } }
+                    .controlSize(.small).disabled(draft.busy || !canEditConfiguration)
+            }
+            if draft.busy { ProgressView().controlSize(.small) }
+        }
     }
 
     private func configurationSplitView(_ rows: [ConfigurationDataRow], selected: ConfigurationDataRow, isSecret: Bool) -> some View {
@@ -2006,94 +3048,132 @@ struct DesktopInspector: View {
         configurationKey = key
     }
 
-    @ViewBuilder private func configurationValue(_ item: ConfigurationDataRow, inline: Bool = false) -> some View {
-        if let entry = item.entry {
-            VStack(alignment: .leading, spacing: 6) {
-                sectionTitle(entry.key, symbol: "doc.text")
-                HStack {
-                    Button(studioText("复制")) { copy(entry.value) }
-                    configurationKeyEditButton(item.id)
-                    Spacer(minLength: 0)
-                    Text(configurationFormat(entry)).font(.caption).foregroundStyle(.secondary)
-                }
-                .controlSize(.small)
-                configurationPreview(entry)
-                    .frame(height: inline && !entry.value.isEmpty ? configurationInlineHeight(item.summary) : nil)
+    private func configurationEditRequest(for key: ConfigurationKey) -> DesktopConfigurationEdit {
+        .init(connection: connection, reference: row.reference, workspaceNamespace: workspace.namespace, action: .changeKey(key))
+    }
+
+    private func isCurrentConfigurationEdit(_ edit: DesktopConfigurationEdit) -> Bool {
+        guard let reference = edit.reference, canEditConfiguration else { return false }
+        return workspace.canEditSelectedConfiguration(reference, in: edit.connection, namespace: edit.workspaceNamespace)
+    }
+
+    private func openConfigurationDocument(_ entry: ConfigurationEntry) {
+        guard !isSecret, inlineConfiguration == nil else { return }
+        savedConfigurationKey = nil
+        configurationDocument = .init(edit: configurationEditRequest(for: entry.configurationKey), entry: entry)
+    }
+
+    private func beginInlineConfiguration(_ entry: ConfigurationEntry) {
+        guard canEditConfiguration, !isSecret, inlineConfiguration == nil, entry.supportsInlineEditing else { return }
+        savedConfigurationKey = nil
+        let key = entry.configurationKey
+        inlineConfiguration = .init(edit: configurationEditRequest(for: key), key: key, original: entry.value, value: entry.value)
+    }
+
+    private func submitInlineConfiguration(reloading: Bool = false) async {
+        guard let draft = inlineConfiguration, !draft.busy, canEditConfiguration,
+              reloading ? draft.needsReload : draft.changed && !draft.needsReload,
+              let reference = draft.edit.reference, reference.kind == .configmaps,
+              let scope = workbench.lookupScope(for: draft.edit.connection.context, namespace: reference.namespace),
+              scope.connection == draft.edit.connection else { return }
+        let isCurrent = {
+            self.inlineConfiguration?.id == draft.id && self.isCurrentConfigurationEdit(draft.edit)
+        }
+        guard isCurrent() else { return }
+        inlineConfiguration?.busy = true
+        inlineConfiguration?.failure = nil
+        defer { if inlineConfiguration?.id == draft.id { inlineConfiguration?.busy = false } }
+        let resource = KubernetesResource(kind: .configMap, name: reference.name)
+        do {
+            try await workbench.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
+            let current = try await workbench.loadConfiguration(resource, in: scope, validate: isCurrent)
+            guard current.metadata.uid == reference.uid, let previous = current.data?[draft.key.name] else {
+                throw ConfigurationFailure.conflict
             }
-        } else {
-            secretValuePanel(item.id, inline: inline)
-        }
-    }
-
-    private func configurationInlineHeight(_ summary: ConfigurationValueSummary) -> CGFloat {
-        switch summary {
-        case .multiline: 150
-        case .binary: 105
-        default: 50
-        }
-    }
-
-    private func configurationFormat(_ entry: ConfigurationEntry) -> String {
-        if entry.format == .base64 { return "Base64" }
-        switch (entry.key as NSString).pathExtension.lowercased() {
-        case "yaml", "yml": return "YAML"
-        case "json": return "JSON"
-        default: return studioText("文本")
-        }
-    }
-
-    private func configurationPreview(_ entry: ConfigurationEntry) -> some View {
-        Group {
-            if entry.value.isEmpty {
-                Text(studioText("空值")).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            } else if configurationFormat(entry) == "YAML" {
-                YAMLDocumentView(text: entry.value, wraps: wrapsText)
-            } else {
-                ConsoleTextView(text: entry.value, search: "", wraps: wrapsText)
+            guard current.immutable != true else { throw ConfigurationFailure.immutable }
+            if reloading {
+                inlineConfiguration?.original = previous
+                inlineConfiguration?.needsReload = false
+                return
+            }
+            guard previous.utf8.elementsEqual(draft.original.utf8) else { throw ConfigurationFailure.conflict }
+            let entry = ConfigurationEntry(section: .data, format: .text, key: draft.key.name, value: draft.value)
+            let review = try current.reviewEntry(entry, replacing: draft.key)
+            _ = try await workbench.saveConfiguration(review, resource: resource, in: scope, validate: isCurrent)
+            guard isCurrent() else { return }
+            inlineConfiguration = nil
+            workspace.configurationDidSave(reference, in: draft.edit.connection, key: draft.key)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard inlineConfiguration?.id == draft.id else { return }
+            let failure = (error as? ConfigurationFailure) ?? .read
+            inlineConfiguration?.failure = failure
+            switch failure {
+            case .conflict, .uncertainWrite: inlineConfiguration?.needsReload = true
+            default: break
             }
         }
-        .id(entry.id)
-        .background(Color(nsColor: .textBackgroundColor))
-        .accessibilityIdentifier("desktopConfigurationKeyValue")
     }
 
-    private func secretValuePanel(_ key: ConfigurationKey, inline: Bool) -> some View {
-        let currentReveal = SecretReveal(request: request, key: key.name)
-        let revealing = secretReveal == currentReveal
-        return VStack(alignment: .leading, spacing: 6) {
-            sectionTitle(key.name, symbol: "key")
+    @ViewBuilder private func configurationValue(_ item: ConfigurationDataRow) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            sectionTitle(item.id.name, symbol: isSecret ? "key" : "doc.text")
             HStack {
-                Button {
-                    if revealing { hideSecretValue() }
-                    else {
-                        hideSecretValue()
-                        secretReveal = currentReveal
-                    }
-                } label: {
-                    Label(studioText(revealing ? "隐藏值" : "显示值"), systemImage: revealing ? "eye.slash" : "eye")
+                if let entry = item.entry {
+                    Button(studioText("复制")) { copy(entry.value) }
+                    configurationDocumentButton(entry)
+                    Spacer(minLength: 0)
+                    Text(entry.configurationKey.syntax.title).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    secretRevealButton(item.id)
+                    configurationKeyEditButton(item.id)
                 }
-                .disabled(request.resource.uid == nil)
-                .accessibilityIdentifier("desktopRevealSecretValue")
-                configurationKeyEditButton(key)
             }
             .controlSize(.small)
-            if revealing, let secretValue {
-                if secretValue.format == .base64 { Text("Base64").font(.caption).foregroundStyle(.secondary) }
-                configurationPreview(secretValue)
-                    .frame(height: inline && !secretValue.value.isEmpty ? 116 : nil)
-            } else if revealing, let secretError {
-                errorLabel(secretError)
-            } else if revealing {
-                ProgressView(studioText("正在读取…")).controlSize(.small)
+            if let entry = item.entry {
+                DesktopConfigurationValuePreview(entry: entry, wraps: wrapsText)
+            } else if secretReveal == SecretReveal(request: request, key: item.id.name) {
+                secretRevealContent
             } else {
-                Label(studioText("值已隐藏"), systemImage: "eye.slash")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("••••••••").font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(9)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
-                    .accessibilityHidden(true)
+                Label(studioText("值已隐藏"), systemImage: "lock")
+                    .font(.caption).foregroundStyle(configurationAppearance.kindColor)
             }
+        }
+    }
+
+    private func configurationDocumentButton(_ entry: ConfigurationEntry) -> some View {
+        Button(studioText(entry.configurationKey.syntax == .yaml ? "打开 YAML…" : "打开值…")) {
+            openConfigurationDocument(entry)
+        }
+        .disabled(inlineConfiguration != nil)
+        .accessibilityIdentifier("desktopConfigurationOpenValue")
+    }
+
+    private func secretRevealButton(_ key: ConfigurationKey) -> some View {
+        let reveal = SecretReveal(request: request, key: key.name)
+        let revealing = secretReveal == reveal
+        return Button {
+            hideSecretValue()
+            if !revealing { secretReveal = reveal }
+        } label: {
+            Label(studioText(revealing ? "隐藏值" : "显示值"), systemImage: revealing ? "eye.slash" : "eye")
+        }
+        .disabled(request.resource.uid == nil)
+        .accessibilityIdentifier("desktopRevealSecretValue")
+    }
+
+    @ViewBuilder private var secretRevealContent: some View {
+        if let secretValue {
+            VStack(alignment: .leading, spacing: 4) {
+                if secretValue.format == .base64 { Text("Base64").font(.caption).foregroundStyle(.secondary) }
+                DesktopConfigurationValuePreview(entry: secretValue, wraps: wrapsText)
+                    .frame(height: secretValue.value.isEmpty ? 34 : secretValue.value.contains(where: \.isNewline) ? 124 : 54)
+            }
+        } else if let secretError {
+            errorLabel(secretError)
+        } else {
+            ProgressView(studioText("正在读取…")).controlSize(.small)
         }
     }
 
@@ -2135,12 +3215,13 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private func configurationKeyEditButton(_ key: ConfigurationKey) -> some View {
-        if isListSelection {
-            Button(studioText(row.reference.kind == .secrets ? "替换值…" : "编辑此键…")) {
+        if isListSelection && isSecret {
+            Button(studioText("替换值…")) {
                 hideSecretValue()
+                savedConfigurationKey = nil
                 workspace.presentConfiguration(row, action: .changeKey(key))
             }
-            .disabled(workspace.readOnly || row.reference.uid == nil || activeContent?.configurationImmutable == true)
+            .disabled(!canEditConfiguration)
             .accessibilityIdentifier("desktopConfigurationEditKey")
         }
     }
@@ -2193,65 +3274,6 @@ struct DesktopInspector: View {
             .accessibilityIdentifier(identifier + "CopyRaw")
     }
 
-    @ViewBuilder private var rolloutPanel: some View {
-        if let rollout = activeContent?.rollout {
-            structuredPanel(raw: rollout.raw, identifier: "desktopRollout") {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let progress = row.workloadProgress {
-                            workloadCounts(progress)
-                            if progress.currentGeneration == false {
-                                StudioStatusLabel(.init(title: studioText("等待控制器同步"), severity: .attention))
-                                    .font(.caption)
-                            } else if let desired = progress.desired, let available = progress.available, desired > 0 {
-                                ProgressView(value: Double(min(available, desired)), total: Double(desired))
-                                    .tint(palette.color(for: row.presentationStatus.severity))
-                                    .accessibilityLabel(studioText("可用副本"))
-                            }
-                        }
-                        Divider()
-                        sectionTitle(studioText("发布状态"))
-                        rolloutText(rollout.status)
-                        Divider()
-                        sectionTitle(studioText("发布历史"))
-                        if rollout.history.succeeded, let revisions = RenderedCommandResult.rolloutRevisions(rollout.history.text) {
-                            ForEach(revisions) { revision in
-                                Label {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(revision.name).font(.callout.weight(.medium)).monospacedDigit()
-                                        if revision.value != "<none>", revision.value != "–" {
-                                            Text(revision.value).font(.caption).foregroundStyle(.secondary)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                        }
-                                    }
-                                    .textSelection(.enabled)
-                                } icon: {
-                                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(palette.configuration)
-                                }
-                            }
-                        } else {
-                            rolloutText(rollout.history)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .accessibilityIdentifier("desktopRolloutStructured")
-            }
-        } else {
-            textPanel
-        }
-    }
-
-    @ViewBuilder private func rolloutText(_ output: RolloutCommand) -> some View {
-        if output.succeeded {
-            Text(output.text.trimmed.isEmpty ? studioText("暂无输出") : output.text.trimmed)
-                .font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-        } else {
-            errorLabel(output.text)
-        }
-    }
-
     @ViewBuilder private var textControls: some View {
         Button(studioText("展开")) { expanded = true }
         Spacer(minLength: 0)
@@ -2292,7 +3314,18 @@ struct DesktopInspector: View {
 
     private func metadata(_ title: String, _ values: [String: String]) -> some View {
         DisclosureGroup {
+            metadataFields(nil, values).padding(.top, 6)
+        } label: {
+            Label(title + " (" + values.count.formatted() + ")", systemImage: title == "Labels" ? "tag" : "note.text")
+                .font(.subheadline.weight(.medium))
+        }
+        .disabled(values.isEmpty)
+    }
+
+    @ViewBuilder private func metadataFields(_ title: String?, _ values: [String: String]) -> some View {
+        if !values.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
+                if let title { sectionTitle(title) }
                 ForEach(values.keys.sorted(), id: \.self) { key in
                     let value = values[key] ?? ""
                     field(key, value)
@@ -2302,12 +3335,7 @@ struct DesktopInspector: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 6)
-        } label: {
-            Label(title + " (" + values.count.formatted() + ")", systemImage: title == "Labels" ? "tag" : "note.text")
-                .font(.subheadline.weight(.medium))
         }
-        .disabled(values.isEmpty)
     }
 
     private func field(_ title: String, _ value: String, color: Color? = nil) -> some View {
@@ -2334,15 +3362,19 @@ struct DesktopInspector: View {
 
     private func content(for request: Request) -> Content {
         let target = request.resource
-        let namespace = target.namespace.isEmpty ? DesktopNamespace.all : .named(target.namespace)
+        let namespace = target.namespace.isEmpty ? workspace.crossNamespaceScope : .named(target.namespace)
         let access = workspace.inventoryAccess
         var content = Content(request: request)
-        if request.tab == .events || request.overviewWarning { content.eventsAccess = access.stamp(for: .list(.events, namespace: namespace)) }
+        if request.tab == .events || request.inlineEvents { content.eventsAccess = access.stamp(for: .list(.events, namespace: namespace)) }
         if request.tab == .overview && target.kind == .pods && !isListSelection {
             content.metricsAccess = access.stamp(for: .init(resource: .podMetrics, namespace: namespace))
         }
-        if request.tab == .relations || request.tab == .overview && (target.kind.hasReplicaWorkbench || [.cronjobs, .services].contains(target.kind)),
-           let scope = DesktopResourceRelations.inventoryScope(for: target) {
+        if request.tab == .overview && target.kind == .deployments {
+            content.deploymentPodsAccess = access.stamp(for: .list(.pods, namespace: namespace))
+        }
+        if request.tab == .relations || request.podRelations || request.jobPods
+            || request.tab == .overview && (target.kind.hasReplicaWorkbench || [.cronjobs, .services].contains(target.kind)),
+           let scope = DesktopResourceRelations.inventoryScope(for: target, crossNamespaceScope: workspace.crossNamespaceScope) {
             content.relationsAccess = access.stamp(for: scope)
         }
         return content
@@ -2350,14 +3382,14 @@ struct DesktopInspector: View {
 
     private func cachedContent(for request: Request) -> Content? {
         let target = request.resource
-        let namespace = target.namespace.isEmpty ? DesktopNamespace.all : .named(target.namespace)
+        let namespace = target.namespace.isEmpty ? workspace.crossNamespaceScope : .named(target.namespace)
         func cached(_ kind: DesktopResourceKind) -> [DesktopResourceRow]? {
             workspace.cachedResources(kind, in: request.connection, namespace: namespace)?.value
         }
         var preview = content(for: request)
         preview.isPreview = true
         var hasPreview = false
-        if request.tab == .events || request.overviewWarning, let uid = target.uid, let events = cached(.events) {
+        if (request.tab == .events || request.inlineEvents), let uid = target.uid, let events = cached(.events) {
             let matches = events.filter { $0.eventDetail?.target?.uid == uid }
             preview.events = matches.sorted {
                 ($0.eventDetail?.lastObserved ?? .distantPast, $0.created) > ($1.eventDetail?.lastObserved ?? .distantPast, $1.created)
@@ -2380,6 +3412,10 @@ struct DesktopInspector: View {
             default:
                 preview.relations = DesktopResourceRelations.preview(for: row, relatedRows: inventory)
             }
+            if target.kind == .deployments, let pods = cached(.pods) {
+                preview.deploymentPods = DesktopResourceRelations.deploymentPods(of: target, replicas: inventory, pods: pods)
+                hasPreview = true
+            }
             hasPreview = hasPreview || !preview.relations.links.isEmpty || !preview.relations.workloadChildren.isEmpty
                 || !(preview.cronJobRunHistory?.runs.isEmpty ?? true) || !preview.jobPods.isEmpty
         }
@@ -2392,6 +3428,7 @@ struct DesktopInspector: View {
         let accessScope = DesktopInventoryAccess.Scope.list(resource.kind,
             namespace: resource.namespace.isEmpty ? .all : .named(resource.namespace))
         let accessTicket = workspace.inventoryAccess.ticket(for: accessScope)
+        let crossNamespaceScope = workspace.crossNamespaceScope
         let inventory: DesktopResourceRelations.Inventory = { kind, namespace in
             try await workspace.sharedResources(kind, in: request.connection, namespace: namespace, revision: request.revision).value
         }
@@ -2403,23 +3440,70 @@ struct DesktopInspector: View {
         let previous = activeContent
         do {
             switch request.tab {
-            case .overview:
-                if request.overviewWarning {
+            case .overview where [.cronjobs, .jobs].contains(resource.kind):
+                async let events = readInlineEvents(request, retaining: previous)
+                if resource.kind == .cronjobs && !request.usesBatchRuns {
                     do {
-                        value.events = try await workspace.readInspectionEvents(for: resource, in: request.connection, revision: request.revision).rows
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        if (error as? DesktopReadError)?.isAccessDenied != true,
-                           previous?.eventsAccess?.isVisible(in: workspace.inventoryAccess) == true {
-                            value.events = previous?.events ?? []
-                        }
+                        value.cronJobRunHistory = try await DesktopResourceRelations.cronJobRunHistory(
+                            for: resource, in: request.connection, inventory: inventory)
+                    } catch is CancellationError { return }
+                    catch { value.error = error.localizedDescription }
+                } else if request.jobPods {
+                    do {
+                        value.jobPods = try await DesktopResourceRelations.jobPods(for: resource, in: request.connection, inventory: inventory)
+                    } catch is CancellationError { return }
+                    catch { value.jobPodsError = error.localizedDescription }
+                }
+                (value.events, value.inlineEventsError) = try await events
+            case .overview where resource.kind.hasReplicaWorkbench:
+                async let events = readInlineEvents(request, retaining: previous)
+                var relations = try await DesktopResourceRelations.load(for: row, in: request.connection,
+                        crossNamespaceScope: crossNamespaceScope, inventory: inventory)
+                if case .transient = relations.inventoryFailure,
+                   let previous, previous.relationsAccess?.isVisible(in: workspace.inventoryAccess) == true {
+                    relations = relations.retainingInventory(from: previous.relations, for: resource)
+                }
+                value.relations = relations
+                if resource.kind == .deployments, relations.issue == nil {
+                    if relations.workloadChildren.isEmpty {
+                        value.deploymentPods = []
+                    } else {
+                        do {
+                            let pods = try await inventory(.pods, .named(resource.namespace))
+                            value.deploymentPods = DesktopResourceRelations.deploymentPods(of: resource,
+                                replicas: relations.workloadChildren, pods: pods)
+                        } catch is CancellationError { return }
+                        catch { value.deploymentPodsError = error.localizedDescription }
                     }
                 }
-                if resource.kind == .pods, !isListSelection {
-                    let metrics = try await workspace.sharedPodMetrics(in: request.connection, namespace: .named(resource.namespace),
-                                                                       revision: request.revision).value
-                    value.podMetric = metrics[resource.namespace + "/" + resource.name].flatMap { $0.applies(to: row) ? $0 : nil }
+                (value.events, value.inlineEventsError) = try await events
+            case .overview:
+                (value.events, value.inlineEventsError) = try await readInlineEvents(request, retaining: previous)
+                if resource.kind == .pods {
+                    if request.podRelations {
+                        let relations = try await DesktopResourceRelations.load(for: row, in: request.connection,
+                        crossNamespaceScope: crossNamespaceScope, inventory: inventory)
+                        guard !Task.isCancelled, self.request == request else { return }
+                        value.relations = relations
+                        if case .denied(let error) = relations.inventoryFailure, let stamp = value.relationsAccess {
+                            workspace.recordInventoryError(error, scope: stamp.scope, ticket: stamp.ticket, in: request.connection)
+                        }
+                    }
+                    if !isListSelection {
+                        if previous?.request.revision == request.revision, let deployment = previous?.podDeployment {
+                            value.podDeployment = deployment
+                        } else if !request.podRelations, row.controllerOwner?.kind == .replicasets {
+                            value.podDeployment = try? await DesktopResourceRelations.deploymentOwner(of: row, in: request.connection)
+                        }
+                        do {
+                            let metrics = try await workspace.sharedPodMetrics(in: request.connection, namespace: .named(resource.namespace),
+                                                                               revision: request.revision).value
+                            value.podMetric = metrics[resource.namespace + "/" + resource.name].flatMap { $0.applies(to: row) ? $0 : nil }
+                        } catch is CancellationError { return }
+                        catch {
+                            if (error as? DesktopReadError)?.isAccessDenied != true { value.podMetric = previous?.podMetric }
+                        }
+                    }
                 } else if resource.kind == .nodes {
                     value.text = try await DesktopResourceReader.text(
                         ["top", "node", resource.name, "--no-headers"], in: request.connection, namespace: namespace
@@ -2430,38 +3514,22 @@ struct DesktopInspector: View {
                     if let stamp = value.relationsAccess {
                         workspace.confirmInventoryAccess(stamp.scope, ticket: stamp.ticket, in: request.connection)
                     }
-                } else if resource.kind == .cronjobs {
-                    if !request.usesBatchRuns {
-                        value.cronJobRunHistory = try await DesktopResourceRelations.cronJobRunHistory(for: resource, in: request.connection,
-                                                                                                       inventory: inventory)
-                    }
-                } else if resource.kind.hasReplicaWorkbench {
-                    value.relations.workloadChildren = try await DesktopResourceRelations.workloadChildren(of: resource, in: request.connection,
-                                                                                                            inventory: inventory)
                 }
             case .relations:
-                if resource.kind == .cronjobs {
-                    if !request.usesBatchRuns {
-                        value.cronJobRunHistory = try await DesktopResourceRelations.cronJobRunHistory(for: resource, in: request.connection,
-                                                                                                       inventory: inventory)
-                    }
-                } else if resource.kind == .jobs {
-                    value.jobPods = try await DesktopResourceRelations.jobPods(for: resource, in: request.connection, inventory: inventory)
-                } else {
-                    value.relations = try await DesktopResourceRelations.load(for: row, in: request.connection, inventory: inventory)
-                    guard !Task.isCancelled, self.request == request else { return }
-                    if let stamp = value.relationsAccess {
-                        switch value.relations.inventoryFailure {
-                        case .denied(let error):
-                            workspace.recordInventoryError(error, scope: stamp.scope, ticket: stamp.ticket, in: request.connection)
-                        case .transient:
-                            if let previous, previous.relationsAccess?.isVisible(in: workspace.inventoryAccess) == true {
-                                value.relations = value.relations.retainingInventory(from: previous.relations, for: resource)
-                            }
-                        case nil:
-                            if [.services, .nodes].contains(resource.kind) {
-                                workspace.confirmInventoryAccess(stamp.scope, ticket: stamp.ticket, in: request.connection)
-                            }
+                value.relations = try await DesktopResourceRelations.load(for: row, in: request.connection,
+                    crossNamespaceScope: crossNamespaceScope, inventory: inventory)
+                guard !Task.isCancelled, self.request == request else { return }
+                if let stamp = value.relationsAccess {
+                    switch value.relations.inventoryFailure {
+                    case .denied(let error):
+                        workspace.recordInventoryError(error, scope: stamp.scope, ticket: stamp.ticket, in: request.connection)
+                    case .transient:
+                        if let previous, previous.relationsAccess?.isVisible(in: workspace.inventoryAccess) == true {
+                            value.relations = value.relations.retainingInventory(from: previous.relations, for: resource)
+                        }
+                    case nil:
+                        if [.services, .nodes].contains(resource.kind) {
+                            workspace.confirmInventoryAccess(stamp.scope, ticket: stamp.ticket, in: request.connection)
                         }
                     }
                 }
@@ -2471,9 +3539,6 @@ struct DesktopInspector: View {
                 value.text = events.raw
             case .yaml:
                 if resource.kind == .secrets { value.text = row.redactedSecretYAML }
-                else if resource.kind == .pods {
-                    value.text = try await DesktopResourceReader.podYAML(resource, in: request.connection)
-                }
                 else {
                     value.text = try await DesktopResourceReader.text(
                         ["get", argument, "-o", "yaml"], in: request.connection, namespace: namespace
@@ -2496,30 +3561,16 @@ struct DesktopInspector: View {
                     value.configurationRows = document.entries.map(ConfigurationDataRow.init(entry:))
                     value.configurationImmutable = document.immutable == true
                 }
-            case .metadata, .containers, .logs:
+            case .metadata, .rollout:
                 break
             case .describe:
                 if resource.kind == .secrets {
                     value.text = row.redactedSecretYAML
-                } else if resource.kind == .pods {
-                    let command = request.connection.command(["describe", argument], namespace: namespace)
-                    let data = try await DesktopResourceReader.read(command)
-                    let raw = String(decoding: data, as: UTF8.self)
-                    value.text = raw
-                    value.podDescribe = await Task.detached {
-                        PodDescribe(raw, pod: resource.name, namespace: resource.namespace)
-                    }.value
                 } else {
                     value.text = try await DesktopResourceReader.text(
                         ["describe", argument], in: request.connection, namespace: namespace
                     )
                 }
-            case .rollout:
-                async let status = rollout(["rollout", "status", argument, "--watch=false"], in: request.connection, namespace: namespace)
-                async let history = rollout(["rollout", "history", argument], in: request.connection, namespace: namespace)
-                let output = await RolloutOutput(status: status, history: history)
-                value.rollout = output
-                value.text = output.raw
             }
         } catch is CancellationError {
             return
@@ -2541,6 +3592,20 @@ struct DesktopInspector: View {
         if !Task.isCancelled, self.request == request { loaded = value }
     }
 
+    private func readInlineEvents(_ request: Request, retaining previous: Content?) async throws -> ([DesktopResourceRow], String?) {
+        guard request.inlineEvents else { return ([], nil) }
+        do {
+            let events = try await workspace.readInspectionEvents(for: request.resource, in: request.connection, revision: request.revision)
+            return (events.rows, nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let canRetain = (error as? DesktopReadError)?.isAccessDenied != true
+                && previous?.eventsAccess?.isVisible(in: workspace.inventoryAccess) == true
+            return (canRetain ? previous?.events ?? [] : [], error.localizedDescription)
+        }
+    }
+
     private func loadSecretValue(_ reveal: SecretReveal) async {
         do {
             guard workspace.connection == reveal.request.connection else { throw ConfigurationFailure.environmentChanged }
@@ -2559,13 +3624,129 @@ struct DesktopInspector: View {
             && workspace.connection == reveal.request.connection
     }
 
-    private nonisolated func rollout(_ arguments: [String], in connection: DesktopConnection,
-                                     namespace: [String]) async -> RolloutCommand {
-        do {
-            let data = try await DesktopResourceReader.read(connection.command(arguments, namespace: namespace))
-            return RolloutCommand(text: String(decoding: data, as: UTF8.self), succeeded: true)
-        } catch {
-            return RolloutCommand(text: error.localizedDescription, succeeded: false)
+}
+
+private struct DesktopInspectorRawOutput: View {
+    let connection: DesktopConnection
+    let target: DesktopResourceReference
+    let format: DesktopInspectorTab
+    let revision: Int
+    let inventoryIdentity: UUID
+    let isAuthorized: Bool
+    let copy: (String) -> Void
+
+    @State private var loaded: Output?
+    @State private var showsStructured = true
+    @State private var expanded = false
+    @State private var wraps = true
+
+    private struct Request: Equatable {
+        let connection: DesktopConnection
+        let target: DesktopResourceReference
+        let format: DesktopInspectorTab
+        let revision: Int
+        let inventoryIdentity: UUID
+        let isAuthorized: Bool
+    }
+
+    private struct Output {
+        let request: Request
+        var text = ""
+        var describe: PodDescribe?
+        var error: String?
+    }
+
+    private var request: Request {
+        .init(connection: connection, target: target, format: format, revision: revision,
+              inventoryIdentity: inventoryIdentity, isAuthorized: isAuthorized)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !isAuthorized {
+                Text(studioText("权限不足")).font(.caption).foregroundStyle(.secondary)
+            } else if let loaded, loaded.request == request {
+                if let error = loaded.error {
+                    Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                } else {
+                    HStack {
+                        Button(studioText("复制原始输出")) { copy(loaded.text) }
+                        if loaded.describe != nil { Toggle(studioText("结构化"), isOn: $showsStructured).toggleStyle(.button) }
+                        if target.kind == .deployments { Button(studioText("展开")) { expanded = true } }
+                    }
+                    .controlSize(.small)
+                    Group {
+                        if let describe = loaded.describe, showsStructured { DesktopPodDescribeView(describe: describe) }
+                        else { rawText(loaded.text) }
+                    }
+                    .frame(height: 240)
+                    .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
+                }
+            } else {
+                ProgressView(studioText("正在读取…")).controlSize(.small)
+            }
         }
+        .task(id: request) { [request = request] in
+            guard request.isAuthorized else { return }
+            await CommandHistory.$source.withValue(.inspector) { await load(request) }
+        }
+        .onChange(of: request) { expanded = false }
+        .sheet(isPresented: $expanded) {
+            VStack(alignment: .leading) {
+                HStack {
+                    Text(target.name).font(.headline).lineLimit(2).truncationMode(.middle)
+                    Spacer()
+                    Toggle(studioText("自动换行"), isOn: $wraps).toggleStyle(.button)
+                    Button(studioText("完成")) { expanded = false }.keyboardShortcut(.cancelAction)
+                }
+                if let loaded, loaded.request == request, request.isAuthorized { rawText(loaded.text) }
+            }
+            .padding().frame(minWidth: 600, idealWidth: 820, minHeight: 420, idealHeight: 580)
+        }
+    }
+
+    @ViewBuilder private func rawText(_ text: String) -> some View {
+        if format == .yaml { YAMLDocumentView(text: text, wraps: wraps) }
+        else { ConsoleTextView(text: text, search: "", wraps: wraps) }
+    }
+
+    private func load(_ request: Request) async {
+        var value = Output(request: request)
+        let namespace = DesktopNamespace.named(request.target.namespace).listArguments
+        let argument = request.target.qualifiedName
+        do {
+            switch request.format {
+            case .yaml:
+                if request.target.kind == .pods {
+                    value.text = try await DesktopResourceReader.podYAML(request.target, in: request.connection)
+                } else {
+                    value.text = try await DesktopResourceReader.text(["get", argument, "-o", "yaml"],
+                                                                      in: request.connection, namespace: namespace)
+                }
+            case .describe:
+                let raw = try await DesktopResourceReader.text(["describe", argument], in: request.connection, namespace: namespace)
+                value.text = raw
+                if request.target.kind == .pods {
+                    value.describe = await Task.detached {
+                        PodDescribe(raw, pod: request.target.name, namespace: request.target.namespace)
+                    }.value
+                }
+            case .rollout:
+                async let status = rollout(["rollout", "status", argument, "--watch=false"], request: request, namespace: namespace)
+                async let history = rollout(["rollout", "history", argument], request: request, namespace: namespace)
+                value.text = await [studioText("发布状态") + "\n" + status,
+                                    studioText("发布历史") + "\n" + history].joined(separator: "\n\n")
+            default:
+                return
+            }
+        } catch {
+            value.error = error.localizedDescription
+        }
+        if !Task.isCancelled { loaded = value }
+    }
+
+    private nonisolated func rollout(_ arguments: [String], request: Request, namespace: [String]) async -> String {
+        do { return try await DesktopResourceReader.text(arguments, in: request.connection, namespace: namespace) }
+        catch { return error.localizedDescription }
     }
 }

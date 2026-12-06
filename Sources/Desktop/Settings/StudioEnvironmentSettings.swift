@@ -266,16 +266,24 @@ private struct StudioEnvironmentDetail: View {
     }
     private var namespaceDefault: NamespaceDefault {
         model.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig,
-                                              defaultUpdate: .set(validDefaultNamespace ? proposedDefaultNamespace : savedDefaultNamespace))
+                                              defaultUpdate: .set(validDefaultNamespace ? proposedDefaultNamespace : savedDefaultNamespace),
+                                              configuredNamespaces: namespaceChoices)
     }
     private var namespaceChoices: [String] {
-        let scoped = model.preferences.contextSettings?[scope]
-        return Set(loadedNamespaces + [context.context.namespace ?? "default", namespaceDefault.name])
+        var names = model.preferences.contextSettings?[scope]?.configuredNamespaces ?? []
+        for (name, change) in namespaceChanges {
+            if change.includeInSettings == true { names.insert(name) }
+            if change.includeInSettings == false { names.remove(name) }
+        }
+        if let name = validDefaultNamespace ? proposedDefaultNamespace : savedDefaultNamespace { names.insert(name) }
+        return names.sorted()
+    }
+    private var namespaceCandidates: [String] {
+        Set(loadedNamespaces)
             .union(model.namespaceDisplayNames(in: scope).keys)
             .union(model.preferences.styledNamespaceNames(in: scope))
-            .union(scoped?.configuredNamespaces ?? [])
-            .union(namespaceChanges.keys)
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .subtracting(namespaceChoices)
+            .sorted()
     }
     private var displayName: String { draft.alias.trimmed.isEmpty ? context.label : draft.alias.trimmed }
     private var capsulePreview: StudioScopeCapsulePreview {
@@ -491,9 +499,33 @@ private struct StudioEnvironmentDetail: View {
             }
             PanelCard {
                 let names = namespaceChoices
+                if names.isEmpty {
+                    Text(studioText("添加命名空间以在工作台顶部选择。"))
+                        .font(.caption).foregroundStyle(.secondary).padding(10)
+                }
                 ForEach(names, id: \.self) { name in
                     if name != names.first { Divider() }
-                    namespaceRow(name)
+                    HStack(spacing: 0) {
+                        namespaceRow(name, configured: true)
+                        Button { removeNamespace(name) } label: {
+                            Image(systemName: "minus.circle").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(studioText("从配置中移除命名空间"))
+                        .accessibilityLabel(studioText("从配置中移除命名空间"))
+                        .accessibilityIdentifier("settingsEnvironmentRemoveNamespace." + name)
+                        .padding(.trailing, 9)
+                    }
+                }
+            }
+            let candidates = namespaceCandidates
+            if !candidates.isEmpty {
+                Text(studioText("可添加的命名空间")).font(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                PanelCard {
+                    ForEach(candidates, id: \.self) { name in
+                        if name != candidates.first { Divider() }
+                        namespaceRow(name, configured: false)
+                    }
                 }
             }
         }
@@ -523,7 +555,7 @@ private struct StudioEnvironmentDetail: View {
         .controlSize(.small)
     }
 
-    private func namespaceRow(_ name: String) -> some View {
+    private func namespaceRow(_ name: String, configured: Bool) -> some View {
         let override = namespaceAppearance(name)
         let applied = override.inheriting(draft.appearance)
         let alias = namespaceAlias(name)
@@ -546,20 +578,26 @@ private struct StudioEnvironmentDetail: View {
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if name == namespaceDefault.name {
+                if configured && name == namespaceDefault.name {
                     Text(studioText("默认")).font(.caption2.weight(.medium)).foregroundStyle(WorkbenchPalette(scheme: scheme).reference)
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(WorkbenchPalette(scheme: scheme).reference.opacity(0.10), in: Capsule())
                 }
-                Image(systemName: "pencil").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: configured ? "pencil" : "plus").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
             }
             .padding(.horizontal, 9).padding(.vertical, 6)
             .contentShape(Rectangle())
         }
         .buttonStyle(PanelPressStyle())
         .help(name)
-        .accessibilityHint(studioText("编辑 Namespace"))
+        .accessibilityHint(configured ? studioText("编辑 Namespace") : studioText("添加命名空间"))
         .accessibilityIdentifier("settingsEnvironmentNamespace." + name)
+    }
+
+    private func removeNamespace(_ name: String) {
+        let wasExplicitlySaved = model.preferences.contextSettings?[scope]?.configuredNamespaces?.contains(name) == true
+        namespaceChanges[name] = wasExplicitlySaved ? .init(includeInSettings: false) : nil
+        if proposedDefaultNamespace == name { defaultNamespaceDraft = nil }
     }
 
     private var defaultNamespaceSettings: some View {
@@ -665,10 +703,11 @@ private struct StudioEnvironmentDetail: View {
             let savedAppearance = model.preferences.namespaceAppearanceOverride(for: name, in: scope)
             let desiredName = label == baselineName ? (namespaceAlias(name) ?? "") : label
             let desiredAppearance = namespaceAppearance(name).applyingChanges(from: baselineAppearance, to: appearance)
+            let include = isNew || !namespaceChoices.contains(name) ? true : namespaceChanges[name]?.includeInSettings
             let change = DesktopNamespaceSettingsChange(displayName: desiredName == savedName ? nil : desiredName,
                                                         appearance: desiredAppearance == savedAppearance ? nil : desiredAppearance,
                                                         originalAppearance: desiredAppearance == savedAppearance ? nil : savedAppearance,
-                                                        includeInSettings: isNew || namespaceChanges[name]?.includeInSettings == true)
+                                                        includeInSettings: include)
             namespaceChanges[name] = change == .init() ? nil : change
         }
     }
@@ -764,6 +803,10 @@ struct StudioNamespaceAliasEditor: View {
     private var appearanceChange: DesktopScopeAppearance? { appearance == savedAppearance ? nil : appearance }
     private var duplicate: Bool { namespace == nil && staging?.names.contains(target) == true }
     private var valid: Bool { KubernetesResourceKind.validNamespace(target) && !duplicate }
+    private var editorTitle: String {
+        guard let namespace else { return studioText("配置 Namespace…") }
+        return staging?.names.contains(namespace) == false ? studioText("添加命名空间") : studioText("编辑 Namespace")
+    }
     private var capsulePreview: StudioScopeCapsulePreview {
         let namespaceName = displayName.trimmed.isEmpty ? target : displayName.trimmed
         return StudioScopeCapsulePreview(contextName: staging?.contextName ?? workbench.preferences.contextAlias(for: scope) ?? scope.context,
@@ -773,7 +816,7 @@ struct StudioNamespaceAliasEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(namespace == nil ? studioText("配置 Namespace…") : studioText("编辑 Namespace"))
+            Text(editorTitle)
                 .font(.headline).accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 4) {
                 Text(studioText("命名空间名称")).font(.caption).foregroundStyle(.secondary)

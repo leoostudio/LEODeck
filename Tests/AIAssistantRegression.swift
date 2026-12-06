@@ -212,7 +212,9 @@ enum AIAssistantRegression {
         let probe = Command(executable: "/usr/bin/sandbox-exec",
                             arguments: ["-p", "(version 3) (allow default)", "/usr/bin/true"], environment: [:])
         let sandbox = try await CommandRunner.runInMemory(probe)
+        let testHTTPS = ProcessInfo.processInfo.environment["LEODECK_TEST_CODEX_HTTPS"] == "1"
         if !sandbox.succeeded && sandbox.errorText.contains("sandbox_apply: Operation not permitted")
+            && !testHTTPS
             && ProcessInfo.processInfo.environment["LEODECK_CLI_SANDBOX_REQUIRED"] != "1" {
             print("SKIP AI online CLI process isolation: the outer development sandbox does not allow nested sandbox-exec")
         } else {
@@ -224,10 +226,17 @@ enum AIAssistantRegression {
                 try Data("fixture credential".utf8).write(to: credential)
                 let client = AIAgentCLIClient(configuration: configuration, home: home, isTrusted: { _ in true })
                 try await client.verify()
-                let output = try await client.complete([.init(role: "user", content: "synthetic-status-marker")])
+                let probeHTTPS = testHTTPS && configuration.tool == .codex
+                let prompt = probeHTTPS ? "synthetic-status-marker\nprobe-public-https" : "synthetic-status-marker"
+                let output = try await client.complete([.init(role: "user", content: prompt)])
                 let diagnosis = try AIDiagnosis.decode(output, allowedIDs: ["S1"])
                 MaintenanceSmoke.check(diagnosis.evidenceIDs == ["S1"], "sandboxed provider receives stdin and returns validated diagnosis")
+                if probeHTTPS {
+                    MaintenanceSmoke.check(diagnosis.summary == "DNS and HTTPS passed", "Codex model request completes the live HTTPS probe")
+                    print("PASS Codex model-request DNS and certificate-verified HTTPS without login")
+                }
             }
+            print("PASS DNS socket permissions are limited to Codex model requests")
         }
         let toolOutput = Data(#"{"type":"item.completed","item":{"type":"command_execution"}}"#.utf8)
         MaintenanceSmoke.check((try? AIAgentCLIClient.decode(toolOutput, tool: .codex)) == nil,

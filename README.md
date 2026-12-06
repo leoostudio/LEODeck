@@ -19,7 +19,7 @@ In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI 
 
 ## Install
 
-LEO Deck 0.2.7 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.7/LEO-Deck-0.2.7-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.7) · [Build from source](#build-and-launch)
+LEO Deck 0.2.8 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.8/LEO-Deck-0.2.8-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.8) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -89,6 +89,8 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
 
 The tests require Xcode and Python 3 on `PATH`. Local fixtures simulate `kubectl` and Helm to cover resource operations, troubleshooting, and other app behavior without a cluster or credentials. [GitHub Actions](.github/workflows/ci.yml) runs the Debug build and smoke tests on pushes and pull requests targeting `main`.
+
+Run `LEODECK_TEST_CODEX_HTTPS=1 ./scripts/test-maintenance.command` to also check DNS and HTTPS from the Codex model-request sandbox. The fixture sends an anonymous HEAD request to `https://chatgpt.com/robots.txt` and requires working internet access and macOS `sandbox-exec`. The regular smoke tests check DNS socket permission scope locally.
 
 To also verify against a disposable, ready kind cluster without the AWS CLI, run `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`. The test checks context discovery, resource lists, logs, port forwarding, and the embedded terminal.
 
