@@ -2124,12 +2124,13 @@ struct MaintenanceSmoke {
         }
     }
 
-    static func wait(_ condition: () -> Bool) async throws {
-        for _ in 0..<120 {
+    static func wait(file: StaticString = #fileID, line: UInt = #line, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(40))
-        }
-        throw DesktopReadError("Fixture timed out")
+        } while ContinuousClock.now < deadline
+        throw DesktopReadError("Fixture timed out at \(file):\(line)")
     }
 }
 
