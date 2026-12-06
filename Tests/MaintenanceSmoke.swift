@@ -1283,10 +1283,17 @@ struct MaintenanceSmoke {
 
         let session = DesktopLocalTerminalSession()
         defer { session.stop() }
+        session.resize(columns: 24, rows: 24)
         session.start(connection: nil, namespace: .all, readOnly: false, environment: environment)
         let promptColors: [DesktopTerminalScreen.Color] = [.indexed(2), .indexed(4), .indexed(5)]
         do {
-            try await wait { Array(session.display.styledRuns.suffix(3)).compactMap(\.style.foreground) == promptColors }
+            try await wait {
+                var visibleColors: [DesktopTerminalScreen.Color] = []
+                for color in session.display.styledRuns.compactMap(\.style.foreground) where color != visibleColors.last {
+                    visibleColors.append(color)
+                }
+                return visibleColors == promptColors
+            }
         } catch {
             let display = session.display
             throw DesktopReadError("Fixture default prompt did not render the expected colors. Output: \(display.text.debugDescription)")
@@ -1294,8 +1301,9 @@ struct MaintenanceSmoke {
         session.send("cd /usr\r")
         try await wait {
             let display = session.display
-            guard let path = display.styledRuns.last, path.style.foreground == .indexed(5) else { return false }
-            return (display.text as NSString).substring(with: path.range) == "/usr"
+            let pathRuns = display.styledRuns.reversed().prefix { $0.style.foreground == .indexed(5) }.reversed()
+            let text = display.text as NSString
+            return pathRuns.map { text.substring(with: $0.range) }.joined() == "/usr"
         }
         session.stop()
         try await wait { !session.running }
