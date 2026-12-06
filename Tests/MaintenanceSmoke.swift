@@ -1266,6 +1266,10 @@ struct MaintenanceSmoke {
         print -r -- "fzf-path=$(command -v fzf)"
         fzf --version
         shared-tool
+        PROMPT='%n@%m %1~ %# '
+        RPROMPT=''
+        unset NO_COLOR
+        setopt promptpercent
         """#
         try Data(startup.utf8).write(to: fixture.appendingPathComponent(".zshrc"))
         let shell = try DesktopLocalShell(under: fixture)
@@ -1281,7 +1285,12 @@ struct MaintenanceSmoke {
         defer { session.stop() }
         session.start(connection: nil, namespace: .all, readOnly: false, environment: environment)
         let promptColors: [DesktopTerminalScreen.Color] = [.indexed(2), .indexed(4), .indexed(5)]
-        try await wait { Array(session.display.styledRuns.suffix(3)).compactMap(\.style.foreground) == promptColors }
+        do {
+            try await wait { Array(session.display.styledRuns.suffix(3)).compactMap(\.style.foreground) == promptColors }
+        } catch {
+            let display = session.display
+            throw DesktopReadError("Fixture default prompt did not render the expected colors. Output: \(display.text.debugDescription)")
+        }
         session.send("cd /usr\r")
         try await wait {
             let display = session.display

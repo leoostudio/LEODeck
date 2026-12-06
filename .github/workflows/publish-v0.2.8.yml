@@ -14,7 +14,7 @@ concurrency:
 
 env:
   VERSION: 0.2.8
-  RELEASE_COMMIT: cc708192f024519d41694b90cac2d435d291be92
+  RELEASE_COMMIT: ce3d88b08982a37d07371863579cdc91d41d1168
 
 jobs:
   publish:
