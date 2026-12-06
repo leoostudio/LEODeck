@@ -74,7 +74,9 @@ struct DesktopPodMetric: Decodable, Sendable {
         if let names = namespace.configuredNames {
             var result: [String: Self] = [:]
             for name in names {
-                let metrics = try await list(in: connection, namespace: .named(name))
+                let metrics = try await DesktopReadError.scoped(to: name) {
+                    try await list(in: connection, namespace: .named(name))
+                }
                 result.merge(metrics) { _, latest in latest }
             }
             return result

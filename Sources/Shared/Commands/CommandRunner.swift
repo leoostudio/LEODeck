@@ -345,17 +345,70 @@ final class CommandLogProcess: @unchecked Sendable {
         }
     }
 
+    // The log API resumes inclusively. Drop only as many complete, identical records as were retained.
+    private struct ReplayFilter {
+        private var counts: [Data: Int] = [:]
+        private var longestRecord = 0
+        private var passingLine = false
+        private(set) var pending = Data()
+
+        init?(_ retainedOutput: String) {
+            guard !retainedOutput.isEmpty else { return nil }
+            for bytes in retainedOutput.utf8.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
+                var line = Data(bytes)
+                line.append(10)
+                counts[line, default: 0] += 1
+                longestRecord = max(longestRecord, line.count)
+            }
+            guard !counts.isEmpty else { return nil }
+        }
+
+        mutating func filter(_ chunk: Data) -> Data {
+            var output = Data()
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                if counts.isEmpty {
+                    output.append(contentsOf: chunk[start...])
+                    break
+                }
+                let newline = chunk[start...].firstIndex(of: 10)
+                let end = newline.map { chunk.index(after: $0) } ?? chunk.endIndex
+                let part = chunk[start..<end]
+                if passingLine || pending.count + part.count > longestRecord {
+                    output.append(pending)
+                    pending.removeAll(keepingCapacity: true)
+                    output.append(part)
+                    passingLine = newline == nil
+                } else {
+                    pending.append(part)
+                    if newline != nil {
+                        if let count = counts[pending] {
+                            counts[pending] = count == 1 ? nil : count - 1
+                        } else {
+                            output.append(pending)
+                        }
+                        pending.removeAll(keepingCapacity: true)
+                    }
+                }
+                start = end
+            }
+            return output
+        }
+    }
+
     private let process: Process
     private let ownedGroup: pid_t?
     private let lock = NSLock()
     private var stdout = Buffer(limit: 512 * 1024)
+    private var stdoutReplay: ReplayFilter?
     private var stderr = Buffer(limit: 64 * 1024)
     private var status: Int32?
     private var stopped = false
     private var revision = 0
 
-    init(_ command: Command, recordsHistory: Bool = false) throws {
+    init(_ command: Command, recordsHistory: Bool = false, removingReplayOf retainedOutput: String = "") throws {
         let recording = recordsHistory ? CommandHistory.Recording(command.history) : nil
+        stdoutReplay = ReplayFilter(retainedOutput)
         process = CommandRunner.makeProcess(command)
         let output = Pipe()
         let errors = Pipe()
@@ -437,11 +490,22 @@ final class CommandLogProcess: @unchecked Sendable {
     private func read(_ handle: FileHandle, isError: Bool) {
         while true {
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
             lock.withLock {
-                if isError { stderr.append(chunk) } else { stdout.append(chunk) }
-                revision += 1
+                if chunk.isEmpty {
+                    if !isError, let remainder = stdoutReplay?.pending, !remainder.isEmpty {
+                        stdout.append(remainder)
+                        revision += 1
+                    }
+                } else {
+                    if isError { stderr.append(chunk) }
+                    else {
+                        let filtered = stdoutReplay?.filter(chunk) ?? chunk
+                        stdout.append(filtered)
+                    }
+                    revision += 1
+                }
             }
+            if chunk.isEmpty { return }
         }
     }
 }

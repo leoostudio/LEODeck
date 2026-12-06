@@ -2540,9 +2540,20 @@ final class DesktopWorkspace: ObservableObject {
 
     func recordInventoryError(_ error: Error, scope: DesktopInventoryAccess.Scope, ticket: DesktopInventoryAccess.Ticket,
                               in connection: DesktopConnection, includeForbidden: Bool = true) {
-        guard !closed, self.connection == connection, inventoryAccess.ticket(for: scope) == ticket,
-              let denial = (error as? DesktopReadError)?.accessDenial, includeForbidden || denial == .unauthorized else { return }
-        rejectInventory(scope, denial: denial, issue: error.localizedDescription)
+        guard !closed, self.connection == connection, let failure = error as? DesktopReadError,
+              let denial = failure.accessDenial, includeForbidden || denial == .unauthorized else { return }
+        let members = scope.namespaceMembers
+        if let namespace = failure.forbiddenNamespace,
+           let index = members.firstIndex(where: { $0.namespace.name == namespace }) {
+            let member = members[index]
+            let current = inventoryAccess.ticket(for: member)
+            // A change in another member invalidates an aggregate result but does not supersede this member's denial.
+            guard current.identity == ticket.identity, current.scope == ticket.memberVersions[index] else { return }
+            rejectInventory(member, denial: denial, issue: failure.localizedDescription)
+        } else {
+            guard inventoryAccess.ticket(for: scope) == ticket else { return }
+            rejectInventory(scope, denial: denial, issue: failure.localizedDescription)
+        }
     }
 
     private func confirmInventoryAccess(_ scope: DesktopInventoryAccess.Scope) {

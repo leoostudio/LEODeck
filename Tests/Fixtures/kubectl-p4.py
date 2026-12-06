@@ -119,7 +119,9 @@ elif command == "auth" and any("cronjobs.batch/" in item or item == "pods/web" f
     raise SystemExit(0 if dev else 1)
 elif command == "patch" and target.startswith("cronjobs."):
     name = target.split("/")[-1]
-    patch = json.load(sys.stdin)
+    body = sys.stdin.read()
+    assert r"\/" not in body, "kubectl's patch-file YAML reader rejects escaped JSON Pointer slashes"
+    patch = json.loads(body)
     record("cron-patch", resource=name, patch=patch)
     if not dev or namespace != "qa" or name not in names:
         fail("Error from server (Forbidden): cannot patch cronjobs")

@@ -187,9 +187,10 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         let identifier = UUID()
         generation = identifier
         let previous = self.previous
-        let saved = keepingOutput ? output : ""
-        let resumeTime = keepingOutput && !previous ? Self.lastTimestamp(in: saved) : nil
-        let existing = resumeTime == nil ? "" : saved
+        let saved = keepingOutput && !previous ? output : ""
+        let complete = saved.utf8.lastIndex(of: 10).map { String(decoding: saved.utf8[...$0], as: UTF8.self) } ?? ""
+        let resumeTime = Self.lastTimestamp(in: complete)
+        let existing = resumeTime == nil ? "" : complete
         if resumeTime == nil {
             clearCitation()
             outputID = UUID()
@@ -222,7 +223,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                     guard current == uid else { throw DesktopReadError(studioText("该 Pod 已被替换。请从资源表重新打开日志。")) }
                 }
                 guard !Task.isCancelled, self?.generation == identifier else { return }
-                let stream = try CommandLogProcess(command, recordsHistory: previous)
+                let stream = try CommandLogProcess(command, recordsHistory: previous, removingReplayOf: existing)
                 self?.process = stream
                 defer { stream.stop() }
                 var revision = -1
@@ -291,7 +292,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     private static func lastTimestamp(in text: String) -> String? {
-        for line in text.split(whereSeparator: \.isNewline).reversed() {
+        for line in text.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }).reversed() {
             let prefixEnd = line.first == "[" ? line.firstIndex(of: "]").map { line.index(after: $0) } : nil
             let timestamp = line[(prefixEnd ?? line.startIndex)...].split(separator: " ", maxSplits: 1).first
             if let timestamp, timestamp.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$"#,

@@ -199,21 +199,27 @@ enum WorkspaceP2Regression {
         let aggregate = DesktopInventoryAccess.Scope.list(.pods, namespace: request.namespace)
         let qa = DesktopInventoryAccess.Scope.list(.pods, namespace: .named("qa"))
         let ops = DesktopInventoryAccess.Scope.list(.pods, namespace: .named("ops"))
+        let cachedQA = try await workspace.sharedResources(.pods, in: connection, namespace: .named("qa"),
+                                                           revision: workspace.revision)
         let aggregateStamp = workspace.inventoryAccess.stamp(for: aggregate)
         let opsStamp = workspace.inventoryAccess.stamp(for: ops)
+        let finderQA = DesktopFinderInventoryPart(rows: cachedQA.value, ticket: workspace.inventoryAccess.ticket(for: qa))
         try check(workspace.cachedResources(.pods, in: connection, namespace: request.namespace) != nil,
                   "the configured Pod list can be reused while its members remain authorized")
-        try fixture.setPodListError("Error from server (Forbidden): fixture QA Pod list denied")
+        try fixture.setPodListError("Error from server (Forbidden): fixture QA Pod list denied", namespace: "qa")
         do {
-            _ = try await workspace.readResourceRows(.pods, in: connection, namespace: .named("qa"))
-            throw Failure(message: "expected a QA Pod LIST denial")
+            _ = try await workspace.readResourceRows(.pods, in: connection, namespace: request.namespace)
+            throw Failure(message: "expected a QA Pod LIST denial from the aggregate")
         } catch let error as DesktopReadError {
-            try check(error.accessDenial == .forbidden, "a QA Pod LIST changes its authorization epoch")
+            try check(error.accessDenial == .forbidden && error.forbiddenNamespace == "qa",
+                      "a denied member of an aggregate identifies the exact failed namespace")
         }
         try check(!aggregateStamp.isVisible(in: workspace.inventoryAccess) && opsStamp.isVisible(in: workspace.inventoryAccess)
-                  && workspace.rows.isEmpty && workspace.cachedResources(.pods, in: connection, namespace: request.namespace) == nil,
-                  "a scoped denial drops dependent aggregate results without invalidating unrelated namespaces")
-        try fixture.setPodListError(nil)
+                  && workspace.rows.isEmpty && workspace.cachedResources(.pods, in: connection, namespace: request.namespace) == nil
+                  && workspace.cachedResources(.pods, in: connection, namespace: .named("qa")) == nil
+                  && !finderQA.isVisible(in: qa, access: workspace.inventoryAccess),
+                  "the aggregate denial invalidates named and Finder data without invalidating unrelated namespaces")
+        try fixture.setPodListError(nil, namespace: "qa")
         await workspace.load(request, revision: workspace.revision)
         try check(workspace.inventoryAccess.allows(qa) && workspace.inventoryAccess.allows(aggregate)
                   && !aggregateStamp.isVisible(in: workspace.inventoryAccess) && Set(workspace.rows.map(\.namespace)) == ["qa", "ops"],
@@ -1753,7 +1759,20 @@ enum WorkspaceP2Regression {
         try check(!logs.output.contains("fixture-current"), "switching log instances clears the prior output")
         try check(logs.search == "fixture" && logs.consoleOrigin == nil,
                   "changing the log source keeps the search but resets the viewport for the new output")
-        print("PASS Pod workload grouping, filtered counts, identity-checked YAML, and current and previous logs")
+        let reconnectFixture = fixture.directory.appendingPathComponent("log-reconnect")
+        try Data().write(to: reconnectFixture)
+        defer { try? FileManager.default.removeItem(at: reconnectFixture) }
+        logs.change(container: "web", previous: false)
+        try await MaintenanceSmoke.wait { !logs.running && logs.output.contains("fixture-boundary") }
+        let oldOutput = logs.output
+        let oldID = logs.outputID
+        logs.start(keepingOutput: true)
+        try await MaintenanceSmoke.wait { !logs.running && logs.output.contains("fixture-newer") }
+        try check(logs.outputID == oldID && logs.output.hasPrefix(oldOutput)
+                  && logs.output.components(separatedBy: "fixture-boundary").count == 4
+                  && logs.output.contains("fixture-distinct") && logs.output.contains("fixture-newer"),
+                  "reconnect removes replayed copies while keeping new records at the same timestamp and preserving existing log identity")
+        print("PASS Pod workload grouping, identity-checked YAML, and current, previous and reconnected logs")
     }
 
     @MainActor
@@ -2073,6 +2092,9 @@ enum WorkspaceP2Regression {
                         esac ;;
                     pods)
                         printf '%s\n' "$* $scope_arguments" >> "${0%/*}/pod-list-audit"
+                        if [ -f "${0%/*}/pod-list-error-$namespace" ]; then
+                            /bin/cat "${0%/*}/pod-list-error-$namespace" >&2; exit 1
+                        fi
                         if [ -f "${0%/*}/pod-list-error" ]; then
                             /bin/cat "${0%/*}/pod-list-error" >&2; exit 1
                         fi
@@ -2082,6 +2104,19 @@ enum WorkspaceP2Regression {
                         read_pods ;;
                     pod/*|pods/*)
                         if [ "$command" = 'logs' ]; then
+                            if [ -f "${0%/*}/log-reconnect" ]; then
+                                boundary='2026-01-01T12:00:01.123456789Z fixture-boundary'
+                                case "$*" in
+                                    *--since-time=2026-01-01T12:00:01.123456789Z*)
+                                        printf '%s' '2026-01-01T12:00:01.'
+                                        /bin/sleep 0.2
+                                        printf '%s\n' '123456789Z fixture-boundary' "$boundary" "$boundary" \
+                                            '2026-01-01T12:00:01.123456789Z fixture-distinct' '2026-01-01T12:00:02Z fixture-newer' ;;
+                                    *--since-time=*) exit 99 ;;
+                                    *) printf '%s\n' "$boundary" "$boundary" ;;
+                                esac
+                                exit 0
+                            fi
                             if [ "$1" = 'pod/diagnose' ]; then
                                 printf '%s\n' '2026-01-01T12:00:00Z fixture-repeat' '2026-01-01T12:00:01Z 早期输出' \
                                     '2026-01-01T12:00:02Z fixture-repeat' '2026-01-01T12:00:03Z fixture-end'
@@ -2262,8 +2297,8 @@ enum WorkspaceP2Regression {
             try Data().write(to: directory.appendingPathComponent("deny-pods"))
         }
 
-        func setPodListError(_ message: String?) throws {
-            let path = directory.appendingPathComponent("pod-list-error")
+        func setPodListError(_ message: String?, namespace: String? = nil) throws {
+            let path = directory.appendingPathComponent(namespace.map { "pod-list-error-" + $0 } ?? "pod-list-error")
             if let message {
                 try Data(message.utf8).write(to: path)
             } else if FileManager.default.fileExists(atPath: path.path) {

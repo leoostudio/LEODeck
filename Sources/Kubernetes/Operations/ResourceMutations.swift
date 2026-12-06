@@ -373,7 +373,8 @@ enum ResourceMutations {
     }
 
     private static func json(_ value: Any) throws -> Data {
-        try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
+        // kubectl reads patch files through a YAML decoder that rejects escaped JSON Pointer slashes.
+        try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed, .withoutEscapingSlashes])
     }
 
     private static func equal(_ first: Any?, _ second: Any?) -> Bool {

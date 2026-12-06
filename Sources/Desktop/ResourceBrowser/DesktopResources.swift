@@ -1097,6 +1097,7 @@ enum DesktopAccessDenial: Equatable, Sendable {
 struct DesktopReadError: LocalizedError {
     let errorDescription: String?
     let accessDenial: DesktopAccessDenial?
+    private(set) var forbiddenNamespace: String? = nil
     var isAccessDenied: Bool { accessDenial != nil }
 
     init(_ message: String) {
@@ -1124,6 +1125,14 @@ struct DesktopReadError: LocalizedError {
             message = studioText("读取失败")
         }
         errorDescription = detail.isEmpty ? message : message + "\n" + String(detail.prefix(1_200))
+    }
+
+    static func scoped<Value>(to namespace: String?, _ read: () async throws -> Value) async throws -> Value {
+        do { return try await read() }
+        catch var error as DesktopReadError where error.accessDenial == .forbidden && namespace != nil {
+            error.forbiddenNamespace = namespace
+            throw error
+        }
     }
 }
 
@@ -1415,7 +1424,9 @@ enum DesktopResourceReader {
                     ? [fieldSelector, "metadata.name=" + name].filter { !$0.isEmpty }.joined(separator: ",")
                     : fieldSelector
                 let scope: DesktopNamespace = kind == .namespaces ? .all : .named(name)
-                let list = try await readList(kind, in: connection, namespace: scope, selector: selector, fieldSelector: fields)
+                let list = try await DesktopReadError.scoped(to: scope.name) {
+                    try await readList(kind, in: connection, namespace: scope, selector: selector, fieldSelector: fields)
+                }
                 if kind == .namespaces, list.rows.contains(where: { $0.name != name }) {
                     throw DesktopReadError(studioText("资源的命名空间与请求不一致。"))
                 }
@@ -1536,7 +1547,9 @@ enum DesktopResourceReader {
         if let names = namespace.configuredNames {
             var items: [[String: Any]] = []
             for name in names {
-                let response = try await read(connection.command(arguments, namespace: DesktopNamespace.named(name).listArguments))
+                let response = try await DesktopReadError.scoped(to: name) {
+                    try await read(connection.command(arguments, namespace: DesktopNamespace.named(name).listArguments))
+                }
                 guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any],
                       let events = object["items"] as? [[String: Any]],
                       events.allSatisfy({ ($0["metadata"] as? [String: Any])?["namespace"] as? String == name }) else {
