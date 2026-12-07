@@ -1,0 +1,31 @@
+name: Dispatch Kubernetes end-to-end tests once
+on:
+  push:
+    branches: [codex/dispatch-kind-e2e-6b9cb5b]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  dispatch:
+    if: ${{ github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Send the manual workflow_dispatch event to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected=6b9cb5b6fffe656f4162467123ff82cbfb394be9
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          test "$actual" = "$expected"
+          registered=false
+          for attempt in {1..15}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/kind-e2e.yml" --silent; then
+              registered=true
+              break
+            fi
+            sleep 4
+          done
+          "$registered"
+          gh workflow run kind-e2e.yml --repo "$GITHUB_REPOSITORY" --ref main
