@@ -1,0 +1,71 @@
+name: Kubernetes end-to-end tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kind-e2e:
+    # Xcode needs macOS, and Colima needs nested virtualization on the hosted runner.
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Docker tools and pin kubectl
+        run: |
+          set -euo pipefail
+          brew install colima docker qemu
+          bin="$RUNNER_TEMP/kind-e2e-bin"
+          mkdir -p "$bin"
+          release='https://dl.k8s.io/release/v1.34.1/bin/darwin/amd64'
+          curl --fail --silent --show-error --location --retry 2 --max-time 90 "$release/kubectl" -o "$bin/kubectl"
+          curl --fail --silent --show-error --location --retry 2 --max-time 30 "$release/kubectl.sha256" -o "$bin/kubectl.sha256"
+          printf '%s  %s\n' "$(cat "$bin/kubectl.sha256")" "$bin/kubectl" | shasum -a 256 --check
+          chmod 700 "$bin/kubectl"
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+
+      - name: Start the CI Docker VM
+        id: docker
+        run: |
+          set -euo pipefail
+          colima start --runtime docker --vm-type qemu --cpu 2 --memory 4 --disk 16
+          docker --context colima version
+          kubectl version --client
+          xcodebuild -version
+
+      - name: Run all three Kubernetes E2E tests
+        id: e2e
+        env:
+          DOCKER_CONTEXT: colima
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/kind-e2e-scratch"
+          mkdir "$TMPDIR"
+          log="$RUNNER_TEMP/kind-e2e.log"
+          ./scripts/test-kind-e2e.command 2>&1 | tee "$log"
+          test "$(grep -c '^PASS kind E2E:' "$log")" -eq 3
+          grep '^PASS kind E2E:' "$log" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify cluster nodes and temporary credentials were removed
+        if: ${{ always() && steps.e2e.outcome != 'skipped' && steps.e2e.outcome != '' }}
+        env:
+          DOCKER_CONTEXT: colima
+        run: |
+          set -euo pipefail
+          nodes=$(docker ps -a --filter 'label=io.x-k8s.kind.cluster' --format '{{.Names}}')
+          if [[ -n "$nodes" ]] || [[ -n "$(ls -A "$RUNNER_TEMP/kind-e2e-scratch")" ]]; then
+            printf '::error::Temporary kind containers or test files were left behind.\n'
+            exit 1
+          fi
+          printf '%s\n' '- Verified cleanup of kind nodes and temporary kubeconfigs.' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the CI Docker VM
+        if: ${{ always() && steps.docker.outcome != 'skipped' && steps.docker.outcome != '' }}
+        run: colima delete --force --data

@@ -94,6 +94,18 @@ Run `LEODECK_TEST_CODEX_HTTPS=1 ./scripts/test-maintenance.command` to also chec
 
 To also verify against a disposable, ready kind cluster without the AWS CLI, run `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`. The test checks context discovery, resource lists, logs, port forwarding, and the embedded terminal.
 
+### Kubernetes end-to-end tests
+
+On macOS 26 or later, use Xcode, Python 3, a running local Docker engine, and `kubectl` compatible with Kubernetes 1.34. Run the command from the repository root.
+
+```bash
+./scripts/test-kind-e2e.command
+```
+
+The script downloads and verifies a pinned kind binary, creates a Kubernetes 1.34 cluster, and uses a restricted service account in two test namespaces. It checks permission revocation and restoration, Pod log reconnection and previous-instance logs, and CronJob suspend, manual trigger, and resume. The cluster and its dedicated kubeconfigs are removed when the script exits.
+
+To run the same checks on GitHub, open [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml) and select **Run workflow**. The run summary lists the three passing scenarios and confirms that the cluster nodes and temporary kubeconfigs were removed.
+
 ### Apple Silicon DMG
 
 Before packaging for the first time, use Python 3.9 or later to install `dmgbuild` in a local virtual environment.

@@ -1,0 +1,173 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-qa
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: e2e-ops
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: deck-reader
+  namespace: e2e-qa
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: e2e-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["cronjobs", "jobs"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read
+  namespace: e2e-qa
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: e2e-read
+subjects:
+  - kind: ServiceAccount
+    name: deck-reader
+    namespace: e2e-qa
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: read
+  namespace: e2e-ops
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: e2e-read
+subjects:
+  - kind: ServiceAccount
+    name: deck-reader
+    namespace: e2e-qa
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cron-write
+  namespace: e2e-qa
+rules:
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cron-write
+  namespace: e2e-qa
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cron-write
+subjects:
+  - kind: ServiceAccount
+    name: deck-reader
+    namespace: e2e-qa
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: audit-pod
+  namespace: e2e-qa
+spec:
+  automountServiceAccountToken: false
+  volumes:
+    - name: state
+      emptyDir: {}
+  containers:
+    - name: app
+      image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      volumeMounts:
+        - name: state
+          mountPath: /state
+      command:
+        - sh
+        - -c
+        - |
+          if [ ! -f /state/restarted ]; then
+            touch /state/restarted
+            echo qa-previous
+            exit 1
+          fi
+          echo qa-current
+          n=0
+          while true; do
+            echo "qa-tick $n"
+            n=$((n + 1))
+            sleep 1
+          done
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: audit-pod
+  namespace: e2e-ops
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: app
+      image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      command: ["sh", "-c", "echo ops-current; sleep 3600"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: audit-job
+  namespace: e2e-qa
+spec:
+  # Leave the controller idle during the test. The manual trigger creates the Job.
+  schedule: "0 0 29 2 *"
+  timeZone: Etc/UTC
+  startingDeadlineSeconds: 30
+  suspend: false
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          containers:
+            - name: job
+              image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+              command: ["sh", "-c", "echo cron-job-completed"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: audit-job
+  namespace: e2e-ops
+spec:
+  schedule: "0 0 29 2 *"
+  timeZone: Etc/UTC
+  startingDeadlineSeconds: 30
+  suspend: false
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          containers:
+            - name: job
+              image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+              command: ["sh", "-c", "echo wrong-namespace"]

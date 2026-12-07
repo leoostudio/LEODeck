@@ -94,6 +94,18 @@ open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 
 如需在没有 AWS CLI 的环境中验证真实集群，用已就绪的临时 kind 集群运行 `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`。测试会检查 context 发现、资源列表、日志、端口转发和内置终端。
 
+### Kubernetes 端到端测试
+
+需要 macOS 26 或更新版本、Xcode、Python 3、正在运行的本地 Docker 引擎，以及兼容 Kubernetes 1.34 的 `kubectl`。在仓库根目录运行以下命令。
+
+```bash
+./scripts/test-kind-e2e.command
+```
+
+脚本下载并校验固定版本的 kind，创建 Kubernetes 1.34 集群和两个测试命名空间，然后用受限服务账号验证权限撤销与恢复、Pod 日志重连和上一实例日志，以及 CronJob 暂停、手动触发和恢复。脚本退出时会删除集群和专用 kubeconfig。
+
+也可以打开 GitHub 的 [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml)，选择 **Run workflow** 手动运行。运行摘要会列出三项测试结果，并确认集群节点和临时 kubeconfig 已清理。
+
 ### Apple 芯片 DMG
 
 首次打包时，用 Python 3.9 或更新版本安装 `dmgbuild` 到项目的本地虚拟环境。

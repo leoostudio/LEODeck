@@ -9,6 +9,15 @@ struct MaintenanceSmoke {
 
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        if CommandLine.arguments.contains("--kind-e2e") {
+            do {
+                try await KindE2E.run(in: root)
+            } catch {
+                FileHandle.standardError.write(Data("FAIL kind E2E: \(error.localizedDescription)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         try await CommandRunnerRegression.run(in: root)
         try await CommandHistoryRegression.run(in: root)
         verifyBatchSelectionRegression()

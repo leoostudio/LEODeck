@@ -2,6 +2,10 @@
 set -euo pipefail
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --kind-e2e ) ]]; then
+    printf 'Usage: %s [--kind-e2e]\n' "$0" >&2
+    exit 2
+fi
 if ! python_executable="$(command -v python3)"; then
     printf 'Python 3 is required to run the smoke tests.\n' >&2
     exit 1
@@ -10,15 +14,18 @@ python_directory="$(cd -- "$(dirname -- "$python_executable")" && pwd -P)"
 sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 run_directory="$(mktemp -d "${TMPDIR:-/tmp}/leostudio-maintenance.XXXXXX")"
 trap 'rm -rf -- "$run_directory"' EXIT
-cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4}.py "$run_directory/"
-xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
-xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$run_directory/ai-agent-cli"
+if [[ "${1:-}" != --kind-e2e ]]; then
+    cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4}.py "$run_directory/"
+    xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
+    xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$run_directory/ai-agent-cli"
+fi
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
 cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Resources/"
 xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \
+    "$project_root/Tests/KindE2E.swift" \
     "$project_root/Tests/AIAssistantRegression.swift" \
     "$project_root/Tests/CommandRunnerRegression.swift" \
     "$project_root/Tests/CommandHistoryRegression.swift" \
@@ -48,4 +55,4 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Desktop/Settings/DesktopContextPreferences.swift" \
     "$project_root/Sources/Desktop/Tools/"{DesktopResourceSnapshots,DesktopHelmReader}.swift
 PATH="$python_directory:/usr/bin:/bin" \
-    "$test_app/Contents/MacOS/maintenance-smoke" "$run_directory" -studioLanguage simplifiedChinese
+    "$test_app/Contents/MacOS/maintenance-smoke" "$run_directory" "$@" -studioLanguage simplifiedChinese

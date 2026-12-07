@@ -1,0 +1,261 @@
+import Foundation
+
+@MainActor
+enum KindE2E {
+    private static let qa = "e2e-qa"
+    private static let ops = "e2e-ops"
+
+    static func run(in root: URL) async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let context = environment["LEODECK_KIND_E2E_CONTEXT"], context.hasPrefix("kind-leodeck-e2e-"),
+              let executable = environment["LEODECK_KIND_E2E_KUBECTL"],
+              let adminConfig = environment["LEODECK_KIND_E2E_ADMIN"],
+              let readerConfig = environment["LEODECK_KIND_E2E_READER"],
+              FileManager.default.isReadableFile(atPath: adminConfig),
+              FileManager.default.isReadableFile(atPath: readerConfig),
+              FileManager.default.isExecutableFile(atPath: executable) else {
+            throw DesktopReadError("Run scripts/test-kind-e2e.command to provision the test cluster.")
+        }
+        let directory = root.appendingPathComponent("kind-e2e")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let admin = Kubectl(executable: executable, context: context, config: adminConfig,
+                            cache: directory.appendingPathComponent("admin-cache").path)
+        let reader = Kubectl(executable: executable, context: context, config: readerConfig,
+                             cache: directory.appendingPathComponent("reader-cache").path)
+        let wrapper = directory.appendingPathComponent("kubectl")
+        let cache = directory.appendingPathComponent("workspace-cache").path
+        try Data("#!/bin/sh\nexec \(Shell.quote(executable)) --cache-dir=\(Shell.quote(cache)) \"$@\"\n".utf8).write(to: wrapper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+
+        let files = EnvironmentFiles(directory: directory)
+        var preferences = Preferences()
+        preferences.kubeconfig = readerConfig
+        preferences.contextName = context
+        preferences.kubectlExecutable = wrapper.path
+        try files.save(preferences)
+        let model = WorkbenchModel(files: files)
+        await model.refresh()
+        guard let active = model.activeContext, active.name == context else {
+            throw DesktopReadError("Could not load the restricted kind context.")
+        }
+        try check(model.saveContextSettings(displayName: nil, readOnly: false, defaultNamespace: .set(qa),
+            namespaceChanges: [qa: .init(includeInSettings: true), ops: .init(includeInSettings: true)],
+            for: model.contextScope(for: active)), "Could not configure test namespaces.")
+
+        let suite = "KindE2E." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Could not isolate test defaults.") }
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: defaults))
+        defer {
+            workspace.close()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        workspace.synchronize(with: model)
+        guard let connection = workspace.connection, connection.context.name == context else {
+            throw DesktopReadError("Could not open a workspace for the kind context.")
+        }
+        try await verifyNamespaceAccess(workspace, connection: connection, admin: admin, reader: reader)
+        try await verifyPodLogs(workspace, reader: reader)
+        try await verifyCronJob(workspace, connection: connection, model: model, admin: admin, reader: reader)
+    }
+
+    private static func verifyNamespaceAccess(_ workspace: DesktopWorkspace, connection: DesktopConnection,
+                                              admin: Kubectl, reader: Kubectl) async throws {
+        try check(workspace.setNamespace(.all), "Could not select the configured namespace aggregate.")
+        let aggregate = workspace.namespace
+        try await load(workspace)
+        try check(Set(workspace.rows.map(\.namespace)) == [qa, ops] && Set(workspace.rows.map(\.id)).count == 2,
+                  "The aggregate must contain both same-named Pods with different UIDs.")
+        let qaScope = DesktopInventoryAccess.Scope.list(.pods, namespace: .named(qa))
+        let opsScope = DesktopInventoryAccess.Scope.list(.pods, namespace: .named(ops))
+        let aggregateScope = DesktopInventoryAccess.Scope.list(.pods, namespace: aggregate)
+        _ = try await workspace.sharedResources(.pods, in: connection, namespace: .named(qa), revision: workspace.revision)
+        let cachedOps = try await workspace.sharedResources(.pods, in: connection, namespace: .named(ops), revision: workspace.revision)
+        let oldOpsStamp = workspace.inventoryAccess.stamp(for: opsScope)
+        let oldAggregateStamp = workspace.inventoryAccess.stamp(for: aggregateScope)
+        let finderPart = DesktopFinderInventoryPart(rows: cachedOps.value, ticket: oldOpsStamp.ticket)
+
+        try await admin.call(["-n", ops, "delete", "rolebinding/read"])
+        try await reader.awaitAccess(false, namespace: ops, request: ["list", "pods"])
+        try await expectForbidden("The aggregate should receive a 403 for Ops.", namespace: ops) {
+            _ = try await workspace.readResourceRows(.pods, in: connection, namespace: aggregate)
+        }
+        try check(workspace.rows.isEmpty && !oldAggregateStamp.isVisible(in: workspace.inventoryAccess)
+            && !finderPart.isVisible(in: opsScope, access: workspace.inventoryAccess)
+            && workspace.cachedResources(.pods, in: connection, namespace: .named(ops)) == nil
+            && workspace.inventoryAccess.allows(qaScope)
+            && workspace.cachedResources(.pods, in: connection, namespace: .named(qa))?.value.first?.namespace == qa,
+            "An aggregate-first 403 must invalidate the denied namespace and preserve the independent QA cache.")
+        try await expectForbidden("Finder must fetch and get a 403 instead of reusing its Ops cache.") {
+            _ = try await workspace.sharedResources(.pods, in: connection, namespace: .named(ops),
+                                                     revision: workspace.revision, freshFor: .seconds(12))
+        }
+
+        try await admin.call(["-n", ops, "create", "rolebinding", "read", "--clusterrole=e2e-read", "--serviceaccount=e2e-qa:deck-reader"])
+        try await reader.awaitAccess(true, namespace: ops, request: ["list", "pods"])
+        try await load(workspace)
+        try check(Set(workspace.rows.map(\.namespace)) == [qa, ops] && !oldOpsStamp.isVisible(in: workspace.inventoryAccess),
+                  "Restoring access must reload Ops without reviving its obsolete Finder ticket.")
+        print("PASS kind E2E: aggregate-first 403, Finder cache invalidation, and namespace permission restoration")
+    }
+
+    private static func verifyPodLogs(_ workspace: DesktopWorkspace, reader: Kubectl) async throws {
+        guard let row = workspace.rows.first(where: { $0.namespace == qa }) else {
+            throw DesktopReadError("The QA log Pod is missing.")
+        }
+        workspace.openLog(row, container: "app", range: .hour)
+        guard let log = workspace.logs.last else { throw DesktopReadError("The workspace did not open a log session.") }
+        defer { workspace.closeLog(log) }
+        try await wait("The QA container did not emit its current log.") {
+            log.output.contains("qa-current") && log.output.contains("qa-tick ") && log.output.hasSuffix("\n")
+        }
+        log.stop()
+        let original = log.output
+        let originalID = log.outputID
+        let retained = Set(original.split(separator: "\n"))
+        guard let boundary = original.split(separator: "\n").last,
+              let timestamp = boundary.split(separator: " ", maxSplits: 1).first else {
+            throw DesktopReadError("The retained log does not have a timestamp boundary.")
+        }
+        let replay = try await reader.call(["-n", qa, "logs", "pod/audit-pod", "-c", "app",
+                                            "--timestamps", "--since-time=" + timestamp])
+        try check(replay.split(separator: "\n").contains(boundary), "The API server did not replay the timestamp boundary.")
+
+        log.start(keepingOutput: true)
+        try await wait("The reconnected log stream did not deliver a new record.") {
+            log.output.hasPrefix(original) && log.output.hasSuffix("\n") &&
+                log.output.dropFirst(original.count).split(separator: "\n").contains { !retained.contains($0) }
+        }
+        let appended = log.output.dropFirst(original.count).split(separator: "\n")
+        try check(log.outputID == originalID && !appended.contains(where: retained.contains)
+                  && !log.output.contains("ops-current"), "Reconnect duplicated a retained record or crossed namespaces.")
+        log.change(container: "app", previous: true)
+        try await wait("The previous container log was not returned.") { !log.running && log.output.contains("qa-previous") }
+        try check(!log.output.contains("qa-current"), "Current log output leaked into the previous instance.")
+        print("PASS kind E2E: inclusive Pod log replay, new records after reconnect, and previous-instance logs")
+    }
+
+    private static func verifyCronJob(_ workspace: DesktopWorkspace, connection: DesktopConnection, model: WorkbenchModel,
+                                      admin: Kubectl, reader: Kubectl) async throws {
+        try check(workspace.setNamespace(.named(qa)), "Could not select QA for CronJob operations.")
+        workspace.setKind(.cronjobs)
+        try await load(workspace)
+        guard let plan = workspace.rows.first(where: { $0.reference.kind == .cronjobs && $0.name == "audit-job" }) else {
+            throw DesktopReadError("The QA CronJob is missing.")
+        }
+        let target = MaintenanceTarget(connection: connection, resource: plan.reference)
+        func request(_ action: ResourceMutation) -> ResourceMutationRequest {
+            .init(action: action, target: target, workspaceNamespace: .named(qa))
+        }
+        func execute(_ request: ResourceMutationRequest, preview: ResourceMutationPreview) async throws {
+            _ = try await ResourceMutations.execute(request, preview: preview, review: nil,
+                onVerifiedSchedule: { workspace.applyVerifiedCronSchedule($0, in: connection) }) {
+                    try check(workspace.namespace == .named(qa) && workspace.matches(connection, workbench: model)
+                              && !model.isReadOnly(connection), "The CronJob write lost its QA context.")
+                }
+        }
+        func checkSchedule(_ suspended: Bool) async throws {
+            let state = try await admin.call(["-n", qa, "get", "cronjob/audit-job", "-o", "jsonpath={.spec.suspend}"])
+            try check(state == String(suspended)
+                      && workspace.rows.first(where: { $0.reference == plan.reference })?.cronSuspended == suspended,
+                      "The CronJob schedule state must agree in Kubernetes and the workspace.")
+        }
+
+        let suspend = request(.suspendCronJob)
+        try await execute(suspend, preview: ResourceMutations.prepare(suspend))
+        try await checkSchedule(true)
+
+        let trigger = request(.triggerCronJob)
+        let manual = try await ResourceMutations.prepare(trigger)
+        guard let name = manual.jobName else { throw DesktopReadError("The manual Job preview did not contain a name.") }
+        try await execute(trigger, preview: manual)
+        let job = "job/" + name
+        try await admin.call(["-n", qa, "wait", "--for=condition=Complete", job, "--timeout=45s"], timeout: 50)
+        let owner = try await admin.call(["-n", qa, "get", job, "-o", "jsonpath={.metadata.ownerReferences[0].uid}"])
+        let jobLogs = try await admin.call(["-n", qa, "logs", job])
+        try check(owner == plan.reference.uid && jobLogs.contains("cron-job-completed"), "The manual Job did not run under its QA CronJob.")
+        try await checkSchedule(true)
+
+        let resume = request(.resumeCronJob)
+        let stale = try await ResourceMutations.prepare(resume)
+        try await admin.call(["-n", qa, "annotate", "cronjob/audit-job", "e2e=changed-after-confirmation", "--overwrite"])
+        try await expectRejection("A stale CronJob preview must not change the schedule.") {
+            try await execute(resume, preview: stale)
+        }
+        try await checkSchedule(true)
+
+        let revoked = try await ResourceMutations.prepare(resume)
+        try await admin.call(["-n", qa, "delete", "rolebinding/cron-write"])
+        try await reader.awaitAccess(false, namespace: qa, request: ["patch", "cronjobs.batch"])
+        try await expectRejection("Revoking write permission must invalidate the confirmed change.") {
+            try await execute(resume, preview: revoked)
+        }
+        try await checkSchedule(true)
+        try await admin.call(["-n", qa, "create", "rolebinding", "cron-write", "--role=cron-write", "--serviceaccount=e2e-qa:deck-reader"])
+        try await reader.awaitAccess(true, namespace: qa, request: ["patch", "cronjobs.batch"])
+        try await execute(resume, preview: ResourceMutations.prepare(resume))
+        try await checkSchedule(false)
+        let opsState = try await admin.call(["-n", ops, "get", "cronjob/audit-job", "-o", "jsonpath={.spec.suspend}"])
+        try check(opsState == "false", "QA writes must leave the same-named Ops CronJob untouched.")
+        print("PASS kind E2E: CronJob suspend, manual Job, stale and revoked writes, and resume")
+    }
+
+    private static func load(_ workspace: DesktopWorkspace) async throws {
+        guard let request = workspace.request else { throw DesktopReadError("The workspace has no inventory request.") }
+        await workspace.load(request, revision: workspace.revision)
+    }
+
+    private static func check(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw DesktopReadError(message) }
+    }
+
+    private static func wait(_ message: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw DesktopReadError(message) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    private static func expectForbidden(_ message: String, namespace: String? = nil, action: () async throws -> Void) async throws {
+        do { try await action() }
+        catch let error as DesktopReadError
+            where error.accessDenial == .forbidden && (namespace == nil || error.forbiddenNamespace == namespace) { return }
+        throw DesktopReadError(message)
+    }
+
+    private static func expectRejection(_ message: String, action: () async throws -> Void) async throws {
+        do { try await action() }
+        catch { return }
+        throw DesktopReadError(message)
+    }
+
+    private struct Kubectl {
+        let executable: String
+        let context: String
+        let config: String
+        let cache: String
+
+        private func run(_ arguments: [String], timeout: TimeInterval = 20) async throws -> CommandResult {
+            let flags = ["--context", context, "--kubeconfig", config, "--cache-dir", cache]
+            return try await CommandRunner.runInMemory(.init(executable: executable, arguments: flags + arguments, environment: [:]),
+                                                       timeout: timeout)
+        }
+
+        @discardableResult
+        func call(_ arguments: [String], timeout: TimeInterval = 20) async throws -> String {
+            let result = try await run(arguments, timeout: timeout)
+            guard result.succeeded else { throw DesktopReadError(result: result) }
+            return result.output.trimmed
+        }
+
+        func awaitAccess(_ allowed: Bool, namespace: String, request: [String]) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            repeat {
+                let result = try await run(["-n", namespace, "auth", "can-i"] + request, timeout: 5)
+                if result.output.trimmed == (allowed ? "yes" : "no") { return }
+                try await Task.sleep(for: .milliseconds(150))
+            } while ContinuousClock.now < deadline
+            throw DesktopReadError("Permission did not converge in \(namespace) for \(request.joined(separator: " ")).")
+        }
+    }
+}
