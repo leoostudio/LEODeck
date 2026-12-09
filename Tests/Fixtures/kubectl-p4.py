@@ -40,14 +40,19 @@ def fail(reason):
 
 def cron(name):
     saved = state.get(name, {}) if dev else {}
-    return {"kind": "CronJob", "apiVersion": "batch/v1", "metadata": {
+    result = {"kind": "CronJob", "apiVersion": "batch/v1", "metadata": {
         "name": name, "namespace": "qa", "uid": f"{context}-qa-CronJob-{name}",
         "resourceVersion": str(saved.get("version", 17)), "creationTimestamp": "2026-11-26T00:00:00Z",
         "labels": {"app": "reporting", "tier.level": "batch"}},
         "status": {"lastScheduleTime": "2026-11-26T00:20:00Z"},
-        "spec": {"schedule": "*/5 * * * *" if dev else "20 * * * *", "timeZone": "Etc/UTC",
+        "spec": {"schedule": saved.get("schedule", "*/5 * * * *" if dev else "20 * * * *"), "timeZone": "Etc/UTC",
                  "suspend": saved.get("suspend", False), "jobTemplate": {"spec": {"template": {"spec": {
                      "restartPolicy": "Never", "containers": [{"name": "run", "image": "fixture/report"}]}}}}}}
+    if name == "report-z":
+        result["spec"].update(suspend=saved.get("suspend", True), successfulJobsHistoryLimit=0,
+                              failedJobsHistoryLimit=2, startingDeadlineSeconds=120)
+        result["spec"]["jobTemplate"]["spec"]["ttlSecondsAfterFinished"] = 480
+    return result
 
 def job(name, owner_uid, hour, manual, start_minute=None):
     return {"kind": "Job", "apiVersion": "batch/v1", "metadata": {
@@ -126,10 +131,13 @@ elif command == "patch" and target.startswith("cronjobs."):
     if not dev or namespace != "qa" or name not in names:
         fail("Error from server (Forbidden): cannot patch cronjobs")
     before = cron(name)["metadata"]
-    assert patch[:2] == [{"op": "test", "path": "/metadata/uid", "value": before["uid"]},
-                         {"op": "test", "path": "/metadata/resourceVersion", "value": before["resourceVersion"]}]
-    assert patch[2]["path"] == "/spec/suspend"
-    state[name] = {"suspend": patch[2]["value"], "version": int(before["resourceVersion"]) + 1}
+    assert patch[0] == {"op": "test", "path": "/metadata/uid", "value": before["uid"]}
+    if patch[1] != {"op": "test", "path": "/metadata/resourceVersion", "value": before["resourceVersion"]}:
+        fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
+    assert len(patch) == 3 and patch[2]["op"] == "add" and patch[2]["path"] in ("/spec/suspend", "/spec/schedule")
+    field = patch[2]["path"].rsplit("/", 1)[1]
+    saved = state.setdefault(name, {})
+    saved.update({field: patch[2]["value"], "version": int(before["resourceVersion"]) + 1})
     tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
     tmp.replace(state_file)

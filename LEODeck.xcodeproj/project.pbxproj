@@ -100,6 +100,12 @@
         000000000000000000000205 /* DesktopResourceTableColumns.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000204; };
         F8CF9CB02F013DB800773121 /* CommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773120; };
         F8CF9CB02F013DB800773123 /* DesktopCommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773122; };
+        0000000000000000000002E1 /* StudioGitHubAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002E0; };
+        31EB4ACBD97645DA805ECC38 /* DesktopIngressMutationForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 789BE11205C6487A941B061F; };
+        57175C33832D401BB6CF9B28 /* IngressConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D79526263FB49FCB2762CB5; };
+        A885B4829E3B47EAA6000011 /* DesktopPulseLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A885B4829E3B47EAA6000012; };
+        CD114D93236E44DA81420001 /* DesktopPVCs.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420002; };
+        CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420004; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -199,6 +205,12 @@
         000000000000000000000204 /* DesktopResourceTableColumns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceTableColumns.swift; sourceTree = "<group>"; };
         F8CF9CB02F013DB800773120 /* CommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandHistory.swift; sourceTree = "<group>"; };
         F8CF9CB02F013DB800773122 /* DesktopCommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCommandHistory.swift; sourceTree = "<group>"; };
+        0000000000000000000002E0 /* StudioGitHubAuthorization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioGitHubAuthorization.swift; sourceTree = "<group>"; };
+        2D79526263FB49FCB2762CB5 /* IngressConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IngressConfiguration.swift; sourceTree = "<group>"; };
+        789BE11205C6487A941B061F /* DesktopIngressMutationForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopIngressMutationForm.swift; sourceTree = "<group>"; };
+        A885B4829E3B47EAA6000012 /* DesktopPulseLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseLayout.swift; sourceTree = "<group>"; };
+        CD114D93236E44DA81420002 /* DesktopPVCs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCs.swift; sourceTree = "<group>"; };
+        CD114D93236E44DA81420004 /* DesktopPVCViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCViews.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -226,6 +238,7 @@
                 000000000000000000000021 /* LEOStudioApp.swift */,
                 000000000000000000000168 /* StudioAboutWindow.swift */,
                 000000000000000000000170 /* StudioUpdates.swift */,
+                0000000000000000000002E0 /* StudioGitHubAuthorization.swift */,
             );
             path = App;
             sourceTree = "<group>";
@@ -275,6 +288,8 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000152 /* DesktopColumnEditor.swift */,
+                CD114D93236E44DA81420002 /* DesktopPVCs.swift */,
+                CD114D93236E44DA81420004 /* DesktopPVCViews.swift */,
                 0000000000000000000000F6 /* DesktopResourceDiscovery.swift */,
                 000000000000000000000176 /* DesktopResourceFinder.swift */,
                 0000000000000000000000A5 /* DesktopResources.swift */,
@@ -309,6 +324,7 @@
                 000000000000000000000151 /* DesktopForwardPresets.swift */,
                 0000000000000000000000D3 /* DesktopMaintenanceView.swift */,
                 0000000000000000000000F9 /* DesktopResourceMutationSheet.swift */,
+                789BE11205C6487A941B061F /* DesktopIngressMutationForm.swift */,
                 31D92E11B679437CA1517202 /* DesktopConfigurationEditor.swift */,
             );
             path = Operations;
@@ -334,6 +350,7 @@
                 000000000000000000000155 /* DesktopHelm.swift */,
                 000000000000000000000156 /* DesktopHelmReader.swift */,
                 000000000000000000000111 /* DesktopPulse.swift */,
+                A885B4829E3B47EAA6000012 /* DesktopPulseLayout.swift */,
                 A885B4829E3B47EAA6000002 /* DesktopClusterSetup.swift */,
                 000000000000000000000153 /* DesktopResourceSnapshots.swift */,
                 000000000000000000000154 /* DesktopSnapshotViews.swift */,
@@ -420,6 +437,7 @@
                 0000000000000000000000D2 /* MaintenanceSessions.swift */,
                 000000000000000000000114 /* NodeMaintenance.swift */,
                 0000000000000000000000F8 /* ResourceMutations.swift */,
+                2D79526263FB49FCB2762CB5 /* IngressConfiguration.swift */,
                 0000000000000000000000D1 /* WorkloadMaintenance.swift */,
             );
             path = Operations;
@@ -571,6 +589,7 @@
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
                 000000000000000000000169 /* StudioAboutWindow.swift in Sources */,
                 000000000000000000000171 /* StudioUpdates.swift in Sources */,
+                0000000000000000000002E1 /* StudioGitHubAuthorization.swift in Sources */,
                 000000000000000000000014, 000000000000000000000015, 000000000000000000000016,
                 00000000000000000000017B /* AWSIntegration.swift in Sources */,
                 000000000000000000000219 /* KubeconfigSecurity.swift in Sources */,
@@ -594,6 +613,8 @@
                 000000000000000000000093,
                 000000000000000000000094,
                 000000000000000000000095,
+                CD114D93236E44DA81420001 /* DesktopPVCs.swift in Sources */,
+                CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */,
                 000000000000000000000096,
                 000000000000000000000097,
                 000000000000000000000098,
@@ -621,7 +642,9 @@
                 0000000000000000000000E7 /* DesktopResourceRelations.swift in Sources */,
                 000000000000000000000173 /* DesktopCronSchedule.swift in Sources */,
                 0000000000000000000000E8 /* ResourceMutations.swift in Sources */,
+                57175C33832D401BB6CF9B28 /* IngressConfiguration.swift in Sources */,
                 0000000000000000000000E9 /* DesktopResourceMutationSheet.swift in Sources */,
+                31EB4ACBD97645DA805ECC38 /* DesktopIngressMutationForm.swift in Sources */,
                 31D92E11B679437CA1517201 /* DesktopConfigurationEditor.swift in Sources */,
                 000000000000000000000100 /* DesktopRBAC.swift in Sources */,
                 000000000000000000000120 /* DesktopXRay.swift in Sources */,
@@ -644,6 +667,7 @@
                 000000000000000000000122 /* DesktopPodMetrics.swift in Sources */,
                 000000000000000000000121 /* DesktopResourceWatch.swift in Sources */,
                 000000000000000000000101 /* DesktopPulse.swift in Sources */,
+                A885B4829E3B47EAA6000011 /* DesktopPulseLayout.swift in Sources */,
                 A885B4829E3B47EAA6000001 /* DesktopClusterSetup.swift in Sources */,
                 000000000000000000000102 /* DesktopBatchAndNodeMaintenance.swift in Sources */,
                 000000000000000000000103 /* BatchResourceOperations.swift in Sources */,
@@ -687,11 +711,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 11;
+                CURRENT_PROJECT_VERSION = 12;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.9;
+                LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
+                MARKETING_VERSION = 0.2.10;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -703,11 +728,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 11;
+                CURRENT_PROJECT_VERSION = 12;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
-                MARKETING_VERSION = 0.2.9;
+                LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
+                MARKETING_VERSION = 0.2.10;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

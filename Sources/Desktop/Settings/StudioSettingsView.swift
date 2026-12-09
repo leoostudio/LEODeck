@@ -393,9 +393,50 @@ struct StudioSettingsView: View {
                     .accessibilityIdentifier("automaticUpdateChecks")
                 Toggle(studioText("检查更新时包含测试版"), isOn: $updates.includesPrereleases)
                     .accessibilityIdentifier("includePrereleaseUpdates")
+                githubUpdateConnection
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var githubUpdateConnection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent("GitHub") {
+                HStack {
+                    if let login = updates.githubLogin {
+                        Text(studioText("已连接 @\(login)"))
+                            .foregroundStyle(.secondary)
+                        Button(studioText("断开连接"), action: updates.disconnectGitHub)
+                    } else if updates.isAuthorizingGitHub {
+                        if updates.githubDeviceCode == nil { ProgressView().controlSize(.small) }
+                        Button(studioText("取消"), action: updates.cancelGitHubAuthorization)
+                    } else {
+                        Button(studioText("连接 GitHub"), action: updates.connectGitHub)
+                            .disabled(!updates.canConnectGitHub)
+                            .accessibilityIdentifier("connectGitHubUpdates")
+                    }
+                }
+            }
+
+            if let code = updates.githubDeviceCode {
+                Text(studioText("在 GitHub 上输入以下代码以授权更新检查。"))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text(code)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                    Button(studioText("复制代码")) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                    }
+                    Link(studioText("在 GitHub 上授权"), destination: StudioGitHubOAuth.verificationPage)
+                }
+            } else if let message = updates.githubConnectionMessage {
+                Text(studioText(message)).foregroundStyle(.secondary)
+            } else if !updates.canConnectGitHub {
+                Text(studioText("此版本尚未配置 GitHub OAuth。")).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var refreshSection: some View {

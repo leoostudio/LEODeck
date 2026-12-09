@@ -6,6 +6,7 @@ struct DesktopResourceMutationSheet: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @State private var preview: ResourceMutationPreview?
     @State private var review: ResourceYAMLReview?
     @State private var draft = ""
@@ -14,6 +15,11 @@ struct DesktopResourceMutationSheet: View {
     @State private var working = false
     @State private var requiresReload = false
     @State private var attempt = 0
+    @State private var ingressDraft: IngressDraft?
+    @State private var ingressForm = DesktopIngressMutationForm.State()
+    @State private var ingressServices: [DesktopResourceRow] = []
+    @State private var showsIngressYAML = false
+    @State private var cadence: DesktopCronCadenceDraft?
 
     private var target: MaintenanceTarget { request.target }
     private var action: ResourceMutation { request.action }
@@ -67,31 +73,40 @@ struct DesktopResourceMutationSheet: View {
                 if working { ProgressView().controlSize(.small) }
                 Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                     .disabled(working)
-                if action == .editYAML, review == nil {
-                    Button(studioText("预览改动")) { prepareReview() }
+                if action == .editIngress, review == nil, ingressDraft?.changed == true {
+                    Label(studioText("有待预览的草稿"), systemImage: "circle.dotted")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if action.editsManifest, review == nil {
+                    Button(studioText(action == .editIngress ? "预览变更" : "预览改动")) { prepareReview() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(preview == nil || working || requiresReload || !current || readOnly)
+                        .disabled(preview == nil || working || requiresReload || !current || readOnly ||
+                                  (action == .editIngress && (ingressDraft?.changed != true || ingressForm.input != nil)))
                         .accessibilityIdentifier("resourceMutationReview")
                 } else {
                     Button(confirmLabel, role: action == .delete ? .destructive : nil) { confirm() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(preview == nil || working || requiresReload || !current || readOnly)
+                        .disabled(preview == nil || working || requiresReload || !current || readOnly ||
+                                  (action == .configureCronSchedule && scheduleChange == nil))
                         .accessibilityIdentifier("resourceMutationConfirm")
                 }
             }
         }
         .padding(20)
-        .frame(minWidth: action == .editYAML ? 700 : 470,
-               minHeight: action == .editYAML ? 540 : nil)
+        .frame(minWidth: action.editsManifest ? 700 : 470,
+               minHeight: action.editsManifest ? 540 : nil)
         .interactiveDismissDisabled(working)
         .task(id: attempt) { await load() }
+        .task(id: preview?.requestID) { await loadIngressServices() }
     }
 
     private var confirmLabel: String {
         switch action {
         case .editYAML: studioText("确认保存")
+        case .editIngress: studioText("应用到集群")
         case .delete: studioText("确认删除")
         case .triggerCronJob: studioText("确认创建 Job")
+        case .configureCronSchedule: studioText("保存周期")
         case .suspendCronJob: studioText("确认暂停")
         case .resumeCronJob: studioText("确认恢复")
         }
@@ -99,15 +114,17 @@ struct DesktopResourceMutationSheet: View {
 
     @ViewBuilder private func input(_ preview: ResourceMutationPreview) -> some View {
         switch action {
-        case .editYAML:
+        case .editYAML, .editIngress:
             if let review {
-                Text(studioText("改动字段")).font(.headline)
-                Text(review.fields.joined(separator: " · ")).font(.caption.monospaced()).textSelection(.enabled)
-                HStack(spacing: 12) {
-                    manifest(studioText("原始 YAML"), text: review.before)
-                    manifest(studioText("修改后 YAML"), text: review.after)
-                }
-            } else {
+                if action == .editIngress { ingressReview(review) }
+                else { manifestReview(review) }
+            } else if action == .editIngress, let loadedDraft = ingressDraft {
+                let binding = Binding(get: { ingressDraft ?? loadedDraft }, set: { value in
+                    if ingressDraft?.original == loadedDraft.original { ingressDraft = value }
+                })
+                DesktopIngressMutationForm(draft: binding, state: $ingressForm, services: ingressServices,
+                                            editable: !working && !requiresReload && !readOnly && current)
+            } else if action == .editYAML {
                 Text(studioText("可编辑资源字段、标签和注解。资源身份与状态字段受保护。"))
                     .font(.caption).foregroundStyle(.secondary)
                 YAMLCodeEditor(text: Binding(get: { draft }, set: { source in
@@ -137,12 +154,83 @@ struct DesktopResourceMutationSheet: View {
             }
             Text(studioText("使用已核对的 Job 模板创建一次性任务，CronJob 的调度配置会保留。"))
                 .foregroundStyle(.secondary)
+        case .configureCronSchedule:
+            if let timing = preview.cronTiming, let loadedCadence = cadence {
+                DesktopCronCadenceForm(timing: timing, draft: Binding(get: { cadence ?? loadedCadence }, set: { cadence = $0 }))
+                    .disabled(working || requiresReload || !current || readOnly)
+            }
         case .suspendCronJob, .resumeCronJob:
             if let schedule = preview.schedule { LabeledContent(studioText("调度表达式"), value: schedule) }
             let suspending = action == .suspendCronJob
             Text(studioText(suspending ? "暂停期间停止自动创建新 Job，已创建的 Job 保持原有执行流程。"
                           : "恢复后，集群可能立即补跑符合条件的错过任务。"))
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var scheduleChange: String? {
+        guard let expression = cadence?.expression, let timing = preview?.cronTiming,
+              expression != timing.expression, DesktopCronJobTiming.isValidExpression(expression) else { return nil }
+        return expression
+    }
+
+    @ViewBuilder private func ingressReview(_ review: ResourceYAMLReview) -> some View {
+        if !review.ingressChanges.isEmpty {
+            Picker(studioText("预览变更"), selection: $showsIngressYAML) {
+                Text(studioText("变更摘要")).tag(false)
+                Text("YAML").tag(true)
+            }
+            .labelsHidden().pickerStyle(.segmented)
+        }
+        if showsIngressYAML || review.ingressChanges.isEmpty {
+            manifestReview(review)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(review.ingressChanges) { change in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(change.title).font(.headline)
+                            ForEach(change.removed.indices, id: \.self) { index in
+                                ingressChangeLine(change.removed[index], added: false)
+                            }
+                            ForEach(change.added.indices, id: \.self) { index in
+                                ingressChangeLine(change.added[index], added: true)
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(WorkbenchPalette(scheme: scheme).well, in: .rect(cornerRadius: 8))
+                    }
+                }
+            }
+            .frame(minHeight: 275)
+            .accessibilityIdentifier("ingressMutationChangeSummary")
+        }
+    }
+
+    private func ingressChangeLine(_ value: String, added: Bool) -> some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let color = added ? palette.positive : palette.critical
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: added ? "plus" : "minus")
+                .accessibilityLabel(added ? studioText("新值") : studioText("原值"))
+            Text(value).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout.monospaced())
+        .foregroundStyle(color)
+        .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.10), in: .rect(cornerRadius: 5))
+    }
+
+    private func manifestReview(_ review: ResourceYAMLReview) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(studioText("改动字段")).font(.headline)
+            Text(review.fields.joined(separator: " · ")).font(.caption.monospaced()).textSelection(.enabled)
+            HStack(spacing: 12) {
+                manifest(studioText("原始 YAML"), text: review.before)
+                manifest(studioText("修改后 YAML"), text: review.after)
+            }
         }
     }
 
@@ -167,11 +255,22 @@ struct DesktopResourceMutationSheet: View {
         problem = nil
         yamlIssue = nil
         requiresReload = false
+        ingressDraft = nil
+        ingressServices = []
+        showsIngressYAML = false
         do {
             try validate()
             let result = try await ResourceMutations.prepare(request)
             try Task.checkCancellation()
             try validate()
+            if action == .editIngress, let original = result.original {
+                let ingress = try IngressDraft(original: original)
+                ingressForm = .init(focus: request.ingressFocus, configuration: ingress.configuration)
+                ingressDraft = ingress
+            }
+            if let timing = result.cronTiming, action == .configureCronSchedule, cadence == nil {
+                cadence = .init(expression: timing.expression)
+            }
             preview = result
             draft = result.yaml ?? ""
         } catch is CancellationError {
@@ -195,9 +294,21 @@ struct DesktopResourceMutationSheet: View {
         }
     }
 
+    private func loadIngressServices() async {
+        guard action == .editIngress, preview != nil, current, !readOnly,
+              workspace.showsResource(.services) else { return }
+        let namespace = DesktopNamespace.named(target.resource.namespace)
+        let result = try? await workspace.sharedResources(.services, in: target.connection,
+                                                          namespace: namespace, revision: workspace.revision)
+        guard !Task.isCancelled, current, !readOnly else { return }
+        ingressServices = (result?.value ?? []).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
     private func prepareReview() {
         guard let preview, !working else { return }
+        guard action != .editIngress || (ingressDraft?.changed == true && ingressForm.input == nil) else { return }
         let source = draft
+        let ingress = ingressDraft
         working = true
         problem = nil
         yamlIssue = nil
@@ -205,9 +316,11 @@ struct DesktopResourceMutationSheet: View {
             defer { working = false }
             do {
                 try validate()
-                let prepared = try await ResourceMutations.review(source, preview: preview)
+                let prepared = if let ingress { try await ResourceMutations.review(ingress, preview: preview) }
+                    else { try await ResourceMutations.review(source, preview: preview) }
                 try validate()
-                guard draft.utf8.elementsEqual(source.utf8) else { return }
+                guard draft.utf8.elementsEqual(source.utf8), ingress?.document == ingressDraft?.document else { return }
+                showsIngressYAML = false
                 review = prepared
             } catch let diagnostic as YAMLDiagnostic {
                 if draft.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
@@ -219,22 +332,25 @@ struct DesktopResourceMutationSheet: View {
 
     private func confirm() {
         guard let preview, !working, !requiresReload else { return }
+        guard !action.editsManifest || review != nil else { return }
+        let expression = scheduleChange
+        guard action != .configureCronSchedule || expression != nil else { return }
         working = true
         problem = nil
         Task {
             defer { working = false }
             do {
-                let detail = try await ResourceMutations.execute(request, preview: preview, review: review,
+                let detail = try await ResourceMutations.execute(request, preview: preview, review: review, scheduleExpression: expression,
                     onVerifiedSchedule: { row in
                         if current { workspace.applyVerifiedCronSchedule(row, in: target.connection) }
                     }, validate: validate)
                 workspace.maintenance.record(action.title, target: target, detail: detail,
                                              outcome: action == .delete ? .submitted : .succeeded)
                 workspace.maintenance.workloadChanged.send(target)
-                if action.scheduleSuspended == nil { workspace.showSessions(.activity) }
+                if !action.changesCronSchedule { workspace.showSessions(.activity) }
                 dismiss()
             } catch {
-                if action.scheduleSuspended != nil {
+                if action.changesCronSchedule {
                     if case ResourceMutationFailure.scheduleUnverified = error { workspace.cronScheduleChangeUnverified(target) }
                     else { workspace.resourceDidChange(target) }
                 }
@@ -245,7 +361,7 @@ struct DesktopResourceMutationSheet: View {
 
     private func showFailure(_ error: any Error, record: Bool) {
         problem = error.localizedDescription
-        if action.scheduleSuspended != nil,
+        if action.changesCronSchedule,
            (error as? ResourceMutationFailure) == .schedulePermissionDenied || (error as? DesktopReadError)?.accessDenial == .forbidden {
             workspace.denyCronScheduleChange(target)
         }
@@ -254,6 +370,152 @@ struct DesktopResourceMutationSheet: View {
             let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
             workspace.maintenance.record(action.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
                                              ?? studioText("提交失败。"), outcome: outcome)
+        }
+    }
+}
+
+private struct DesktopCronCadenceDraft {
+    enum Frequency: CaseIterable {
+        case minutes, hourly, daily, weekly, custom
+
+        var title: String {
+            switch self {
+            case .minutes: studioText("按分钟")
+            case .hourly: studioText("每小时")
+            case .daily: studioText("每天")
+            case .weekly: studioText("每周")
+            case .custom: studioText("自定义 Cron")
+            }
+        }
+    }
+
+    static let intervals = [1, 5, 10, 15, 20, 30]
+    var frequency: Frequency = .custom
+    var interval = 15
+    var minute = 0
+    var hour = 9
+    var weekday = 1
+    var customExpression: String
+
+    init(expression: String) {
+        customExpression = expression
+        let fields = expression.split(separator: " ")
+        guard fields.count == 5, fields[2...3] == ["*", "*"] else { return }
+        if fields[1...4].allSatisfy({ $0 == "*" }) {
+            let step = fields[0] == "*" ? 1 : fields[0].hasPrefix("*/") ? Int(fields[0].dropFirst(2)) : nil
+            if let step, Self.intervals.contains(step) {
+                frequency = .minutes
+                interval = step
+            }
+        }
+        if let minute = Int(fields[0]), (0...59).contains(minute) {
+            self.minute = minute
+            if fields[1] == "*", fields[4] == "*" {
+                frequency = .hourly
+            } else if let hour = Int(fields[1]), (0...23).contains(hour) {
+                self.hour = hour
+                if fields[4] == "*" { frequency = .daily }
+                else if let day = Int(fields[4]), (0...6).contains(day) {
+                    weekday = day
+                    frequency = .weekly
+                }
+            }
+        }
+        if self.expression != expression { frequency = .custom }
+    }
+
+    var expression: String {
+        switch frequency {
+        case .minutes: (interval == 1 ? "*" : "*/\(interval)") + " * * * *"
+        case .hourly: "\(minute) * * * *"
+        case .daily: "\(minute) \(hour) * * *"
+        case .weekly: "\(minute) \(hour) * * \(weekday)"
+        case .custom: DesktopCronJobTiming.normalizedExpression(customExpression)
+        }
+    }
+}
+
+private struct DesktopCronCadenceForm: View {
+    let timing: DesktopCronJobTiming
+    @Binding var draft: DesktopCronCadenceDraft
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        let expression = draft.expression
+        let valid = DesktopCronJobTiming.isValidExpression(expression)
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent(studioText("当前表达式"), value: timing.expression.isEmpty ? "—" : timing.expression)
+                .monospacedDigit()
+            LabeledContent(studioText("调度时区"), value: timing.timeZoneName ?? studioText("控制器本地时区"))
+            Picker(studioText("调用频率"), selection: $draft.frequency) {
+                ForEach(DesktopCronCadenceDraft.Frequency.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("desktopCronCadenceFrequency")
+            frequencyFields
+            if valid {
+                if draft.frequency != .custom {
+                    LabeledContent(studioText("调度表达式"), value: expression).monospaced()
+                }
+                upcoming(timing.replacingExpression(expression, suspended: false))
+            } else {
+                Label(ResourceMutationFailure.invalidCronExpression.localizedDescription, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    @ViewBuilder private var frequencyFields: some View {
+        switch draft.frequency {
+        case .minutes:
+            Picker(studioText("间隔"), selection: $draft.interval) {
+                ForEach(DesktopCronCadenceDraft.intervals, id: \.self) { value in
+                    Text(studioText("每 \(value.formatted()) 分钟")).tag(value)
+                }
+            }
+        case .hourly, .daily, .weekly:
+            if draft.frequency == .weekly {
+                let days = locale.calendar.weekdaySymbols
+                Picker(studioText("星期"), selection: $draft.weekday) {
+                    ForEach(days.indices, id: \.self) { day in Text(days[day]).tag(day) }
+                }
+            }
+            HStack(spacing: 16) {
+                if draft.frequency != .hourly { numberPicker("小时", selection: $draft.hour, range: 0..<24) }
+                numberPicker("分钟", selection: $draft.minute, range: 0..<60)
+            }
+        case .custom:
+            TextField(studioText("调度表达式"), text: $draft.customExpression, prompt: Text("*/15 * * * *"))
+                .font(.body.monospaced())
+                .accessibilityIdentifier("desktopCronCadenceExpression")
+            Text(studioText("分钟 · 小时 · 日 · 月 · 星期"))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func numberPicker(_ title: StudioMessage, selection: Binding<Int>, range: Range<Int>) -> some View {
+        Picker(studioText(title), selection: selection) {
+            ForEach(range, id: \.self) { value in Text(String(format: "%02d", value)).tag(value) }
+        }
+    }
+
+    private func upcoming(_ draftTiming: DesktopCronJobTiming) -> some View {
+        TimelineView(.periodic(from: .now, by: draftTiming.refreshInterval)) { context in
+            let dates = draftTiming.upcoming(after: context.date, limit: 3)
+            let time = DesktopBatchDisplayTime(timeZone: draftTiming.timeZone ?? .gmt, locale: locale)
+            VStack(alignment: .leading, spacing: 5) {
+                Label(studioText("预计调度时间"), systemImage: "clock").font(.callout.weight(.medium))
+                if dates.isEmpty {
+                    Text(draftTiming.prediction(after: context.date).unavailableTitle)
+                } else {
+                    ForEach(dates, id: \.self) { date in Text(time.full(date)).monospacedDigit() }
+                }
+                if timing.suspended { Text(studioText("调度已暂停，恢复后才会自动运行。")) }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 7))
+            .accessibilityIdentifier("desktopCronCadencePreview")
         }
     }
 }

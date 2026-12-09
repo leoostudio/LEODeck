@@ -33,6 +33,15 @@ struct DesktopCommandHistory: View {
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
+    init(findRequest: Int, filter: CommandHistory.Filter?, close: @escaping () -> Void) {
+        self.findRequest = findRequest
+        self.close = close
+        let filter = filter ?? .init()
+        _range = State(initialValue: filter.range)
+        _context = State(initialValue: filter.context)
+        _includeBackground = State(initialValue: filter.includeBackground)
+    }
+
     var body: some View {
         let filtered = filteredEntries
         let buckets = CommandHistory.buckets(filtered, range: range, ending: now)
@@ -84,14 +93,12 @@ struct DesktopCommandHistory: View {
     }
 
     private var filteredEntries: [Entry] {
-        let start = now.addingTimeInterval(-range.seconds)
+        let filter = CommandHistory.Filter(range: range, context: context, includeBackground: includeBackground)
         let query = search.trimmed
         return entries.filter { entry in
-            entry.startedAt >= start && entry.startedAt <= now &&
-                (includeBackground || entry.source != .backgroundRefresh) &&
+            filter.contains(entry, ending: now) &&
                 (category == nil || entry.metadata.category == category) &&
                 (status == nil || entry.status == status) &&
-                (context == nil || context == contextKey(entry)) &&
                 (query.isEmpty || entry.metadata.summary.localizedStandardContains(query) ||
                  target(entry).localizedStandardContains(query))
         }
@@ -181,7 +188,7 @@ struct DesktopCommandHistory: View {
     }
 
     private func summary(_ entries: [Entry], compact: Bool) -> some View {
-        let errors = entries.count { [.failed, .launchFailed, .timeout].contains($0.status) }
+        let errors = entries.count { $0.status.isError }
         let successes = entries.filter { $0.status == .success }.map(\.duration)
         return HStack(spacing: 0) {
             metric(studioText("命令总数"), value: entries.count.formatted(), compact: compact)
@@ -653,8 +660,6 @@ struct DesktopCommandHistory: View {
         case .launchFailed: palette.configuration
         }
     }
-
-    private func contextKey(_ entry: Entry) -> String { entry.metadata.context ?? "" }
 
     private func target(_ entry: Entry) -> String {
         [entry.metadata.context, entry.metadata.scope.title].compactMap { $0 }.joined(separator: " / ")

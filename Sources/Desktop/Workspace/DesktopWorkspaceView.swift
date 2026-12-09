@@ -6,6 +6,7 @@ struct DesktopWorkspaceView: View {
     @ObservedObject var workbench: WorkbenchModel
     let openToolsSettings: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.locale) private var locale
     @AppStorage("desktop.showResourceStatus") private var showStatus = true
     @AppStorage("desktop.showResourceDetails") private var showDetails = true
@@ -21,6 +22,7 @@ struct DesktopWorkspaceView: View {
     @State private var filteredPodDisclosure: [DesktopResourceReference: Bool] = [:]
     @State private var podHoverHelp = PodHoverHelpController()
     @State private var pulseScrollSection: String?
+    @State private var pulseCommandFilter = CommandHistory.Filter(includeBackground: false)
 
     private struct ColumnEdit: Identifiable {
         let id = UUID()
@@ -65,9 +67,40 @@ struct DesktopWorkspaceView: View {
               reconnectSeconds: workspace.refreshIntervals[.watchReconnect])
     }
 
+    private struct PVCRefreshPlan: Equatable {
+        struct Claim: Hashable {
+            let reference: DesktopResourceReference
+            let volume: String?
+            let bound: Bool
+        }
+
+        let refresh: RefreshPlan
+        let claims: Set<Claim>
+    }
+
+    private var pvcRefreshPlan: PVCRefreshPlan? {
+        guard workspace.hasResourceBrowser, workspace.usesPVCWorkbench, !workspace.rows.isEmpty else { return nil }
+        return .init(refresh: refreshPlan, claims: Set(workspace.rows.map {
+            .init(reference: $0.reference, volume: $0.pvc?.volumeName, bound: $0.status == "Bound")
+        }))
+    }
+
     private struct TimedRefreshPlan: Equatable {
         let refresh: RefreshPlan
         let seconds: Int
+    }
+
+    private struct ServiceEndpointRefreshPlan: Equatable {
+        let refresh: RefreshPlan
+        let seconds: Int
+        let services: Set<DesktopResourceReference>
+    }
+
+    private var serviceEndpointRefreshPlan: ServiceEndpointRefreshPlan? {
+        guard workspace.hasResourceBrowser, refreshPlan.request?.kind == .services else { return nil }
+        let services = Set(workspace.rows.lazy.filter { $0.service?.kind != .externalName }.map(\.reference))
+        return services.isEmpty ? nil : .init(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations],
+                                             services: services)
     }
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
@@ -147,6 +180,26 @@ struct DesktopWorkspaceView: View {
             await CommandHistory.$source.withValue(.backgroundRefresh) { await workspace.discover(for: connection) }
         }
         .task(id: listRefreshPlan) { [plan = listRefreshPlan] in await refresh(plan) }
+        .task(id: pvcRefreshPlan) { [plan = pvcRefreshPlan] in
+            guard let plan, let request = plan.refresh.request else { return }
+            repeat {
+                await CommandHistory.$source.withValue(.backgroundRefresh) {
+                    await workspace.loadPVCInventory(request, revision: plan.refresh.revision)
+                }
+                guard plan.refresh.repeats else { return }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            } while !Task.isCancelled && plan == pvcRefreshPlan
+        }
+        .task(id: serviceEndpointRefreshPlan) { [plan = serviceEndpointRefreshPlan] in
+            guard let plan, let request = plan.refresh.request else { return }
+            repeat {
+                await CommandHistory.$source.withValue(.backgroundRefresh) {
+                    await workspace.loadServiceEndpoints(request, revision: plan.refresh.revision)
+                }
+                guard plan.refresh.repeats else { return }
+                do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
+            } while !Task.isCancelled && plan == serviceEndpointRefreshPlan
+        }
         .task(id: TimedRefreshPlan(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations])) {
             [plan = refreshPlan, seconds = workspace.refreshIntervals[.workloadRelations]] in
             guard let request = plan.request, request.kind.hasReplicaWorkbench else { return }
@@ -231,11 +284,12 @@ struct DesktopWorkspaceView: View {
 
     @ViewBuilder private var resourceArea: some View {
         if workspace.showingCommandHistory {
-            DesktopCommandHistory(findRequest: workspace.commandHistoryFindRequest, close: workspace.closeCommandHistory)
-        } else if workspace.connection == nil || (workspace.showingPulse && workspace.pulseScope == nil) {
+            DesktopCommandHistory(findRequest: workspace.commandHistoryFindRequest, filter: workspace.commandHistoryFilter,
+                                  close: workspace.closeCommandHistory)
+        } else if workspace.showingPulse && workspace.pulseScope != nil {
+            DesktopPulse(workspace: workspace, scrollSection: $pulseScrollSection, commandFilter: $pulseCommandFilter)
+        } else if workspace.connection == nil || workspace.showingPulse {
             clusterSetupArea
-        } else if workspace.showingPulse {
-            DesktopPulse(workspace: workspace, scrollSection: $pulseScrollSection)
         } else if let page = workspace.auxiliaryPage {
             switch page {
             case .helm:
@@ -262,6 +316,7 @@ struct DesktopWorkspaceView: View {
                     }
                     Divider()
                     resourceList(visibleRows, width: width)
+                    if workspace.usesPVCWorkbench, workspace.updatedAt != nil { pvcListFooter(visibleRows.count) }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -334,7 +389,7 @@ struct DesktopWorkspaceView: View {
                 if workspace.kind.clusterScoped && !workspace.usesResourceList {
                     Text(studioText("集群级")).font(.caption).foregroundStyle(.secondary)
                 }
-                if !workspace.usesWorkloadFilters && workspace.usesResourceList && workspace.connection != nil {
+                if !workspace.usesWorkloadFilters && !workspace.usesPVCWorkbench && workspace.usesResourceList && workspace.connection != nil {
                     let count = workspace.visibleResourceCount.formatted()
                     Text(count).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .accessibilityLabel(studioText("资源数量：\(count)"))
@@ -380,6 +435,10 @@ struct DesktopWorkspaceView: View {
                         .font(.caption).foregroundStyle(palette.warning).help(issue)
                         .accessibilityIdentifier("desktopBatchListIssue")
                 }
+            } else if workspace.usesPVCWorkbench {
+                pvcFilters
+            } else if workspace.kind == .services {
+                serviceFilters(width: width)
             } else if workspace.usesResourceList {
                 HStack(spacing: 6) {
                     resourceSearchField
@@ -503,6 +562,8 @@ struct DesktopWorkspaceView: View {
 
     private var resourceSearchPrompt: String {
         if workspace.isBatchPage { return studioText("筛选名称", language: .english) }
+        if workspace.usesPVCWorkbench { return studioText("搜索名称、存储类或 PV") }
+        if workspace.kind == .services { return studioText("搜索名称或地址") }
         if workspace.usesWorkloadFilters || workspace.usesResourceList { return studioText("筛选 \(workspace.kind.title)") }
         return studioText("筛选名称")
     }
@@ -589,10 +650,11 @@ struct DesktopWorkspaceView: View {
             }
             Toggle(studioText("反向筛选"), isOn: $workspace.invertSearch)
             Divider()
-            if workload {
+            if workload || workspace.kind == .services {
                 Toggle(studioText("仅异常"), isOn: $workspace.warningsOnly)
             }
-            if !workspace.isBatchPage && !workspace.kind.hasReplicaWorkbench {
+            if !workspace.isBatchPage && !workspace.kind.hasReplicaWorkbench && !workspace.usesPVCWorkbench
+                && workspace.kind != .services {
                 Picker(studioText("列表副标题"), selection: $subtitleLabel) {
                     Text(studioText("状态摘要")).tag("")
                     ForEach(subtitleLabelKeys, id: \.self) { key in Text(key).tag(key) }
@@ -600,7 +662,8 @@ struct DesktopWorkspaceView: View {
             }
             if workspace.usesPodList && !showsPodMode { podListMode }
             if workspace.kind == .replicasets { replicaOwnershipPicker }
-            if workspace.kind.hasReplicaWorkbench || workspace.kind == .pods && workspace.batchMode {
+            if workspace.kind.hasReplicaWorkbench || workspace.kind == .pods && workspace.batchMode
+                || workspace.kind == .services && !workspace.usesResourceList {
                 Button(studioText("列布局…")) {
                     if let connection = workspace.connection {
                         columnEdit = .init(connection: connection, kind: workspace.kind, columns: columns)
@@ -713,6 +776,7 @@ struct DesktopWorkspaceView: View {
         Group {
             if workspace.isBatchPage { batchResourceTable(width: width) }
             else if workspace.usesPodList { podList(rows, width: width) }
+            else if workspace.usesPVCWorkbench { pvcResourceTable(rows, width: width) }
             else { resourceTable(rows, width: width) }
         }
         .id(workspace.request)
@@ -732,8 +796,10 @@ struct DesktopWorkspaceView: View {
                 } else if workspace.updatedAt != nil {
                     let unfiltered = workspace.labelSelector.isEmpty && workspace.search.isEmpty && !workspace.warningsOnly
                         && workspace.batchStatusFilters.isEmpty && workspace.workloadStatusFilters.isEmpty
+                        && (workspace.kind != .services || workspace.serviceTypeFilter == nil)
                         && (workspace.kind != .pods || workspace.podStatusFilters.isEmpty)
                         && (workspace.kind != .replicasets || workspace.replicaOwnershipFilter == nil)
+                        && (!workspace.usesPVCWorkbench || workspace.pvcFilter == nil)
                     if unfiltered, let title = configurationCreateTitle {
                         ContentUnavailableView {
                             Label(studioText("暂无资源"), systemImage: "tray")
@@ -747,6 +813,69 @@ struct DesktopWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private var pvcFilters: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DesktopPVCOverviewStrip(overview: workspace.pvcOverview, active: workspace.pvcFilter, toggle: workspace.togglePVCFilter)
+            HStack(spacing: 6) {
+                resourceSearchField
+                Picker(studioText("列表排序"), selection: $workspace.pvcSort) {
+                    ForEach(DesktopPVCSort.allCases) { sort in Text(sort.title).tag(sort) }
+                }
+                .labelsHidden().fixedSize()
+                .accessibilityIdentifier("desktopPVCSorting")
+                compactResourceFilterOptions
+            }
+            if let filter = workspace.pvcFilter {
+                filterBadge(filter.title, title: studioText("筛选"), icon: "line.3.horizontal.decrease") {
+                    workspace.togglePVCFilter(filter)
+                }
+            }
+        }
+        .controlSize(.small)
+        .onChange(of: workspace.search) { workspace.reconcilePVCSelection() }
+        .onChange(of: workspace.searchMode) { workspace.reconcilePVCSelection() }
+        .onChange(of: workspace.invertSearch) { workspace.reconcilePVCSelection() }
+    }
+
+    private func serviceFilters(width: CGFloat) -> some View {
+        let stacksSearch = width < 330
+        return VStack(alignment: .leading, spacing: 6) {
+            if stacksSearch { resourceSearchField }
+            HStack(spacing: 6) {
+                if !stacksSearch { resourceSearchField }
+                Picker(studioText("Service 类型"), selection: $workspace.serviceTypeFilter) {
+                    Text(studioText("所有类型")).tag(nil as DesktopServiceDetails.Kind?)
+                    ForEach(DesktopServiceDetails.Kind.allCases) { kind in Text(kind.rawValue).tag(Optional(kind)) }
+                }
+                .labelsHidden().fixedSize()
+                .accessibilityIdentifier("desktopServiceTypeFilter")
+                Spacer(minLength: 0)
+                compactResourceFilterOptions
+            }
+            if !workspace.usesResourceList { batchControls(width: width) }
+        }
+        .controlSize(.small)
+        .onChange(of: workspace.search) { workspace.reconcileServiceSelection() }
+        .onChange(of: workspace.searchMode) { workspace.reconcileServiceSelection() }
+        .onChange(of: workspace.invertSearch) { workspace.reconcileServiceSelection() }
+        .onChange(of: workspace.warningsOnly) { workspace.reconcileServiceSelection() }
+        .onChange(of: workspace.serviceTypeFilter) { workspace.reconcileServiceSelection() }
+    }
+
+    private func pvcListFooter(_ count: Int) -> some View {
+        HStack {
+            Text(studioText("显示 \(count.formatted()) / \(workspace.rows.count.formatted()) 个 PVC"))
+            Spacer(minLength: 8)
+            if let sample = workspace.pvcOverview.latestSample {
+                let time = sample.formatted(date: .omitted, time: .standard)
+                Text(studioText("最新用量采样 \(time)")).help(sample.formatted())
+            }
+        }
+        .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(alignment: .top) { Divider() }
     }
 
     private var savedResourceScrollOffset: Double? {
@@ -1153,6 +1282,8 @@ struct DesktopWorkspaceView: View {
         let status: CGFloat
         let number: CGFloat
 
+        var hierarchyIndent: CGFloat { status >= 120 ? 14 : 10 }
+
         init(availableWidth: CGFloat) {
             if availableWidth >= 445 {
                 status = 122
@@ -1167,9 +1298,15 @@ struct DesktopWorkspaceView: View {
         }
     }
 
+    private let podDisclosureWidth: CGFloat = 12
+    private let podNameSpacing: CGFloat = 7
+    private let podColumnSpacing: CGFloat = 6
+    private let podRowVerticalPadding: CGFloat = 2
+    private let podWorkloadSpacing: CGFloat = 8
+
     private func podList(_ rows: [DesktopResourceRow], width: CGFloat) -> some View {
         let grouped = workspace.groupPodsByWorkload
-        let sections = grouped ? DesktopPodGroup.sections(visible: rows, all: workspace.rows, replicaSets: workspace.podReplicaSets) : []
+        let sections = grouped ? workspace.podListSections : []
         let path = podDisclosurePath(in: sections, visible: rows)
         let location = PodLocation(selection: workspace.selection, path: path?.map(\.id), grouped: grouped)
         let columnWidths = PodListColumnWidths(availableWidth: width)
@@ -1194,8 +1331,10 @@ struct DesktopWorkspaceView: View {
                             Section {
                                 ForEach(section.items) { item in
                                     switch item {
-                                    case .group(let group): podWorkloadRows(group, widths: columnWidths)
-                                    case .pod(let row): podItem(row, under: nil, widths: columnWidths)
+                                    case .group(let group):
+                                        podWorkloadRows(group, widths: columnWidths,
+                                                        spacingBefore: item.id == section.items.first?.id ? 0 : podWorkloadSpacing)
+                                    case .pod(let row): podItem(row, widths: columnWidths)
                                     }
                                 }
                             } header: {
@@ -1206,7 +1345,7 @@ struct DesktopWorkspaceView: View {
                         }
                     } else {
                         ForEach(rows) { row in
-                            podItem(row, under: nil, widths: columnWidths)
+                            podItem(row, widths: columnWidths)
                         }
                     }
                 }
@@ -1241,22 +1380,24 @@ struct DesktopWorkspaceView: View {
         }
     }
 
-    @ViewBuilder private func podWorkloadRows(_ group: DesktopPodGroup, widths: PodListColumnWidths) -> some View {
-        podGroupHeader(group, widths: widths)
-        if isPodGroupExpanded(group.disclosure) {
-            // Preserve the existing row presentation for Pods that previously appeared on their own.
-            let parent = group.members.totalCount > 1 ? group.owner : nil
+    @ViewBuilder private func podWorkloadRows(_ group: DesktopPodGroup, widths: PodListColumnWidths,
+                                              spacingBefore: CGFloat) -> some View {
+        let showsNamespace = group.members.totalCount == 1
+        let expanded = isPodGroupExpanded(group.disclosure)
+        podGroupHeader(group, widths: widths, expanded: expanded, spacingBefore: spacingBefore)
+        if expanded {
             ForEach(group.revisions) { revision in
-                let disclosure = revision.disclosure
-                podRevisionHeader(revision, widths: widths)
-                if isPodGroupExpanded(disclosure) {
+                let revisionExpanded = isPodGroupExpanded(revision.disclosure)
+                podRevisionHeader(revision, widths: widths, expanded: revisionExpanded)
+                if revisionExpanded {
                     ForEach(revision.members.prioritizedPods) { row in
-                        podItem(row, under: parent, widths: widths)
+                        podItem(row, widths: widths, group: group, revisionTitle: revision.title,
+                                depth: 2, showsNamespace: showsNamespace)
                     }
                 }
             }
             ForEach(group.directPods) { row in
-                podItem(row, under: parent, widths: widths)
+                podItem(row, widths: widths, group: group, depth: 1, showsNamespace: showsNamespace)
             }
         }
     }
@@ -1309,7 +1450,7 @@ struct DesktopWorkspaceView: View {
         }
     }
 
-    private var podRowInsets: EdgeInsets { .init(top: 2, leading: 12, bottom: 2, trailing: 12) }
+    private var podRowInsets: EdgeInsets { .init(top: 0, leading: 12, bottom: 0, trailing: 12) }
 
     private func podColumnHeader(_ title: String, kind: DesktopResourceColumn.Kind?) -> some View {
         let active = workspace.sortOrder.first
@@ -1339,7 +1480,7 @@ struct DesktopWorkspaceView: View {
         @ViewBuilder name: () -> Name, @ViewBuilder status: () -> Status,
         @ViewBuilder readiness: () -> Readiness, @ViewBuilder restarts: () -> Restarts
     ) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: podColumnSpacing) {
             name().frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).layoutPriority(1)
                 .background {
                     if measuresNameColumn { PodHoverNameColumn(controller: podHoverHelp) }
@@ -1351,15 +1492,17 @@ struct DesktopWorkspaceView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func podGroupHeader(_ group: DesktopPodGroup, widths: PodListColumnWidths) -> some View {
+    private func podGroupHeader(_ group: DesktopPodGroup, widths: PodListColumnWidths,
+                                expanded: Bool, spacingBefore: CGFloat) -> some View {
         let count = podGroupCountTitle(group.members)
         let ownerKind = group.owner.kind.presetKind?.title ?? (group.owner.kind == .jobs ? "Job" : group.owner.kind.title)
         let kindTint = podGroupTint(group.owner.kind)
         let compact = widths.status < 120
         let groupDetails = [ownerKind + " · " + group.owner.namespace, count]
         let heading = podItemTitle(group.owner.name, details: groupDetails).fontWeight(.semibold)
-        return podDisclosureHeader(group.disclosure, members: group.members, widths: widths) {
-            HStack(spacing: 7) {
+        return podDisclosureHeader(group.disclosure, members: group.members, widths: widths,
+                                   expanded: expanded, spacingBefore: spacingBefore, markerTint: expanded ? kindTint : nil) {
+            HStack(spacing: podNameSpacing) {
                 podNameIcon(podGroupSymbol(group.owner.kind), tint: kindTint, compact: compact)
                 VStack(alignment: .leading, spacing: 3) {
                     ViewThatFits(in: .horizontal) {
@@ -1387,15 +1530,26 @@ struct DesktopWorkspaceView: View {
         .accessibilityIdentifier("desktopPodGroup-" + (group.owner.uid ?? group.owner.name))
     }
 
-    private func podRevisionHeader(_ revision: DesktopPodGroup.Revision, widths: PodListColumnWidths) -> some View {
+    private func podRevisionHeader(_ revision: DesktopPodGroup.Revision, widths: PodListColumnWidths, expanded: Bool) -> some View {
         let count = podGroupCountTitle(revision.members)
-        return podDisclosureHeader(revision.disclosure, members: revision.members, widths: widths, isRevision: true) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    podItemTitle(revision.title, details: [revision.id.name, count]).fontWeight(.semibold)
-                    podGroupCount(count)
+        let heading = podItemTitle(revision.title, details: [revision.id.name, count])
+            .fontWeight(.semibold)
+            .accessibilityLabel(revision.title + " · " + count)
+        return podDisclosureHeader(revision.disclosure, members: revision.members, widths: widths,
+                                   expanded: expanded, isRevision: true) {
+            HStack(spacing: podNameSpacing) {
+                podNameIcon("square.on.square", tint: palette.network, compact: widths.status < 120)
+                VStack(alignment: .leading, spacing: 3) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            heading
+                            podGroupCount(count).accessibilityHidden(true)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        heading
+                    }
+                    podGroupImages(revision.members.imageVersions, namespace: "")
                 }
-                podGroupImages(revision.members.imageVersions, namespace: "")
             }
         }
         .accessibilityIdentifier("desktopPodRevision-" + (revision.id.uid ?? revision.id.name))
@@ -1409,28 +1563,35 @@ struct DesktopWorkspaceView: View {
     }
 
     private func podDisclosureHeader<Name: View>(_ disclosure: DesktopPodGroup.Disclosure, members: DesktopPodGroup.Members,
-                                                  widths: PodListColumnWidths, isRevision: Bool = false,
+                                                  widths: PodListColumnWidths, expanded: Bool, isRevision: Bool = false,
+                                                  spacingBefore: CGFloat = 0, markerTint: Color? = nil,
                                                   @ViewBuilder name: () -> Name) -> some View {
-        let expanded = isPodGroupExpanded(disclosure)
         let states = members.states
-        let present = DesktopPodState.allCases.filter { states[$0] != nil }
         let ready = states[.ready, default: 0].formatted()
         let visible = members.pods.count.formatted()
         let restarts = members.pods.reduce(0) { $0 + $1.restarts }
+        let indent = isRevision ? widths.hierarchyIndent : 0
         return Button { setPodGroupExpanded(!expanded, for: disclosure.id) } label: {
             podColumns(widths: widths) {
-                HStack(spacing: 7) {
+                HStack(spacing: podNameSpacing) {
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(width: 12).accessibilityHidden(true)
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        .frame(width: podDisclosureWidth)
+                        .background(alignment: .leading) {
+                            if let markerTint {
+                                Capsule()
+                                    .fill(markerTint.opacity(contrast == .increased ? 1 : 0.76))
+                                    .frame(width: 2, height: 12)
+                                    .offset(x: -4)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .accessibilityHidden(true)
                     name()
                 }
-                .padding(.leading, isRevision ? 12 : 0)
+                .padding(.leading, indent)
             } status: {
-                let columns = widths.status >= 120 ? 3 : 2
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 4, alignment: .leading), count: columns), spacing: 3) {
-                    ForEach(present, id: \.self) { state in DesktopPodStatusMark(state: state, count: states[state]) }
-                }
-                .font(.caption)
+                podStatusSummary(states, width: widths.status)
             } readiness: {
                 if states[.completed] == members.pods.count { emptyPodValue(studioText("就绪不适用")) }
                 else {
@@ -1442,10 +1603,33 @@ struct DesktopWorkspaceView: View {
                 podItemRestarts(restarts)
             }
             .padding(.vertical, isRevision ? 3 : 5).frame(minHeight: isRevision ? 32 : 42).contentShape(Rectangle())
+            .padding(.vertical, podRowVerticalPadding)
         }
         .buttonStyle(.plain)
+        .padding(.top, spacingBefore)
         .listRowInsets(podRowInsets).selectionDisabled()
+        .accessibilityValue(studioText(expanded ? "已展开" : "已折叠"))
         .accessibilityHint(studioText(expanded ? "折叠 Pod 组" : "展开 Pod 组"))
+    }
+
+    private func podStatusSummary(_ counts: [DesktopPodState: Int], width: CGFloat) -> some View {
+        let states = DesktopPodState.allCases.filter { counts[$0] != nil }
+        let columns = width >= 120 ? 3 : 2
+        let spacing: CGFloat = 4
+        let cellWidth = (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
+        let rowCount = (states.count + columns - 1) / columns
+        // Lay out all status marks with the native list row so scrolling cannot leave a lazy cell at the wrong origin.
+        return Grid(alignment: .leading, horizontalSpacing: spacing, verticalSpacing: 3) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                GridRow {
+                    ForEach(states.dropFirst(row * columns).prefix(columns), id: \.self) { state in
+                        DesktopPodStatusMark(state: state, count: counts[state])
+                            .frame(width: cellWidth, alignment: .leading)
+                    }
+                }
+            }
+        }
+        .font(.caption)
     }
 
     private func podGroupSymbol(_ kind: DesktopResourceKind) -> String {
@@ -1545,25 +1729,64 @@ struct DesktopWorkspaceView: View {
         }
     }
 
-    private func podItem(_ row: DesktopResourceRow, under group: DesktopResourceReference?, widths: PodListColumnWidths) -> some View {
+    private func podItem(_ row: DesktopResourceRow, widths: PodListColumnWidths, group: DesktopPodGroup? = nil,
+                         revisionTitle: String? = nil, depth: Int = 0, showsNamespace: Bool = true) -> some View {
         let state = DesktopPodState(row)
-        let replica = group?.kind == .deployments && row.controllerOwner?.kind == .replicasets ? row.controllerOwner : nil
-        let namespace = group == nil && workspace.namespace.isAggregate ? row.namespace : nil
+        let workload = group?.owner
+        let replica = workload?.kind == .deployments && row.controllerOwner?.kind == .replicasets ? row.controllerOwner : nil
+        let ownershipRevision = DesktopPodGroup.ownershipRevision(for: row, workload: workload, replicaSets: workspace.podReplicaSets)
+        let confirmedRevision = ownershipRevision.number
+        let confirmedRevisionTitle = confirmedRevision.map { studioText("修订 #\($0.formatted())") } ?? revisionTitle
+        let indent = depth > 0 ? podDisclosureWidth + podNameSpacing + CGFloat(depth) * widths.hierarchyIndent : 0
+        let namespace = showsNamespace && workspace.namespace.isAggregate ? row.namespace : nil
         let customLabel = row.labels[subtitleLabel].map { "\(subtitleLabel)=\($0)" }
         let revision = replica.map { owner in
             row.labels["pod-template-hash"].flatMap { owner.name.hasSuffix("-" + $0) ? $0 : nil } ?? owner.name
         }
         let owner = row.controllerOwner.map { ($0.kind.presetKind?.title ?? $0.kind.title) + "/" + $0.name }
-        let context: [String] = [studioText("命名空间") + " · " + row.namespace, owner, customLabel].compactMap { $0 }
+        let namespaceDetail = studioText("命名空间") + " · " + row.namespace
+        let workloadDetail = workload.map { studioText("所属工作负载") + " · " + $0.name }
+        let displayedRevision = confirmedRevisionTitle ?? replica?.name
+        let ancestry = [namespaceDetail, workloadDetail, confirmedRevisionTitle].compactMap { $0 }
+        let context = ancestry + [owner, customLabel].compactMap { $0 }
+        let showsOwnership = workload != nil && workspace.selection == row.id
         return podColumns(widths: widths) {
-            HStack(spacing: 7) {
+            HStack(spacing: podNameSpacing) {
                 podNameIcon("shippingbox", tint: palette.reference, compact: widths.status < 120)
                 VStack(alignment: .leading, spacing: 3) {
-                    podItemTitle(row.name, details: context).fontWeight(.medium)
-                    podImageSubtitle(row.pod, namespace: namespace, revision: revision, replica: replica?.name, customLabel: customLabel)
+                    podItemTitle(row.name, details: context)
+                        .fontWeight(.medium)
+                        .accessibilityLabel(([row.name] + ancestry).joined(separator: " · "))
+                    let imageSubtitle = podImageSubtitle(row.pod, namespace: namespace, revision: revision,
+                                                         replica: replica?.name, customLabel: customLabel,
+                                                         showsHoverHelp: !showsOwnership)
+                    if let group {
+                        ZStack(alignment: .leading) {
+                            // Reserve the subtitle line when a grouped Pod has no image details.
+                            Text(verbatim: " ").font(.caption.weight(.medium)).padding(.vertical, 1).hidden()
+                            imageSubtitle.opacity(showsOwnership ? 0 : 1)
+                                .allowsHitTesting(!showsOwnership)
+                                .accessibilityHidden(showsOwnership)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .leading) {
+                            if showsOwnership {
+                                podOwnershipSubtitle(group, namespace: workspace.namespace.isAggregate ? row.namespace : nil,
+                                                     revisionTitle: displayedRevision,
+                                                     revision: ownershipRevision)
+                                    .background {
+                                        let details = [namespaceDetail, workloadDetail, displayedRevision].compactMap { $0 }
+                                        PodHoverHelp(controller: podHoverHelp, kind: .identity, title: row.name,
+                                                     details: details.map { PodHoverDetail(value: $0) })
+                                    }
+                            }
+                        }
+                    } else {
+                        imageSubtitle
+                    }
                 }
             }
-            .padding(.leading, group == nil ? 0 : widths.status < 120 ? 17 : 25)
+            .padding(.leading, indent)
         } status: {
             DesktopPodStatusMark(state: state, detail: row.presentationStatus.title).font(.callout.weight(.semibold))
         } readiness: {
@@ -1573,6 +1796,7 @@ struct DesktopWorkspaceView: View {
             podItemRestarts(row.restarts)
         }
         .padding(.vertical, 3).frame(minHeight: 31).contentShape(Rectangle())
+        .padding(.vertical, podRowVerticalPadding)
         .background { DesktopPodRowIdentity(id: row.id) }
         .accessibilityHint(studioText("单击检查 Pod，双击查看日志"))
         .accessibilityAction(named: Text(studioText("检查资源"))) { inspectPod(row) }
@@ -1581,8 +1805,50 @@ struct DesktopWorkspaceView: View {
         .accessibilityIdentifier("desktopPodItem-" + row.id)
     }
 
+    private func podOwnershipSubtitle(_ group: DesktopPodGroup, namespace: String?,
+                                      revisionTitle: String?, revision: DesktopPodGroup.OwnershipRevision) -> some View {
+        let qualifiedName = namespace.map { $0 + "/" + group.owner.name } ?? group.owner.name
+        let fullPath = [qualifiedName, revisionTitle].compactMap { $0 }.joined(separator: " › ")
+        return ViewThatFits(in: .horizontal) {
+            Text(verbatim: fullPath).fixedSize(horizontal: true, vertical: false)
+            if let revisionTitle, revision.number == nil {
+                HStack(spacing: 2) {
+                    compactPodOwnershipName(group, showsNamespace: namespace != nil, revision: revision)
+                    Text(verbatim: "› " + revisionTitle).truncationMode(.middle)
+                }
+            } else {
+                compactPodOwnershipName(group, showsNamespace: namespace != nil, revision: revision)
+            }
+        }
+        .font(.caption.weight(.medium))
+        .lineLimit(1)
+        .padding(.vertical, 1)
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+    }
+
+    private func compactPodOwnershipName(_ group: DesktopPodGroup, showsNamespace: Bool,
+                                         revision: DesktopPodGroup.OwnershipRevision) -> some View {
+        let compact = group.compactOwnershipPaths(showsNamespace: showsNamespace, revision: revision)
+        let suffix = revision.number.map { "›#" + $0.formatted() } ?? ""
+        var seen: Set<String> = []
+        let distinctPaths = compact.paths.filter { seen.insert($0).inserted }
+        return ViewThatFits(in: .horizontal) {
+            ForEach(distinctPaths, id: \.self) { path in
+                Text(verbatim: path + suffix)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Text(verbatim: compact.fallback + suffix)
+                .allowsTightening(true)
+                .minimumScaleFactor(0.8)
+                .truncationMode(.head)
+        }
+        .font(.caption2.weight(.medium))
+    }
+
     @ViewBuilder private func podImageSubtitle(_ pod: PodResult?, namespace: String? = nil, revision: String? = nil,
-                                              replica: String? = nil, customLabel: String? = nil) -> some View {
+                                              replica: String? = nil, customLabel: String? = nil,
+                                              showsHoverHelp: Bool = true) -> some View {
         let applicationContainers = pod?.applicationContainers ?? []
         let image = pod?.primaryApplicationContainer?.declaredImage
         let replicaLabel = replica.map { "ReplicaSet · " + $0 }
@@ -1590,17 +1856,18 @@ struct DesktopWorkspaceView: View {
             let context = [namespace, replicaLabel, customLabel].compactMap { $0 }.joined(separator: " · ")
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
-                    podImageTag(image, containers: applicationContainers)
+                    podImageTag(image, containers: applicationContainers, showsHoverHelp: showsHoverHelp)
                     podItemContext(namespace: namespace, revision: revision, replicaLabel: replicaLabel, customLabel: customLabel)
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 HStack(spacing: 4) {
-                    podImageTag(image, containers: applicationContainers, context: context)
+                    podImageTag(image, containers: applicationContainers, context: context, showsHoverHelp: showsHoverHelp)
                     if let namespace { podNamespaceBadge(namespace).fixedSize() }
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                podImageTag(image, containers: applicationContainers, context: context).fixedSize(horizontal: true, vertical: false)
-                podImageTag(image, containers: applicationContainers, context: context, compact: true)
+                podImageTag(image, containers: applicationContainers, context: context, showsHoverHelp: showsHoverHelp)
+                    .fixedSize(horizontal: true, vertical: false)
+                podImageTag(image, containers: applicationContainers, context: context, compact: true, showsHoverHelp: showsHoverHelp)
             }
         } else {
             podItemContext(namespace: namespace, revision: revision, replicaLabel: replicaLabel, customLabel: customLabel)
@@ -1622,7 +1889,8 @@ struct DesktopWorkspaceView: View {
         }
     }
 
-    private func podImageTag(_ image: PodImageReference, containers: [PodResult.Container], context: String = "", compact: Bool = false) -> some View {
+    private func podImageTag(_ image: PodImageReference, containers: [PodResult.Container], context: String = "",
+                             compact: Bool = false, showsHoverHelp: Bool) -> some View {
         let more = containers.count - 1
         var details = containers.map { container in
             let reference = container.declaredImage
@@ -1635,7 +1903,9 @@ struct DesktopWorkspaceView: View {
             else { image.compactName }
         return podNameBadge(title, symbol: compact ? nil : "tag", suffix: more > 0 ? "+\(more.formatted())" : nil,
                             tint: palette.configuration, monospaced: true)
-            .background { PodHoverHelp(controller: podHoverHelp, kind: .containers, title: label, details: details) }
+            .background {
+                if showsHoverHelp { PodHoverHelp(controller: podHoverHelp, kind: .containers, title: label, details: details) }
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label + " · " + details.map(\.accessibilityDescription).joined(separator: "\n"))
             .accessibilityIdentifier("desktopPodItemImage")
@@ -1686,8 +1956,101 @@ struct DesktopWorkspaceView: View {
             workspace.dismissRelationInspection()
             workspace.dismissFoundResource()
             workspace.selection = selection
-            if selection != nil, workspace.kind.configurationKind != nil { workspace.inspectSelection(tab: .data) }
+            if selection != nil {
+                if workspace.kind.configurationKind != nil { workspace.inspectSelection(tab: .data) }
+                else if workspace.usesPVCWorkbench { workspace.inspectSelection(tab: .overview) }
+            }
         })
+    }
+
+    private func pvcResourceTable(_ rows: [DesktopResourceRow], width: CGFloat) -> some View {
+        let showBinding = width >= 365
+        let showAllocation = width >= 465
+        let showPods = width >= 535
+        let now = Date.now
+        let table = Table(rows, selection: resourceSelection(rows)) {
+            TableColumn(studioText("PVC / 命名空间")) { row in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(row.name)
+                    let metadata = [row.namespace, row.pvc?.storageClass].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text(metadata).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(metadata)
+                    if !showBinding || !showAllocation {
+                        HStack(spacing: 5) {
+                            if !showBinding { pvcBinding(workspace.pvcEntry(for: row, at: now), compact: true) }
+                            if !showAllocation { pvcAllocation(row, compact: true) }
+                        }
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+            .width(min: 112, ideal: 167)
+            if showBinding {
+                TableColumn(studioText("绑定")) { row in pvcBinding(workspace.pvcEntry(for: row, at: now)) }
+                    .width(min: 62, ideal: 74, max: 94)
+            }
+            if showAllocation {
+                TableColumn(studioText("已分配")) { row in pvcAllocation(row) }
+                    .width(min: 65, ideal: 82, max: 110)
+            }
+            TableColumn(studioText("使用率 / 可用")) { row in
+                DesktopPVCUsageView(entry: workspace.pvcEntry(for: row, at: now))
+            }
+            .width(min: 98, ideal: 140)
+            if showPods {
+                TableColumn("Pod") { row in
+                    let count = workspace.pvcEntry(for: row, at: now).inventory?.consumers.count
+                    Text(count?.formatted() ?? "—").font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary).help(studioText("引用此 PVC 的 Pod"))
+                }
+                .width(min: 31, ideal: 36, max: 48)
+            }
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .transformEnvironment(\.defaultMinListRowHeight) { $0 = max($0, showAllocation ? 44 : 50) }
+        .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in
+            if let row = rows.first(where: { ids.contains($0.id) }) { resourceContextActions(row) }
+        }
+        .onKeyPress(.return) {
+            guard workspace.selectedRow != nil else { return .ignored }
+            workspace.inspectSelection(tab: .overview)
+            return .handled
+        }
+        .focused($resourceTableFocused)
+        .accessibilityIdentifier("desktopResourceTable")
+        return ScrollViewReader { proxy in
+            table.id([showBinding, showAllocation, showPods])
+                .background { resourceScrollTracker }
+                .onAppear {
+                    if savedResourceScrollOffset == nil, let selection = workspace.selection { proxy.scrollTo(selection) }
+                }
+                .onChange(of: workspace.selection) { _, selection in
+                    if let selection { proxy.scrollTo(selection) }
+                }
+        }
+    }
+
+    private func pvcBinding(_ entry: DesktopPVCEntry, compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            StudioStatusLabel(entry.row.presentationStatus, icon: "circle.fill").lineLimit(1)
+            if let detail = entry.bindingDetail {
+                Text(detail).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(compact ? 1 : 2).help(detail)
+            }
+        }
+    }
+
+    private func pvcAllocation(_ row: DesktopResourceRow, compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(DesktopPVCStorage.format(row.pvc?.allocated)).font(.caption)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            if let request = row.pvc?.requested, request != row.pvc?.allocated {
+                let value = DesktopPVCStorage.format(request)
+                Text(studioText("申请 \(value)")).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+        .monospacedDigit()
+        .foregroundStyle(compact ? .secondary : .primary)
     }
 
     private func resourceTable(_ rows: [DesktopResourceRow], width: CGFloat) -> some View {
@@ -1728,6 +2091,10 @@ struct DesktopWorkspaceView: View {
                                      fallbackStatus: fallbackStatus, fallbackReadiness: fallbackReadiness, fallbackAge: fallbackAge)
                 } else if row.reference.kind.configurationKind != nil {
                     configurationResourceCell(row)
+                } else if row.reference.kind == .ingresses {
+                    ingressResourceCell(row)
+                } else if row.reference.kind == .services && !workspace.batchMode {
+                    serviceResourceCell(row)
                 } else if usesResourceList {
                     resourceListCell(row, showNamespace: showNamespace)
                 } else {
@@ -1750,6 +2117,7 @@ struct DesktopWorkspaceView: View {
         .tableStyle(.inset(alternatesRowBackgrounds: !usesResourceList && !workload))
         .transformEnvironment(\.defaultMinListRowHeight) { height in
             if configuration { height = max(height, 52) }
+            if workspace.kind == .services && !workspace.batchMode { height = max(height, 47) }
         }
         .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in
             if let row = rows.first(where: { ids.contains($0.id) }) {
@@ -1858,7 +2226,7 @@ struct DesktopWorkspaceView: View {
 
     @ViewBuilder private func resourceContextActions(_ row: DesktopResourceRow) -> some View {
         Button(studioText("检查资源")) { workspace.selection = row.id; workspace.inspectSelection() }
-        if row.reference.kind.configurationKind != nil || row.pod != nil {
+        if row.reference.kind.configurationKind != nil || row.pod != nil || row.reference.kind == .persistentvolumeclaims {
             Button(studioText("查看 YAML")) {
                 workspace.selection = row.id
                 workspace.inspectSelection(tab: .yaml)
@@ -2159,6 +2527,78 @@ struct DesktopWorkspaceView: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
+    }
+
+    private func ingressResourceCell(_ row: DesktopResourceRow) -> some View {
+        let routes = row.ingress?.rules ?? []
+        let hostCount = Set(routes.map(\.host).filter { !$0.isEmpty }).count
+        return HStack(alignment: .top, spacing: 9) {
+            Image(systemName: DesktopResourceKind.ingresses.symbol)
+                .font(.system(size: 14, weight: .semibold)).foregroundStyle(palette.network)
+                .frame(width: 30, height: 30)
+                .background(palette.surface.mix(with: palette.network, by: 0.13), in: .rect(cornerRadius: 7))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(row.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(row.name)
+                HStack(spacing: 5) {
+                    ingressListBadge(row.ingress?.className ?? studioText("未指定 Class"), symbol: "square.stack.3d.up", color: palette.configuration)
+                    ingressListBadge(studioText("\(routes.count) 条路由"), symbol: "arrow.triangle.branch", color: palette.network)
+                    if row.ingress?.tls.isEmpty == false {
+                        ingressListBadge("TLS", symbol: "lock.fill", color: palette.positive)
+                    }
+                    if row.ingressAddresses.isEmpty {
+                        ingressListBadge(studioText("待分配"), symbol: "clock", color: palette.warning)
+                    }
+                }
+                HStack(spacing: 7) {
+                    Text(row.namespace).lineLimit(1).truncationMode(.middle).help(row.namespace)
+                    if hostCount > 0 { Label("\(hostCount) Host", systemImage: "globe") }
+                    else if !routes.isEmpty { Text(studioText("任意 Host")) }
+                    if let address = row.ingressAddresses.first {
+                        Label(address, systemImage: "circle.fill").font(.caption2.monospaced())
+                            .lineLimit(1).truncationMode(.middle).help(address)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("desktopIngressResourceItem")
+    }
+
+    private func serviceResourceCell(_ row: DesktopResourceRow) -> some View {
+        let type = row.service?.displayType ?? row.status
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(row.name).font(.callout.weight(.semibold).monospaced())
+                    .lineLimit(1).truncationMode(.middle).help(row.name)
+                    .layoutPriority(1)
+                Spacer(minLength: 0)
+                Text(row.namespace).lineLimit(1).truncationMode(.middle).help(row.namespace)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                Text(type).lineLimit(1).help(type)
+                Spacer(minLength: 0)
+                DesktopServiceEndpointStatus(readiness: workspace.serviceReadiness(for: row),
+                                             alias: row.service?.kind == .externalName)
+            }
+        }
+        .font(.caption)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("desktopServiceResourceItem")
+    }
+
+    private func ingressListBadge(_ title: String, symbol: String, color: Color) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.caption2.weight(.medium)).foregroundStyle(color)
+            .lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(palette.surface.mix(with: color, by: 0.11), in: .rect(cornerRadius: 5))
+            .help(title)
     }
 
     private func configurationResourceCell(_ row: DesktopResourceRow) -> some View {
@@ -3468,6 +3908,10 @@ struct DesktopWindowStatusBar: View {
             if let issue = workspace.inventoryAccess.authenticationIssue {
                 return .init(title: studioText("身份验证失败"), icon: "lock.shield", tint: palette.warning, issue: issue)
             }
+            if busy {
+                let title = workspace.updatedAt == nil ? studioText("正在读取资源…") : studioText("正在刷新…")
+                return .init(title: title, icon: "circle.dotted", tint: palette.muted)
+            }
             if workspace.watchIsDisconnected() {
                 let title = workspace.updatedAt == nil ? studioText("连接已中断") : studioText("连接已中断 · 显示上次结果")
                 return .init(title: title, icon: "wifi.slash", tint: palette.warning, issue: workspace.watchIssue)
@@ -3475,9 +3919,6 @@ struct DesktopWindowStatusBar: View {
             if let issue = workspace.listError {
                 let title = workspace.updatedAt == nil ? studioText("读取失败") : studioText("刷新失败 · 显示上次结果")
                 return .init(title: title, icon: "exclamationmark.triangle", tint: palette.warning, issue: issue)
-            }
-            if busy && workspace.updatedAt == nil {
-                return .init(title: studioText("正在读取资源…"), icon: "circle.dotted", tint: palette.muted)
             }
             if workspace.updatedAt != nil {
                 return .init(title: studioText("读取正常"), icon: "circle.fill", tint: palette.positive)
@@ -3558,7 +3999,7 @@ struct DesktopWindowStatusBar: View {
                     .foregroundStyle(status.issue == nil ? palette.muted : status.tint)
             } icon: {
                 Group {
-                    if busy && workspace.updatedAt == nil && status.issue == nil && !reduceMotion {
+                    if busy && status.issue == nil && !reduceMotion {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: icon)
@@ -3662,11 +4103,14 @@ struct DesktopWorkspaceRightPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     let workbench: WorkbenchModel
     var backToResources: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text(studioText("检查器")).font(.callout.weight(.semibold))
+                Text(studioText("检查器"))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(WorkbenchPalette(scheme: scheme).ink)
                 Spacer(minLength: 0)
                 Button(action: backToResources ?? workspace.closeRightPane) {
                     Label(studioText("收起右栏"), systemImage: "xmark").labelStyle(.iconOnly)
@@ -3946,9 +4390,9 @@ struct DesktopResourceActions: View {
             }
         }
         ForEach(ResourceMutation.allCases.filter { $0.applies(to: row) }) { action in
-            let scheduleBlock = action.scheduleSuspended == nil ? nil : workspace.connection.flatMap {
+            let scheduleBlock = action.changesCronSchedule ? workspace.connection.flatMap {
                 workspace.cronScheduleChangeBlock(for: row, in: $0)
-            }
+            } : nil
             Button(role: action == .delete ? .destructive : nil) { workspace.presentResourceMutation(action, for: row) } label: {
                 Label(action.title + "…", systemImage: action.icon)
             }

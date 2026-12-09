@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 struct DesktopPulseScope: Equatable, Sendable {
     let connection: DesktopConnection
@@ -154,6 +155,56 @@ struct DesktopInventoryCache<Key: Hashable, Value: Sendable> {
     }
     mutating func remove(where matches: (Key) -> Bool) { entries = entries.filter { !matches($0.key) } }
     mutating func removeAll() { entries.removeAll() }
+}
+
+struct DesktopInspectorCacheObservation {
+    private struct Latency {
+        let ticket: DesktopInventoryAccess.Ticket
+        let sampledAt: ContinuousClock.Instant
+        let samples: Int
+        let averageSeconds: Double
+
+        func isRecent(at now: ContinuousClock.Instant) -> Bool { sampledAt.duration(to: now) < .seconds(600) }
+    }
+
+    private static let log = Logger(subsystem: "com.github.leoostudio.leodeck", category: "InspectorCache")
+    private let window = UUID().uuidString
+    private var latencies: [DesktopListRequest: Latency] = [:]
+    private(set) var successfulKubectlCalls = 0
+    private(set) var potentiallyAvoidableKubectlCalls = 0
+
+    func candidateAge(for query: DesktopListRequest, ticket: DesktopInventoryAccess.Ticket,
+                      at now: ContinuousClock.Instant) -> Duration {
+        guard let latency = latencies[query], latency.ticket == ticket, latency.samples >= 5,
+              latency.isRecent(at: now) else { return .seconds(5) }
+        return .seconds(min(10, 5 + 2 * max(0, latency.averageSeconds - 0.5)))
+    }
+
+    mutating func record(_ query: DesktopListRequest, ticket: DesktopInventoryAccess.Ticket, startedAt: ContinuousClock.Instant,
+                         completedAt: ContinuousClock.Instant, candidateHit: Bool) {
+        // Shared LISTs use one kubectl per configured namespace, or one for an ordinary scope.
+        let calls = query.namespace.configuredNames?.count ?? 1
+        guard calls > 0 else { return }
+        latencies = latencies.filter { $0.value.isRecent(at: completedAt) }
+        let previous = latencies[query].flatMap { $0.ticket == ticket ? $0 : nil }
+        let elapsed = startedAt.duration(to: completedAt) / .seconds(1)
+        let average = previous.map { $0.averageSeconds * 0.8 + elapsed * 0.2 } ?? elapsed
+        latencies[query] = Latency(ticket: ticket, sampledAt: completedAt, samples: (previous?.samples ?? 0) + 1,
+                                   averageSeconds: average)
+        successfulKubectlCalls += calls
+        if candidateHit { potentiallyAvoidableKubectlCalls += calls }
+
+        let candidateSeconds = candidateAge(for: query, ticket: ticket, at: completedAt) / .seconds(1)
+        let windowID = window
+        let successfulCalls = successfulKubectlCalls
+        let avoidableCalls = potentiallyAvoidableKubectlCalls
+        Self.log.info("""
+            window=\(windowID, privacy: .public) kind=\(query.kind.rawValue, privacy: .public) \
+            elapsedSeconds=\(elapsed, privacy: .public) averageSeconds=\(average, privacy: .public) \
+            candidateSeconds=\(candidateSeconds, privacy: .public) candidateHit=\(candidateHit, privacy: .public) \
+            successfulKubectlCalls=\(successfulCalls, privacy: .public) potentiallyAvoidableKubectlCalls=\(avoidableCalls, privacy: .public)
+            """)
+    }
 }
 
 @MainActor

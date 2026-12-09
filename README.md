@@ -19,7 +19,7 @@ In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI 
 
 ## Install
 
-LEO Deck 0.2.9 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.9/LEO-Deck-0.2.9-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.9) · [Build from source](#build-and-launch)
+LEO Deck 0.2.10 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.10/LEO-Deck-0.2.10-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.10) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -67,6 +67,8 @@ Local preferences, terminal integration files, and saved resource snapshots live
 
 Use **LEO Deck → Check for Updates…** to check manually. While the app is running, it checks GitHub daily by default. Change that setting or opt in to prereleases under **Settings → General → Update**. The app opens the release page for you to download and install the update.
 
+Select **Connect GitHub** in the same settings to use your GitHub account’s API quota for update checks. Follow the device authorization prompt in your browser. LEO Deck stores the token in macOS Keychain. Disconnecting removes the local token and restores anonymous checks. To revoke the app’s authorization on GitHub, use [Authorized OAuth Apps](https://github.com/settings/applications).
+
 ## Build and launch
 
 Use full Xcode with the macOS 26 SDK or later. LEO Deck uses SwiftUI and AppKit and has no third-party Swift package dependencies.
@@ -79,6 +81,8 @@ xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
   -derivedDataPath .build/Debug build
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
+
+The Xcode project uses LEO Deck’s public GitHub OAuth Client ID by default. For a custom OAuth App with **Device Flow** enabled, pass `LEODECK_GITHUB_OAUTH_CLIENT_ID=<client-id>` to `xcodebuild` or set the same environment variable when running `scripts/package-arm64.command`. Set it to an empty value to build with anonymous checks only. [GitHub OAuth App setup](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
 
 ## Test and package
 

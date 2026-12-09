@@ -20,6 +20,8 @@ struct DesktopResourceFinder: View {
     @State private var namespaceEntry = ""
     @State private var showingHistory = false
     @State private var loaded: Loaded?
+    @State private var matched: SearchMatches?
+    @State private var pendingSubmit: PendingSubmission?
     @State private var labels: [DesktopResourceSearchInventory.Label] = []
     @State private var editingLabel = false
     @State private var draftKey = ""
@@ -44,10 +46,39 @@ struct DesktopResourceFinder: View {
 
     private struct Loaded {
         let request: Request
-        let inventory: DesktopResourceSearchInventory
         let coverage: DesktopFinderInventoryCoverage
+        let indexes: [DesktopInventoryAccess.Scope: InventoryIndex]
         let issues: [String]
         var refreshing: Bool
+    }
+
+    private struct InventoryIndex: Sendable {
+        let id = UUID()
+        let ticket: DesktopInventoryAccess.Ticket
+        let inventory: DesktopResourceSearchInventory
+    }
+
+    private struct SearchRequest: Equatable, Sendable {
+        let query: DesktopResourceSearchHistory.Query
+        let versions: [DesktopInventoryAccess.Scope: UUID]
+    }
+
+    private struct SearchMatches: Sendable {
+        let request: SearchRequest
+        let tickets: [DesktopInventoryAccess.Scope: DesktopInventoryAccess.Ticket]
+        let groups: [DesktopResourceSearchInventory.Group]
+        let rows: [DesktopResourceRow]
+        let positions: [DesktopResourceReference: Int]
+        let selection: DesktopResourceSearchInventory.KeyboardSelection
+
+        func active(highlighted: DesktopResourceReference?) -> DesktopResourceRow? {
+            highlighted.flatMap { positions[$0] }.map { rows[$0] } ?? selection.active
+        }
+    }
+
+    private struct PendingSubmission {
+        let query: DesktopResourceSearchHistory.Query
+        let tickets: [DesktopInventoryAccess.Scope: DesktopInventoryAccess.Ticket]
     }
 
     private struct DetailRequest: Equatable {
@@ -102,35 +133,53 @@ struct DesktopResourceFinder: View {
     private var currentQuery: DesktopResourceSearchHistory.Query {
         .init(kind: kind, scope: availableSearchScope, name: name, labels: labels)
     }
-    private var inventory: DesktopResourceSearchInventory? {
-        guard let currentLoad else { return nil }
+    private var visibleIndexes: [DesktopInventoryAccess.Scope: InventoryIndex] {
+        guard let currentLoad else { return [:] }
         let access = workspace.inventoryAccess
-        let visible = currentLoad.coverage.parts.filter { $0.value.isVisible(in: $0.key, access: access) }
-        return visible.count == currentLoad.coverage.parts.count ? currentLoad.inventory
-            : DesktopResourceSearchInventory(visible.values.flatMap(\.rows))
+        return currentLoad.indexes.filter { access.allows($0.key) && access.ticket(for: $0.key) == $0.value.ticket }
     }
-    private var values: [String] { inventory?.labelValues[draftKey] ?? [] }
+    private var values: [String] {
+        Set(visibleIndexes.values.flatMap { $0.inventory.labelValues[draftKey] ?? [] }).sorted()
+    }
     private var showingResults: Bool { !showingHistory && draftScope == nil && !editingLabel }
     private var availableKeys: [String] {
         let selectedKeys = Set(labels.map(\.key))
-        return inventory?.labelKeys.filter { !selectedKeys.contains($0) } ?? []
+        return Set(visibleIndexes.values.flatMap { $0.inventory.labelKeys }).subtracting(selectedKeys).sorted()
+    }
+
+    private func searchRequest(for query: DesktopResourceSearchHistory.Query,
+                               indexes: [DesktopInventoryAccess.Scope: InventoryIndex]) -> SearchRequest? {
+        guard query.isSearch, !indexes.isEmpty else { return nil }
+        return .init(query: query, versions: indexes.mapValues(\.id))
+    }
+
+    private func authorizedMatches(for query: DesktopResourceSearchHistory.Query,
+                                   indexes: [DesktopInventoryAccess.Scope: InventoryIndex]) -> SearchMatches? {
+        guard let matched, matched.request.query == query,
+              matched.tickets.allSatisfy({ indexes[$0.key]?.ticket == $0.value }) else { return nil }
+        return matched
     }
 
     var body: some View {
-        let groups = inventory?.groups(name: name, labels: labels) ?? []
-        let results = groups.flatMap(\.rows)
-        let keyboard = DesktopResourceSearchInventory.KeyboardSelection(rows: results, name: name, highlighted: highlighted)
-        let active = keyboard.active
+        let query = currentQuery
+        let indexes = visibleIndexes
+        let search = searchRequest(for: query, indexes: indexes)
+        let results = authorizedMatches(for: query, indexes: indexes)
+        let active = results?.active(highlighted: highlighted)
+        let filtering = search != nil && results?.request != search
         let loadRequest = request
         let target = openingResource
         let visibleLoad = currentLoad
-        let presentation = DesktopFinderResultPresentation(query: currentQuery, matchCount: results.count,
-            hasFullCoverage: visibleLoad?.coverage.covers(loadRequest.inventoryScopes, access: workspace.inventoryAccess) == true,
+        let scopes = loadRequest.inventoryScopes
+        let confirmed = visibleLoad?.coverage.confirmedCount(in: scopes, access: workspace.inventoryAccess) ?? 0
+        let presentation = DesktopFinderResultPresentation(query: query, matchCount: results?.rows.count ?? 0,
+            hasFullCoverage: visibleLoad != nil && confirmed == scopes.count
+                && (!filtering || (results != nil && confirmedEmptyQuery == query)),
             revalidating: visibleLoad?.request != loadRequest || visibleLoad?.refreshing == true)
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 header
-                searchField(active: active, results: results)
+                searchField
                 controls
             }
             .padding(14)
@@ -144,7 +193,8 @@ struct DesktopResourceFinder: View {
                 } else if editingLabel {
                     labelEditor
                 } else {
-                    resultContent(groups, presentation: presentation, keyboard: keyboard)
+                    resultContent(results, active: active, presentation: presentation, filtering: filtering,
+                                  confirmed: confirmed, total: scopes.count)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -161,6 +211,13 @@ struct DesktopResourceFinder: View {
             nameFocused = true
         }
         .task(id: loadRequest) { await load(loadRequest) }
+        .task(id: search) {
+            if let search { await match(search, indexes: indexes) }
+            else if !Task.isCancelled, searchRequest(for: currentQuery, indexes: visibleIndexes) == nil {
+                matched = nil
+                pendingSubmit = nil
+            }
+        }
         .task(id: target) { if let target { await loadDetails(target) } }
         .onChange(of: currentQuery, initial: true) { updateSearch(currentQuery) }
         .onChange(of: presentation, initial: true) { _, current in
@@ -173,6 +230,7 @@ struct DesktopResourceFinder: View {
             }
         }
         .onChange(of: request) { previous, current in
+            pendingSubmit = nil
             openingResource = nil
             if !current.hasSameScope(as: previous) {
                 highlighted = nil
@@ -181,6 +239,7 @@ struct DesktopResourceFinder: View {
             }
         }
         .onChange(of: name) {
+            if pendingSubmit?.query != currentQuery { pendingSubmit = nil }
             highlighted = nil
             openingResource = nil
             openIssue = nil
@@ -189,24 +248,29 @@ struct DesktopResourceFinder: View {
             namespaceEntry = ""
             editingLabel = false
         }
-        .onChange(of: labels) { highlighted = nil; openingResource = nil; openIssue = nil }
-        .onChange(of: showingResults) { if !showingResults { openingResource = nil } }
+        .onChange(of: labels) {
+            if pendingSubmit?.query != currentQuery { pendingSubmit = nil }
+            highlighted = nil
+            openingResource = nil
+            openIssue = nil
+        }
+        .onChange(of: showingResults) { if !showingResults { pendingSubmit = nil; openingResource = nil } }
         .onChange(of: draftKey) {
             if !values.contains(draftValue) { draftValue = values.first ?? "" }
         }
         .onExitCommand(perform: close)
     }
 
-    private func searchField(active: DesktopResourceRow?, results: [DesktopResourceRow]) -> some View {
+    private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
             TextField(studioText("输入资源名称或片段"), text: $name)
                 .textFieldStyle(.plain)
                 .focused($nameFocused)
-                .onSubmit { submit(active) }
-                .onKeyPress(.return) { submit(active) }
-                .onKeyPress(.downArrow) { move(1, from: active, in: results) }
-                .onKeyPress(.upArrow) { move(-1, from: active, in: results) }
+                .onSubmit { submit() }
+                .onKeyPress(.return) { submit() }
+                .onKeyPress(.downArrow) { move(1) }
+                .onKeyPress(.upArrow) { move(-1) }
                 .accessibilityLabel(studioText("资源名称"))
                 .accessibilityIdentifier("desktopResourceFinderName")
             if !name.isEmpty {
@@ -303,7 +367,7 @@ struct DesktopResourceFinder: View {
             }
             .buttonStyle(.bordered)
             .tint(editingLabel ? palette.reference : nil)
-            .disabled(availableKeys.isEmpty && labels.isEmpty)
+            .disabled(labels.isEmpty && !visibleIndexes.values.contains(where: { !$0.inventory.labelKeys.isEmpty }))
             .accessibilityValue(labels.map(\.title).joined(separator: ", "))
             .help(labels.isEmpty ? studioText("标签") : labels.map(\.title).joined(separator: ", "))
             .accessibilityIdentifier("desktopResourceFinderAddLabel")
@@ -507,15 +571,24 @@ struct DesktopResourceFinder: View {
         .controlSize(.small)
     }
 
-    private func resultContent(_ groups: [DesktopResourceSearchInventory.Group], presentation: DesktopFinderResultPresentation,
-                               keyboard: DesktopResourceSearchInventory.KeyboardSelection) -> some View {
+    private func resultContent(_ matches: SearchMatches?, active: DesktopResourceRow?, presentation: DesktopFinderResultPresentation,
+                               filtering: Bool, confirmed: Int, total: Int) -> some View {
+        let groups = matches?.groups ?? []
         let hasQuery = presentation.query.isSearch
         let loaded = currentLoad
         let canReportCount = presentation.showsMatchCount(preserving: confirmedEmptyQuery)
         return VStack(alignment: .leading, spacing: 6) {
-            sectionTitle(canReportCount
-                         ? studioText("\(presentation.matchCount) 个匹配结果") : studioText("搜索结果"))
-                .padding(.horizontal, 14)
+            HStack {
+                sectionTitle(canReportCount
+                             ? studioText("\(presentation.matchCount) 个匹配结果") : studioText("搜索结果"))
+                Spacer(minLength: 0)
+                if total > 1, confirmed < total, loaded == nil || loaded?.refreshing == true,
+                   workspace.inventoryAccess.authenticationIssue == nil {
+                    Text(studioText("已读取 \(confirmed.formatted()) / \(total.formatted()) 个资源范围"))
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .padding(.horizontal, 14)
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
@@ -530,6 +603,8 @@ struct DesktopResourceFinder: View {
                         }
                         if workspace.inventoryAccess.authenticationIssue != nil {
                             EmptyView()
+                        } else if filtering && groups.isEmpty && !canReportCount {
+                            ProgressView(studioText("正在筛选资源…")).controlSize(.small).padding(.horizontal, 6)
                         } else if loaded == nil || (hasQuery && groups.isEmpty && presentation.revalidating && !canReportCount) {
                             ProgressView(studioText("正在读取资源…")).controlSize(.small).padding(.horizontal, 6)
                         } else if currentLoad?.coverage.parts.contains(where: { $0.value.isVisible(in: $0.key, access: workspace.inventoryAccess) }) == true {
@@ -540,8 +615,8 @@ struct DesktopResourceFinder: View {
                                     Text(studioText("没有符合筛选的资源")).foregroundStyle(.secondary).padding(.horizontal, 6)
                                 }
                             } else {
-                                if keyboard.exactMatchCount > 1 {
-                                    Text(studioText("找到 \(keyboard.exactMatchCount.formatted()) 个同名资源。请查看资源类型和命名空间。"))
+                                if let exactMatchCount = matches?.selection.exactMatchCount, exactMatchCount > 1 {
+                                    Text(studioText("找到 \(exactMatchCount.formatted()) 个同名资源。请查看资源类型和命名空间。"))
                                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
                                         .accessibilityIdentifier("desktopResourceFinderSameNameResults")
                                 }
@@ -552,7 +627,7 @@ struct DesktopResourceFinder: View {
                                             .frame(minHeight: groupHeadingHeight, alignment: .leading)
                                     }
                                     ForEach(group.rows, id: \.reference) { row in
-                                        resultRow(row, highlighted: keyboard.active?.reference == row.reference).id(row.reference)
+                                        resultRow(row, highlighted: active?.reference == row.reference, query: presentation.query).id(row.reference)
                                     }
                                 }
                             }
@@ -576,11 +651,13 @@ struct DesktopResourceFinder: View {
         .padding(.top, 8)
     }
 
-    private func resultRow(_ row: DesktopResourceRow, highlighted: Bool) -> some View {
+    private func resultRow(_ row: DesktopResourceRow, highlighted: Bool, query: DesktopResourceSearchHistory.Query) -> some View {
         let labelText = labels.isEmpty ? row.labels["app"].map { "app=" + $0 } : nil
         let resourceScope = [row.reference.kind.title, row.namespace].joined(separator: " · ")
         let description = [kind == nil ? resourceScope : row.namespace, labelText].compactMap { $0 }.joined(separator: " · ")
-        return Button { open(row) } label: {
+        return Button {
+            if query == currentQuery { open(row) }
+        } label: {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.reference.name).font(.callout.monospaced().weight(.medium))
@@ -625,18 +702,29 @@ struct DesktopResourceFinder: View {
         nameFocused = true
     }
 
-    private func move(_ offset: Int, from active: DesktopResourceRow?, in results: [DesktopResourceRow]) -> KeyPress.Result {
-        guard showingResults, let active,
-              let index = results.firstIndex(where: { $0.reference == active.reference }) else { return .ignored }
-        highlighted = results[min(max(index + offset, 0), results.count - 1)].reference
+    private func move(_ offset: Int) -> KeyPress.Result {
+        guard showingResults, let results = authorizedMatches(for: currentQuery, indexes: visibleIndexes),
+              let active = results.active(highlighted: highlighted), let index = results.positions[active.reference] else { return .ignored }
+        highlighted = results.rows[min(max(index + offset, 0), results.rows.count - 1)].reference
         return .handled
     }
 
     @discardableResult
-    private func submit(_ row: DesktopResourceRow?) -> KeyPress.Result {
-        guard showingResults, let row else { return .ignored }
-        open(row)
-        return .handled
+    private func submit() -> KeyPress.Result {
+        guard showingResults else { return .ignored }
+        let query = currentQuery
+        let indexes = visibleIndexes
+        let current = authorizedMatches(for: query, indexes: indexes)
+        if let row = current?.active(highlighted: highlighted) {
+            pendingSubmit = nil
+            open(row)
+            return .handled
+        }
+        if let search = searchRequest(for: query, indexes: indexes), current?.request != search {
+            pendingSubmit = .init(query: query, tickets: indexes.mapValues(\.ticket))
+            return .handled
+        }
+        return .ignored
     }
 
     private func close() {
@@ -703,7 +791,7 @@ struct DesktopResourceFinder: View {
         let connection = self.connection
         let workspace = self.workspace
         let queries = request.kinds.flatMap { kind in request.namespaces.map { (kind: kind, namespace: $0) } }
-        var coverage = currentLoad?.coverage ?? .init()
+        var coverage = loaded?.coverage ?? .init()
         coverage.retainAuthorized(in: request.inventoryScopes, access: workspace.inventoryAccess)
         for query in queries {
             let scope = DesktopInventoryAccess.Scope.list(query.kind, namespace: query.namespace)
@@ -764,15 +852,51 @@ struct DesktopResourceFinder: View {
 
     private func publish(_ coverage: DesktopFinderInventoryCoverage, issues: [String], for request: Request, refreshing: Bool) async {
         guard self.request == request, workspace.connection == connection, !Task.isCancelled else { return }
-        let inventory: DesktopResourceSearchInventory
-        if let previous = currentLoad, coverage.hasSameRows(as: previous.coverage) {
-            inventory = previous.inventory
-        } else {
-            let snapshot = coverage.parts.values.flatMap(\.rows)
-            inventory = await Task.detached { DesktopResourceSearchInventory(snapshot) }.value
+        let previous = loaded
+        var indexes: [DesktopInventoryAccess.Scope: InventoryIndex] = [:]
+        var changed: [DesktopInventoryAccess.Scope: DesktopFinderInventoryPart] = [:]
+        for (scope, part) in coverage.parts {
+            if let old = previous?.coverage.parts[scope], let index = previous?.indexes[scope], let receivedAt = part.receivedAt,
+               receivedAt == old.receivedAt, part.ticket == old.ticket {
+                indexes[scope] = index
+            } else {
+                changed[scope] = part
+            }
+        }
+        if !changed.isEmpty {
+            let worker = Task.detached(priority: .userInitiated) { [changed] in
+                var replacements: [DesktopInventoryAccess.Scope: InventoryIndex] = [:]
+                for (scope, part) in changed {
+                    if Task.isCancelled { break }
+                    replacements[scope] = .init(ticket: part.ticket, inventory: .init(part.rows))
+                }
+                return replacements
+            }
+            let replacements = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            indexes.merge(replacements) { _, replacement in replacement }
         }
         guard self.request == request, workspace.connection == connection, !Task.isCancelled else { return }
-        loaded = .init(request: request, inventory: inventory, coverage: coverage, issues: issues, refreshing: refreshing)
+        loaded = .init(request: request, coverage: coverage, indexes: indexes, issues: issues, refreshing: refreshing)
+    }
+
+    private func match(_ request: SearchRequest, indexes: [DesktopInventoryAccess.Scope: InventoryIndex]) async {
+        let worker = Task.detached(priority: .userInitiated) {
+            let groups = DesktopResourceSearchInventory.groups(in: indexes.values.map(\.inventory),
+                                                               name: request.query.name, labels: request.query.labels)
+            let rows = groups.flatMap(\.rows)
+            let positions = Dictionary(rows.enumerated().map { ($0.element.reference, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            let selection = DesktopResourceSearchInventory.KeyboardSelection(rows: rows, name: request.query.name, highlighted: nil)
+            return SearchMatches(request: request, tickets: indexes.mapValues(\.ticket), groups: groups, rows: rows,
+                                 positions: positions, selection: selection)
+        }
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, searchRequest(for: currentQuery, indexes: visibleIndexes) == request else { return }
+        matched = result
+        if let pendingSubmit, pendingSubmit.query == request.query {
+            self.pendingSubmit = nil
+            if showingResults, pendingSubmit.tickets.allSatisfy({ indexes[$0.key]?.ticket == $0.value }),
+               let row = result.active(highlighted: highlighted) { open(row) }
+        }
     }
 
     private func isCurrent(_ target: DetailRequest) -> Bool {

@@ -1,7 +1,10 @@
 import Foundation
 
 enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
-    case editYAML, delete, triggerCronJob, suspendCronJob, resumeCronJob
+    case editYAML, editIngress, delete, triggerCronJob, configureCronSchedule, suspendCronJob, resumeCronJob
+
+    var editsManifest: Bool { self == .editYAML || self == .editIngress }
+    var changesCronSchedule: Bool { self == .configureCronSchedule || scheduleSuspended != nil }
 
     var scheduleSuspended: Bool? {
         switch self {
@@ -20,8 +23,10 @@ enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .editYAML: studioText("编辑 YAML")
+        case .editIngress: studioText("编辑 Ingress")
         case .delete: studioText("删除资源")
         case .triggerCronJob: studioText("手动触发 CronJob")
+        case .configureCronSchedule: studioText("配置周期")
         case .suspendCronJob: studioText("暂停 CronJob")
         case .resumeCronJob: studioText("恢复 CronJob")
         }
@@ -30,8 +35,10 @@ enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
     var icon: String {
         switch self {
         case .editYAML: "pencil.and.list.clipboard"
+        case .editIngress: "slider.horizontal.3"
         case .delete: "trash"
         case .triggerCronJob: "play.circle"
+        case .configureCronSchedule: "calendar.badge.clock"
         case .suspendCronJob: "pause.circle"
         case .resumeCronJob: "play.circle"
         }
@@ -40,8 +47,9 @@ enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
     func supports(_ kind: DesktopResourceKind) -> Bool {
         switch self {
         case .editYAML: kind.configurationKind == nil
+        case .editIngress: kind == .ingresses
         case .delete: true
-        case .triggerCronJob, .suspendCronJob, .resumeCronJob: kind == .cronjobs
+        case .triggerCronJob, .configureCronSchedule, .suspendCronJob, .resumeCronJob: kind == .cronjobs
         }
     }
 }
@@ -51,6 +59,7 @@ struct ResourceMutationRequest: Identifiable, Sendable {
     let action: ResourceMutation
     let target: MaintenanceTarget
     let workspaceNamespace: DesktopNamespace
+    var ingressFocus: IngressEditFocus? = nil
 }
 
 struct ResourceMutationPreview: Sendable {
@@ -61,6 +70,7 @@ struct ResourceMutationPreview: Sendable {
     let job: Data?
     let jobName: String?
     var schedule: String? = nil
+    var cronTiming: DesktopCronJobTiming? = nil
     var podController: String? = nil
 }
 
@@ -78,11 +88,12 @@ struct ResourceYAMLReview: Sendable {
     let before: String
     let after: String
     let fields: [String]
+    var ingressChanges: [IngressConfiguration.Change] = []
 }
 
 enum ResourceMutationFailure: LocalizedError {
     case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
-    case schedulePermissionDenied, scheduleUnverified
+    case schedulePermissionDenied, scheduleUnverified, invalidCronExpression, legacyCronTimeZone
 
     var maintenanceOutcome: MaintenanceRecord.Outcome {
         self == .scheduleUnverified ? .attention : .failed
@@ -98,6 +109,8 @@ enum ResourceMutationFailure: LocalizedError {
         case .changedScope: studioText("环境已切换，请重新选择资源。")
         case .schedulePermissionDenied: studioText("权限不足")
         case .scheduleUnverified: studioText("已提交调度变更，暂未能核实状态。请刷新资源。")
+        case .invalidCronExpression: studioText("请输入有效的五段 Cron 表达式或 Kubernetes 支持的预设。")
+        case .legacyCronTimeZone: studioText("请在 YAML 中将表达式里的 TZ 或 CRON_TZ 迁移到 spec.timeZone 后再配置周期。")
         }
     }
 }
@@ -116,7 +129,7 @@ enum ResourceMutations {
             throw ResourceMutationFailure.targetChanged
         }
         switch request.action {
-        case .editYAML:
+        case .editYAML, .editIngress:
             try await WorkloadMaintenance.requireAccess("patch", resource: resource.authorizedName, target: target)
             let object = try await readObject(target)
             let identity = try matchingIdentity(object, resource: resource)
@@ -146,18 +159,25 @@ enum ResourceMutations {
                 + "-manual-" + request.id.uuidString.prefix(8).lowercased()
             let job = try jobManifest(object, target: resource, identity: identity, name: jobName)
             return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: job, jobName: jobName)
-        case .suspendCronJob, .resumeCronJob:
+        case .configureCronSchedule, .suspendCronJob, .resumeCronJob:
             guard try await WorkloadMaintenance.canAccess("patch", resource: resource.authorizedName, target: target) else {
                 throw ResourceMutationFailure.schedulePermissionDenied
             }
             let object = try await readObject(target)
             let identity = try matchingIdentity(object, resource: resource)
             let spec = fields(object["spec"])
-            guard (spec["suspend"] as? Bool ?? false) != request.action.scheduleSuspended else {
+            if let suspended = request.action.scheduleSuspended, (spec["suspend"] as? Bool ?? false) == suspended {
                 throw ResourceMutationFailure.noChanges
             }
+            let schedule = spec["schedule"] as? String
+            if request.action == .configureCronSchedule,
+               let first = schedule?.split(whereSeparator: \.isWhitespace).first,
+               first.hasPrefix("TZ=") || first.hasPrefix("CRON_TZ=") {
+                throw ResourceMutationFailure.legacyCronTimeZone
+            }
             return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: nil, jobName: nil,
-                         schedule: spec["schedule"] as? String)
+                         schedule: schedule, cronTiming: .init(spec: spec, status: fields(object["status"]),
+                            created: fields(object["metadata"])["creationTimestamp"] as? String ?? ""))
         }
     }
 
@@ -230,19 +250,49 @@ enum ResourceMutations {
             changedFields.append("metadata." + key)
         }
         guard !changes.isEmpty else { throw ResourceMutationFailure.noChanges }
+        let rendered = try await ConfigurationYAMLParser.renderResource(json(after))
+        return try manifestReview(preview, changes: changes, fields: changedFields, before: preview.yaml ?? "", after: rendered)
+    }
+
+    static func review(_ draft: IngressDraft, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
+        guard preview.identity.apiVersion == IngressConfiguration.apiVersion, draft.original == preview.original else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        try draft.validate()
+        let original = try object(draft.original)
+        let before = fields(original["spec"])
+        let after = fields(try object(draft.document)["spec"])
+        let keys = IngressConfiguration.editableFields.filter { !equal(before[$0], after[$0]) }
+        let changes: [[String: Any]]
+        if original["spec"] == nil, !keys.isEmpty {
+            changes = [["op": "add", "path": "/spec", "value": after]]
+        } else {
+            changes = keys.compactMap { change(at: "/spec/" + $0, from: before[$0], to: after[$0]) }
+        }
+        guard !changes.isEmpty else { throw ResourceMutationFailure.noChanges }
+        let contents = Set(keys)
+        let beforeYAML = try await ConfigurationYAMLParser.renderResource(json(["spec": before.filter { contents.contains($0.key) }]))
+        let afterYAML = try await ConfigurationYAMLParser.renderResource(json(["spec": after.filter { contents.contains($0.key) }]))
+        var review = try manifestReview(preview, changes: changes, fields: keys.map { "spec." + $0 },
+                                        before: beforeYAML, after: afterYAML)
+        review.ingressChanges = draft.configuration.changes(from: IngressConfiguration(spec: before))
+        return review
+    }
+
+    private static func manifestReview(_ preview: ResourceMutationPreview, changes: [[String: Any]], fields: [String],
+                                       before: String, after: String) throws -> ResourceYAMLReview {
         let identity = preview.identity
         let patch = try json([
             ["op": "test", "path": "/metadata/uid", "value": identity.uid],
             ["op": "test", "path": "/metadata/resourceVersion", "value": identity.version]
         ] + changes)
-        let canonical = try json(after)
-        return .init(requestID: preview.requestID, identity: identity, patch: patch, before: preview.yaml ?? "",
-                     after: try await ConfigurationYAMLParser.renderResource(canonical), fields: changedFields)
+        return .init(requestID: preview.requestID, identity: identity, patch: patch, before: before, after: after, fields: fields)
     }
 
     @MainActor
     static func execute(_ request: ResourceMutationRequest, preview: ResourceMutationPreview,
-                        review: ResourceYAMLReview?, onVerifiedSchedule: (DesktopResourceRow) -> Void = { _ in },
+                        review: ResourceYAMLReview?, scheduleExpression: String? = nil,
+                        onVerifiedSchedule: (DesktopResourceRow) -> Void = { _ in },
                         validate: () throws -> Void) async throws -> String {
         guard request.id == preview.requestID, request.target.resource.uid == preview.identity.uid else {
             throw ResourceMutationFailure.targetChanged
@@ -250,7 +300,7 @@ enum ResourceMutations {
         try validate()
         let target = request.target
         switch request.action {
-        case .editYAML:
+        case .editYAML, .editIngress:
             guard let review, review.requestID == request.id, review.identity == preview.identity else {
                 throw ResourceMutationFailure.targetChanged
             }
@@ -281,12 +331,25 @@ enum ResourceMutations {
                 throw DesktopReadError(studioText("已提交 Job，暂未能核实结果。请刷新资源。"))
             }
             return studioText("已创建 Job \(name)")
-        case .suspendCronJob, .resumeCronJob:
-            let suspended = request.action == .suspendCronJob
+        case .configureCronSchedule, .suspendCronJob, .resumeCronJob:
+            let field: String
+            let value: Any
+            if let suspended = request.action.scheduleSuspended {
+                field = "suspend"
+                value = suspended
+            } else {
+                guard let scheduleExpression, DesktopCronJobTiming.isValidExpression(scheduleExpression) else {
+                    throw ResourceMutationFailure.invalidCronExpression
+                }
+                let expression = DesktopCronJobTiming.normalizedExpression(scheduleExpression)
+                guard expression != preview.cronTiming?.expression else { throw ResourceMutationFailure.noChanges }
+                field = "schedule"
+                value = expression
+            }
             let patch = try json([
                 ["op": "test", "path": "/metadata/uid", "value": preview.identity.uid],
                 ["op": "test", "path": "/metadata/resourceVersion", "value": preview.identity.version],
-                ["op": "add", "path": "/spec/suspend", "value": suspended]
+                ["op": "add", "path": "/spec/" + field, "value": value]
             ])
             let name = target.resource.versionedName(preview.identity.apiVersion)
             do {
@@ -295,11 +358,19 @@ enum ResourceMutations {
                 // The server may have applied the change before the reply was lost.
             }
             guard let updated = try? await DesktopResourceReader.row(target.resource, in: target.connection),
-                  updated.reference == target.resource, updated.cronTiming != nil, updated.cronSuspended == suspended else {
+                  updated.reference == target.resource, let timing = updated.cronTiming else {
                 throw ResourceMutationFailure.scheduleUnverified
             }
+            let detail: String
+            if let suspended = request.action.scheduleSuspended {
+                guard timing.suspended == suspended else { throw ResourceMutationFailure.scheduleUnverified }
+                detail = studioText(suspended ? "已暂停 CronJob 调度" : "已恢复 CronJob 调度")
+            } else {
+                guard timing.expression == value as? String else { throw ResourceMutationFailure.scheduleUnverified }
+                detail = studioText("已保存并核对调用周期")
+            }
             onVerifiedSchedule(updated)
-            return studioText(suspended ? "已暂停 CronJob 调度" : "已恢复 CronJob 调度")
+            return detail
         }
     }
 

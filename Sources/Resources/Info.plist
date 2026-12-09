@@ -9,5 +9,7 @@
         <string>en</string>
         <string>zh-Hans</string>
     </array>
+    <key>LEODeckGitHubOAuthClientID</key>
+    <string>$(LEODECK_GITHUB_OAUTH_CLIENT_ID)</string>
 </dict>
 </plist>

@@ -36,6 +36,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Tests/WorkspaceP2Regression.swift" \
     "$project_root/Tests/DescribeLabelRegression.swift" \
     "$project_root/Sources/App/StudioUpdates.swift" \
+    "$project_root/Sources/App/StudioGitHubAuthorization.swift" \
     "$project_root/Sources/Shared/Environment/"{AWSIntegration,Environment,KubeconfigSecurity}.swift \
     "$project_root/Sources/Shared/Commands/"{CommandRunner,CommandHistory}.swift \
     "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
@@ -45,10 +46,10 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
-    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,NodeMaintenance,BatchResourceOperations}.swift \
+    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,IngressConfiguration,NodeMaintenance,BatchResourceOperations}.swift \
     "$project_root/Sources/Kubernetes/KubernetesConnection.swift" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
-    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns}.swift \
+    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics,DesktopPodTroubleshooting}.swift \
     "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \

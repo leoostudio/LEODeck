@@ -116,21 +116,11 @@ struct DesktopLogView<SessionTabs: View>: View {
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     var body: some View {
-        let output = session.displayedOutput
+        let presentation = session.presentation
         let term = session.search.trimmed
-        let pattern = session.searchPattern
-        let expression = pattern.flatMap { try? $0.get() }
-        let invalid = session.regularExpression && !term.isEmpty && expression == nil
-        let matches = term.isEmpty || invalid ? [] : output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .enumerated().filter { _, line in
-            guard !line.isEmpty else { return false }
-            let match = expression.map { $0.firstMatch(in: String(line), range: NSRange(location: 0, length: line.utf16.count)) != nil }
-                ?? line.localizedStandardContains(term)
-            return session.invertMatches ? !match : match
-        }
-        let filtering = !term.isEmpty && !invalid && (session.matchingLinesOnly || session.regularExpression || session.invertMatches)
         let showingCitation = session.citation != nil
-        let shown = showingCitation ? session.output : filtering ? matches.map(\.element).joined(separator: "\n") : output
+        let filtering = presentation.filteredText != nil && !showingCitation
+        let shown = showingCitation ? session.output : presentation.filteredText ?? presentation.text
         let selectedLog = selection.flatMap { selection in
             Range(selection.range, in: shown).flatMap { shown[$0] == selection.text ? selection : nil }
         }
@@ -138,20 +128,22 @@ struct DesktopLogView<SessionTabs: View>: View {
         let citationRanges = session.citationRanges
         let outputID = session.outputID
         let citationID = session.citation?.id
-        let display = shown.isEmpty && filtering && !showingCitation ? studioText("没有匹配的日志") : shown
+        let display = shown.isEmpty && filtering ? studioText("没有匹配的日志") : shown
+        let position = showingCitation || shown.isEmpty ? nil : filtering ? presentation.filteredPosition : presentation.position
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 sessionTabs()
-                logSettings(shown: shown, selectedLog: selectedLog, filtered: filtering && !showingCitation,
-                            attachTitle: attachTitle, sourceMatches: matches.map(\.offset))
+                logSettings(shown: shown, selectedLog: selectedLog, filtered: filtering,
+                            attachTitle: attachTitle, sourceMatches: presentation.matchingLines)
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(palette.surface)
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                searchBar(pattern: pattern, matchCount: matches.count, hasTerm: !term.isEmpty)
+                searchBar(pattern: presentation.pattern, matchCount: presentation.matchCount, hasTerm: !term.isEmpty)
+                if session.hasClusterAlreadyExists { clusterAlreadyExistsNotice }
                 if showingCitation { citationNotice(found: citationRanges != nil) }
                 ConsoleTextView(text: display,
                                 search: showingCitation || session.regularExpression || session.invertMatches ? "" : session.search,
@@ -160,6 +152,7 @@ struct DesktopLogView<SessionTabs: View>: View {
                                 scrollIdentifier: "desktopLogConsole",
                                 selectionChanged: { selection = $0 }, citationID: citationID,
                                 citationRanges: citationRanges ?? [],
+                                logPosition: position,
                                 restoreScrollOrigin: session.consoleOrigin, saveScrollOrigin: { origin in
                     guard session.outputID == outputID, session.citation?.id == citationID else { return }
                     session.consoleOrigin = origin
@@ -200,6 +193,14 @@ struct DesktopLogView<SessionTabs: View>: View {
             if case .failure(let error) = result { session.exportError = error.localizedDescription }
             else { session.exportError = nil }
         }
+    }
+
+    private var clusterAlreadyExistsNotice: some View {
+        let topic = DesktopBatchTroubleshooting.clusterAlreadyExists
+        let detail = [topic.resolution, topic.prevention].compactMap { $0 }.map { studioText($0) }.joined(separator: "\n\n")
+        return DesktopSessionStatusNotice(title: studioText("先核对并复用已有集群"), symbol: "exclamationmark.triangle",
+                                          tint: palette.warning, detail: studioText(topic.title) + "\n\n" + detail)
+            .accessibilityIdentifier("desktopJobLogClusterAlreadyExists")
     }
 
     private func searchBar(pattern: Result<NSRegularExpression, Error>?, matchCount: Int, hasTerm: Bool) -> some View {

@@ -49,7 +49,7 @@ struct DesktopResourceSearch {
     }
 }
 
-struct DesktopResourceSearchScope: Codable, Equatable {
+struct DesktopResourceSearchScope: Codable, Equatable, Sendable {
     private(set) var selection: Set<DesktopNamespace>
 
     init(_ namespace: DesktopNamespace) { selection = [namespace.isAggregate ? .all : namespace] }
@@ -84,7 +84,7 @@ struct DesktopResourceSearchScope: Codable, Equatable {
 struct DesktopResourceSearchHistory: Codable, Equatable {
     static let storageKey = "desktop.resourceSearchHistory"
 
-    struct Query: Codable, Equatable {
+    struct Query: Codable, Equatable, Sendable {
         let kindValue: String?
         let scope: DesktopResourceSearchScope
         let name: String
@@ -190,14 +190,11 @@ struct DesktopFinderInventoryCoverage {
     }
 
     func covers(_ scopes: Set<DesktopInventoryAccess.Scope>, access: DesktopInventoryAccess) -> Bool {
-        scopes.allSatisfy { confirmed.contains($0) && parts[$0]?.isVisible(in: $0, access: access) == true }
+        confirmedCount(in: scopes, access: access) == scopes.count
     }
 
-    func hasSameRows(as other: Self) -> Bool {
-        parts.count == other.parts.count && parts.allSatisfy { scope, part in
-            guard let receivedAt = part.receivedAt, let previous = other.parts[scope] else { return false }
-            return receivedAt == previous.receivedAt && part.ticket == previous.ticket
-        }
+    func confirmedCount(in scopes: Set<DesktopInventoryAccess.Scope>, access: DesktopInventoryAccess) -> Int {
+        scopes.count { confirmed.contains($0) && parts[$0]?.isVisible(in: $0, access: access) == true }
     }
 }
 
@@ -220,21 +217,21 @@ struct DesktopFinderResultPresentation: Equatable {
 struct DesktopResourceSearchInventory: Sendable {
     static let supportedKinds: [DesktopResourceKind] = [.pods, .deployments, .services]
 
-    struct Label: Codable, Hashable {
+    struct Label: Codable, Hashable, Sendable {
         let key: String
         let value: String
 
         var title: String { key + "=" + value }
     }
 
-    struct Group: Identifiable {
+    struct Group: Identifiable, Sendable {
         let kind: DesktopResourceKind
         let rows: [DesktopResourceRow]
 
         var id: DesktopResourceKind { kind }
     }
 
-    struct KeyboardSelection {
+    struct KeyboardSelection: Sendable {
         let active: DesktopResourceRow?
         let exactMatchCount: Int
 
@@ -251,10 +248,7 @@ struct DesktopResourceSearchInventory: Sendable {
     private let rows: [DesktopResourceRow]
 
     init(_ rows: [DesktopResourceRow]) {
-        self.rows = rows.sorted { lhs, rhs in
-            if lhs.reference.name != rhs.reference.name { return lhs.reference.name < rhs.reference.name }
-            return lhs.namespace < rhs.namespace
-        }
+        self.rows = rows.sorted(by: Self.precedes)
         var values: [String: Set<String>] = [:]
         for row in rows {
             for (key, value) in row.labels { values[key, default: []].insert(value) }
@@ -268,7 +262,9 @@ struct DesktopResourceSearchInventory: Sendable {
         guard !name.isEmpty || !labels.isEmpty else { return [] }
         var exact: [DesktopResourceRow] = []
         var partial: [DesktopResourceRow] = []
-        for row in rows where name.isEmpty || row.reference.name.contains(name) {
+        for (index, row) in rows.enumerated() {
+            if index.isMultiple(of: 256), Task.isCancelled { return [] }
+            guard name.isEmpty || row.reference.name.contains(name) else { continue }
             guard labels.allSatisfy({ row.labels[$0.key] == $0.value }) else { continue }
             if row.reference.name == name { exact.append(row) }
             else { partial.append(row) }
@@ -277,9 +273,26 @@ struct DesktopResourceSearchInventory: Sendable {
     }
 
     func groups(name: String, labels: [Label]) -> [Group] {
-        let matchesByKind = Dictionary(grouping: matches(name: name, labels: labels), by: \.reference.kind)
-        return Self.supportedKinds.compactMap { kind in
-            matchesByKind[kind].map { Group(kind: kind, rows: $0) }
+        Self.groups(in: [self], name: name, labels: labels)
+    }
+
+    static func groups(in inventories: [Self], name: String, labels: [Label]) -> [Group] {
+        let matchesByKind = Dictionary(grouping: inventories.flatMap { $0.matches(name: name, labels: labels) }, by: \.reference.kind)
+        let term = name.trimmed.lowercased()
+        return supportedKinds.compactMap { kind in
+            guard let matches = matchesByKind[kind], !Task.isCancelled else { return nil }
+            let ordered = inventories.count == 1 ? matches : matches.sorted { lhs, rhs in
+                let leftExact = lhs.reference.name == term
+                let rightExact = rhs.reference.name == term
+                if leftExact != rightExact { return leftExact }
+                return precedes(lhs, rhs)
+            }
+            return Group(kind: kind, rows: ordered)
         }
+    }
+
+    private static func precedes(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow) -> Bool {
+        if lhs.reference.name != rhs.reference.name { return lhs.reference.name < rhs.reference.name }
+        return lhs.namespace < rhs.namespace
     }
 }

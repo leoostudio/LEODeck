@@ -26,6 +26,7 @@ struct MaintenanceSmoke {
         try verifyDefaultNamespace()
         try await verifyKubeconfigSecurity(in: root)
         try await verifyAWSIsolation(in: root)
+        try await verifyTerminalOutputDelivery()
         try await verifyLocalTerminal(in: root)
         try await verifyLocalTerminalStartup(in: root)
         if let kubeconfig = ProcessInfo.processInfo.environment["LEODECK_TEST_KIND_KUBECONFIG"] {
@@ -33,6 +34,7 @@ struct MaintenanceSmoke {
         }
         verifyDesktopBetaPreferences()
         try await verifyUpdateChecks()
+        try await verifyGitHubAuthorization()
         try await AIAssistantRegression.verifyTransport()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         try await AIAssistantRegression.verifyAgentCLI(in: root)
@@ -714,6 +716,13 @@ struct MaintenanceSmoke {
         let missing = try await query(tag: "", status: 404)
         check(draft == .noPublishedRelease && preview == .noPublishedRelease && missing == .noPublishedRelease,
               "drafts, prereleases, and missing releases do not offer updates")
+        do {
+            _ = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true, session: session)
+            fatalError("A missing release list must report its HTTP status")
+        } catch StudioReleaseCheck.Failure.httpStatus(404) {}
+        ReleaseFixture.response.withLock { $0 = (200, Data("[]".utf8)) }
+        let empty = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true, session: session)
+        check(empty == .noPublishedRelease, "an empty release list means no published releases")
         ReleaseFixture.response.withLock {
             $0 = (200, Data("""
                 [{"tag_name":"v0.3.0","draft":false,"prerelease":false},
@@ -726,13 +735,108 @@ struct MaintenanceSmoke {
               "the prerelease channel selects the newest eligible release")
         let alreadyInstalled = try await StudioReleaseCheck.check(currentVersion: "0.10.0", includesPrereleases: true, session: session)
         check(alreadyInstalled == .upToDate, "an installed prerelease does not report itself as an update")
+        let fixtureToken = "test-oauth-token"
+        ReleaseFixture.authorization.withLock { $0 = "Bearer \(fixtureToken)" }
+        let authenticatedPreview = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true,
+                                                                      accessToken: fixtureToken, session: session)
+        check(authenticatedPreview == optedIn, "prerelease checks use GitHub authorization when connected")
+        ReleaseFixture.response.withLock { $0 = (200, Data(#"{"tag_name":"v0.10.0","draft":false,"prerelease":false}"#.utf8)) }
+        let authenticatedStable = try await StudioReleaseCheck.check(currentVersion: "0.2.0", accessToken: fixtureToken, session: session)
+        check(authenticatedStable == newer, "stable checks use GitHub authorization when connected")
+        ReleaseFixture.response.withLock { $0 = (401, Data()) }
+        do {
+            _ = try await StudioReleaseCheck.check(currentVersion: "0.2.0", accessToken: fixtureToken, session: session)
+            fatalError("A rejected GitHub token must be distinguished from other update failures")
+        } catch StudioReleaseCheck.Failure.authenticationRejected {}
+        ReleaseFixture.authorization.withLock { $0 = nil }
         for (tag, status) in [("v0..3", 200), ("v9.0.0", 429)] {
             do {
                 _ = try await query(tag: tag, status: status)
                 fatalError("Invalid release data and rate limits should report errors")
             } catch { continue }
         }
+        let releasesPage = StudioReleaseCheck.releasesPage
+        ReleaseFixture.response.withLock { $0 = (403, Data(#"{"message":"API rate limit exceeded"}"#.utf8)) }
+        ReleaseFixture.stableReleasePage.withLock { $0 = releasePage }
+        let fallback = try await StudioReleaseCheck.check(currentVersion: "0.2.0", session: session)
+        check(fallback == newer, "an API rate limit falls back to the latest stable release page")
+        ReleaseFixture.authorization.withLock { $0 = "Bearer \(fixtureToken)" }
+        let authenticatedFallback = try await StudioReleaseCheck.check(currentVersion: "0.2.0", accessToken: fixtureToken, session: session)
+        check(authenticatedFallback == newer, "the public release page fallback does not receive the bearer token")
+        ReleaseFixture.authorization.withLock { $0 = nil }
+        let fallbackCurrent = try await StudioReleaseCheck.check(currentVersion: "0.10.0", session: session)
+        check(fallbackCurrent == .upToDate, "the stable release fallback does not offer the installed version")
+        ReleaseFixture.stableReleasePage.withLock { $0 = releasesPage }
+        let fallbackMissing = try await StudioReleaseCheck.check(currentVersion: "0.2.0", session: session)
+        check(fallbackMissing == .noPublishedRelease, "redirecting to the release list means there is no stable release")
+        do {
+            _ = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true, session: session)
+            fatalError("A stable release page cannot resolve a prerelease check")
+        } catch StudioReleaseCheck.Failure.rateLimited {}
+        ReleaseFixture.stableReleasePage.withLock { $0 = URL(string: "https://github.com/login") }
+        do {
+            _ = try await StudioReleaseCheck.check(currentVersion: "0.2.0", session: session)
+            fatalError("An unexpected redirect cannot resolve a stable release check")
+        } catch StudioReleaseCheck.Failure.rateLimited {}
+        ReleaseFixture.response.withLock { $0 = (403, Data(#"{"message":"Forbidden"}"#.utf8)) }
+        do {
+            _ = try await StudioReleaseCheck.check(currentVersion: "0.2.0", session: session)
+            fatalError("An unrelated HTTP 403 must report its status")
+        } catch StudioReleaseCheck.Failure.httpStatus(403) {}
         print("PASS GitHub release checks and version ordering")
+    }
+
+    static func verifyGitHubAuthorization() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [GitHubOAuthFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        check(StudioGitHubOAuth(clientID: nil, session: session) == nil, "OAuth is optional")
+        check(StudioGitHubOAuth(clientID: "$(LEODECK_GITHUB_OAUTH_CLIENT_ID)", session: session) == nil,
+              "an unexpanded build setting cannot enable OAuth")
+        guard let oauth = StudioGitHubOAuth(clientID: "Iv1.fixture", session: session) else {
+            fatalError("A configured OAuth client ID must be accepted")
+        }
+
+        GitHubOAuthFixture.tokenReplies.withLock {
+            $0 = [(200, #"{"error":"authorization_pending"}"#),
+                  (200, #"{"access_token":"test-oauth-token","token_type":"bearer","scope":""}"#)]
+        }
+        GitHubOAuthFixture.timeoutNextTokenRequest.withLock { $0 = true }
+        let challenge = try await oauth.begin()
+        check(challenge.userCode == "TEST-CODE", "displays the verification code returned by GitHub")
+        let credential = try await oauth.complete(challenge)
+        check(credential == StudioGitHubCredential(login: "fixture-login", token: "test-oauth-token"),
+              "polls again after a timeout and identifies the authorized GitHub account")
+
+        GitHubOAuthFixture.tokenReplies.withLock {
+            $0 = [(200, #"{"access_token":"new-token","token_type":"bearer","scope":"","refresh_token":"new-refresh","expires_in":3600}"#)]
+        }
+        let expiring = StudioGitHubCredential(login: credential.login, token: credential.token, refreshToken: "test-refresh")
+        let renewed = try await oauth.refresh(expiring)
+        check(renewed.login == credential.login && renewed.token == "new-token" && renewed.refreshToken == "new-refresh"
+              && (renewed.expiresAt ?? .distantPast) > Date(),
+              "renewing an expiring token preserves the account and rotates both tokens")
+        GitHubOAuthFixture.tokenReplies.withLock { $0 = [(400, #"{"error":"bad_refresh_token"}"#)] }
+        do {
+            _ = try await oauth.refresh(expiring)
+            fatalError("A rejected refresh token requires reconnecting")
+        } catch StudioGitHubOAuth.Failure.expired {}
+
+        GitHubOAuthFixture.tokenReplies.withLock { $0 = [(400, #"{"error":"access_denied"}"#)] }
+        do {
+            _ = try await oauth.complete(oauth.begin())
+            fatalError("A denied authorization cannot connect GitHub")
+        } catch StudioGitHubOAuth.Failure.denied {}
+
+        GitHubOAuthFixture.tokenReplies.withLock {
+            $0 = [(200, #"{"access_token":"test-oauth-token","token_type":"bearer","scope":"repo"}"#)]
+        }
+        do {
+            _ = try await oauth.complete(oauth.begin())
+            fatalError("An OAuth token with extra permissions cannot be used for public releases")
+        } catch StudioGitHubOAuth.Failure.invalidResponse {}
+        print("PASS GitHub OAuth device flow, token renewal, account identity, and minimal scopes")
     }
 
     static func verifyDefaultNamespace() throws {
@@ -1097,6 +1201,28 @@ struct MaintenanceSmoke {
         terminal.send("kubectl get namespace kube-system -o name\r")
         try await wait { output.contains("namespace/kube-system\r\n") }
         print("PASS real kind cluster without AWS CLI: contexts, namespaces, Pods, logs, port forwarding and terminal")
+    }
+
+    static func verifyTerminalOutputDelivery() async throws {
+        var displays: [DesktopTerminalScreen.Display] = []
+        var completed = false
+        let output = DesktopTerminalOutput(columns: 80, rows: 24) { displays.append($0) }
+        output.receive(Data("prompt".utf8))
+        try await wait { displays.last?.text == "prompt" }
+
+        let burst = (0..<100).map { "\r\nline-\($0)" }
+        for line in burst { output.receive(Data(line.utf8)) }
+        let tail = Data("\u{1B}[32m中文\u{1B}[0m".utf8)
+        output.receive(tail.prefix(7))
+        output.receive(tail.dropFirst(7))
+        output.finish { completed = true }
+        try await wait { completed }
+
+        let expected = (["prompt"] + (0..<100).map { "line-\($0)" }).joined(separator: "\n") + "中文"
+        check(displays.last?.text == expected && displays.last?.styledRuns.last?.style.foreground == .indexed(2),
+              "terminal output preserves order, split UTF-8 and styles through process exit")
+        check(displays.count <= 3, "a terminal burst does not queue a separate display for each PTY chunk")
+        print("PASS terminal output batching and final output delivery")
     }
 
     static func verifyLocalTerminal(in root: URL) async throws {
@@ -1620,6 +1746,43 @@ struct MaintenanceSmoke {
         let deniedEndpoints = await DesktopResourceRelations.endpointReadiness(for: prodServices[0].reference, in: prod)
         check(endpoints == .init(ready: 2, total: 3) && deniedEndpoints == nil,
               "EndpointSlice readiness deduplicates addresses, preserves explicit Ready, and distinguishes permission errors")
+        let backendRows = try await DesktopResourceRelations.readServiceEndpoints(for: services[0].reference, in: dev)
+        check(backendRows.map(\.address) == ["10.1.2.3", "10.1.2.4", "10.1.2.5"]
+              && backendRows[0].pod?.uid == "dev-fixture-qa-Pod-web" && !backendRows[1].ready,
+              "Service details keep endpoint addresses, explicit readiness and the linked Pod across duplicate slices")
+        let serviceInventory = try await DesktopResourceRelations.readServiceEndpointInventory(in: dev, namespace: .all)
+        let otherNamespace = DesktopResourceReference(kind: .services, name: "web", namespace: "ops", uid: nil)
+        check(serviceInventory.readiness(for: services[0].reference) == endpoints
+              && serviceInventory.readiness(for: otherNamespace) == .init(ready: 0, total: 0),
+              "Service list readiness matches the inspector and does not cross namespaces")
+        let testServices = Data("""
+        {"items": [
+          {"metadata": {"name": "gateway", "namespace": "qa"},
+           "spec": {"type": "LoadBalancer", "clusterIPs": ["10.96.42.18", "2001:db8::18"],
+                    "externalIPs": ["192.0.2.18"], "selector": {"app": "gateway"},
+                    "ports": [{"name": "https", "port": 443, "targetPort": "tls", "nodePort": 30443},
+                              {"port": 80, "targetPort": 8080}, {"port": 53, "protocol": "UDP"}]},
+           "status": {"loadBalancer": {"ingress": [{"hostname": "gateway.example.test"}, {"ip": "192.0.2.23"}]}}},
+          {"metadata": {"name": "headless", "namespace": "qa"}, "spec": {"clusterIP": "None"}},
+          {"metadata": {"name": "alias", "namespace": "qa"},
+           "spec": {"type": "ExternalName", "externalName": "upstream.example.test"}},
+          {"metadata": {"name": "pending", "namespace": "qa"}, "spec": {"type": "LoadBalancer"}}
+        ]}
+        """.utf8)
+        let examples = try DesktopResourceRow.decode(testServices, kind: .services)
+        let gateway = examples.first?.sharedSummary
+        check(gateway?.service?.kind == .loadBalancer
+              && gateway?.service?.clusterIPs == ["10.96.42.18", "2001:db8::18"]
+              && gateway?.service?.searchableAddresses.contains("gateway.example.test") == true
+              && gateway?.service?.loadBalancerAddresses.contains("192.0.2.23") == true
+              && gateway?.service?.externalIPs == ["192.0.2.18"], "Service addresses survive summary caching")
+        check(gateway?.service?.ports.map(\.target) == ["tls", "8080", "53"]
+              && gateway?.service?.ports.first?.nodePort == 30443
+              && gateway?.service?.ports.map(\.protocolName) == ["TCP", "TCP", "UDP"]
+              && gateway?.servicePorts == ["https", "443", "80", "53"]
+              && gateway?.serviceSelector == ["app": "gateway"], "Service port mappings preserve forwarding and selector inputs")
+        check(examples[1].service?.kind == .headless && examples[2].service?.externalName == "upstream.example.test"
+              && examples[3].service?.waitsForLoadBalancer == true, "Service types distinguish headless, aliases and pending load balancers")
         for (kind, name): (DesktopResourceKind, String) in [(.persistentvolumeclaims, "data"), (.serviceaccounts, "robot"),
                                                             (.secrets, "tls"), (.configmaps, "config")] {
             let target = DesktopResourceReference(kind: kind, name: name, namespace: "qa", uid: nil)
@@ -1668,8 +1831,8 @@ struct MaintenanceSmoke {
         let subscription = try source.subscribe(version: initial.version)
         defer { subscription.stop() }
         var changes: [String] = []
-        for try await line in subscription.events {
-            switch try source.event(line).change {
+        for try await event in subscription.events {
+            switch event.change {
             case .upsert(let row): changes.append(row.name + "=" + row.status)
             case .delete(let row): changes.append("delete:" + row.name)
             case .bookmark: break
@@ -1743,6 +1906,13 @@ struct MaintenanceSmoke {
               && timing("@daily", suspended: true).nextScheduled(after: monday) == nil
               && timing("0 0 31 2 *").nextScheduled(after: monday) == nil,
               "unknown default zones are identified, while invalid or suspended schedules have no next run")
+        let changed = timing("*/5 * * * *").replacingExpression("15 9 * * 1")
+        check(changed.upcoming(after: date("2026-11-30T09:15:00Z"), limit: 3) == [
+            date("2026-12-07T09:15:00Z"), date("2026-12-14T09:15:00Z"), date("2026-12-21T09:15:00Z")
+        ], "schedule previews calculate distinct upcoming runs in the existing schedule time zone")
+        check(!DesktopCronJobTiming.isValidExpression("60 * * * *")
+              && !DesktopCronJobTiming.isValidExpression("CRON_TZ=UTC 0 9 * * *")
+              && DesktopCronJobTiming.isValidExpression("  @daily  "), "new expressions use Kubernetes syntax")
     }
 
     static func verifyResourceSearch() {
@@ -1832,6 +2002,15 @@ struct MaintenanceSmoke {
 
     static func verifyP4(in root: URL) async throws {
         verifyCronJobTiming()
+        let event = DesktopEventDetail(["reason": "FailedCreate", "note": "CreateCluster failed (cluster_already_exists)."], lastObserved: nil)
+        check(DesktopBatchTroubleshooting.event(reason: event.reason, message: event.message, for: .cronjobs) == .clusterAlreadyExists
+              && DesktopBatchTroubleshooting.event(reason: "CLUSTER_ALREADY_EXISTS", message: nil, for: .jobs) == .clusterAlreadyExists,
+              "batch events recognize the cluster conflict in the reason or message")
+        check(DesktopBatchTroubleshooting.mentionsClusterAlreadyExists("stderr: {\"code\":\"CLUSTER_ALREADY_EXISTS\"}")
+              && !DesktopBatchTroubleshooting.mentionsClusterAlreadyExists("NOT_CLUSTER_ALREADY_EXISTS")
+              && !DesktopBatchTroubleshooting.mentionsClusterAlreadyExists("CLUSTER_ALREADY_EXISTS_CHECK")
+              && DesktopBatchTroubleshooting.event(reason: "FailedCreate", message: "quota exceeded", for: .jobs) == .podCreation,
+              "exact cluster conflict codes trigger guidance and other create failures keep their own advice")
         let fixture = root.appendingPathComponent("kubectl-p4.py").path
         func connection(_ name: String) -> DesktopConnection {
             .init(context: .init(name: name, context: .init(cluster: name, user: "test", namespace: "qa")),
@@ -1880,6 +2059,28 @@ struct MaintenanceSmoke {
         }
         let denied = ResourceMutationRequest(action: .suspendCronJob, target: cron(prod), workspaceNamespace: qa)
         try await expectError("权限不足") { _ = try await ResourceMutations.prepare(denied) }
+        let cadenceTarget = MaintenanceTarget(connection: dev, resource: .init(kind: .cronjobs, name: "report-z",
+            namespace: "qa", uid: "dev-fixture-qa-CronJob-report-z"))
+        let cadenceRequest = ResourceMutationRequest(action: .configureCronSchedule, target: cadenceTarget, workspaceNamespace: qa)
+        let cadence = try await ResourceMutations.prepare(cadenceRequest)
+        try await expectError("有效的五段 Cron") {
+            _ = try await ResourceMutations.execute(cadenceRequest, preview: cadence, review: nil, scheduleExpression: "60 * * * *", validate: {})
+        }
+        _ = try await ResourceMutations.execute(cadenceRequest, preview: cadence, review: nil, scheduleExpression: " 15  9 * * 1 ",
+                                                onVerifiedSchedule: { verifiedSchedule = $0 }, validate: {})
+        check(verifiedSchedule?.reference == cadenceTarget.resource && verifiedSchedule?.cronTiming?.expression == "15 9 * * 1"
+              && verifiedSchedule?.cronTiming?.timeZoneName == "Etc/UTC" && verifiedSchedule?.cronSuspended == true,
+              "cadence edits verify the new schedule and preserve time zone and pause status")
+        if case .cronJob(let limits) = verifiedSchedule?.workloadDetails {
+            check(limits.successfulHistoryLimit == 0 && limits.failedHistoryLimit == 2 && limits.historyTTL == 480
+                  && limits.startingDeadline == 120, "cadence edits preserve history and deadline settings")
+        } else { check(false, "the verified CronJob retains its history configuration") }
+        try await expectError("确认后已变更") {
+            _ = try await ResourceMutations.execute(cadenceRequest, preview: cadence, review: nil,
+                                                    scheduleExpression: "0 * * * *", validate: {})
+        }
+        let deniedCadence = ResourceMutationRequest(action: .configureCronSchedule, target: cron(prod), workspaceNamespace: qa)
+        try await expectError("权限不足") { _ = try await ResourceMutations.prepare(deniedCadence) }
         let prodRow = try await DesktopResourceReader.row(cron(prod).resource, in: prod)
         check(!prodRow.cronSuspended && prodRow.tableField("spec.schedule") == "20 * * * *"
               && prodRow.tableField("metadata.labels.tier.level") == "batch"
@@ -2043,6 +2244,53 @@ struct MaintenanceSmoke {
         let crdEdit = try await ResourceMutations.review(crd.yaml!.replacingOccurrences(of: "- array", with: "- edit"), preview: crd)
         _ = try await ResourceMutations.execute(custom, preview: crd, review: crdEdit, validate: {})
 
+        let ingress = request(.editIngress, .ingresses, "Ingress")
+        let loadedIngress = try await ResourceMutations.prepare(ingress)
+        var draft = try IngressDraft(original: loadedIngress.original!)
+        let initial = draft.configuration
+        check(IngressConfiguration.grouped(initial.rules).map(\.id) == ["shop.example.com", ""] &&
+              initial.rules.last?.path == "" && initial.bindings(for: "").isEmpty &&
+              initial.bindings(for: "shop.example.com").map(\.secretName) == ["shop-tls"],
+              "Ingress groups Host routes and keeps controller TLS distinct from explicit bindings")
+        let wildcard = IngressConfiguration(spec: ["tls": [["hosts": ["*.example.com"], "secretName": "wildcard-tls"]]])
+        check(wildcard.bindings(for: "shop.example.com").count == 1 &&
+              wildcard.bindings(for: "admin.shop.example.com").isEmpty, "Ingress wildcard TLS covers a single host label")
+        let apiRoute = initial.rules[0]
+        try await expectError("路径必须以") {
+            try draft.setRule(apiRoute, host: apiRoute.host, path: "bad", type: .prefix, backend: apiRoute.backend!)
+        }
+        let namedPort = try IngressConfiguration.Backend.service(name: "shop-api", port: "web")
+        try draft.setRule(apiRoute, host: "api.example.com", path: "/v2", type: .exact, backend: namedPort)
+        let newService = try IngressConfiguration.Backend.service(name: "shop-web", port: "80")
+        try draft.setRule(nil, host: "shop.example.com", path: "/", type: .prefix, backend: newService)
+        try draft.setTLS(initial.tls[0], hosts: ["api.example.com"], secret: "rotated-tls")
+        try draft.setController(className: "internal", defaultBackend: newService)
+        let reviewedIngress = try await ResourceMutations.review(draft, preview: loadedIngress)
+        let routeChanges = reviewedIngress.ingressChanges.first { $0.id == "rules" }
+        check(reviewedIngress.fields == ["spec.ingressClassName", "spec.rules", "spec.tls", "spec.defaultBackend"] &&
+              reviewedIngress.before.contains("/api") && reviewedIngress.after.contains("/v2") &&
+              reviewedIngress.after.contains("rotated-tls") && !reviewedIngress.after.contains("fixtureUnrelated") &&
+              routeChanges?.removed.count == 1 && routeChanges?.removed.first?.contains("/api") == true &&
+              routeChanges?.added.count == 2 && routeChanges?.added.contains(where: { $0.contains("shop-api:web") }) == true,
+              "Ingress previews the changed spec fields before submission")
+        let beforeApply = try await ResourceMutations.prepare(ingress)
+        check(beforeApply.original == loadedIngress.original, "Ingress staging and review do not write to the cluster")
+        try await expectError("资源身份") {
+            _ = try await ResourceMutations.execute(ingress, preview: loadedIngress, review: nil, validate: {})
+        }
+        _ = try await ResourceMutations.execute(ingress, preview: loadedIngress, review: reviewedIngress, validate: {})
+        let afterApply = try await ResourceMutations.prepare(ingress)
+        let saved = try IngressDraft(original: afterApply.original!).configuration
+        check(saved.defaultBackend == newService && saved.rules.count == 4 &&
+              saved.rules.contains { $0.path == "/v2" && $0.host == "api.example.com" && $0.backend == namedPort } &&
+              saved.rules.contains { $0.path == "/assets" && $0.backend == initial.rules[1].backend } &&
+              saved.tls.last == initial.tls.last && afterApply.yaml?.contains("fixtureUnrelated") == true,
+              "Ingress save preserves untouched resource backends, TLS bindings and other spec fields")
+        try await expectError("确认后已变更") {
+            _ = try await ResourceMutations.execute(ingress, preview: loadedIngress, review: reviewedIngress, validate: {})
+        }
+        print("PASS Ingress Host grouping, staged rule and TLS edits, default backend, diff preview and stale-write protection")
+
         let delete = request(.delete, .pods, "Pod")
         let deletion = try await ResourceMutations.prepare(delete)
         check(deletion.podController == "ReplicaSet/worker-75f", "Pod deletion shows the controller from the identity-checked preview")
@@ -2067,7 +2315,7 @@ struct MaintenanceSmoke {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
         }
         let writes = calls.filter { ["patch", "delete", "create"].contains($0["command"] as? String ?? "") }
-        check(writes.count == 5 && writes.allSatisfy { $0["context"] as? String == "dev-fixture" && $0["namespace"] as? String == "qa" },
+        check(writes.count == 7 && writes.allSatisfy { $0["context"] as? String == "dev-fixture" && $0["namespace"] as? String == "qa" },
               "no prod writes and no submission after the read-only or stale CronJob guards")
     }
 
@@ -2162,6 +2410,8 @@ struct MaintenanceSmoke {
 
 private final class ReleaseFixture: URLProtocol, @unchecked Sendable {
     static let response = Mutex((status: 404, body: Data()))
+    static let stableReleasePage = Mutex<URL?>(nil)
+    static let authorization = Mutex<String?>(nil)
 
     override class func canInit(with request: URLRequest) -> Bool { true }
 
@@ -2169,16 +2419,107 @@ private final class ReleaseFixture: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let releasesURL = "https://api.github.com/repos/leoostudio/LEODeck/releases"
+        if request.url == StudioReleaseCheck.releasesPage.appendingPathComponent("latest"),
+           request.httpMethod == "HEAD", request.value(forHTTPHeaderField: "Authorization") == nil,
+           let page = Self.stableReleasePage.withLock({ $0 }) {
+            sendResponse(url: page, status: 200, body: Data())
+            return
+        }
         guard let url = request.url, [releasesURL + "/latest", releasesURL + "?per_page=30"].contains(url.absoluteString),
-              request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json" else {
+              request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json",
+              request.value(forHTTPHeaderField: "Authorization") == Self.authorization.withLock({ $0 }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
         let (status, body) = Self.response.withLock { $0 }
+        sendResponse(url: url, status: status, body: body)
+    }
+
+    private func sendResponse(url: URL, status: Int, body: Data) {
         let reply = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class GitHubOAuthFixture: URLProtocol, @unchecked Sendable {
+    static let tokenReplies = Mutex<[(Int, String)]>([])
+    static let timeoutNextTokenRequest = Mutex(false)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return fail() }
+        if url.absoluteString == "https://api.github.com/user" {
+            guard request.httpMethod == "GET",
+                  request.value(forHTTPHeaderField: "Authorization") == "Bearer test-oauth-token" else { return fail() }
+            return sendResponse(url: url, status: 200, body: #"{"login":"fixture-login"}"#)
+        }
+        guard request.httpMethod == "POST", request.value(forHTTPHeaderField: "Accept") == "application/json",
+              request.value(forHTTPHeaderField: "Content-Type") == "application/x-www-form-urlencoded",
+              let body = requestBody(), let form = URLComponents(string: "?" + String(decoding: body, as: UTF8.self)),
+              let items = form.queryItems, items.contains(URLQueryItem(name: "client_id", value: "Iv1.fixture")) else {
+            return fail()
+        }
+        switch url.absoluteString {
+        case "https://github.com/login/device/code":
+            guard items.count == 2, items.contains(URLQueryItem(name: "scope", value: "")) else { return fail() }
+            sendResponse(url: url, status: 200, body: """
+                {"device_code":"test-device-code","user_code":"TEST-CODE","expires_in":30,"interval":1}
+                """)
+        case "https://github.com/login/oauth/access_token":
+            let authorizing = items.contains(URLQueryItem(name: "device_code", value: "test-device-code"))
+                && items.contains(URLQueryItem(name: "grant_type", value: "urn:ietf:params:oauth:grant-type:device_code"))
+            let refreshing = items.contains(URLQueryItem(name: "refresh_token", value: "test-refresh"))
+                && items.contains(URLQueryItem(name: "grant_type", value: "refresh_token"))
+            guard items.count == 3, authorizing || refreshing else { return fail() }
+            let timesOut = Self.timeoutNextTokenRequest.withLock { isPending in
+                let shouldTimeout = isPending
+                isPending = false
+                return shouldTimeout
+            }
+            if timesOut {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
+            guard let (status, body) = Self.tokenReplies.withLock({ $0.isEmpty ? nil : $0.removeFirst() }) else {
+                return fail()
+            }
+            sendResponse(url: url, status: status, body: body)
+        default:
+            fail()
+        }
+    }
+
+    private func requestBody() -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    private func sendResponse(url: URL, status: Int, body: String) {
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private func fail() {
+        client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
     }
 
     override func stopLoading() {}

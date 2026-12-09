@@ -16,6 +16,11 @@ trap 'rm -rf -- "$work_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+build_settings=(ARCHS=arm64 ONLY_ACTIVE_ARCH=NO)
+if [[ -n "${LEODECK_GITHUB_OAUTH_CLIENT_ID+x}" ]]; then
+    build_settings+=("LEODECK_GITHUB_OAUTH_CLIENT_ID=$LEODECK_GITHUB_OAUTH_CLIENT_ID")
+fi
+
 printf '正在构建 %s（Release，arm64）…\n' "$app_name"
 /usr/bin/xcodebuild \
     -project "$project_root/LEODeck.xcodeproj" \
@@ -23,7 +28,7 @@ printf '正在构建 %s（Release，arm64）…\n' "$app_name"
     -configuration Release \
     -destination 'generic/platform=macOS' \
     -derivedDataPath "$work_dir/DerivedData" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO build
+    "${build_settings[@]}" build
 
 app="$work_dir/DerivedData/Build/Products/Release/$app_name.app"
 info_plist="$app/Contents/Info.plist"

@@ -48,7 +48,8 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
 
     private let maintenance: MaintenanceSessions
     private var process: DesktopPTY?
-    private var screen = DesktopTerminalScreen()
+    private var output: DesktopTerminalOutput?
+    private var size = (columns: 80, rows: 24)
     private var stopPhase: DesktopTerminalStatus.Phase?
     private var receivedOutput = false
 
@@ -72,11 +73,16 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     func start(in selected: PodResult.Container, useDefaultPrompt: Bool = false) throws {
         interactive = request.action == .shell || selected.stdin
         let command = request.action.command(for: request.target, container: selected, useDefaultPrompt: useDefaultPrompt)
-        process = try DesktopPTY(command) { [weak self] data in
-            DispatchQueue.main.async { self?.receive(data) }
-        } didExit: { [weak self] status in
-            DispatchQueue.main.async { self?.finished(status) }
+        let output = DesktopTerminalOutput(columns: size.columns, rows: size.rows) { [weak self] display in
+            self?.present(display)
         }
+        process = try DesktopPTY(command) { data in
+            output.receive(data)
+        } didExit: { [weak self] status in
+            output.finish { [weak self] in self?.finished(status) }
+        }
+        self.output = output
+        if size != (80, 24) { process?.resize(columns: size.columns, rows: size.rows) }
     }
 
     func send(_ text: String) {
@@ -84,7 +90,8 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     }
 
     func resize(columns: Int, rows: Int) {
-        screen.resize(columns: columns, rows: rows)
+        size = (columns, rows)
+        output?.resize(columns: columns, rows: rows)
         process?.resize(columns: columns, rows: rows)
     }
 
@@ -98,10 +105,8 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
         record(message, outcome: .stopped)
     }
 
-    private func receive(_ data: Data) {
+    private func present(_ updatedDisplay: DesktopTerminalScreen.Display) {
         guard running else { return }
-        screen.receive(data)
-        let updatedDisplay = screen.display
         if display != updatedDisplay { display = updatedDisplay }
         if !receivedOutput, !display.text.trimmed.isEmpty {
             receivedOutput = true
@@ -113,6 +118,7 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
     private func finished(_ exit: Int32) {
         running = false
         process = nil
+        output = nil
         if stopPhase != nil { return }
         failed = exit != 0
         let diagnostic = display.text.lowercased()

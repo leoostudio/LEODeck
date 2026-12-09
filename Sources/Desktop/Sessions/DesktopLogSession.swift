@@ -42,6 +42,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     let connection: DesktopConnection
     let target: DesktopResourceReference
     let containers: [String]
+    private let isJobLog: Bool
     @Published private(set) var container: String
     @Published private(set) var previous: Bool
     @Published private(set) var range: PodLogRange
@@ -51,8 +52,8 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     @Published private(set) var truncated = false
     @Published var search = ""
     @Published var followTail = true
-    @Published var wrap = false
-    @Published var timestampMode = PodLogTimestampMode.deduplicate
+    @Published var wrap = true
+    @Published var timestampMode = PodLogTimestampMode.hideKubernetes
     @Published var matchingLinesOnly = false
     @Published var regularExpression = false
     @Published var invertMatches = false
@@ -66,12 +67,14 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     private var generation = UUID()
     private(set) var outputID = UUID()
     private var outputOffset = 0
+    private var displayBuffer = PodLogDisplayBuffer()
 
     init(connection: DesktopConnection, target: DesktopResourceReference, containers: [String],
-         container: String?, previous: Bool, range: PodLogRange = .tail) {
+         container: String?, previous: Bool, range: PodLogRange = .tail, isJobLog: Bool = false) {
         self.connection = connection
         self.target = target
         self.containers = containers
+        self.isJobLog = isJobLog
         self.container = container.flatMap { $0.isEmpty ? nil : $0 }
             ?? ((previous || containers.count == 1) ? containers.first ?? "" : "")
         self.previous = previous
@@ -83,9 +86,11 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     var status: String { presentationStatus.title }
 
     var searchPattern: Result<NSRegularExpression, Error>? {
-        let term = search.trimmed
-        guard regularExpression, !term.isEmpty else { return nil }
-        return Result { try NSRegularExpression(pattern: term) }
+        searchQuery.pattern
+    }
+
+    private var searchQuery: PodLogDisplayBuffer.Query {
+        .init(term: search.trimmed, regex: regularExpression, inverted: invertMatches, matchesOnly: matchingLinesOnly)
     }
 
     var connectionIssue: StudioStatus? {
@@ -126,7 +131,15 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     var displayedOutput: String {
-        timestampMode.display(output)
+        presentation.text
+    }
+
+    var presentation: PodLogDisplayBuffer.Presentation {
+        displayBuffer.resolve(output, id: outputID, offset: outputOffset, mode: timestampMode, query: searchQuery)
+    }
+
+    var hasClusterAlreadyExists: Bool {
+        isInScope && isJobLog && DesktopBatchTroubleshooting.mentionsClusterAlreadyExists(output)
     }
 
     var citationRanges: [NSRange]? {
@@ -268,23 +281,25 @@ final class DesktopLogSession: ObservableObject, Identifiable {
 
     private func receive(_ snapshot: CommandLogProcess.Snapshot, previousOutput: String, startOffset: Int) {
         if !snapshot.stdout.isEmpty {
-            let data = snapshot.stdoutOffset == 0 ? previousOutput + snapshot.stdout : snapshot.stdout
-            outputOffset = startOffset
-            if snapshot.stdoutOffset > 0 { outputOffset += previousOutput.utf8.count + snapshot.stdoutOffset }
+            var data = snapshot.stdoutOffset == 0 ? previousOutput + snapshot.stdout : snapshot.stdout
+            var offset = startOffset
+            if snapshot.stdoutOffset > 0 { offset += previousOutput.utf8.count + snapshot.stdoutOffset }
             if data.utf8.count > 512 * 1024 {
                 let bytes = data.utf8.suffix(512 * 1024)
                 let boundary = bytes.prefix(4096).firstIndex(of: 10).map { bytes.index(after: $0) } ?? bytes.startIndex
-                outputOffset += data.utf8.distance(from: data.utf8.startIndex, to: boundary)
-                output = String(decoding: bytes[boundary...], as: UTF8.self)
-                truncated = true
-            } else {
+                offset += data.utf8.distance(from: data.utf8.startIndex, to: boundary)
+                data = String(decoding: bytes[boundary...], as: UTF8.self)
+                if !truncated { truncated = true }
+            }
+            if outputOffset != offset || output.utf8.count != data.utf8.count || !output.utf8.elementsEqual(data.utf8) {
+                outputOffset = offset
                 output = data
             }
             if case .connecting = state { state = .following }
         }
-        truncated = truncated || snapshot.truncated
+        if !truncated && snapshot.truncated { truncated = true }
         let diagnostic = snapshot.stderr.trimmed
-        if !diagnostic.isEmpty { diagnostics = diagnostic }
+        if !diagnostic.isEmpty && diagnostics != diagnostic { diagnostics = diagnostic }
         if let exitStatus = snapshot.status {
             process = nil
             state = .completion(exitStatus: exitStatus, previous: previous, hasOutput: !output.isEmpty, diagnostics: diagnostic)

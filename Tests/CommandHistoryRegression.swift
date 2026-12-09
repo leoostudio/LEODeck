@@ -59,6 +59,12 @@ enum CommandHistoryRegression {
         try require(entries.first?.source == .backgroundRefresh && entries.last?.source == .inspector,
                     "Capture source separately and sort by start time")
         try require(Set(entries.map(\.status)) == Set(CommandHistory.Status.allCases), "Persist every outcome")
+        let overview = CommandHistory.Filter(range: .sixHours, context: "prod-west", includeBackground: false)
+        let filtered = entries.filter { overview.contains($0, ending: .now) }
+        try require(filtered.count == 5 && filtered.count(where: { $0.status.isError }) == 3,
+                    "The overview filter excludes background refresh and counts cancellation only in the total")
+        try require(!entries.contains { CommandHistory.Filter(context: "other").contains($0, ending: .now) },
+                    "A command filter must keep histories for different Contexts separate")
         let denied = entries.first { $0.status == .failed }
         try require(denied?.exitCode == 3 && denied?.diagnosis == .permission && denied?.source == .menuBar,
                     "Permission failures must retain their safe diagnosis and exit code")

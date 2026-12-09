@@ -235,7 +235,7 @@ final class DesktopLocalTerminalSession: ObservableObject {
 
     private var shell: DesktopLocalShell?
     private var process: DesktopPTY?
-    private var screen = DesktopTerminalScreen()
+    private var output: DesktopTerminalOutput?
     private var size = (columns: 80, rows: 24)
     private var restartAfterExit: (() -> Void)?
 
@@ -250,18 +250,21 @@ final class DesktopLocalTerminalSession: ObservableObject {
     func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool,
                environment: [String: String] = ProcessInfo.processInfo.environment) {
         guard process == nil else { return }
-        screen = DesktopTerminalScreen()
-        screen.resize(columns: size.columns, rows: size.rows)
-        display = screen.display
+        display = DesktopTerminalScreen().display
         do {
             let shell = try DesktopLocalShell()
             self.shell = shell
             synchronize(connection: connection, namespace: namespace, readOnly: readOnly)
-            process = try DesktopPTY(shell: shell.command(environment: environment), workingDirectory: FileManager.default.homeDirectoryForCurrentUser) {
-                [weak self] data in DispatchQueue.main.async { self?.receive(data) }
-            } didExit: { [weak self] code in
-                DispatchQueue.main.async { self?.finished(code) }
+            let output = DesktopTerminalOutput(columns: size.columns, rows: size.rows) { [weak self] next in
+                guard let self, self.display != next else { return }
+                self.display = next
             }
+            process = try DesktopPTY(shell: shell.command(environment: environment), workingDirectory: FileManager.default.homeDirectoryForCurrentUser) {
+                data in output.receive(data)
+            } didExit: { [weak self] code in
+                output.finish { [weak self] in self?.finished(code) }
+            }
+            self.output = output
             process?.resize(columns: size.columns, rows: size.rows)
             running = true
             status = .init(phase: .running, title: studioText("终端会话已启动"))
@@ -290,7 +293,7 @@ final class DesktopLocalTerminalSession: ObservableObject {
 
     func resize(columns: Int, rows: Int) {
         size = (columns, rows)
-        screen.resize(columns: columns, rows: rows)
+        output?.resize(columns: columns, rows: rows)
         process?.resize(columns: columns, rows: rows)
     }
 
@@ -316,14 +319,9 @@ final class DesktopLocalTerminalSession: ObservableObject {
         process?.stop()
     }
 
-    private func receive(_ data: Data) {
-        screen.receive(data)
-        let next = screen.display
-        if display != next { display = next }
-    }
-
     private func finished(_ code: Int32) {
         process = nil
+        output = nil
         closeScope()
         running = false
         if stopping { status = .init(phase: .stopped, title: studioText("终端会话已停止")) }

@@ -1,5 +1,83 @@
 import Foundation
 
+enum DesktopBatchTroubleshooting {
+    case paused, overlapping, missed, invalidSchedule, invalidTimeZone, jobCreation
+    case podCreation, retries, executionDeadline, podFailure, podStartup, clusterAlreadyExists
+
+    static let scheduleTopics: [Self] = [.paused, .overlapping, .missed, .invalidSchedule, .invalidTimeZone, .jobCreation, .clusterAlreadyExists]
+    static let jobTopics: [Self] = [.clusterAlreadyExists, .podCreation, .retries, .executionDeadline, .podFailure, .podStartup]
+
+    static func event(reason: String?, message: String?, for kind: DesktopResourceKind) -> Self? {
+        guard kind == .cronjobs || kind == .jobs else { return nil }
+        if mentionsClusterAlreadyExists(reason) || mentionsClusterAlreadyExists(message) { return .clusterAlreadyExists }
+        if kind == .cronjobs {
+            return switch reason {
+            case "JobAlreadyActive": .overlapping
+            case "MissSchedule", "TooManyMissedTimes": .missed
+            case "InvalidSchedule", "UnparseableSchedule": .invalidSchedule
+            case "UnknownTimeZone": .invalidTimeZone
+            case "FailedCreate": .jobCreation
+            default: nil
+            }
+        }
+        return reason == "FailedCreate" ? .podCreation : job(reason: reason, message: nil)
+    }
+
+    static func job(reason: String?, message: String?) -> Self? {
+        if mentionsClusterAlreadyExists(reason) || mentionsClusterAlreadyExists(message) { return .clusterAlreadyExists }
+        return switch reason {
+        case "BackoffLimitExceeded", "FailedIndexes", "MaxFailedIndexesExceeded": .retries
+        case "DeadlineExceeded": .executionDeadline
+        case "PodFailurePolicy": .podFailure
+        default: nil
+        }
+    }
+
+    static func mentionsClusterAlreadyExists(_ text: String?) -> Bool {
+        guard let text, text.range(of: "CLUSTER_ALREADY_EXISTS", options: [.caseInsensitive, .literal]) != nil else { return false }
+        return text.range(of: #"(?<![A-Za-z0-9_])CLUSTER_ALREADY_EXISTS(?![A-Za-z0-9_])"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    var title: StudioMessage {
+        switch self {
+        case .paused: "自动调度已暂停"
+        case .overlapping: "上一次 Job 仍在运行"
+        case .missed: "错过计划时间"
+        case .invalidSchedule: "Cron 表达式无效"
+        case .invalidTimeZone: "调度时区无效或与预期不符"
+        case .jobCreation: "控制器创建 Job 失败"
+        case .podCreation: "Job 创建 Pod 失败"
+        case .retries: "Pod 失败达到重试限制"
+        case .executionDeadline: "Job 超过运行时限"
+        case .podFailure: "Pod 命中失败策略"
+        case .podStartup: "Pod 一直未启动"
+        case .clusterAlreadyExists: "CLUSTER_ALREADY_EXISTS · 集群已存在"
+        }
+    }
+
+    var resolution: StudioMessage {
+        switch self {
+        case .paused: "确认可以补跑后，打开自动调度开关。恢复时，符合条件的错过任务可能立即运行。"
+        case .overlapping: "并发策略为 Forbid 时会跳过重叠的执行。检查上一次 Job 的运行时长，放宽周期或缩短运行时间。"
+        case .missed: "检查控制器运行状态和时钟同步。启动窗口过短时，增大 startingDeadlineSeconds。积压过多时，按业务允许的补跑范围设置该字段。"
+        case .invalidSchedule: "在配置周期中选用预设，或检查自定义表达式的五个字段及其取值范围。"
+        case .invalidTimeZone: "在 YAML 的 spec.timeZone 中填写有效的 IANA 时区，例如 Asia/Shanghai。未设置时按控制器本地时区执行。"
+        case .jobCreation: "根据 CronJob 事件原文检查 Job 模板、命名空间配额、权限或准入策略，修正拒绝创建的原因。"
+        case .podCreation: "根据 Job 事件原文检查 Pod 模板、服务账户、配额或准入策略，修正拒绝创建的原因。"
+        case .retries: "打开关联 Pod 的日志和退出状态，修复应用错误、缺失配置或内存不足，再重新运行。"
+        case .executionDeadline: "检查 Pod 日志和外部依赖以定位耗时步骤。确认任务确实需要更长时间后，再调整 activeDeadlineSeconds。"
+        case .podFailure: "检查 Pod 的退出码和状态条件，对照 podFailurePolicy 找到触发规则并修复对应问题。"
+        case .podStartup: "查看关联 Pod 的事件。核对镜像地址和拉取凭据、节点容量、资源请求及 PVC 绑定。"
+        case .clusterAlreadyExists: "用发起请求的账号和环境核对已有集群。确认归属、配置匹配且集群就绪后，使用现有集群 ID 继续。如果仍在创建，等待就绪。归属或配置不符时，暂停重试并核对任务目标。"
+        }
+    }
+
+    var prevention: StudioMessage? {
+        self == .clusterAlreadyExists ? "将批处理改为先查询再创建。同一批次重试时沿用集群名和幂等键。创建超时或发生冲突后，重新查询集群状态。" : nil
+    }
+}
+
 struct DesktopResourceRelation: Hashable, Identifiable, Sendable {
     let label: String
     let target: DesktopResourceReference
@@ -90,9 +168,13 @@ struct DesktopResourceRelations: Sendable {
         let runs: [DesktopResourceRow]
         let lastStarted: Date?
         let lastManuallyTriggered: Date?
+        let succeededCount: Int
+        let failedCount: Int
 
         init(runs: [DesktopResourceRow]) {
             self.runs = DesktopBatchOutline.recentFirst(runs)
+            succeededCount = runs.count { $0.batchStatus == .succeeded }
+            failedCount = runs.count { $0.batchStatus == .failed }
             lastStarted = runs.compactMap { $0.jobRun?.started }.max()
             lastManuallyTriggered = runs.lazy.filter(\.isManuallyTriggeredJob)
                 .compactMap { DesktopCronJobTiming.timestamp($0.created) }.max()
@@ -121,6 +203,33 @@ struct DesktopResourceRelations: Sendable {
     struct EndpointReadiness: Equatable, Sendable {
         let ready: Int
         let total: Int
+
+        init(ready: Int, total: Int) {
+            self.ready = ready
+            self.total = total
+        }
+
+        init(_ endpoints: [ServiceEndpoint]) {
+            self.init(ready: endpoints.count(where: \.ready), total: endpoints.count)
+        }
+    }
+
+    struct ServiceEndpoint: Identifiable, Sendable {
+        let address: String
+        let ready: Bool
+        let pod: DesktopResourceReference?
+
+        var id: String { address }
+    }
+
+    struct ServiceEndpointInventory: Sendable {
+        fileprivate let slicesByNamespace: [String: [String: [EndpointSlice]]]
+
+        func readiness(for service: DesktopResourceReference) -> EndpointReadiness {
+            let slices = slicesByNamespace[service.namespace]?[service.name] ?? []
+            return .init(DesktopResourceRelations.serviceEndpoints(in: slices.filter { $0.belongs(to: service) },
+                                                                   namespace: service.namespace))
+        }
     }
 
     static func endpointReadiness(for service: DesktopResourceReference, in connection: DesktopConnection) async -> EndpointReadiness? {
@@ -131,15 +240,42 @@ struct DesktopResourceRelations: Sendable {
         guard service.kind == .services, !service.namespace.isEmpty else { return nil }
         let associated = try await slices(for: service, in: connection)
         guard !associated.isEmpty else { return nil }
-        var readiness: [String: Bool] = [:]
-        for endpoint in associated.flatMap(\.endpoints) {
-            guard let address = endpoint.addresses?.first, !address.isEmpty else { return nil }
-            // Endpoint conditions treat an omitted ready as true. Keep the explicit value for
-            // Services that publish not-ready addresses, which may also have terminating endpoints.
-            let ready = endpoint.conditions?.ready ?? true
-            readiness[address] = readiness[address] == true || ready
+        return .init(serviceEndpoints(in: associated, namespace: service.namespace))
+    }
+
+    static func readServiceEndpoints(for service: DesktopResourceReference, in connection: DesktopConnection) async throws -> [ServiceEndpoint] {
+        let associated = try await slices(for: service, in: connection)
+        return serviceEndpoints(in: associated, namespace: service.namespace)
+            .sorted { $0.address.localizedStandardCompare($1.address) == .orderedAscending }
+    }
+
+    static func readServiceEndpointInventory(in connection: DesktopConnection, namespace: DesktopNamespace) async throws -> ServiceEndpointInventory {
+        let slices = try await listSlices(in: connection, namespace: namespace)
+        var grouped: [String: [String: [EndpointSlice]]] = [:]
+        for slice in slices {
+            guard namespace.contains(slice.metadata.namespace),
+                  let service = slice.metadata.labels?["kubernetes.io/service-name"] else { continue }
+            grouped[slice.metadata.namespace, default: [:]][service, default: []].append(slice)
         }
-        return EndpointReadiness(ready: readiness.values.filter { $0 }.count, total: readiness.count)
+        return .init(slicesByNamespace: grouped)
+    }
+
+    private static func serviceEndpoints(in slices: [EndpointSlice], namespace: String) -> [ServiceEndpoint] {
+        var endpoints: [String: ServiceEndpoint] = [:]
+        for slice in slices {
+            for endpoint in slice.endpoints {
+                // Endpoint conditions treat an omitted ready as true. Keep explicit values, including
+                // those published by Services that include terminating or not-ready endpoints.
+                let ready = endpoint.conditions?.ready ?? true
+                let pod = endpoint.pod(in: namespace)
+                for address in endpoint.addresses ?? [] where !address.isEmpty {
+                    let previous = endpoints[address]
+                    endpoints[address] = .init(address: address, ready: ready || previous?.ready == true,
+                                               pod: previous?.pod ?? pod)
+                }
+            }
+        }
+        return Array(endpoints.values)
     }
 
     static func load(for row: DesktopResourceRow, in connection: DesktopConnection, tree: Bool = false,
@@ -370,18 +506,18 @@ struct DesktopResourceRelations: Sendable {
         return try await DesktopResourceReader.list(kind, in: connection, namespace: namespace)
     }
 
-    private struct EndpointSlice: Decodable {
-        struct Metadata: Decodable {
-            struct Owner: Decodable { let uid: String; let kind: String }
+    fileprivate struct EndpointSlice: Decodable, Sendable {
+        struct Metadata: Decodable, Sendable {
+            struct Owner: Decodable, Sendable { let uid: String; let kind: String }
             let name: String
             let namespace: String
             let uid: String?
             let labels: [String: String]?
             let ownerReferences: [Owner]?
         }
-        struct Endpoint: Decodable {
-            struct Conditions: Decodable { let ready: Bool? }
-            struct Target: Decodable {
+        struct Endpoint: Decodable, Sendable {
+            struct Conditions: Decodable, Sendable { let ready: Bool? }
+            struct Target: Decodable, Sendable {
                 let kind: String?
                 let namespace: String?
                 let name: String?
@@ -390,33 +526,46 @@ struct DesktopResourceRelations: Sendable {
             let addresses: [String]?
             let conditions: Conditions?
             let targetRef: Target?
-        }
-        let metadata: Metadata
-        let endpoints: [Endpoint]
 
-        func backends(namespace: String) -> [DesktopResourceReference] {
-            endpoints.compactMap { endpoint in
-                guard let target = endpoint.targetRef, target.kind == "Pod",
+            func pod(in namespace: String) -> DesktopResourceReference? {
+                guard let target = targetRef, target.kind == "Pod",
                       let name = target.name, KubernetesResourceKind.validName(name),
                       target.namespace == nil || target.namespace == namespace else { return nil }
                 return .init(kind: .pods, name: name, namespace: namespace, uid: target.uid)
             }
         }
+        let metadata: Metadata
+        let endpoints: [Endpoint]
+
+        func backends(namespace: String) -> [DesktopResourceReference] {
+            endpoints.compactMap { $0.pod(in: namespace) }
+        }
+
+        func belongs(to service: DesktopResourceReference) -> Bool {
+            guard metadata.namespace == service.namespace,
+                  metadata.labels?["kubernetes.io/service-name"] == service.name else { return false }
+            guard let uid = service.uid else { return true }
+            let owners = metadata.ownerReferences?.filter { $0.kind == "Service" } ?? []
+            return owners.isEmpty || owners.contains { $0.uid == uid }
+        }
     }
 
     private static func slices(for service: DesktopResourceReference, in connection: DesktopConnection) async throws -> [EndpointSlice] {
+        guard !service.namespace.isEmpty else { return [] }
+        return try await listSlices(in: connection, namespace: .named(service.namespace),
+                                    selector: "kubernetes.io/service-name=" + service.name)
+            .filter { $0.belongs(to: service) }
+    }
+
+    private static func listSlices(in connection: DesktopConnection, namespace: DesktopNamespace,
+                                   selector: String? = nil) async throws -> [EndpointSlice] {
         struct SliceList: Decodable { let items: [EndpointSlice] }
-        let args = ["get", "endpointslices.discovery.k8s.io", "--selector", "kubernetes.io/service-name=" + service.name, "-o", "json"]
-        let command = connection.command(args, namespace: DesktopNamespace.named(service.namespace).listArguments)
-        let data = try await DesktopResourceReader.read(command)
-        let slices = try JSONDecoder().decode(SliceList.self, from: data)
-        return slices.items.filter { slice in
-            let metadata = slice.metadata
-            guard metadata.namespace == service.namespace,
-                  metadata.labels?["kubernetes.io/service-name"] == service.name else { return false }
-            let owners = metadata.ownerReferences?.filter { $0.kind == "Service" } ?? []
-            if let uid = service.uid, !owners.isEmpty, !owners.contains(where: { $0.uid == uid }) { return false }
-            return true
-        }
+        let filter = selector.map { ["--selector", $0] } ?? []
+        let args = ["get", "endpointslices.discovery.k8s.io"] + filter + ["-o", "json"]
+        let command = connection.command(args, namespace: namespace.listArguments, requestTimeout: "15s")
+        let data = try await DesktopResourceReader.read(command, timeout: 18, outputLimit: 32 * 1024 * 1024)
+        return try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(SliceList.self, from: data).items
+        }.value
     }
 }

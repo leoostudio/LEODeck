@@ -116,6 +116,210 @@ enum PodLogTimestampMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+struct PodLogBufferPosition: Equatable {
+    let id: UUID
+    let start: Int
+    let completeLength: Int
+}
+
+/// Retains work on complete records as the live log appends text and discards its oldest records.
+struct PodLogDisplayBuffer {
+    struct Query: Equatable {
+        let term: String
+        let regex: Bool
+        let inverted: Bool
+        let matchesOnly: Bool
+
+        var pattern: Result<NSRegularExpression, Error>? {
+            guard regex, !term.isEmpty else { return nil }
+            return Result { try NSRegularExpression(pattern: term) }
+        }
+    }
+
+    struct Presentation {
+        var text = ""
+        var filteredText: String?
+        var matchingLines: [Int] = []
+        var matchCount = 0
+        var pattern: Result<NSRegularExpression, Error>?
+        var position: PodLogBufferPosition?
+        var filteredPosition: PodLogBufferPosition?
+    }
+
+    private struct Match {
+        let line: Int
+        let text: String
+    }
+
+    private struct Record {
+        let rawEnd: Int
+        let displayEnd: Int
+        let text: String
+        let lineCount: Int
+        var matches: [Match]
+    }
+
+    private var raw = ""
+    private var rawID: UUID?
+    private var rawOffset = 0
+    private var mode: PodLogTimestampMode?
+    private var records: [Record] = []
+    private var partial = ""
+    private var positionID = UUID()
+    private var displayStart = 0
+    private var filteredID = UUID()
+    private var filteredStart = 0
+    private var query: Query?
+    private var expression: NSRegularExpression?
+    private var presentation = Presentation()
+    private let recordLimit = 16_384
+
+    mutating func resolve(_ output: String, id: UUID, offset: Int, mode: PodLogTimestampMode,
+                          query: Query) -> Presentation {
+        let sourceChanged = rawID != id || rawOffset != offset || self.mode != mode || raw.utf8.count != output.utf8.count
+            || !Self.samePrefix(output, and: raw, after: 0, count: output.utf8.count)
+        let queryChanged = self.query != query
+        guard sourceChanged || queryChanged else { return presentation }
+
+        if queryChanged {
+            self.query = query
+            presentation.pattern = query.pattern
+            expression = presentation.pattern.flatMap { try? $0.get() }
+            filteredID = UUID()
+            filteredStart = 0
+        }
+        if sourceChanged {
+            update(output, id: id, offset: offset, mode: mode, matchNewRecords: !queryChanged)
+        }
+        if queryChanged {
+            for index in records.indices {
+                let text = records[index].text
+                records[index].matches = matches(in: text)
+            }
+        }
+
+        let filtering = !query.term.isEmpty && (!query.regex || expression != nil)
+            && (query.matchesOnly || query.regex || query.inverted)
+        var filtered: [String] = []
+        var matchingLines: [Int] = []
+        var matchCount = 0
+        var completeLength = 0
+        if !query.term.isEmpty {
+            var line = 0
+            for record in records {
+                matchCount += record.matches.count
+                if filtering {
+                    for match in record.matches {
+                        filtered.append(match.text)
+                        matchingLines.append(line + match.line)
+                        completeLength += match.text.utf16.count + 1
+                    }
+                }
+                line += record.lineCount
+            }
+            let tail = matches(in: partial)
+            matchCount += tail.count
+            if filtering {
+                for match in tail {
+                    filtered.append(match.text)
+                    matchingLines.append(line + match.line)
+                }
+            }
+        }
+        presentation.matchCount = matchCount
+        presentation.matchingLines = matchingLines
+        presentation.filteredText = filtering ? filtered.joined(separator: "\n") : nil
+        // The last complete match's separator only appears once another match follows it.
+        presentation.filteredPosition = filtering && presentation.position != nil
+            ? .init(id: filteredID, start: filteredStart, completeLength: max(0, completeLength - 1)) : nil
+        return presentation
+    }
+
+    private mutating func update(_ output: String, id: UUID, offset: Int, mode: PodLogTimestampMode, matchNewRecords: Bool) {
+        let previousCompleteEnd = records.last?.rawEnd ?? rawOffset
+        let removed = records.prefix { $0.rawEnd <= offset }
+        let sharedStart = removed.last?.rawEnd ?? rawOffset
+        let sharedLength = previousCompleteEnd - offset
+        let canReuse = rawID == id && self.mode == mode && sharedStart == offset && sharedLength >= 0
+            && sharedLength <= output.utf8.count && Self.samePrefix(output, and: raw, after: offset - rawOffset, count: sharedLength)
+        if canReuse {
+            if let last = removed.last {
+                displayStart = last.displayEnd
+                if matchNewRecords {
+                    for record in removed {
+                        for match in record.matches { filteredStart += match.text.utf16.count + 1 }
+                    }
+                }
+                records.removeFirst(removed.count)
+            }
+        } else {
+            resetRecords()
+        }
+
+        raw = output
+        rawID = id
+        rawOffset = offset
+        self.mode = mode
+        let suffix = output.utf8.dropFirst(canReuse ? sharedLength : 0)
+        // LF provides a safe boundary for both CRLF and Unicode content, including an unfinished last record.
+        let available = recordLimit - records.count
+        let sourceRecords = suffix.split(separator: 10, maxSplits: available + 1, omittingEmptySubsequences: false)
+        guard sourceRecords.count <= available + 1 else {
+            // Dense output stays readable without retaining a large per-line index for each tab.
+            resetRecords()
+            partial = mode.display(output)
+            presentation.text = partial
+            presentation.position = nil
+            return
+        }
+        let text = mode.display(String(decoding: suffix, as: UTF8.self))
+        let renderedRecords = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
+        var rawEnd = canReuse ? previousCompleteEnd : offset
+        var displayEnd = records.last?.displayEnd ?? displayStart
+        for (source, rendered) in zip(sourceRecords.dropLast(), renderedRecords.dropLast()) {
+            let line = String(decoding: rendered, as: UTF8.self) + "\n"
+            rawEnd += source.count + 1
+            displayEnd += line.utf16.count
+            records.append(.init(rawEnd: rawEnd, displayEnd: displayEnd, text: line,
+                                 lineCount: line.lazy.filter(\.isNewline).count, matches: matchNewRecords ? matches(in: line) : []))
+        }
+        partial = renderedRecords.last.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        presentation.text = mode == .original ? output : records.map(\.text).joined() + partial
+        presentation.position = .init(id: positionID, start: displayStart, completeLength: displayEnd - displayStart)
+    }
+
+    private mutating func resetRecords() {
+        positionID = UUID()
+        displayStart = 0
+        filteredID = UUID()
+        filteredStart = 0
+        records.removeAll()
+    }
+
+    private func matches(in text: String) -> [Match] {
+        guard let query, !query.term.isEmpty, !query.regex || expression != nil else { return [] }
+        return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated().compactMap { index, line in
+            guard !line.isEmpty else { return nil }
+            let match = expression.map { $0.firstMatch(in: String(line), range: NSRange(location: 0, length: line.utf16.count)) != nil }
+                ?? line.localizedStandardContains(query.term)
+            return match != query.inverted ? .init(line: index, text: String(line)) : nil
+        }
+    }
+
+    private static func samePrefix(_ prefix: String, and previous: String, after offset: Int, count: Int) -> Bool {
+        guard offset >= 0 else { return false }
+        guard count > 0 else { return true }
+        var prefix = prefix
+        var previous = previous
+        return previous.withUTF8 { left in
+            prefix.withUTF8 { right in
+                guard let old = left.baseAddress, let latest = right.baseAddress else { return false }
+                return memcmp(old.advanced(by: offset), latest, count) == 0
+            }
+        }
+    }
+}
+
 enum PodLogConnectionState: Equatable {
     case waiting, connecting, readingPrevious, following
     case stopped, scopeChanged, finished, previousFinished

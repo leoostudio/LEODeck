@@ -53,6 +53,32 @@ struct DesktopPodMetric: Decodable, Sendable {
 
     var key: String { metadata.namespace + "/" + metadata.name }
 
+    struct UsageSummary: Equatable {
+        var cpu: Double = 0
+        var memory: Double = 0
+        var samples = 0
+    }
+
+    static func summarize(_ metrics: [String: Self], for pods: [DesktopResourceRow], now: Date) -> UsageSummary {
+        pods.reduce(into: UsageSummary()) { summary, pod in
+            guard let metric = metrics[pod.namespace + "/" + pod.reference.name],
+                  let timestamp = DesktopCronJobTiming.timestamp(metric.timestamp),
+                  (-10...120).contains(now.timeIntervalSince(timestamp)),
+                  metric.applies(to: pod), !metric.containers.isEmpty else { return }
+            var usage = UsageSummary()
+            for container in metric.containers {
+                guard let cpu = container.usage.cpu.flatMap(DesktopCompute.quantity), cpu.isFinite, cpu >= 0,
+                      let memory = container.usage.memory.flatMap(DesktopCompute.quantity), memory.isFinite, memory >= 0 else { return }
+                usage.cpu += cpu
+                usage.memory += memory
+            }
+            guard (summary.cpu + usage.cpu).isFinite, (summary.memory + usage.memory).isFinite else { return }
+            summary.cpu += usage.cpu
+            summary.memory += usage.memory
+            summary.samples += 1
+        }
+    }
+
     var total: DesktopCompute {
         let cpu = containers.compactMap { $0.usage.cpu.flatMap(DesktopCompute.quantity) }
         let memory = containers.compactMap { $0.usage.memory.flatMap(DesktopCompute.quantity) }
@@ -61,12 +87,8 @@ struct DesktopPodMetric: Decodable, Sendable {
     }
 
     func applies(to row: DesktopResourceRow) -> Bool {
-        guard let timestamp else { return true }
-        func date(_ string: String) -> Date? {
-            (try? Date(string, strategy: .iso8601))
-                ?? (try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
-        }
-        guard let sampled = date(timestamp), let creation = date(row.created) else { return true }
+        guard let sampled = DesktopCronJobTiming.timestamp(timestamp),
+              let creation = DesktopCronJobTiming.timestamp(row.created) else { return true }
         return sampled >= creation
     }
 

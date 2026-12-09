@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 struct DesktopWatchSource: Sendable {
     let request: DesktopListRequest
@@ -51,8 +52,8 @@ struct DesktopWatchSource: Sendable {
         return (list.rows, version)
     }
 
-    struct Event {
-        enum Change {
+    struct Event: Sendable {
+        enum Change: Sendable {
             case upsert(DesktopResourceRow), delete(DesktopResourceRow), bookmark
         }
 
@@ -81,7 +82,7 @@ struct DesktopWatchSource: Sendable {
 
     func subscribe(version: String, deadline: Duration = .seconds(60)) throws -> DesktopWatchSubscription {
         let command = request.connection.command(["get", "--raw", path(resourceVersion: version)], requestTimeout: "55s")
-        return try WatchProcess.lines(command, deadline: deadline)
+        return try WatchProcess.events(command, deadline: deadline, decode: { try event($0) })
     }
 
     private static func resourceVersion(in object: [String: Any]) -> String? {
@@ -99,10 +100,12 @@ struct DesktopWatchSource: Sendable {
 
 enum DesktopWatchFailure: LocalizedError {
     case expired(String), disconnected(String), unavailable(String), accessDenied(DesktopAccessDenial, String)
+    case overflow
 
     var errorDescription: String? {
         switch self {
         case .expired(let message), .disconnected(let message), .unavailable(let message), .accessDenied(_, let message): message
+        case .overflow: studioText("Watch 更新过快，正在重新读取资源。")
         }
     }
 
@@ -133,21 +136,37 @@ enum DesktopWatchFailure: LocalizedError {
 }
 
 final class DesktopWatchSubscription: Sendable {
-    let events: AsyncThrowingStream<Data, Error>
+    let events: AsyncThrowingStream<DesktopWatchSource.Event, Error>
     private let cancel: @Sendable () -> Void
+    private let stopped = OSAllocatedUnfairLock(initialState: false)
+    private let invalidation: OSAllocatedUnfairLock<DesktopWatchFailure?>
 
-    init(events: AsyncThrowingStream<Data, Error>, cancel: @escaping @Sendable () -> Void) {
+    init(events: AsyncThrowingStream<DesktopWatchSource.Event, Error>,
+         invalidation: OSAllocatedUnfairLock<DesktopWatchFailure?>,
+         cancel: @escaping @Sendable () -> Void) {
         self.events = events
+        self.invalidation = invalidation
         self.cancel = cancel
     }
 
-    deinit { cancel() }
+    deinit { stop() }
 
-    func stop() { cancel() }
+    var isStopped: Bool { stopped.withLock { $0 } }
+    var invalidatingFailure: DesktopWatchFailure? { invalidation.withLock { $0 } }
+
+    func stop() {
+        let shouldCancel = stopped.withLock { stopped in
+            guard !stopped else { return false }
+            stopped = true
+            return true
+        }
+        if shouldCancel { cancel() }
+    }
 }
 
 private enum WatchProcess {
-    static func lines(_ command: Command, deadline: Duration) throws -> DesktopWatchSubscription {
+    static func events(_ command: Command, deadline: Duration,
+                       decode: @escaping @Sendable (Data) throws -> DesktopWatchSource.Event) throws -> DesktopWatchSubscription {
         let pipe = Pipe()
         let errors = Pipe()
         let process = CommandRunner.makeProcess(command)
@@ -156,10 +175,21 @@ private enum WatchProcess {
         process.standardInput = FileHandle.nullDevice
         let lifetime = CommandRunner.ProcessLifetime()
         try lifetime.start(process)
-        let (events, output) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
+        let (events, output) = AsyncThrowingStream<DesktopWatchSource.Event, Error>.makeStream(bufferingPolicy: .bufferingOldest(256))
+        let invalidation = OSAllocatedUnfairLock<DesktopWatchFailure?>(initialState: nil)
+        let finish: @Sendable (Error) -> Void = { error in
+            // AsyncThrowingStream can deliver already-buffered events before surfacing the error.
+            if let failure = error as? DesktopWatchFailure {
+                switch failure {
+                case .accessDenied, .overflow: invalidation.withLock { $0 = failure }
+                default: break
+                }
+            }
+            output.finish(throwing: error)
+        }
         let timeout = Task.detached {
             do { try await Task.sleep(for: deadline) } catch { return }
-            output.finish(throwing: DesktopWatchFailure.disconnected(studioText("Watch 连接已中断。")))
+            finish(DesktopWatchFailure.disconnected(studioText("Watch 连接已中断。")))
         }
         output.onTermination = { _ in
             timeout.cancel()
@@ -179,36 +209,44 @@ private enum WatchProcess {
             }
         }
         DispatchQueue.global(qos: .utility).async {
+            func send(_ line: Data) throws {
+                switch output.yield(try decode(line)) {
+                case .enqueued: return
+                case .dropped: throw DesktopWatchFailure.overflow
+                case .terminated: throw CancellationError()
+                @unknown default: throw CancellationError()
+                }
+            }
             do {
-                let remainder = try readLines(pipe.fileHandleForReading, output: output)
+                let remainder = try readLines(pipe.fileHandleForReading, send: send)
                 process.waitUntilExit()
                 if process.terminationStatus != 0 {
                     // The leader may have exited while a descendant still holds stderr open.
                     lifetime.cancel()
                     Task {
                         let message = await diagnostic.value
-                        output.finish(throwing: DesktopWatchFailure.command(message))
+                        finish(DesktopWatchFailure.command(message))
                         lifetime.finish()
                     }
                 } else {
-                    if !remainder.isEmpty { try send(remainder, to: output) }
+                    if !remainder.isEmpty { try send(remainder) }
                     output.finish()
                     lifetime.finish()
                 }
             } catch {
+                finish(error)
                 lifetime.cancel()
-                output.finish(throwing: error)
                 process.waitUntilExit()
                 lifetime.finish()
             }
         }
-        return DesktopWatchSubscription(events: events) {
+        return DesktopWatchSubscription(events: events, invalidation: invalidation) {
             lifetime.cancel()
             output.finish()
         }
     }
 
-    private static func readLines(_ handle: FileHandle, output: AsyncThrowingStream<Data, Error>.Continuation) throws -> Data {
+    private static func readLines(_ handle: FileHandle, send: (Data) throws -> Void) throws -> Data {
         let limit = 8 * 1024 * 1024
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 64 * 1024)
@@ -222,24 +260,16 @@ private enum WatchProcess {
                 throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
             }
             buffer.append(contentsOf: chunk.prefix(count))
-            while let end = buffer.firstIndex(of: 10) {
-                guard buffer.distance(from: buffer.startIndex, to: end) <= limit else {
+            var start = buffer.startIndex
+            while let end = buffer[start...].firstIndex(of: 10) {
+                guard buffer.distance(from: start, to: end) <= limit else {
                     throw DesktopReadError(studioText("集群响应过大"))
                 }
-                let line = Data(buffer[..<end])
-                buffer.removeSubrange(...end)
-                if !line.isEmpty { try send(line, to: output) }
+                if start != end { try send(Data(buffer[start..<end])) }
+                start = buffer.index(after: end)
             }
+            if start != buffer.startIndex { buffer.removeSubrange(..<start) }
             guard buffer.count <= limit else { throw DesktopReadError(studioText("集群响应过大")) }
-        }
-    }
-
-    private static func send(_ line: Data, to output: AsyncThrowingStream<Data, Error>.Continuation) throws {
-        switch output.yield(line) {
-        case .enqueued: return
-        case .dropped: throw DesktopReadError(studioText("Watch 更新过快，正在重新读取资源。"))
-        case .terminated: throw CancellationError()
-        @unknown default: throw CancellationError()
         }
     }
 }

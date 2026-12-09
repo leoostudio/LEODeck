@@ -36,6 +36,7 @@ enum CommandHistory {
     enum Status: String, CaseIterable, Codable, Identifiable, Sendable {
         case success, failed, timeout, cancelled, launchFailed
         var id: Self { self }
+        var isError: Bool { self == .failed || self == .launchFailed || self == .timeout }
         var title: String {
             switch self {
             case .success: studioText("成功")
@@ -79,14 +80,14 @@ enum CommandHistory {
             self.summary = summary
             self.category = category
             self.source = source
-            self.context = context.map(Self.safeContext)
+            self.context = context.map { Self.recordableContext($0) ?? "…" }
             self.scope = scope
         }
 
-        private static func safeContext(_ value: String) -> String {
+        static func recordableContext(_ value: String) -> String? {
             let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " ._:/@-"))
             guard !value.isEmpty, value.utf8.count <= 253, !value.contains("://"),
-                  value.unicodeScalars.allSatisfy(allowed.contains) else { return "…" }
+                  value.unicodeScalars.allSatisfy(allowed.contains) else { return nil }
             return value
         }
 
@@ -248,6 +249,18 @@ enum CommandHistory {
             case .day: studioText("最近 24 小时")
             case .week: studioText("最近 7 天")
             }
+        }
+    }
+
+    struct Filter: Equatable, Sendable {
+        var range = Range.day
+        var context: String?
+        var includeBackground = true
+
+        func contains(_ entry: Entry, ending now: Date) -> Bool {
+            entry.startedAt >= now.addingTimeInterval(-range.seconds) && entry.startedAt <= now &&
+                (context == nil || context == (entry.metadata.context ?? "")) &&
+                (includeBackground || entry.source != .backgroundRefresh)
         }
     }
 

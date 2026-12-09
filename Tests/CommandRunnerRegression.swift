@@ -161,8 +161,7 @@ enum CommandRunnerRegression {
         let subscription = try source.subscribe(version: "41", deadline: .seconds(3))
         defer { subscription.stop() }
         var events = subscription.events.makeAsyncIterator()
-        guard let line = try await events.next() else { throw Failure(message: "Watch closed before delivering a small event") }
-        let event = try source.event(line)
+        guard let event = try await events.next() else { throw Failure(message: "Watch closed before delivering a small event") }
         try require(event.version == "42", "Watch must deliver a single line before stdout closes")
         print("PASS Watch delivers individual events before the subprocess exits")
     }

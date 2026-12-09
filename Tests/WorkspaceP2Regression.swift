@@ -24,9 +24,12 @@ enum WorkspaceP2Regression {
         try verifyPodTroubleshooting()
         try await verifyAIAssistant(workspace, fixture: fixture, betaPreferences: betaPreferences)
         try await verifyPodPage(workspace, fixture: fixture)
+        try await verifyPVCWorkbench(in: root)
         try await verifyDeploymentWorkbench(workspace, fixture: fixture)
         try await verifySharedInventories(workspace, fixture: fixture)
+        try await verifyInspectorCacheObservation(in: root)
         try await verifyResourceListCache(workspace, fixture: fixture)
+        try await verifyWatchBurst(in: root)
         try verifyRefreshIntervals(workspace, fixture: fixture)
         try await verifyCacheReviewRegressions(in: root)
         try await verifyAccessEpochReadIsolation(in: root)
@@ -34,6 +37,201 @@ enum WorkspaceP2Regression {
         try await verifyPartialBatchReturn(in: root)
         try await verifyConfiguredNamespaces(in: root)
         print("PASS workspace connection replacement, versioned configuration, and Finder and relation refresh")
+    }
+
+    private static func verifyInspectorCacheObservation(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        var now = ContinuousClock.now
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults),
+                                         inventoryNow: { now })
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "inspector-cache", in: workspace)
+        let connection = try require(workspace.connection, "Inspector connection")
+        let namespace = DesktopNamespace.named("qa")
+        let query = DesktopListRequest(connection: connection, namespace: namespace, kind: .pods, selector: "", owner: nil)
+        let scope = DesktopInventoryAccess.Scope.list(.pods, namespace: namespace)
+        let ticket = workspace.inventoryAccess.ticket(for: scope)
+
+        func inspect() async throws -> DesktopInventorySnapshot<[DesktopResourceRow]> {
+            try await workspace.sharedResources(.pods, in: connection, namespace: namespace, revision: workspace.revision,
+                                                observeInspectorCache: true)
+        }
+
+        try fixture.writePods([pod("original", uid: "original", version: "1", phase: "Running")])
+        _ = try await workspace.sharedResources(.pods, in: connection, namespace: namespace, revision: workspace.revision)
+        _ = try await inspect()
+        try check(workspace.inspectorCacheObservation.successfulKubectlCalls == 0,
+                  "other consumers and Inspector cache hits do not contribute latency samples")
+
+        for index in 1...5 {
+            workspace.refresh()
+            try fixture.delayNextList()
+            let read = Task { try await inspect() }
+            try await fixture.waitForDelayedList()
+            now = now.advanced(by: .seconds(2))
+            try fixture.releaseDelayedList()
+            _ = try await read.value
+            let expectedAge: Duration = index < 5 ? .seconds(5) : .seconds(8)
+            try check(workspace.inspectorCacheObservation.candidateAge(for: query, ticket: ticket, at: now) == expectedAge,
+                      "the candidate only adapts after five successful reads")
+        }
+        let expired = workspace.inspectorCacheObservation.candidateAge(for: query, ticket: ticket, at: now + .seconds(600))
+        let otherTicket = DesktopInventoryAccess().ticket(for: scope)
+        let isolated = workspace.inspectorCacheObservation.candidateAge(for: query, ticket: otherTicket, at: now)
+        try check(expired == .seconds(5) && isolated == .seconds(5), "idle and different identities use the default candidate")
+        try check(workspace.inspectorCacheObservation.potentiallyAvoidableKubectlCalls == 0,
+                  "manual refreshes cannot count as avoidable")
+
+        let cached = try require(workspace.cachedResources(.pods, in: connection, namespace: namespace), "Inspector cache seed")
+        try await ContinuousClock().sleep(until: cached.receivedAt + .milliseconds(5100))
+        try fixture.writePods([pod("updated", uid: "updated", version: "2", phase: "Running")])
+        let before = try fixture.podListCount()
+        try fixture.delayNextList()
+        let read = Task { try await inspect() }
+        try await fixture.waitForDelayedList()
+        let joined = Task { try await inspect() }
+        await Task.yield()
+        now = now.advanced(by: .seconds(2))
+        try fixture.releaseDelayedList()
+        let first = try await read.value
+        let second = try await joined.value
+        let after = try fixture.podListCount()
+        try check(first.value.map(\.name) == ["updated"] && second.receivedAt == first.receivedAt && after == before + 1,
+                  "a candidate hit still reads fresh data and concurrent Inspector readers share one kubectl call")
+        try check(workspace.inspectorCacheObservation.successfulKubectlCalls == 6 &&
+                  workspace.inspectorCacheObservation.potentiallyAvoidableKubectlCalls == 1,
+                  "the merged read records one latency sample and one potentially avoidable call")
+
+        workspace.refresh()
+        try fixture.setPodListError("Error from server (Forbidden): fixture Pods denied")
+        do {
+            _ = try await inspect()
+            throw Failure(message: "expected the Inspector read to reject denied data")
+        } catch let error as DesktopReadError {
+            try check(error.isAccessDenied, "Inspector reads still propagate access denial")
+        }
+        try check(workspace.inspectorCacheObservation.successfulKubectlCalls == 6 &&
+                  workspace.inspectorCacheObservation.potentiallyAvoidableKubectlCalls == 1,
+                  "failed reads do not contribute latency samples or potential savings")
+        print("PASS Inspector cache shadow policy observed 6 successful kubectl calls and 1 potentially avoidable call")
+    }
+
+    private static func verifyPVCWorkbench(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "pvc-qa", in: workspace)
+        let now = Date.now
+        let created = now.addingTimeInterval(-3600).formatted(.iso8601)
+        let gib = 1_073_741_824
+        func claim(_ name: String, phase: String = "Bound", provisioned: String? = "100Gi") -> [String: Any] {
+            var status: [String: Any] = ["phase": phase]
+            if let provisioned { status["capacity"] = ["storage": provisioned] }
+            return ["metadata": ["name": name, "namespace": "qa", "uid": "claim-" + name, "creationTimestamp": created],
+                    "spec": ["storageClassName": "fixture-ssd", "volumeName": "pv-" + name, "accessModes": ["ReadWriteMany"],
+                             "resources": ["requests": ["storage": "100Gi"]]], "status": status]
+        }
+        func consumer(_ name: String, node: String, claims: [String]) -> [String: Any] {
+            var result = pod(name, uid: name + "-uid", version: "1", phase: "Running")
+            var metadata = result["metadata"] as? [String: Any] ?? [:]
+            metadata["creationTimestamp"] = created
+            result["metadata"] = metadata
+            result["spec"] = ["nodeName": node,
+                              "volumes": claims.map { ["name": $0, "persistentVolumeClaim": ["claimName": $0]] },
+                              "containers": [["name": "app", "volumeMounts": claims.map { ["name": $0, "mountPath": "/mnt/" + $0] }]]]
+            return result
+        }
+        func volume(_ name: String, used: Int, free: Int, age: TimeInterval) -> [String: Any] {
+            ["pvcRef": ["name": name, "namespace": "qa"], "time": now.addingTimeInterval(-age).formatted(.iso8601),
+             "usedBytes": used * gib, "availableBytes": free * gib, "capacityBytes": 100 * gib]
+        }
+        func report(_ node: String, pod: String, volumes: [[String: Any]], uid: String? = nil) throws {
+            try fixture.writePVCResponse(["pods": [["podRef": ["name": pod, "namespace": "qa", "uid": uid ?? pod + "-uid"],
+                                                    "volume": volumes]]], named: node)
+        }
+
+        try fixture.writePVCResponse(["items": [claim("shared"), claim("stale"), claim("denied"),
+                                                  claim("empty"), claim("lost", phase: "Lost", provisioned: nil)]], named: "claims")
+        try fixture.writePods([consumer("alpha", node: "node-a", claims: ["shared", "stale", "empty"]),
+                               consumer("beta", node: "node-b", claims: ["shared"]),
+                               consumer("gamma", node: "node-denied", claims: ["denied"])])
+        try report("node-a", pod: "alpha", volumes: [volume("shared", used: 92, free: 7, age: 3),
+            volume("empty", used: 0, free: 99, age: 3), volume("stale", used: 93, free: 7, age: 900)])
+        try report("node-b", pod: "beta", volumes: [volume("shared", used: 20, free: 80, age: 10)])
+        workspace.setKind(.persistentvolumeclaims)
+        let request = try require(workspace.request, "PVC request")
+        await workspace.load(request, revision: workspace.revision)
+        await workspace.loadPVCInventory(request, revision: workspace.revision)
+        let shared = try require(workspace.rows.first { $0.name == "shared" }, "shared PVC")
+        let entry = workspace.pvcEntry(for: shared)
+        try check(entry.metric?.used == UInt64(92 * gib) && entry.metric?.available == UInt64(7 * gib),
+                  "the newest shared-volume sample supplies used and reported free bytes without summing pods")
+        try check(entry.inventory?.consumers.count == 2 && entry.inventory?.consumers.first?.paths == ["/mnt/shared"],
+                  "consumer pods retain their declared mount paths")
+        try check(workspace.pvcOverview.covered == 2 && workspace.pvcOverview.bound == 4 && workspace.pvcOverview.needsAttention == 2,
+                  "denied and stale samples do not affect usage coverage, while real zero usage counts as measured")
+        func issues(_ name: String) throws -> [DesktopPVCMetricIssue] {
+            workspace.pvcEntry(for: try require(workspace.rows.first { $0.name == name }, "PVC " + name)).metricIssues
+        }
+        let denied = try issues("denied")
+        let stale = try issues("stale")
+        let lost = try issues("lost")
+        try check(denied == [.nodeAccessDenied] && stale == [.staleSample] && lost == [.notBound] && entry.metricIssues.isEmpty,
+                  "missing volume data preserves permission, freshness and binding reasons without affecting valid metrics")
+        try check(workspace.visibleRows.prefix(2).map(\.name) == ["lost", "shared"], "lost and near-full claims lead the default view")
+        workspace.togglePVCFilter(.missingMetrics)
+        try check(Set(workspace.visibleRows.map(\.name)) == ["denied", "stale"], "missing metrics filter excludes unbound and truly empty disks")
+        workspace.togglePVCFilter(.missingMetrics)
+        workspace.pvcSort = .available
+        try check(workspace.visibleRows.prefix(2).map(\.name) == ["shared", "empty"], "remaining-space sort keeps missing data after valid samples")
+        workspace.search = "pv-shared"
+        try check(workspace.visibleRows.map(\.name) == ["shared"], "PVC search includes the backing PV name")
+        try report("node-a", pod: "alpha", volumes: [volume("shared", used: 95, free: 5, age: 1)], uid: "replaced-pod-uid")
+        var incomplete = volume("shared", used: 95, free: 5, age: 1)
+        incomplete["availableBytes"] = nil
+        try report("node-b", pod: "beta", volumes: [incomplete])
+        await workspace.loadPVCInventory(request, revision: workspace.revision)
+        try check(workspace.pvcEntry(for: shared).metric == nil && workspace.pvcOverview.covered == 0,
+                  "a replaced Pod and a missing response cannot keep a previous usage sample on screen")
+        let partial = try issues("shared")
+        let noSample = try issues("empty")
+        try check(partial.contains(.incompleteSample) && noSample == [.noVolumeSample],
+                  "missing available bytes are distinguished from an absent sample")
+        try fixture.setPodListError("Error from server (Forbidden): fixture Pods denied")
+        await workspace.loadPVCInventory(request, revision: workspace.revision)
+        let deniedPods = try issues("shared")
+        try check(deniedPods == [.podAccessDenied], "a denied Pod list does not look like an unattached claim")
+
+        try fixture.setPodListError(nil)
+        try report("node-a", pod: "alpha", volumes: [volume("shared", used: 95, free: 5, age: 1)])
+        try fixture.writePVCResponse(claim("shared"), named: "shared")
+        workspace.setKind(.pods)
+        let connection = try require(workspace.connection, "PVC Inspector connection")
+        let alpha = DesktopResourceReference(kind: .pods, name: "alpha", namespace: "qa", uid: "alpha-uid")
+        let consumingPod = try await DesktopResourceReader.row(alpha, in: connection)
+        try check(workspace.inspectFoundResource(consumingPod, in: connection, workspaceNamespace: workspace.namespace),
+                  "open the consuming Pod through Finder")
+        workspace.inspectRelation(shared.reference, from: alpha, in: connection)
+        let relation = try require(workspace.relationInspection, "PVC relation")
+        await workspace.loadInspection(relation, from: .relation, revision: workspace.revision)
+        try check(workspace.relationInspection?.row?.reference == shared.reference && !workspace.usesPVCWorkbench,
+                  "open a PVC through a Pod relation outside the storage list")
+        let inspection = try await workspace.readPVCInspection(for: shared, in: connection, revision: workspace.revision)
+        let inspected = workspace.pvcEntry(for: shared, inspection: inspection)
+        try check(inspected.metric?.used == UInt64(95 * gib)
+                  && inspected.inventory?.consumers.first?.paths == ["/mnt/shared"],
+                  "the standalone PVC Inspector reads mounted Pods and live usage")
+        try fixture.setPodListError("Error from server (Forbidden): fixture Pods denied")
+        workspace.refresh()
+        let deniedInspection = try await workspace.readPVCInspection(for: shared, in: connection, revision: workspace.revision)
+        let prior = workspace.pvcEntry(for: shared, inspection: inspection)
+        let deniedDetail = workspace.pvcEntry(for: shared, inspection: deniedInspection)
+        try check(prior.inventory == nil && prior.metricIssues == [.podAccessDenied]
+                  && deniedDetail.inventory == nil && deniedDetail.metricIssues == [.podAccessDenied],
+                  "the standalone PVC Inspector invalidates mounted Pods and metrics after a denial")
+        print("PASS PVC list and relation inspection, Kubelet usage, shared-volume deduplication, permissions and stale samples")
     }
 
     private static func verifyPulseHome(in root: URL) async throws {
@@ -87,6 +285,7 @@ enum WorkspaceP2Regression {
                                                         revision: workspace.revision).value
         try check(qaRows.map(\.reference.uid) == ["qa-api"] && qaRows.first?.podSchedulingBlocked == true,
                   "QA snapshot contains only the QA Pod and preserves its scheduling blocker")
+        try verifyPulsePodMetrics(for: try require(qaRows.first, "QA Pod"))
 
         try check(workspace.setNamespace(.named("ops")), "switch to Ops")
         let ops = try require(workspace.pulseScope, "Ops Pulse scope")
@@ -143,6 +342,41 @@ enum WorkspaceP2Regression {
         workspace.openPulseResources(.jobs, in: ops, selecting: job)
         try check(workspace.isShowingPulse, "old Context cannot open a same-named resource")
         print("PASS Pulse Home, single namespace and cluster reads, scope switches, Pod/Job drill-down and return")
+    }
+
+    private static func verifyPulsePodMetrics(for pod: DesktopResourceRow) throws {
+        let now = Date.now
+        func metric(name: String? = nil, namespace: String? = nil, recordedAt: Date?, cpu: String = "125m",
+                    memory: String = "48Mi") throws -> DesktopPodMetric {
+            var json: [String: Any] = [
+                "metadata": ["name": name ?? pod.reference.name, "namespace": namespace ?? pod.namespace],
+                "containers": [["name": "app", "usage": ["cpu": cpu, "memory": memory]]]
+            ]
+            if let recordedAt { json["timestamp"] = recordedAt.formatted(.iso8601) }
+            return try JSONDecoder().decode(DesktopPodMetric.self, from: JSONSerialization.data(withJSONObject: json))
+        }
+        let zero = try metric(recordedAt: now, cpu: "0", memory: "0")
+        let otherNamespace = try metric(namespace: "ops", recordedAt: now)
+        let deletedPod = try metric(name: "deleted-pod", recordedAt: now)
+        let mix = [zero, otherNamespace, deletedPod]
+        let metrics = Dictionary(uniqueKeysWithValues: mix.map { ($0.key, $0) })
+        try check(DesktopPodMetric.summarize(metrics, for: [pod], now: now) == .init(cpu: 0, memory: 0, samples: 1),
+                  "Pulse counts zero usage and ignores Pods absent from the namespace inventory")
+        let stale = try metric(recordedAt: now.addingTimeInterval(-121))
+        let future = try metric(recordedAt: now.addingTimeInterval(20))
+        let missing = try metric(recordedAt: nil)
+        let invalid = try metric(recordedAt: now, cpu: "-10m")
+        for sample in [stale, future, missing, invalid] {
+            try check(DesktopPodMetric.summarize([sample.key: sample], for: [pod], now: now).samples == 0,
+                      "Pulse rejects stale, undated, future and invalid Pod samples")
+        }
+        var replaced = Self.pod(pod.reference.name, uid: "replacement", version: "2", phase: "Running")
+        var metadata = replaced["metadata"] as? [String: Any] ?? [:]
+        metadata["creationTimestamp"] = now.addingTimeInterval(2).formatted(.iso8601)
+        replaced["metadata"] = metadata
+        let current = try require(DesktopResourceRow(kind: .pods, object: replaced), "replacement Pod")
+        try check(DesktopPodMetric.summarize([zero.key: zero], for: [current], now: now).samples == 0,
+                  "Pulse ignores a metric from an older Pod with the same name")
     }
 
     private static func verifyConfiguredNamespaces(in root: URL) async throws {
@@ -725,6 +959,91 @@ enum WorkspaceP2Regression {
         print("PASS resource list snapshots, query coalescing, manual refresh, and connection isolation")
     }
 
+    private static func verifyWatchBurst(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "watch-burst", in: workspace)
+        workspace.setKind(.pods)
+        _ = workspace.setNamespace(.named("qa"))
+        let request = try require(workspace.request, "Watch burst request")
+        let source = try require(DesktopWatchSource(request), "Watch burst source")
+        let baseline = (0..<5_000).map { pod("pod-\($0)", uid: "uid-\($0)", version: "100", phase: "Pending") }
+        try fixture.writePods(baseline, listVersion: "100", includeDetails: false)
+        try fixture.writeWatchEvents([["type": "BOOKMARK", "object": ["metadata": ["resourceVersion": "101"]]]])
+        _ = await workspace.watch(source, revision: workspace.revision)
+        try check(workspace.podStatusCounts == [.waiting: 5_000] && workspace.visibleRows.first?.name == "pod-0",
+                  "the 5,000-row list has a confirmed, sorted baseline with matching status counts")
+
+        workspace.selection = "uid-700"
+        workspace.saveScrollOffset(420, for: request)
+        var publications = 0
+        var publishedDeniedRow = false
+        let updates = workspace.$rows.dropFirst().sink { rows in
+            publications += 1
+            if rows.last?.name == "denied-row" { publishedDeniedRow = true }
+        }
+        defer { updates.cancel() }
+        var events = (0..<220).map { index -> [String: Any] in
+            ["type": "MODIFIED", "object": pod("pod-\(index)", uid: "uid-\(index)", version: "\(200 + index)", phase: "Succeeded")]
+        }
+        events += [
+            ["type": "MODIFIED", "object": pod("pod-300", uid: "replacement-300", version: "421", phase: "Pending")],
+            ["type": "DELETED", "object": pod("pod-300", uid: "uid-300", version: "422", phase: "Pending")],
+            ["type": "DELETED", "object": pod("pod-400", uid: "uid-400", version: "423", phase: "Pending")],
+            ["type": "ADDED", "object": pod("pod-400", uid: "replacement-400", version: "424", phase: "Pending")],
+            ["type": "BOOKMARK", "object": ["metadata": ["resourceVersion": "burst/425"]]],
+        ]
+        try fixture.writeWatchEvents(events)
+        try fixture.delay("watch-after-output")
+        let streaming = Task { await workspace.watch(source, revision: workspace.revision) }
+        defer { streaming.cancel() }
+        try await fixture.waitForGate("watch-after-output")
+        try await MaintenanceSmoke.wait { workspace.rows.last?.reference.uid == "replacement-400" }
+        try check(publications > 0 && publications < events.count / 4,
+                  "a burst publishes a bounded number of list updates before the Watch exits")
+        try check(workspace.rows.count == 5_000 && workspace.rows[300].reference.uid == "replacement-300"
+                  && workspace.selection == "uid-700" && workspace.scrollOffset(for: request) == 420,
+                  "ordered same-name replacement, deletion, selection and scroll position survive a Watch burst")
+        let shared = workspace.cachedResources(.pods, in: request.connection, namespace: request.namespace)?.value
+        try check(shared?.map(\.reference) == workspace.rows.map(\.reference),
+                  "the shared cache uses the same mutations and ordering as the visible list")
+        try check(workspace.podStatusCounts == [.completed: 220, .waiting: 4_780],
+                  "publishing changed rows invalidates the Pod status presentation")
+        workspace.sortOrder = [.init(order: .reverse)]
+        try check(workspace.visibleRows.first?.name == "pod-4999", "the cached list honors sort changes")
+        workspace.searchMode = .regex
+        workspace.search = "^pod-400$"
+        try check(workspace.visibleRows.map(\.reference.uid) == ["replacement-400"] &&
+                  workspace.visibleResourceCount == 1 && workspace.podStatusCounts == [.waiting: 1],
+                  "the cached list honors query changes and shares the filtered count")
+        workspace.invertSearch = true
+        try check(workspace.visibleResourceCount == 4_999, "search inversion invalidates the cached list")
+        try fixture.release("watch-after-output")
+        _ = await streaming.value
+
+        let requestsBeforeDenial = try fixture.watchRequestVersions().count
+        try fixture.writeWatchEvents([
+            ["type": "ADDED", "object": pod("denied-row", uid: "denied", version: "426", phase: "Pending")],
+            ["type": "ERROR", "object": ["kind": "Status", "code": 401, "message": "fixture Watch authorization lost"]],
+        ])
+        let reconnect = await workspace.watch(source, revision: workspace.revision)
+        let resumed = Array(try fixture.watchRequestVersions().dropFirst(requestsBeforeDenial))
+        try check(resumed == ["burst/425"] && !reconnect && workspace.inventoryAccess.authenticationIssue != nil
+                  && workspace.rows.isEmpty && !publishedDeniedRow,
+                  "the bookmark resumes the exact cursor and authorization failure discards a pending batch")
+        let oversized = (0..<300).map { ["type": "BOOKMARK", "object": ["metadata": ["resourceVersion": "\(500 + $0)"]]] as [String: Any] }
+        try fixture.writeWatchEvents(oversized)
+        let unread = try source.subscribe(version: "499")
+        defer { unread.stop() }
+        try await MaintenanceSmoke.wait {
+            if case .overflow? = unread.invalidatingFailure { return true }
+            return false
+        }
+        print("PASS Watch burst coalescing, authorization, Pod sort, filters, selection and shared snapshots")
+    }
+
     private static func verifyWatchReconnect(_ workspace: DesktopWorkspace, request: DesktopListRequest, fixture: Fixture) async throws {
         workspace.autoRefresh = true
         let source = try require(DesktopWatchSource(request), "cached Pod Watch source")
@@ -1273,7 +1592,8 @@ enum WorkspaceP2Regression {
         try fixture.writeBatch(plans: [plan(["name": "nightly", "namespace": "qa", "uid": "qa-plan"]),
                                        plan(["name": "nightly", "namespace": "ops", "uid": "ops-plan"])], jobs: [
             job("failed-run", owner: "qa-plan", status: ["failed": 3, "conditions": [["type": "Failed", "status": "True",
-                "reason": "BackoffLimitExceeded", "lastTransitionTime": "2026-11-26T02:02:00Z"]]]),
+                "reason": "BackoffLimitExceeded", "message": "CreateCluster returned CLUSTER_ALREADY_EXISTS",
+                "lastTransitionTime": "2026-11-26T02:02:00Z"]]]),
             job("active-run", owner: "qa-plan", status: ["active": 1]),
             job("previous-owner", owner: "old-uid", status: [:]),
             job("wrong-namespace", owner: "ops-plan", status: [:]),
@@ -1295,6 +1615,8 @@ enum WorkspaceP2Regression {
 
         workspace.filterBatchStatus(.failed)
         let failed = try require(workspace.selectedRow, "selected failure")
+        try check(DesktopBatchTroubleshooting.job(reason: failed.jobRun?.failureReason, message: failed.jobRun?.failureMessage) == .clusterAlreadyExists,
+                  "a cluster conflict in the Job message takes precedence over the generic retry advice")
         try check(workspace.visibleRows.map(\.id) == ["qa-plan", "failed-run"] && workspace.visibleResourceCount == 1
                   && failed.jobRun?.failureReason == "BackoffLimitExceeded" && failed.jobRun?.finished != nil,
                   "the failure filter expands the owning plan and selects the failed execution")
@@ -1306,6 +1628,9 @@ enum WorkspaceP2Regression {
         let history = try await DesktopResourceRelations.cronJobRunHistory(for: parent, in: connection)
         try check(Set(history.runs.map(\.id)) == ["active-run", "failed-run"],
                   "CronJob history includes only Jobs it controls")
+        try check(history.succeededCount == 0 && history.failedCount == 1
+                  && workspace.batchRunHistory(for: parent, in: connection)?.failedCount == 1,
+                  "retention counts include only finished owned Jobs and use the complete inventory")
         try check(Set(workspace.batchRuns(for: parent, in: connection)?.map(\.id) ?? []) == ["active-run", "failed-run"],
                   "the list and inspector share complete owned Job history even when a status filter hides one run")
         workspace.inspectBatchRelation(parent, from: failed.reference, in: connection)
@@ -1319,6 +1644,12 @@ enum WorkspaceP2Regression {
         try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.batchStatus == .paused,
                   "schedule filters select plans independently of Job execution state")
         let pausedPlan = try require(workspace.selectedRow, "paused plan")
+        workspace.presentResourceMutation(.configureCronSchedule, for: pausedPlan)
+        try check(workspace.resourceMutation?.action == .configureCronSchedule
+                  && workspace.resourceMutation?.target.resource == pausedPlan.reference
+                  && workspace.resourceMutation?.target.connection == connection,
+                  "the cadence editor opens for the selected CronJob even while scheduling is paused")
+        workspace.resourceMutation = nil
         workspace.presentCronScheduleChange(pausedPlan, enabled: true, in: connection)
         try check(workspace.resourceMutation?.action == .resumeCronJob
                   && workspace.resourceMutation?.target.resource == pausedPlan.reference
@@ -1625,19 +1956,23 @@ enum WorkspaceP2Regression {
                                      replica("checkout-new", uid: "replica-new", revision: 12),
                                      replica("checkout-new", uid: "replica-new", namespace: "ops")])
         await workspace.load(request, revision: workspace.revision)
+        try check(workspace.podListSections.first?.id == .replicaSets, "unverified Pod owners initially show ReplicaSets")
         await workspace.loadPodReplicaSets(request, revision: workspace.revision)
-        let sections = DesktopPodGroup.sections(visible: workspace.visibleRows, all: workspace.rows, replicaSets: workspace.podReplicaSets)
+        let sections = workspace.podListSections
         let groups = sections.flatMap(\.items).compactMap { item -> DesktopPodGroup? in
             if case .group(let group) = item { return group }
             return nil
         }
         let group = try require(groups.first { $0.owner.namespace == "qa" }, "Deployment group")
         let single = try require(groups.first { $0.owner.namespace == "ops" }, "single-Pod Deployment group")
+        let singlePod = try require(single.directPods.first, "single-Pod workload member")
         try check(sections.map(\.id) == [.deployments, .independent] && groups.count == 2 && group.owner.uid == "workload-qa"
                   && group.members.prioritizedPods.map(\.name) == ["web-failing", "web-old"]
                   && group.members.states == [.ready: 1, .failure: 1]
                   && single.owner.uid == "workload-ops" && single.revisions.isEmpty && single.directPods.map(\.name) == ["web-other"],
                   "group Deployments by verified identity and namespace, including a single Pod without a revision level")
+        try check(single.disclosurePath(to: singlePod.id)?.map(\.id) == [single.owner],
+                  "a single-Pod workload has exactly one disclosure level")
         try check(group.revisions.map(\.number) == [12, 11] && group.directPods.isEmpty
                   && group.revisions.map { $0.members.pods.map(\.name) } == [["web-failing"], ["web-old"]],
                   "separate the Pods of concurrent ReplicaSets by revision")
@@ -1649,6 +1984,51 @@ enum WorkspaceP2Regression {
                   && single.disclosure.isExpanded(whenFiltering: true, override: nil)
                   && !single.disclosure.isExpanded(whenFiltering: true, override: false),
                   "reveal both ancestors of a failing Pod and open filter matches unless explicitly collapsed")
+
+        let invoiceName = "alpha-batch-invoice-weekly-report-candidate"
+        let exportName = "alpha-batch-export-weekly-report-candidate"
+        let compactNameRows = try [
+            member("invoice-pod", owner: owner("Job", invoiceName, "invoice")),
+            member("export-pod", owner: owner("Job", exportName, "export")),
+            member("other-invoice-pod", owner: owner("Job", invoiceName, "other-invoice"), namespace: "ops"),
+        ].map { try require(DesktopResourceRow(kind: .pods, object: $0), "compact workload name fixture") }
+        func compactNames(visible: [DesktopResourceRow]) -> [[String]] {
+            DesktopPodGroup.sections(visible: visible, all: compactNameRows, replicaSets: [:]).flatMap(\.items).compactMap {
+                if case .group(let group) = $0 { return group.compactOwnerNames }
+                return nil
+            }
+        }
+        let names = compactNames(visible: compactNameRows)
+        try check(names.count == 3 && names[0].contains("…inv…") && names[1].contains("…exp…")
+                  && names[2].contains("alph…") && compactNames(visible: Array(compactNameRows.prefix(1))) == [names[0]],
+                  "compact workload names distinguish shared prefixes in a namespace and survive filtering")
+
+        let west = "www-production-platform-west"
+        let east = "www-production-platform-east"
+        let sharedPods = try [west, east].map { namespace in
+            try require(DesktopResourceRow(kind: .pods, object: member("pod-" + namespace,
+                owner: owner("ReplicaSet", "checkout-current", "replica-" + namespace), namespace: namespace)), "namespaced Pod")
+        }
+        func namespacePaths(visible: [DesktopResourceRow], eastRevision: Int) throws -> [String: String] {
+            let replicas = try [(west, 12), (east, eastRevision)].map { namespace, number in
+                try require(DesktopResourceRow(kind: .replicasets, object: replica("checkout-current",
+                    uid: "replica-" + namespace, namespace: namespace, revision: number)), "namespaced ReplicaSet")
+            }
+            let info = DesktopPodGroup.replicaSetInfo(replicas)
+            let sections = DesktopPodGroup.sections(visible: visible, all: sharedPods, replicaSets: info)
+            return sections.flatMap(\.items).reduce(into: [:]) { paths, item in
+                if case .group(let group) = item, let pod = group.members.pods.first {
+                    let revision = DesktopPodGroup.ownershipRevision(for: pod, workload: group.owner, replicaSets: info)
+                    paths[group.owner.namespace] = group.compactOwnershipPaths(showsNamespace: true, revision: revision).fallback
+                }
+            }
+        }
+        let collisions = try namespacePaths(visible: sharedPods, eastRevision: 12)
+        let filteredPath = try namespacePaths(visible: Array(sharedPods.prefix(1)), eastRevision: 12)
+        let differentRevisions = try namespacePaths(visible: sharedPods, eastRevision: 11)
+        try check(collisions[west] == "…w/che…" && collisions[east] == "…e/che…" && filteredPath[west] == collisions[west]
+                  && differentRevisions[west] == "w…/che…" && differentRevisions[east] == "w…/che…",
+                  "namespace fragments resolve only colliding paths and keep the same abbreviation after filtering")
 
         let fallbackSources = [
             member("cache-0", owner: owner("StatefulSet", "cache", "cache")),
@@ -1714,11 +2094,13 @@ enum WorkspaceP2Regression {
         workspace.togglePodStatusFilter(.failure)
         try check(workspace.visibleRows.isEmpty, "incompatible status and only-abnormal filters show an empty result")
         workspace.clearPodStatusFilters()
-        let filtered = DesktopPodGroup.sections(visible: workspace.visibleRows, all: workspace.rows, replicaSets: workspace.podReplicaSets)
+        let filtered = workspace.podListSections
         guard case .group(let filteredGroup)? = filtered.first?.items.first else { throw Failure(message: "Missing filtered Pod group") }
         try check(filtered.count == 1 && filteredGroup.members.totalCount == 2 && filteredGroup.members.pods.count == 1
                   && filteredGroup.revisions.map(\.number) == [12],
                   "warning filter hides unmatched revisions but keeps the group's full Pod count and nesting")
+        try check(filteredGroup.disclosurePath(to: failingPod.id)?.map(\.id) == path.map(\.id),
+                  "a sole filter match stays nested under both its workload and revision")
         try check(filteredGroup.members.imageVersions.map(\.label) == ["2", "1"]
                   && filteredGroup.members.imageVersions.map(\.count) == [1, 1],
                   "the group image distribution keeps both revisions when only failures are visible")
@@ -1937,9 +2319,13 @@ enum WorkspaceP2Regression {
         try check(afterReplacement.count == 3 && assistant.issue != nil,
                   "a Pod replaced after preview cannot send evidence to the model")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "3", phase: "Running")])
-        try check(logSession.timestampMode == .deduplicate && logSession.displayedOutput == logSession.output,
-                  "new sessions default to automatic deduplication and retain single timestamps")
         let rawOutput = logSession.output
+        try check(logSession.wrap && logSession.timestampMode == .hideKubernetes
+                  && rawOutput.contains("2026-01-01T12:00:00Z")
+                  && !logSession.displayedOutput.contains("2026-01-01T12:00:00Z"),
+                  "new sessions wrap long lines and hide Kubernetes timestamps by default")
+        logSession.timestampMode = .original
+        try check(logSession.displayedOutput == rawOutput, "timestamp display can be switched back to the original output")
         logSession.timestampMode = .hideKubernetes
         try check(logSession.output == rawOutput && !logSession.displayedOutput.contains("2026-01-01T12:00:00Z"),
                   "changing timestamp presentation keeps the raw log buffer for citation and export")
@@ -2077,6 +2463,12 @@ enum WorkspaceP2Regression {
                             printf '%s\n' "$2" >> "${0%/*}/metrics-audit"
                             exec /bin/cat "${0%/*}/metrics.json"
                         fi
+                        case "$2" in
+                            /api/v1/nodes/*/proxy/stats/summary)
+                                name=${2#/api/v1/nodes/}; name=${name%/proxy/stats/summary}
+                                if [ -f "${0%/*}/pvc-$name.json" ]; then exec /bin/cat "${0%/*}/pvc-$name.json"; fi
+                                printf '%s\n' 'Error from server (Forbidden): fixture node proxy denied' >&2; exit 1 ;;
+                        esac
                         case "$2" in /api/v1/namespaces/qa/pods*) ;; *) exit 99 ;; esac
                         printf '%s\n' "$2" >> "${0%/*}/watch-audit"
                         case "$2" in
@@ -2087,7 +2479,9 @@ enum WorkspaceP2Regression {
                                     /bin/cat "${0%/*}/watch-error" >&2
                                     exit 1
                                 fi
-                                exec /bin/cat "${0%/*}/watch-events" ;;
+                                /bin/cat "${0%/*}/watch-events" || exit
+                                wait_for_gate watch-after-output
+                                exit 0 ;;
                             *) read_pods ;;
                         esac ;;
                     pods)
@@ -2157,6 +2551,8 @@ enum WorkspaceP2Regression {
                     nodes)
                         printf '%s\n' "$* $scope_arguments" >> "${0%/*}/pulse-node-list-audit"
                         read_inventory nodes.json ;;
+                    persistentvolumeclaims) read_inventory pvc-claims.json ;;
+                    persistentvolumeclaims/*) exec /bin/cat "${0%/*}/pvc-${1#*/}.json" ;;
                     secrets) printf 'synthetic-uid\tqa\tfixture-secret\tOpaque\t2026-11-26T00:00:00Z\t1\n' ;;
                     services)
                         if [ -f "${0%/*}/deny-services" ]; then
@@ -2202,8 +2598,9 @@ enum WorkspaceP2Regression {
 
         func writePulseNodes(_ nodes: [[String: Any]]) throws { try write(["items": nodes], to: "nodes.json") }
 
-        func writePods(_ pods: [[String: Any]], listVersion: String = "1") throws {
+        func writePods(_ pods: [[String: Any]], listVersion: String = "1", includeDetails: Bool = true) throws {
             try write(["items": pods, "metadata": ["resourceVersion": listVersion]], to: "inventory.json")
+            guard includeDetails else { return }
             for pod in pods {
                 let metadata = pod["metadata"] as? [String: Any]
                 let name = try require(metadata?["name"] as? String, "fixture Pod name")
@@ -2246,6 +2643,10 @@ enum WorkspaceP2Regression {
 
         func writeDeployments(_ deployments: [[String: Any]]) throws {
             try write(["items": deployments], to: "deployments.json")
+        }
+
+        func writePVCResponse(_ value: [String: Any], named name: String) throws {
+            try write(value, to: "pvc-" + name + ".json")
         }
 
         func denyDeploymentList() throws {

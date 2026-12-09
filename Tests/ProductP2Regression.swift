@@ -1,8 +1,55 @@
+import Foundation
+
 extension MaintenanceSmoke {
     static func verifyProductP2Regression() {
         verifyManualFinderNamespace()
         verifyFinderKeyboardSelection()
+        verifyRollingLogPresentation()
         print("PASS Finder manual namespace scope and exact keyboard selection")
+        print("PASS rolling log presentation, filtering, and source line mapping")
+    }
+
+    private static func verifyRollingLogPresentation() {
+        let prefix = "2026-12-08T14:40:02.742Z "
+        let oldest = prefix + "Error 最早\r\n"
+        let retained = prefix + prefix + "ERROR café 🌿\n"
+        let first = oldest + retained + "\n" + prefix + "ER"
+        let second = retained + "\n" + prefix + "ERROR 最新\r\n" + prefix + "Info done"
+        let id = UUID()
+        let query = PodLogDisplayBuffer.Query(term: "error", regex: false, inverted: false, matchesOnly: true)
+        for mode in PodLogTimestampMode.allCases {
+            var buffer = PodLogDisplayBuffer()
+            let a = buffer.resolve(first, id: id, offset: 0, mode: mode, query: query)
+            let b = buffer.resolve(second, id: id, offset: oldest.utf8.count, mode: mode, query: query)
+            check(a.text == mode.display(first) && b.text == mode.display(second),
+                  "log rendering matches the full projection after CRLF trimming and completing a partial UTF-8 record")
+            check(a.matchingLines == [0, 1] && b.matchingLines == [0, 2] && b.matchCount == 2,
+                  "visible log matches still map to raw lines after a head deletion and a partial line update")
+            check(a.position?.id == b.position?.id && b.position?.start == mode.display(oldest).utf16.count,
+                  "rolling display positions retain shared complete lines in TextKit's UTF-16 coordinates")
+            check(a.filteredPosition?.id == b.filteredPosition?.id && b.filteredPosition?.start == mode.display(oldest).utf16.count - 1,
+                  "filtered positions discard the first match with a single display line separator")
+
+            let inverted = buffer.resolve(second, id: id, offset: oldest.utf8.count, mode: mode,
+                query: .init(term: "ERROR", regex: true, inverted: true, matchesOnly: false))
+            check(inverted.matchingLines == [3] && inverted.filteredText?.hasSuffix("Info done") == true,
+                  "changing to an inverted regex recomputes the filter without matching empty separator lines")
+            let invalid = buffer.resolve(second, id: id, offset: oldest.utf8.count, mode: mode,
+                query: .init(term: "[", regex: true, inverted: false, matchesOnly: true))
+            if case .failure? = invalid.pattern {
+                check(invalid.filteredText == nil && invalid.matchCount == 0, "an invalid regex keeps the unfiltered display")
+            } else { check(false, "an invalid regex retains its validation error") }
+
+            let replaced = buffer.resolve(prefix + "new stream\n", id: UUID(), offset: 0, mode: mode, query: query)
+            check(replaced.position?.id != b.position?.id && replaced.matchCount == 0,
+                  "a new log source invalidates previous text positions and query results")
+        }
+
+        let dense = String(repeating: "\n", count: 17_000) + "error"
+        var denseBuffer = PodLogDisplayBuffer()
+        let fallback = denseBuffer.resolve(dense, id: id, offset: 0, mode: .hideKubernetes, query: query)
+        check(fallback.text == dense && fallback.position == nil && fallback.filteredText == "error"
+              && fallback.matchingLines == [17_000], "dense log output falls back to a full projection without losing line mapping")
     }
 
     private static func verifyManualFinderNamespace() {
@@ -53,5 +100,15 @@ extension MaintenanceSmoke {
         let stale = DesktopResourceSearchInventory.KeyboardSelection(rows: [pod], name: "api", highlighted: service.reference)
         check(stale.active?.reference == pod.reference && stale.exactMatchCount == 0,
               "a stale highlight falls back to the first partial result when no exact match exists")
+
+        let partialDeployment = row(.deployments, "00-api-canary", in: "prod")
+        let parts = [DesktopResourceSearchInventory([service]), .init([partialDeployment, prodDeployment]),
+                     .init([pod]), .init([devDeployment])]
+        let merged = DesktopResourceSearchInventory.groups(in: parts, name: " API ", labels: []).flatMap(\.rows)
+        check(merged.map(\.reference) == [pod, devDeployment, prodDeployment, partialDeployment, service].map(\.reference),
+              "progressively indexed namespaces retain type order and exact-name ordering across parts")
+        let selection = DesktopResourceSearchInventory.KeyboardSelection(rows: merged, name: "api", highlighted: nil)
+        check(selection.active?.reference == devDeployment.reference && selection.exactMatchCount == 3,
+              "results from separate scope indexes preserve global exact keyboard selection")
     }
 }

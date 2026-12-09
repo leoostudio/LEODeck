@@ -19,6 +19,7 @@ struct ConsoleTextView: NSViewRepresentable {
     var selectionChanged: ((Selection?) -> Void)? = nil
     var citationID: UUID? = nil
     var citationRanges: [NSRange] = []
+    var logPosition: PodLogBufferPosition? = nil
     var restoreScrollOrigin: CGPoint? = nil
     var saveScrollOrigin: ((CGPoint) -> Void)? = nil
     var scrolledAway: (() -> Void)?
@@ -77,46 +78,81 @@ struct ConsoleTextView: NSViewRepresentable {
             if wraps { view.setFrameSize(NSSize(width: scroll.contentSize.width, height: view.frame.height)) }
         }
 
-        let changed = coordinator.text != text
+        let searchChanged = coordinator.search != search
+        let citationChanged = coordinator.citationID != citationID
+        let previous = coordinator.text
+        let source = text as NSString
+        let changed = coordinator.logPosition != logPosition || !source.isEqual(to: previous)
         let colorsChanged = coordinator.colorMode != colorMode || (colorMode != .plain && coordinator.scheme != scheme)
+        var highlightStart = 0
         if changed || colorsChanged {
-            let previous = coordinator.text
-            let source = text as NSString
             let oldLength = (previous as NSString).length
-            let appending = changed && !previous.isEmpty && text.hasPrefix(previous)
+            let edit = changed ? logEdit(from: coordinator.logPosition, oldLength: oldLength, newLength: source.length) : nil
+            let appending = edit == nil && changed && !previous.isEmpty
+                && source.range(of: previous, options: [.literal, .anchored]).location == 0
             let origin = scroll.contentView.bounds.origin
+            let keepScrollPosition = changed && !followsTail && !searchChanged && !citationChanged
+                && coordinator.jump == jump && coordinator.nextMatch == nextMatch
+            let anchor = edit.flatMap { edit in
+                edit.removed > 0 && keepScrollPosition ? scrollAnchor(in: view, origin: origin, keeping: edit.kept) : nil
+            }
+            let selection = edit.flatMap { retainedSelection(view.selectedRanges, in: $0.kept) }
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
                 .foregroundColor: NSColor.labelColor
             ]
             if let storage = view.textStorage {
+                // Separate the deletion so TextKit keeps temporary highlights in the retained text.
+                if let edit, edit.removed > 0 { storage.deleteCharacters(in: NSRange(location: 0, length: edit.removed)) }
                 storage.beginEditing()
-                if appending {
+                if let edit {
+                    storage.replaceCharacters(in: NSRange(location: edit.kept.length, length: oldLength - NSMaxRange(edit.kept)),
+                                              with: NSAttributedString(string: source.substring(from: edit.kept.length), attributes: attributes))
+                } else if appending {
                     storage.append(NSAttributedString(string: source.substring(from: oldLength), attributes: attributes))
                 } else if changed {
                     storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
                 }
                 if colorsChanged || colorMode != .plain {
-                    let boundary = appending && !colorsChanged && oldLength < source.length
-                        ? source.lineRange(for: NSRange(location: oldLength, length: 0)).location : 0
+                    var boundary = 0
+                    if !colorsChanged {
+                        boundary = edit?.kept.length ?? 0
+                        if appending && oldLength < source.length {
+                            boundary = source.lineRange(for: NSRange(location: oldLength, length: 0)).location
+                        }
+                    }
                     colorLogs(source, storage: storage, from: boundary)
                 }
                 storage.endEditing()
             }
-            if changed && !appending && !followsTail && coordinator.jump == jump {
+            if let selection, view.selectedRanges != selection { view.selectedRanges = selection }
+            if let anchor, let edit {
+                restore(anchor, in: view, scroll: scroll, removed: edit.removed)
+            } else if keepScrollPosition && !appending {
                 scroll.contentView.scroll(to: origin)
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
+            if let edit {
+                if coordinator.match.location >= edit.removed && NSMaxRange(coordinator.match) <= NSMaxRange(edit.kept) {
+                    coordinator.match.location -= edit.removed
+                } else {
+                    coordinator.match = NSRange(location: 0, length: 0)
+                }
+                if !searchChanged && coordinator.citationRanges.isEmpty && citationRanges.isEmpty && !search.contains(where: \.isNewline) {
+                    highlightStart = edit.kept.length
+                }
+            }
             coordinator.text = text
+            coordinator.logPosition = logPosition
             coordinator.colorMode = colorMode
             coordinator.scheme = scheme
         }
-        let searchChanged = coordinator.search != search
-        let citationChanged = coordinator.citationID != citationID
         if changed || searchChanged || coordinator.citationRanges != citationRanges {
+            if !coordinator.search.isEmpty || !search.isEmpty || !coordinator.citationRanges.isEmpty || !citationRanges.isEmpty {
+                highlight(search, in: view, from: highlightStart)
+            }
             coordinator.search = search
             coordinator.citationRanges = citationRanges
-            highlight(search, in: view)
         }
         coordinator.citationID = citationID
         if firstUpdate, let origin = restoreScrollOrigin, !followsTail {
@@ -149,6 +185,55 @@ struct ConsoleTextView: NSViewRepresentable {
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         coordinator.saveScrollOrigin?(scroll.contentView.bounds.origin)
+    }
+
+    private func logEdit(from previous: PodLogBufferPosition?, oldLength: Int, newLength: Int) -> (removed: Int, kept: NSRange)? {
+        guard let previous, let logPosition, previous.id == logPosition.id, previous.completeLength <= oldLength else { return nil }
+        let removed = logPosition.start - previous.start
+        let kept = previous.completeLength - removed
+        guard removed >= 0, kept > 0, kept <= logPosition.completeLength, kept <= newLength else { return nil }
+        return (removed, NSRange(location: removed, length: kept))
+    }
+
+    private func retainedSelection(_ ranges: [NSValue], in retained: NSRange) -> [NSValue]? {
+        guard ranges.contains(where: { $0.rangeValue.length > 0 }) else { return nil }
+        let kept = ranges.compactMap { selected -> NSValue? in
+            let overlap = NSIntersectionRange(selected.rangeValue, retained)
+            guard overlap.length > 0 else { return nil }
+            return NSValue(range: NSRange(location: overlap.location - retained.location, length: overlap.length))
+        }
+        return kept.isEmpty ? [NSValue(range: NSRange(location: 0, length: 0))] : kept
+    }
+
+    private struct ScrollAnchor {
+        let character: Int
+        let offset: CGFloat
+        let x: CGFloat
+    }
+
+    private func scrollAnchor(in view: NSTextView, origin: NSPoint, keeping range: NSRange) -> ScrollAnchor? {
+        guard let layout = view.layoutManager, let container = view.textContainer else { return nil }
+        let y = origin.y - view.textContainerOrigin.y
+        let glyph = layout.glyphIndex(for: NSPoint(x: 0, y: max(0, y)), in: container)
+        guard glyph < layout.numberOfGlyphs else { return nil }
+        let character = layout.characterIndexForGlyph(at: glyph)
+        guard character < NSMaxRange(range) else { return nil }
+        if character < range.location { return .init(character: range.location, offset: 0, x: origin.x) }
+        let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        return .init(character: character, offset: y - rect.minY, x: origin.x)
+    }
+
+    private func restore(_ anchor: ScrollAnchor, in view: NSTextView, scroll: NSScrollView, removed: Int) {
+        guard let layout = view.layoutManager else { return }
+        let character = anchor.character - removed
+        layout.ensureLayout(forCharacterRange: NSRange(location: character, length: 1))
+        let glyph = layout.glyphIndexForCharacter(at: character)
+        let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let clip = scroll.contentView
+        let destination = CGRect(x: anchor.x, y: rect.minY + view.textContainerOrigin.y + anchor.offset,
+                                 width: clip.bounds.width, height: clip.bounds.height)
+        clip.scroll(to: clip.constrainBoundsRect(destination).origin)
+        scroll.reflectScrolledClipView(clip)
     }
 
     private func colorLogs(_ source: NSString, storage: NSTextStorage, from start: Int) {
@@ -190,12 +275,13 @@ struct ConsoleTextView: NSViewRepresentable {
         return match
     }
 
-    private func highlight(_ search: String, in view: NSTextView) {
+    private func highlight(_ search: String, in view: NSTextView, from start: Int) {
         guard let layout = view.layoutManager else { return }
         let source = view.string as NSString
-        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: source.length))
+        let start = min(start, source.length)
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: start, length: source.length - start))
         if !search.isEmpty {
-            var offset = 0
+            var offset = start
             while offset < source.length {
                 let match = source.range(of: search, options: [.caseInsensitive, .diacriticInsensitive],
                                          range: NSRange(location: offset, length: source.length - offset))
@@ -213,6 +299,7 @@ struct ConsoleTextView: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var text = ""
+        var logPosition: PodLogBufferPosition?
         var colorMode = PodLogColorMode.plain
         var scheme: ColorScheme?
         var search = ""

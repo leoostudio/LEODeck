@@ -415,6 +415,7 @@ struct DesktopBatchOutline {
 struct DesktopEventDetail: Sendable {
     let target: DesktopResourceReference?
     let targetName: String
+    let reason: String?
     private(set) var message: String
     let lastObserved: Date?
     let count: Int?
@@ -442,6 +443,7 @@ struct DesktopEventDetail: Sendable {
         } else {
             target = nil
         }
+        reason = object["reason"] as? String
         message = object["message"] as? String ?? object["note"] as? String ?? ""
         self.lastObserved = lastObserved
         let series = object["series"] as? [String: Any]
@@ -655,6 +657,8 @@ enum DesktopWorkloadDetails: Sendable {
         let lastSuccessful: Date?
         let successfulHistoryLimit: Int
         let failedHistoryLimit: Int
+        let startingDeadline: Int?
+        let historyTTL: Int?
     }
 
     case deployment(Rollout)
@@ -693,11 +697,15 @@ enum DesktopWorkloadDetails: Sendable {
                 failureMessage: (failure?["message"] as? String)?.trimmed,
                 failureTarget: conditions.contains { $0["type"] as? String == "FailureTarget" }))
         case .cronjobs:
+            let template = spec["jobTemplate"] as? [String: Any]
+            let jobSpec = template?["spec"] as? [String: Any]
             self = .cronJob(.init(active: (status["active"] as? [[String: Any]])?.count,
                 concurrencyPolicy: spec["concurrencyPolicy"] as? String,
                 lastSuccessful: DesktopCronJobTiming.timestamp(status["lastSuccessfulTime"] as? String),
                 successfulHistoryLimit: spec["successfulJobsHistoryLimit"] as? Int ?? 3,
-                failedHistoryLimit: spec["failedJobsHistoryLimit"] as? Int ?? 1))
+                failedHistoryLimit: spec["failedJobsHistoryLimit"] as? Int ?? 1,
+                startingDeadline: spec["startingDeadlineSeconds"] as? Int,
+                historyTTL: jobSpec?["ttlSecondsAfterFinished"] as? Int))
         default:
             return nil
         }
@@ -741,6 +749,63 @@ struct DesktopNodeStatus: Sendable {
     }
 }
 
+struct DesktopServiceDetails: Sendable {
+    enum Kind: String, CaseIterable, Identifiable, Sendable {
+        case clusterIP = "ClusterIP"
+        case loadBalancer = "LoadBalancer"
+        case nodePort = "NodePort"
+        case headless = "Headless"
+        case externalName = "ExternalName"
+
+        var id: Self { self }
+    }
+
+    struct Port: Sendable {
+        let name: String?
+        let number: Int
+        let target: String
+        let protocolName: String
+        let nodePort: Int?
+
+        init?(_ spec: [String: Any]) {
+            guard let number = spec["port"] as? Int else { return nil }
+            self.number = number
+            name = (spec["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            target = spec["targetPort"] as? String ?? (spec["targetPort"] as? Int ?? number).description
+            protocolName = spec["protocol"] as? String ?? "TCP"
+            nodePort = spec["nodePort"] as? Int
+        }
+    }
+
+    let type: String
+    let clusterIPs: [String]
+    let externalIPs: [String]
+    let loadBalancerAddresses: [String]
+    let externalName: String?
+    let ports: [Port]
+
+    var kind: Kind? { clusterIPs.first == "None" && type == "ClusterIP" ? .headless : Kind(rawValue: type) }
+    var displayType: String { kind?.rawValue ?? type }
+    var waitsForLoadBalancer: Bool { kind == .loadBalancer && loadBalancerAddresses.isEmpty }
+    var searchableAddresses: [String] {
+        clusterIPs.filter { $0 != "None" } + externalIPs + loadBalancerAddresses + [externalName].compactMap { $0 }
+    }
+
+    init(spec: [String: Any], status: [String: Any]) {
+        type = spec["type"] as? String ?? "ClusterIP"
+        let primaryIP = spec["clusterIP"] as? String
+        clusterIPs = (spec["clusterIPs"] as? [String] ?? [primaryIP].compactMap { $0 }).filter { !$0.isEmpty }
+        externalIPs = (spec["externalIPs"] as? [String] ?? []).filter { !$0.isEmpty }
+        let loadBalancer = status["loadBalancer"] as? [String: Any]
+        let ingress = loadBalancer?["ingress"] as? [[String: Any]] ?? []
+        var seen: Set<String> = []
+        loadBalancerAddresses = ingress.flatMap { [$0["hostname"] as? String, $0["ip"] as? String].compactMap { $0 } }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        externalName = (spec["externalName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        ports = (spec["ports"] as? [[String: Any]] ?? []).compactMap(Port.init)
+    }
+}
+
 struct DesktopResourceRow: Identifiable, Sendable {
     let reference: DesktopResourceReference
     let resourceVersion: String?
@@ -767,6 +832,12 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var restarts = 0
     var cronTiming: DesktopCronJobTiming?
     var tableFields: [String: String] = [:]
+    var pvc: DesktopPVCStorage?
+    var pvcVolumes: [DesktopPodPVCVolume] = []
+    var ingress: IngressConfiguration?
+    var ingressAddresses: [String] = []
+    var service: DesktopServiceDetails?
+    var servicePorts: [String] = []
     var eventDetail: DesktopEventDetail?
     var workloadProgress: DesktopWorkloadProgress?
     var workloadDetails: DesktopWorkloadDetails?
@@ -826,11 +897,16 @@ struct DesktopResourceRow: Identifiable, Sendable {
         summary.reportedStatus = presentationStatus
         summary.reportedPodPhase = podPhase
         summary.reportedSchedulingBlocked = podSchedulingBlocked
+        summary.pvcVolumes = pvcVolumes
         summary.owner = owner
         summary.controllerOwner = controllerOwner
         summary.hasUnresolvedController = hasUnresolvedController
         summary.configurationReferences = configurationReferences
         summary.serviceSelector = serviceSelector
+        summary.ingress = ingress
+        summary.ingressAddresses = ingressAddresses
+        summary.service = service
+        summary.servicePorts = servicePorts
         summary.node = node
         summary.nodeStatus = nodeStatus
         summary.ready = ready
@@ -942,9 +1018,27 @@ struct DesktopResourceRow: Identifiable, Sendable {
             }
         }
         if kind.group == .access { access = DesktopRBACDetails(object, source: reference) }
-        if kind == .services { serviceSelector = spec["selector"] as? [String: String] ?? [:] }
+        if kind == .services {
+            service = DesktopServiceDetails(spec: spec, status: state)
+            serviceSelector = spec["selector"] as? [String: String] ?? [:]
+            servicePorts = (spec["ports"] as? [[String: Any]] ?? []).flatMap { port in
+                let name = (port["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let number = (port["port"] as? Int).map { String($0) }
+                return [name, number].compactMap { $0 }
+            }
+        }
+        if kind == .ingresses {
+            ingress = IngressConfiguration(spec: spec)
+            let loadBalancer = state["loadBalancer"] as? [String: Any]
+            ingressAddresses = (loadBalancer?["ingress"] as? [[String: Any]] ?? []).compactMap { entry in
+                if let hostname = entry["hostname"] as? String, !hostname.isEmpty { return hostname }
+                return entry["ip"] as? String
+            }.filter { !$0.isEmpty }
+        }
+        if kind == .persistentvolumeclaims { pvc = .init(spec: spec, status: state, metadata: metadata) }
         if kind == .pods {
             configurationReferences = Self.configurationReferences(in: spec, namespace: namespace)
+            pvcVolumes = DesktopPodPVCVolume.read(from: spec, podName: name)
             if let resources = spec["resources"] as? [String: [String: String]] {
                 podResources = Self.computeResources(resources)
             }
@@ -1177,8 +1271,124 @@ struct DesktopPodGroup: Identifiable {
     let members: Members
     let revisions: [Revision]
     let deploymentOwnershipUnknown: Bool
+    private let ownershipsByNamespace: [String: [String: Set<OwnershipRevision>]]
 
     var id: DesktopResourceReference { owner }
+
+    var compactOwnerNames: [String] {
+        let names = ownershipsByNamespace[owner.namespace] ?? [:]
+        return Self.compactNames(for: owner.name, among: Set(names.keys))
+    }
+
+    private static func compactNames(for name: String, among names: Set<String>) -> [String] {
+        let peers = names.subtracting([name])
+        let indices = Array(name.indices) + [name.endIndex]
+        let offsets = indices.indices.dropLast()
+        let separators = "-."
+        let startsWord: (Int) -> Bool = { $0 == 0 || separators.contains(name[indices[$0 - 1]]) }
+        let starts = offsets.filter(startsWord) + offsets.filter { !startsWord($0) }
+
+        // Try whole-word starts before searching within a word, such as for a numeric suffix.
+        return stride(from: min(5, offsets.count), through: 3, by: -1).flatMap { length -> [String] in
+            for start in starts where start + length <= offsets.count {
+                let end = start + length
+                let fragment = name[indices[start]..<indices[end]]
+                guard let first = fragment.first, let last = fragment.last,
+                      !separators.contains(first), !separators.contains(last) else { continue }
+                if start == 0, !peers.contains(where: { $0.hasPrefix(fragment) }) {
+                    return [String(fragment) + (end == offsets.count ? "" : "…")]
+                }
+                if end == offsets.count, !peers.contains(where: { $0.hasSuffix(fragment) }) {
+                    return ["…" + fragment]
+                }
+                if start > 0, end < offsets.count, !peers.contains(where: { $0.contains(fragment) }) {
+                    return ["…" + fragment + "…", "…" + fragment]
+                }
+            }
+            return []
+        }
+    }
+
+    enum OwnershipRevision: Hashable {
+        case number(Int), replicaSet(String), none
+
+        var number: Int? {
+            if case .number(let number) = self { return number }
+            return nil
+        }
+    }
+
+    static func ownershipRevision(for pod: DesktopResourceRow, workload: DesktopResourceReference?,
+                                  replicaSets: [DesktopResourceReference: ReplicaSetInfo]) -> OwnershipRevision {
+        guard workload?.kind == .deployments, let replica = pod.controllerOwner,
+              replica.kind == .replicasets else { return .none }
+        if let info = replicaSets[replica], info.deployment == workload, let number = info.revision {
+            return .number(number)
+        }
+        return .replicaSet(replica.name)
+    }
+
+    func compactOwnershipPaths(showsNamespace: Bool, revision: OwnershipRevision) -> (paths: [String], fallback: String) {
+        let abbreviatedNames = compactOwnerNames
+        let names = [owner.name] + abbreviatedNames
+        let fallbackName = Self.fallbackName(owner.name, abbreviated: abbreviatedNames)
+        let namespace = owner.namespace
+        guard showsNamespace else { return (names, fallbackName) }
+        let qualifiedNames = names.map { namespace + "/" + $0 }
+        guard namespace.count > 4 else { return (qualifiedNames, namespace + "/" + fallbackName) }
+
+        let ownNames = Set(names + [fallbackName])
+        let longNamespaces = ownershipsByNamespace.keys.filter { $0.count > 4 }.sorted()
+        var conflicts: [String: Set<String>] = [:]
+        for otherNamespace in longNamespaces where otherNamespace != namespace && otherNamespace.first == namespace.first {
+            let workloads = ownershipsByNamespace[otherNamespace] ?? [:]
+            let peerNames = Set(workloads.keys)
+            for (name, revisions) in workloads where revisions.contains(revision) {
+                let abbreviated = Self.compactNames(for: name, among: peerNames)
+                let matches = ownNames.intersection([name, Self.fallbackName(name, abbreviated: abbreviated)] + abbreviated)
+                for match in matches { conflicts[match, default: []].insert(otherNamespace) }
+            }
+        }
+        let fragments = conflicts.isEmpty ? [:] : Self.namespaceFragments(for: namespace, among: longNamespaces)
+        func qualified(_ name: String, length: Int) -> String {
+            let prefix = String(namespace.prefix(length))
+            if conflicts[name]?.contains(where: { $0.hasPrefix(prefix) }) == true {
+                return (fragments[length] ?? namespace) + "/" + name
+            }
+            return prefix + "…/" + name
+        }
+        let paths = qualifiedNames + [3, 2, 1].flatMap { length in names.map { qualified($0, length: length) } }
+        return (paths, qualified(fallbackName, length: 1))
+    }
+
+    private static func fallbackName(_ name: String, abbreviated: [String]) -> String {
+        abbreviated.last ?? String(name.prefix(3)) + (name.count > 3 ? "…" : "")
+    }
+
+    private static func namespaceFragments(for namespace: String, among namespaces: [String]) -> [Int: String] {
+        // Prefer characters after the shared prefix, then try other real fragments for uniqueness.
+        let sharedLengths = namespaces.indices.map { index in
+            let name = namespaces[index]
+            let previous = index > 0 ? name.commonPrefix(with: namespaces[index - 1]).count : 0
+            let next = index + 1 < namespaces.count ? name.commonPrefix(with: namespaces[index + 1]).count : 0
+            return max(previous, next)
+        }
+        return [1, 2, 3].reduce(into: [:]) { result, length in
+            var used: Set<String> = []
+            for (name, sharedLength) in zip(namespaces, sharedLengths) {
+                let characters = Array(name)
+                let last = characters.count - length
+                let start = min(sharedLength, last)
+                let offsets = Array(start...last) + Array(0..<start)
+                for offset in offsets {
+                    let fragment = characters[offset..<(offset + length)]
+                    guard fragment.first != "-", fragment.last != "-", used.insert(String(fragment)).inserted else { continue }
+                    if name == namespace { result[length] = "…" + String(fragment) }
+                    break
+                }
+            }
+        }
+    }
 
     struct ReplicaSetInfo: Equatable {
         let deployment: DesktopResourceReference?
@@ -1359,6 +1569,11 @@ struct DesktopPodGroup: Identifiable {
                          replicaSets: [DesktopResourceReference: ReplicaSetInfo]) -> [Section] {
         let groupOwner: (DesktopResourceRow) -> DesktopResourceReference? = { owner(for: $0, replicaSets: replicaSets) }
         let inventory = Dictionary(grouping: all, by: groupOwner)
+        let ownershipsByNamespace = inventory.reduce(into: [String: [String: Set<OwnershipRevision>]]()) { ownerships, entry in
+            guard let owner = entry.key else { return }
+            let revisions = Set(entry.value.map { ownershipRevision(for: $0, workload: owner, replicaSets: replicaSets) })
+            ownerships[owner.namespace, default: [:]][owner.name, default: []].formUnion(revisions)
+        }
         let visibleWithOwners = visible.map { ($0, groupOwner($0)) }
         let visibleByOwner = Dictionary(grouping: visibleWithOwners, by: \.1)
         var categories: [Category: [Item]] = [:]
@@ -1374,7 +1589,8 @@ struct DesktopPodGroup: Identifiable {
             let revisions = owner.kind == .deployments ? revisions(visible: pods, all: allPods, replicaSets: replicaSets) : []
             let unknown = owner.kind == .replicasets && (replicaSets[owner]?.deploymentOwnershipUnknown ?? true)
             let group = DesktopPodGroup(owner: owner, members: .init(visible: pods, all: allPods), revisions: revisions,
-                                        deploymentOwnershipUnknown: unknown)
+                                        deploymentOwnershipUnknown: unknown,
+                                        ownershipsByNamespace: ownershipsByNamespace)
             categories[Category(owner.kind), default: []].append(.group(group))
         }
         return Category.allCases.compactMap { kind in

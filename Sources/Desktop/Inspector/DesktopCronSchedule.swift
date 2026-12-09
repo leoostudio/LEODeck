@@ -30,20 +30,70 @@ struct DesktopCronJobTiming: Sendable {
         schedule = DesktopCronSchedule(self.expression)
     }
 
+    func replacingExpression(_ expression: String, suspended: Bool? = nil) -> Self {
+        .init(expression: expression, timing: self, suspended: suspended ?? self.suspended)
+    }
+
+    private init(expression: String, timing: Self, suspended: Bool) {
+        self.expression = expression
+        schedule = DesktopCronSchedule(expression)
+        timeZoneName = timing.timeZoneName
+        lastScheduled = timing.lastScheduled
+        activeJobUIDs = timing.activeJobUIDs
+        created = timing.created
+        self.suspended = suspended
+    }
+
+    static func normalizedExpression(_ expression: String) -> String {
+        expression.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func isValidExpression(_ expression: String) -> Bool {
+        DesktopCronSchedule(normalizedExpression(expression)) != nil
+    }
+
+    func upcoming(after now: Date, limit: Int) -> [Date] {
+        var cursor = now
+        var dates: [Date] = []
+        for _ in 0..<max(0, limit) {
+            guard let next = prediction(after: cursor).date, next > cursor else { break }
+            dates.append(next)
+            cursor = next
+        }
+        return dates
+    }
+
     var cadenceDescription: String {
+        cadenceDescription(language: .english)
+    }
+
+    func cadenceDescription(language: StudioLanguage) -> String {
         let fields = expression.split(separator: " ")
-        guard fields.count == 5, fields.suffix(3).allSatisfy({ $0 == "*" }) else { return expression }
+        guard fields.count == 5, fields[2] == "*", fields[3] == "*" else { return expression }
+        if fields.allSatisfy({ $0 == "*" }) { return studioText("每分钟", language: language) }
+        if let weekday = Int(fields[4]), (0...6).contains(weekday),
+           let minute = Int(fields[0]), (0...59).contains(minute), let hour = Int(fields[1]), (0...23).contains(hour) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = language.locale
+            let localizedDay = calendar.weekdaySymbols[weekday]
+            let time = String(format: "%02d:%02d", hour, minute)
+            return studioText("每逢 \(localizedDay) \(time)", language: language)
+        }
+        guard fields[4] == "*" else { return expression }
         if fields[0].hasPrefix("*/"), fields[1] == "*", let minutes = Int(fields[0].dropFirst(2)),
            (1...59).contains(minutes), 60.isMultiple(of: minutes) {
-            return studioText("每 \(minutes.formatted()) 分钟", language: .english)
+            return studioText("每 \(minutes.formatted()) 分钟", language: language)
         }
         if fields[0] == "0", fields[1].hasPrefix("*/"), let hours = Int(fields[1].dropFirst(2)),
            (1...23).contains(hours), 24.isMultiple(of: hours) {
-            return studioText("每 \(hours.formatted()) 小时", language: .english)
+            return studioText("每 \(hours.formatted()) 小时", language: language)
+        }
+        if fields[1] == "*", let minute = Int(fields[0]), (0...59).contains(minute) {
+            return studioText("每小时第 \(minute) 分钟", language: language)
         }
         if let minute = Int(fields[0]), let hour = Int(fields[1]), (0...59).contains(minute), (0...23).contains(hour) {
             let time = String(format: "%02d:%02d", hour, minute)
-            return studioText("每天 \(time)", language: .english)
+            return studioText("每天 \(time)", language: language)
         }
         return expression
     }

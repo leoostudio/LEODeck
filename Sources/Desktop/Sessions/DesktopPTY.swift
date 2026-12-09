@@ -247,6 +247,63 @@ final class DesktopPTY: @unchecked Sendable {
     }
 }
 
+final class DesktopTerminalOutput: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "LEOStudio.terminal.output", qos: .userInitiated)
+    private let publish: @MainActor @Sendable (DesktopTerminalScreen.Display) -> Void
+    private var screen = DesktopTerminalScreen()
+    private var needsRender = false
+    private var renderPending = false
+    private var finished = false
+
+    init(columns: Int, rows: Int, publish: @escaping @MainActor @Sendable (DesktopTerminalScreen.Display) -> Void) {
+        self.publish = publish
+        screen.resize(columns: columns, rows: rows)
+    }
+
+    func receive(_ bytes: Data) {
+        // The PTY reader waits for parsing here, so bursts cannot build up a second raw output buffer.
+        queue.sync {
+            screen.receive(bytes)
+            needsRender = true
+            scheduleRender()
+        }
+    }
+
+    func resize(columns: Int, rows: Int) {
+        queue.async { self.screen.resize(columns: columns, rows: rows) }
+    }
+
+    func finish(_ didExit: @escaping @MainActor @Sendable () -> Void) {
+        queue.async {
+            self.finished = true
+            // Deliver the last parsed bytes before the session handles process exit or restarts.
+            let finalDisplay = self.needsRender ? self.screen.display : nil
+            DispatchQueue.main.async {
+                if let finalDisplay { self.publish(finalDisplay) }
+                didExit()
+            }
+        }
+    }
+
+    private func scheduleRender() {
+        guard needsRender, !renderPending, !finished else { return }
+        renderPending = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(16)) {
+            guard !self.finished else { return }
+            self.needsRender = false
+            let display = self.screen.display
+            DispatchQueue.main.async {
+                self.publish(display)
+                // Keep at most one regular display queued while the main thread is busy.
+                self.queue.async {
+                    self.renderPending = false
+                    self.scheduleRender()
+                }
+            }
+        }
+    }
+}
+
 struct DesktopTerminalScreen {
     enum Color: Equatable, Sendable {
         case indexed(UInt8)

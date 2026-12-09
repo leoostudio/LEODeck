@@ -1,7 +1,7 @@
 import SwiftUI
 
 private enum PulseSection: String, Identifiable {
-    case nodes, pods, jobs, events, nodeMetrics, deployments, statefulsets, daemonsets, cronjobs
+    case nodes, pods, jobs, events, nodeMetrics, podMetrics, deployments, statefulsets, daemonsets, cronjobs
 
     static let headlines: [Self] = [.nodes, .pods, .jobs, .events]
     static let workloads: [Self] = [.deployments, .statefulsets, .daemonsets]
@@ -13,12 +13,17 @@ private enum PulseSection: String, Identifiable {
         case .nodes: studioText("节点")
         case .events: studioText("告警事件")
         case .nodeMetrics: studioText("节点资源")
+        case .podMetrics: studioText("Pod 资源")
         default: kind.title
         }
     }
 
     func access(in namespace: DesktopNamespace) -> DesktopInventoryAccess.Scope {
-        self == .nodeMetrics ? .init(resource: .nodeMetrics, namespace: .all) : .list(kind, namespace: namespace)
+        switch self {
+        case .nodeMetrics: .init(resource: .nodeMetrics, namespace: .all)
+        case .podMetrics: .init(resource: .podMetrics, namespace: namespace)
+        default: .list(kind, namespace: namespace)
+        }
     }
 
     func rows(_ rows: [DesktopResourceRow], at now: Date) -> [DesktopResourceRow] {
@@ -122,6 +127,7 @@ private struct PulseResult: Sendable {
     var ticket: DesktopInventoryAccess.Ticket
     var rows: [DesktopResourceRow] = []
     var samples: [PulseNodeMetric] = []
+    var podMetrics: [String: DesktopPodMetric] = [:]
     var updatedAt: Date?
     var error: String?
     var denial: DesktopAccessDenial?
@@ -140,10 +146,13 @@ struct DesktopPulse: View {
 
     @ObservedObject var workspace: DesktopWorkspace
     @Binding var scrollSection: String?
+    @Binding var commandFilter: CommandHistory.Filter
 
     @Environment(\.colorScheme) private var scheme
     @State private var results: [PulseSection: PulseResult] = [:]
     @State private var detail: Detail?
+    @State private var commandEntries: [CommandHistory.Entry] = []
+    @State private var commandHistoryIssue: String?
 
     private struct Plan: Equatable {
         let connection: DesktopConnection
@@ -161,6 +170,9 @@ struct DesktopPulse: View {
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var scope: DesktopPulseScope? { workspace.pulseScope }
+    private var commandContext: String? {
+        scope.flatMap { CommandHistory.Metadata.recordableContext($0.connection.context.name) }
+    }
     private var clusterPlan: Plan? { plan(for: scope.map { _ in .all }) }
     private var namespacePlan: Plan? { plan(for: scope?.namespace.map(DesktopNamespace.named)) }
 
@@ -174,10 +186,6 @@ struct DesktopPulse: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if let scope {
-                if let issue = workspace.inventoryAccess.authenticationIssue {
-                    Label(issue, systemImage: "lock.trianglebadge.exclamationmark")
-                        .font(.callout).foregroundStyle(palette.warning).textSelection(.enabled)
-                }
                 TimelineView(.periodic(from: .now, by: 15)) { timeline in
                     let now = max(timeline.date, .now)
                     if let detail, detail.scope == scope {
@@ -192,28 +200,51 @@ struct DesktopPulse: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopPulse")
-        .onChange(of: scope) { detail = nil }
+        .onChange(of: scope) {
+            detail = nil
+            if commandFilter.context != commandContext { commandFilter.context = nil }
+        }
         .onChange(of: workspace.pulseHomeRevision) { detail = nil }
         .task(id: clusterPlan) { [plan = clusterPlan] in
-            if let plan { await load(plan, primary: [.nodes], secondary: [.nodeMetrics]) }
+            if let plan { await load(plan, sections: [.nodes, .nodeMetrics], concurrency: 2) }
         }
         .task(id: namespacePlan) { [plan = namespacePlan] in
-            if let plan { await load(plan, primary: [.pods, .jobs, .events], secondary: PulseSection.workloads + [.cronjobs]) }
+            if let plan {
+                await load(plan, sections: [.pods, .jobs, .events, .podMetrics] + PulseSection.workloads + [.cronjobs],
+                           concurrency: 4)
+            }
         }
+        .task { await observeCommandHistory() }
     }
 
     private var header: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(studioText("集群概览")).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                if let scope {
-                    Label(scope.connection.context.name + "  /  " + (scope.namespace ?? studioText("未选择单一命名空间")),
-                          systemImage: "server.rack")
-                        .font(.callout.monospaced()).foregroundStyle(palette.reference)
-                        .textSelection(.enabled).accessibilityIdentifier("desktopPulseScope")
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top) {
+                headerTitle
+                Spacer(minLength: 12)
+                headerControls
             }
-            Spacer()
+            VStack(alignment: .leading, spacing: 8) {
+                headerTitle
+                headerControls
+            }
+        }
+    }
+
+    private var headerTitle: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(studioText("集群概览")).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            if let scope {
+                Label(scope.connection.context.name + "  /  " + (scope.namespace ?? studioText("未选择单一命名空间")),
+                      systemImage: "server.rack")
+                    .font(.callout.monospaced()).foregroundStyle(palette.reference)
+                    .lineLimit(2).textSelection(.enabled).accessibilityIdentifier("desktopPulseScope")
+            }
+        }
+    }
+
+    private var headerControls: some View {
+        HStack(spacing: 10) {
             if scope != nil {
                 if workspace.readOnly {
                     Image(systemName: "lock").foregroundStyle(.secondary).help(studioText("只读模式"))
@@ -228,49 +259,179 @@ struct DesktopPulse: View {
         }
     }
 
-    private func dashboard(_ scope: DesktopPulseScope, now: Date) -> some View {
-        let issues = priorityIssues(in: scope, now: now)
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                overviewStatus(scope, issues: issues, now: now).id(Self.topSection)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 157), spacing: 10)], spacing: 10) {
-                    ForEach(PulseSection.headlines.filter { $0 == .nodes || scope.namespace != nil }) {
-                        headline($0, in: scope, now: now)
-                    }
-                }.id("headlines")
-                if scope.namespace == nil {
-                    panel {
-                        Label(studioText("选择一个命名空间"), systemImage: "square.grid.2x2")
-                            .font(.headline)
-                        Text(studioText("在工具栏选择单一命名空间以查看 Pods、Jobs 和告警。"))
-                            .font(.caption).foregroundStyle(palette.muted)
-                    }.id("namespace")
+    @ViewBuilder private func accessSummary(_ scope: DesktopPulseScope) -> some View {
+        let denied = [PulseSection.nodes, .pods, .jobs, .events, .nodeMetrics, .podMetrics]
+            .compactMap { result($0, in: scope) }
+            .filter { $0.denial == .forbidden }
+        if let issue = workspace.inventoryAccess.authenticationIssue {
+            panel(fill: palette.warning.opacity(0.10)) {
+                Label(studioText("集群认证失败"), systemImage: "lock.trianglebadge.exclamationmark")
+                    .font(.headline).foregroundStyle(palette.warning)
+                Text(issue).font(.caption).textSelection(.enabled)
+                Text(studioText("概览暂时无法刷新。本地命令统计仍然可用。"))
+                    .font(.caption).foregroundStyle(palette.muted)
+            }
+        } else if !denied.isEmpty {
+            let names = denied.map { accessTitle($0.access) }.joined(separator: "、")
+            panel(fill: palette.warning.opacity(0.10)) {
+                Label(studioText("概览部分可用"), systemImage: "exclamationmark.triangle")
+                    .font(.headline).foregroundStyle(palette.warning)
+                Text(studioText("当前身份无法读取 \(names)。其他可用模块仍会继续显示。"))
+                    .font(.caption)
+                Text(studioText("请检查当前 Context 和命名空间的 RBAC 权限。"))
+                    .font(.caption).foregroundStyle(palette.muted)
+            }
+        }
+    }
+
+    private func accessTitle(_ access: DesktopInventoryAccess.Scope) -> String {
+        let scope = access.namespace.name ?? studioText("整个 Context")
+        switch access.resource {
+        case .list(let kind): return "\(kind.title) · \(scope)"
+        case .podMetrics: return studioText("Pod 指标") + " · " + scope
+        case .nodeMetrics: return studioText("节点指标") + " · " + scope
+        }
+    }
+
+    private func commandActivity(now: Date) -> some View {
+        let context = commandContext
+        let filter = CommandHistory.Filter(range: commandFilter.range,
+            context: commandFilter.context == context ? context : nil, includeBackground: commandFilter.includeBackground)
+        let entries = commandEntries.filter { filter.contains($0, ending: now) }
+        let failures = entries.count { $0.status.isError }
+        let successes = entries.filter { $0.status == .success }.map(\.duration)
+        let toolCounts = Dictionary(grouping: entries, by: commandTool).mapValues(\.count)
+        let tools = toolCounts.keys.sorted { lhs, rhs in
+            let left = toolCounts[lhs, default: 0], right = toolCounts[rhs, default: 0]
+            return left == right ? lhs < rhs : left > right
+        }
+        return panel {
+            HStack {
+                Label(studioText("本地工具命令"), systemImage: "terminal")
+                    .font(.headline).foregroundStyle(palette.configuration)
+                Spacer(minLength: 4)
+                Button(studioText("查看记录")) { workspace.openCommandHistory(filter: filter) }
+                    .buttonStyle(.link).font(.caption)
+            }
+            Text(studioText("由 LEO Deck 在本机发起")).font(.caption).foregroundStyle(palette.muted)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { commandControls(context: context) }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 5) { commandControls(context: context) }
+            }
+            if let commandHistoryIssue {
+                Label(commandHistoryIssue, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(palette.warning)
+            } else if entries.isEmpty {
+                Text(studioText("当前筛选范围内没有命令记录。"))
+                    .font(.caption).foregroundStyle(palette.muted)
+            } else {
+                DesktopPulseGrid(minimumColumnWidth: 118, columnOptions: [1, 3], spacing: 8) {
+                    commandMetric(studioText("命令总数"), entries.count.formatted())
+                    commandMetric(studioText("失败与超时"), failures.formatted(), tint: failures == 0 ? .primary : palette.critical)
+                    commandMetric(studioText("P95 耗时"), CommandHistory.p95(successes).map(durationText) ?? "—")
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 10) {
-                        resourceDistribution(scope, now: now).frame(minWidth: 340)
-                        priorities(issues, in: scope).frame(minWidth: 240)
-                    }
-                    VStack(alignment: .leading, spacing: 10) {
-                        resourceDistribution(scope, now: now)
-                        priorities(issues, in: scope)
-                    }
-                }.id("distribution")
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10, alignment: .top)], spacing: 10) {
-                    nodeResources(scope, now: now)
-                    if scope.namespace != nil {
-                        workloads(scope, now: now)
-                        schedules(scope, now: now)
-                    }
-                }.id("supporting")
+                Divider()
+                ForEach(tools, id: \.self) { tool in
+                    infoRow(tool, value: toolCounts[tool, default: 0].formatted())
+                }
+            }
+        }
+        .accessibilityIdentifier("pulseCommandActivity")
+    }
+
+    @ViewBuilder private func commandControls(context: String?) -> some View {
+        if let context {
+            Picker(studioText("命令范围"), selection: $commandFilter.context) {
+                Text(studioText("本机全部")).tag(nil as String?)
+                Text(studioText("当前 Context")).tag(Optional(context))
+            }.labelsHidden().pickerStyle(.menu)
+        }
+        Picker(studioText("统计时间范围"), selection: $commandFilter.range) {
+            ForEach([CommandHistory.Range.day, .sixHours]) { Text($0.title).tag($0) }
+        }.labelsHidden().pickerStyle(.menu)
+        Toggle(studioText("含后台"), isOn: $commandFilter.includeBackground).toggleStyle(.checkbox)
+    }
+
+    private func commandTool(_ entry: CommandHistory.Entry) -> String {
+        switch entry.metadata.summary.split(separator: " ", maxSplits: 1).first {
+        case "kubectl": "kubectl"
+        case "helm": "Helm"
+        case "docker": "Docker"
+        case "aws": "AWS CLI"
+        case "lsof": "lsof"
+        default: studioText("其他工具")
+        }
+    }
+
+    private func commandMetric(_ title: String, _ value: String, tint: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold)).foregroundStyle(tint).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(palette.well, in: .rect(cornerRadius: 6))
+    }
+
+    private func durationText(_ value: TimeInterval) -> String {
+        if value < 1 { return "\((value * 1000).formatted(.number.precision(.fractionLength(0)))) ms" }
+        return "\(value.formatted(.number.precision(.fractionLength(1)))) s"
+    }
+
+    private func dashboard(_ scope: DesktopPulseScope, now: Date) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                liveSections(scope, now: now)
+                commandActivity(now: now).id("command-activity")
             }
             .scrollTargetLayout()
+            .frame(maxWidth: 1440, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.bottom, 8)
         }
         .scrollPosition(id: $scrollSection, anchor: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private func liveSections(_ scope: DesktopPulseScope, now: Date) -> some View {
+        let issues = priorityIssues(in: scope, now: now)
+        overviewStatus(scope, issues: issues, now: now).id(Self.topSection)
+        accessSummary(scope)
+        DesktopPulseGrid(minimumColumnWidth: 176, columnOptions: [1, 2, 4]) {
+            ForEach(PulseSection.headlines.filter { $0 == .nodes || scope.namespace != nil }) {
+                headline($0, in: scope, now: now)
+            }
+        }.id("headlines")
+        DesktopPulseGrid(minimumColumnWidth: 300, columnOptions: [1, 2]) {
+            nodeResources(scope, now: now)
+            if scope.namespace != nil { podResources(scope, now: now) }
+        }.id("resources")
+        if scope.namespace == nil { namespacePrompt }
+        DesktopPulseGrid(minimumColumnWidth: 320, columnOptions: [1, 2]) {
+            resourceDistribution(scope, now: now)
+            priorities(issues, in: scope)
+        }.id("distribution")
+        if scope.namespace != nil {
+            DesktopPulseGrid(minimumColumnWidth: 320, columnOptions: [1, 2]) {
+                workloads(scope, now: now)
+                schedules(scope, now: now)
+            }.id("workloads")
+        }
+    }
+
+    private var namespacePrompt: some View {
+        panel {
+            Label(studioText("选择一个命名空间"), systemImage: "square.grid.2x2")
+                .font(.headline)
+            Text(studioText("在工具栏选择单一命名空间以查看 Pods、Jobs、告警和 Pod 资源使用。"))
+                .font(.caption).foregroundStyle(palette.muted)
+        }.id("namespace")
     }
 
     private func overviewStatus(_ scope: DesktopPulseScope, issues: [PulseIssue], now: Date) -> some View {
-        let limited = [PulseSection.nodes, .pods, .jobs].filter { section in
+        let sections: [PulseSection] = scope.namespace == nil ? [.nodes] : [.nodes, .pods, .jobs]
+        let limited = sections.filter { section in
             guard let result = result(section, in: scope), isFresh(result, now: now) else { return true }
             return result.rows.contains { section.bucket($0) == .unknown }
         }
@@ -283,7 +444,8 @@ struct DesktopPulse: View {
         }
         let color = palette.color(for: severity)
         return panel(fill: color.opacity(0.075)) {
-            Label(title, systemImage: icon).font(.headline).foregroundStyle(color)
+            Label(scope.namespace == nil ? studioText("节点 · \(title)") : title, systemImage: icon)
+                .font(.headline).foregroundStyle(color)
             if !issues.isEmpty {
                 let summaries = [PulseSection.nodes, .pods, .jobs].compactMap { section -> String? in
                     let count = issues.count(where: { $0.section == section })
@@ -391,7 +553,8 @@ struct DesktopPulse: View {
             .frame(height: 8).accessibilityHidden(true)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { legend(buckets, counts: counts) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 79), alignment: .leading)], alignment: .leading) {
+                    .fixedSize(horizontal: true, vertical: false)
+                DesktopPulseGrid(minimumColumnWidth: 128, columnOptions: [1, 2, 3, 4], spacing: 6) {
                     legend(buckets, counts: counts)
                 }
             }
@@ -412,7 +575,9 @@ struct DesktopPulse: View {
                 Capsule().fill(bucket.color(palette)).frame(width: 3, height: 12).accessibilityHidden(true)
                 Text(bucket.title)
                 Text(counts[bucket, default: 0].formatted()).monospacedDigit()
-            }.font(.caption).fixedSize()
+            }
+            .font(.caption).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -505,6 +670,33 @@ struct DesktopPulse: View {
         }
     }
 
+    private func podResources(_ scope: DesktopPulseScope, now: Date) -> some View {
+        let value = result(.podMetrics, in: scope)
+        let pods = result(.pods, in: scope).flatMap { isFresh($0, now: now) ? $0.rows : nil }
+        return panel {
+            Text(studioText("Pod 资源使用")).font(.headline)
+            Text(scope.namespace ?? "—").font(.caption).foregroundStyle(palette.muted)
+            if let value, isFresh(value, now: now) {
+                if let pods {
+                    let usage = DesktopPodMetric.summarize(value.podMetrics, for: pods, now: now)
+                    if usage.samples > 0 {
+                        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...1))
+                        infoRow("CPU", value: (usage.cpu * 1000).formatted(format) + " m")
+                        infoRow(studioText("内存"), value: (usage.memory / 1_048_576).formatted(format) + " MiB")
+                        Text(studioText("\(usage.samples) / \(pods.count) 个 Pod 有有效样本"))
+                            .font(.caption).foregroundStyle(palette.muted)
+                    } else {
+                        Text(studioText("暂无有效 Pod 指标。")).font(.caption).foregroundStyle(palette.muted)
+                    }
+                } else {
+                    Text(studioText("需要有效的 Pod 清单才能汇总用量。")).font(.caption).foregroundStyle(palette.muted)
+                }
+            }
+            freshness(value, now: now, metrics: true)
+        }
+        .accessibilityIdentifier("pulsePodResources")
+    }
+
     @ViewBuilder private func nodeMeter(_ title: String, unit: String, field: KeyPath<DesktopCompute, String?>,
                                          divisor: Double, color: Color, nodes: [DesktopResourceRow],
                                          samples: [String: (date: Date, usage: DesktopCompute)]) -> some View {
@@ -533,26 +725,30 @@ struct DesktopPulse: View {
     }
 
     private func infoRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer(minLength: 4)
-            Text(value).monospacedDigit()
-        }.font(.callout)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).fixedSize()
+                Spacer(minLength: 4)
+                Text(value).monospacedDigit().fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                Text(value).monospacedDigit()
+            }
+        }
+        .font(.callout)
     }
 
     private func panel<Content: View>(fill: Color? = nil, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 7, content: content)
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(fill ?? palette.surface, in: .rect(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border).allowsHitTesting(false) }
+        DesktopPulsePanel(fill: fill, content: content)
     }
 
     @ViewBuilder private func freshness(_ value: PulseResult?, now: Date, metrics: Bool = false) -> some View {
         if let error = value?.error {
             let label = value?.denial == .forbidden ? studioText("无读取权限")
+                : metrics ? studioText("指标不可用")
                 : value?.updatedAt != nil ? studioText("刷新失败 · 显示上次结果")
-                : metrics ? studioText("指标不可用") : studioText("读取失败")
+                : studioText("读取失败")
             Label(label, systemImage: "exclamationmark.circle")
                 .font(.caption).foregroundStyle(palette.warning).help(error)
                 .accessibilityHint(error)
@@ -572,59 +768,82 @@ struct DesktopPulse: View {
         let rows = section.rows(value?.rows ?? [], at: now)
         let selected = rows.first { $0.reference == detail.selected }
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Button {
-                    if self.detail?.selected != nil { self.detail?.selected = nil }
-                    else { self.detail = nil }
-                } label: {
-                    Label(selected != nil ? section.title : studioText("返回集群概览"), systemImage: "chevron.left")
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    detailActions(detail, isSelected: selected != nil, canOpenEvents: value?.updatedAt != nil)
+                    Text(selected?.name ?? section.title).font(.headline).textSelection(.enabled).fixedSize()
+                    Spacer(minLength: 0)
                 }
-                Text(selected?.name ?? section.title).font(.headline).textSelection(.enabled)
-                Spacer()
-                if section == .events, value?.updatedAt != nil, workspace.showsResource(.events) {
-                    Button(studioText("打开 Events")) {
-                        workspace.openPulseResources(.events, in: detail.scope)
-                    }
+                VStack(alignment: .leading, spacing: 6) {
+                    detailActions(detail, isSelected: selected != nil, canOpenEvents: value?.updatedAt != nil)
+                    Text(selected?.name ?? section.title).font(.headline).textSelection(.enabled)
                 }
             }
             Text(section.kind.clusterScoped ? studioText("整个 Context") : detail.scope.namespace ?? "—")
                 .font(.caption).foregroundStyle(palette.muted)
+            if workspace.inventoryAccess.authenticationIssue != nil {
+                accessSummary(detail.scope)
+            }
             freshness(value, now: now)
             if let selected {
-                panel {
-                    item(selected, status: rowStatus(selected, in: section).title,
-                         severity: rowStatus(selected, in: section).severity, navigable: false)
-                    if let node = selected.nodeStatus {
-                        if node.schedulingDisabled { Text(studioText("已封锁调度")) }
-                        if !node.conditions.isEmpty { Text(node.conditions.joined(separator: " · ")) }
-                        if !node.allocatable.title.isEmpty { infoRow(studioText("可分配"), value: node.allocatable.title) }
+                ScrollView {
+                    panel {
+                        item(selected, status: rowStatus(selected, in: section).title,
+                             severity: rowStatus(selected, in: section).severity, navigable: false)
+                        if let node = selected.nodeStatus {
+                            if node.schedulingDisabled { Text(studioText("已封锁调度")) }
+                            if !node.conditions.isEmpty { Text(node.conditions.joined(separator: " · ")) }
+                            if !node.allocatable.title.isEmpty { infoRow(studioText("可分配"), value: node.allocatable.title) }
+                        }
                     }
                 }
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        if rows.isEmpty, value?.updatedAt != nil {
-                            Text(section == .events ? studioText("近 30 分钟无可见告警") : studioText("暂无资源"))
-                                .foregroundStyle(palette.muted)
-                        }
-                        ForEach(rows) { row in
-                            let status = rowStatus(row, in: section)
-                            if section == .events, workspace.showsResource(.events) {
-                                Button {
-                                    workspace.openPulseResources(.events, in: detail.scope, selecting: row.reference)
-                                } label: {
-                                    item(row, status: status.title, severity: status.severity, navigable: true)
-                                }.buttonStyle(.plain)
-                            } else if section == .events {
-                                item(row, status: status.title, severity: status.severity, navigable: false)
+                detailRows(rows, detail: detail, hasInventory: value?.updatedAt != nil)
+            }
+        }
+    }
+
+    private func detailActions(_ detail: Detail, isSelected: Bool, canOpenEvents: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                if isSelected { self.detail?.selected = nil }
+                else { self.detail = nil }
+            } label: {
+                Label(isSelected ? detail.section.title : studioText("返回集群概览"), systemImage: "chevron.left")
+            }
+            if detail.section == .events, canOpenEvents, workspace.showsResource(.events) {
+                Button(studioText("打开 Events")) {
+                    workspace.openPulseResources(.events, in: detail.scope)
+                }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func detailRows(_ rows: [DesktopResourceRow], detail: Detail, hasInventory: Bool) -> some View {
+        let section = detail.section
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                if rows.isEmpty, hasInventory {
+                    Text(section == .events ? studioText("近 30 分钟无可见告警") : studioText("暂无资源"))
+                        .foregroundStyle(palette.muted)
+                }
+                ForEach(rows) { row in
+                    let status = rowStatus(row, in: section)
+                    if section == .events, !workspace.showsResource(.events) {
+                        item(row, status: status.title, severity: status.severity, navigable: false)
+                    } else {
+                        Button {
+                            if section == .events {
+                                workspace.openPulseResources(.events, in: detail.scope, selecting: row.reference)
                             } else {
-                                Button { self.detail?.selected = row.reference } label: {
-                                    item(row, status: status.title, severity: status.severity, navigable: true)
-                                }.buttonStyle(.plain)
+                                self.detail?.selected = row.reference
                             }
-                            Divider()
-                        }
+                        } label: {
+                            item(row, status: status.title, severity: status.severity, navigable: true)
+                        }.buttonStyle(.plain)
                     }
+                    Divider()
                 }
             }
         }
@@ -711,7 +930,7 @@ struct DesktopPulse: View {
     }
 
     private func result(_ section: PulseSection, in scope: DesktopPulseScope) -> PulseResult? {
-        guard let namespace = scope.namespace(for: section.kind), let result = results[section],
+        guard let namespace = namespace(for: section, in: scope), let result = results[section],
               result.connection == scope.connection, result.access == section.access(in: namespace),
               result.ticket == workspace.inventoryAccess.ticket(for: result.access),
               workspace.inventoryAccess.authenticationIssue == nil,
@@ -719,13 +938,21 @@ struct DesktopPulse: View {
         return result
     }
 
+    private func namespace(for section: PulseSection, in scope: DesktopPulseScope) -> DesktopNamespace? {
+        switch section {
+        case .nodeMetrics: .all
+        case .podMetrics: scope.namespace.map(DesktopNamespace.named)
+        default: scope.namespace(for: section.kind)
+        }
+    }
+
     private func isCurrent(_ plan: Plan) -> Bool {
         !Task.isCancelled && plan == (plan.namespace == .all ? clusterPlan : namespacePlan)
     }
 
-    private func load(_ plan: Plan, primary: [PulseSection], secondary: [PulseSection]) async {
+    private func load(_ plan: Plan, sections: [PulseSection], concurrency: Int) async {
         guard isCurrent(plan) else { return }
-        for section in primary + secondary where section != .nodeMetrics {
+        for section in sections where section != .nodeMetrics && section != .podMetrics {
             let access = section.access(in: plan.namespace)
             guard let cached = workspace.cachedResources(section.kind, in: plan.connection, namespace: plan.namespace) else { continue }
             results[section] = .init(connection: plan.connection, access: access,
@@ -734,30 +961,32 @@ struct DesktopPulse: View {
         }
         var source = CommandHistory.Source.pulse
         repeat {
-            await refresh(primary, plan: plan, source: source)
-            guard isCurrent(plan) else { return }
-            await refresh(secondary, plan: plan, source: source)
+            await refresh(sections, plan: plan, source: source, concurrency: concurrency)
             guard isCurrent(plan), plan.repeats else { return }
             source = .backgroundRefresh
             do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
         } while isCurrent(plan)
     }
 
-    private func refresh(_ sections: [PulseSection], plan: Plan, source: CommandHistory.Source) async {
+    private func refresh(_ sections: [PulseSection], plan: Plan, source: CommandHistory.Source, concurrency: Int) async {
         await withTaskGroup(of: (PulseSection, PulseResult?).self) { group in
-            for section in sections {
-                group.addTask {
+            var remaining = sections.makeIterator()
+            func enqueueNext() {
+                guard let section = remaining.next() else { return }
+                _ = group.addTaskUnlessCancelled {
                     await CommandHistory.$source.withValue(source) {
                         (section, await read(section, plan: plan))
                     }
                 }
             }
+            for _ in 0..<concurrency { enqueueNext() }
             for await (section, next) in group {
-                guard isCurrent(plan), var next else { continue }
+                guard isCurrent(plan) else { group.cancelAll(); return }
+                enqueueNext()
+                guard var next else { continue }
                 if next.denial == nil, next.error != nil, let previous = results[section],
                    previous.connection == next.connection, previous.access == next.access, previous.ticket == next.ticket {
                     next.rows = previous.rows
-                    next.samples = previous.samples
                     next.updatedAt = previous.updatedAt
                 }
                 results[section] = next
@@ -776,9 +1005,13 @@ struct DesktopPulse: View {
                     historyScope: .cluster, historyResource: "nodes.metrics.k8s.io", historyCategory: .diagnostics)
                 let data = try await DesktopResourceReader.read(command)
                 guard isCurrent(plan), workspace.inventoryAccess.ticket(for: access) == ticket else { return nil }
-                workspace.confirmInventoryAccess(access, ticket: ticket, in: plan.connection)
                 value.samples = try JSONDecoder().decode(PulseNodeMetric.List.self, from: data).items
+                workspace.confirmInventoryAccess(access, ticket: ticket, in: plan.connection)
                 value.updatedAt = .now
+            } else if section == .podMetrics {
+                let snapshot = try await workspace.sharedPodMetrics(in: plan.connection, namespace: plan.namespace, revision: plan.revision)
+                value.podMetrics = snapshot.value
+                value.updatedAt = snapshot.updatedAt
             } else {
                 let snapshot = try await workspace.sharedResources(section.kind, in: plan.connection,
                     namespace: plan.namespace, revision: plan.revision, freshFor: .seconds(min(8, plan.seconds - 1)))
@@ -798,5 +1031,21 @@ struct DesktopPulse: View {
             if denial != nil { value.ticket = workspace.inventoryAccess.ticket(for: access) }
         }
         return value
+    }
+
+    private func observeCommandHistory() async {
+        guard let store = CommandHistory.store else {
+            commandHistoryIssue = studioText("命令记录存储不可用")
+            return
+        }
+        for await _ in await store.updates() {
+            guard !Task.isCancelled else { return }
+            do {
+                commandEntries = try await store.entries()
+                commandHistoryIssue = await store.writeFailed ? studioText("部分命令记录无法读取或保存。") : nil
+            } catch {
+                commandHistoryIssue = studioText("无法读取命令记录")
+            }
+        }
     }
 }

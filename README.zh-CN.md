@@ -19,7 +19,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.9 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.9/LEO-Deck-0.2.9-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.9) · [从源码构建](#构建和运行)
+LEO Deck 0.2.10 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.10/LEO-Deck-0.2.10-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.10) · [从源码构建](#构建和运行)
 
 **首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
 
@@ -67,6 +67,8 @@ kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile
 
 从 **LEO Deck → 检查更新…** 可手动检查。应用运行期间默认每天通过 GitHub 检查一次，可在**设置 → 通用 → 更新**中更改自动检查设置，或选择接收测试版提醒。发现更新后，可打开对应发布页面自行下载和安装。
 
+在同一处选择**连接 GitHub**，按提示在浏览器中完成设备授权，即可使用 GitHub 账号的 API 配额检查更新。令牌保存在 macOS 钥匙串中。断开连接会删除本机令牌并恢复匿名检查。如需撤销 GitHub 侧的授权，可前往 [GitHub 已授权应用](https://github.com/settings/applications)。
+
 ## 构建和运行
 
 请使用包含 macOS 26 或更新 SDK 的完整 Xcode。应用采用 SwiftUI 和 AppKit，无第三方 Swift 包依赖。
@@ -79,6 +81,8 @@ xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
   -derivedDataPath .build/Debug build
 open '.build/Debug/Build/Products/Debug/LEO Deck.app'
 ```
+
+Xcode 项目默认使用 LEO Deck 的公开 GitHub OAuth Client ID。若使用自己已启用 **Device Flow** 的 OAuth App，可向 `xcodebuild` 传入 `LEODECK_GITHUB_OAUTH_CLIENT_ID=<client-id>`，或在运行 `scripts/package-arm64.command` 时设置同名环境变量。将该值设为空可构建仅支持匿名检查的版本。[GitHub OAuth App 设置说明](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
 
 ## 测试和打包
 

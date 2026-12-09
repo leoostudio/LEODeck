@@ -71,10 +71,25 @@ def object_for(kind, ns=namespace):
                                                          "spec": {"template": {"spec": pod}}}}
     elif kind == "Pod":
         spec = pod
+    elif kind == "Ingress":
+        spec = state.get(key(kind, ns) + "/spec", {
+            "ingressClassName": "external",
+            "rules": [{"host": "shop.example.com", "http": {"paths": [
+                {"path": "/api", "pathType": "Prefix", "backend": {
+                    "service": {"name": "shop-api", "port": {"number": 8080}}}},
+                {"path": "/assets", "pathType": "Exact", "backend": {
+                    "resource": {"apiGroup": "example.test", "kind": "Bucket", "name": "assets"}}}
+            ]}}, {"http": {"paths": [
+                {"pathType": "ImplementationSpecific", "backend": {
+                    "service": {"name": "shop-web", "port": {"name": "http"}}}}
+            ]}}],
+            "tls": [{"secretName": "shop-tls", "hosts": ["shop.example.com"]}, {"secretName": "default-tls"}],
+            "fixtureUnrelated": {"enabled": True}
+        })
     else:
         spec = {"payload": ["array", {"safe": True}]}
     result = {"apiVersion": {"Deployment": "apps/v1", "CronJob": "batch/v1", "Pod": "v1",
-                           "Widget": "example.test/v1"}[kind],
+                           "Widget": "example.test/v1", "Ingress": "networking.k8s.io/v1"}[kind],
             "kind": kind, "metadata": {"name": "worker", "namespace": ns, "uid": uid(kind, ns),
                 "resourceVersion": str(version), "creationTimestamp": "2026-11-26T00:00:00Z",
                 "annotations": {"app.example/note": "fixture",
@@ -95,7 +110,8 @@ elif command == "auth":
         raise SystemExit(1)
     print("yes")
 elif command == "get":
-    groups = {"deployments": "Deployment", "cronjobs": "CronJob", "pods": "Pod", "widgets": "Widget"}
+    groups = {"deployments": "Deployment", "cronjobs": "CronJob", "pods": "Pod", "widgets": "Widget",
+              "ingresses": "Ingress"}
     resource_type = operand.split("/", 1)[0].split(".", 1)[0]
     if resource_type == "namespaces":
         print("qa\nother")
@@ -121,20 +137,30 @@ elif command == "top":
     print("worker 1m 2Mi")
 elif command == "patch":
     assert context == "dev-fixture" and namespace == "qa"
-    kind = "Widget" if operand == "widgets.v1.example.test/worker" else "Deployment"
-    assert operand in ("deployments.v1.apps/worker", "widgets.v1.example.test/worker")
+    kind = {"widgets.v1.example.test/worker": "Widget", "deployments.v1.apps/worker": "Deployment",
+            "ingresses.v1.networking.k8s.io/worker": "Ingress"}[operand]
     assert "--patch-file=/dev/stdin" in args and "--type=json" in args
     if state.pop("conflict_patch_once", False):
         state[key(kind) + "/version"] = 12
         save_state()
         fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     obj = object_for(kind)
-    assert payload[:2] == [{"op": "test", "path": "/metadata/uid", "value": uid(kind)},
-                           {"op": "test", "path": "/metadata/resourceVersion", "value": obj["metadata"]["resourceVersion"]}]
+    assert payload[0] == {"op": "test", "path": "/metadata/uid", "value": uid(kind)}
+    assert payload[1]["op"] == "test" and payload[1]["path"] == "/metadata/resourceVersion"
+    if payload[1]["value"] != obj["metadata"]["resourceVersion"]:
+        fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     assert all(item["path"] != "/status" for item in payload)
     for change in payload[2:]:
         if change["path"] == "/spec" and kind == "Deployment":
             state[key(kind) + "/replicas"] = change["value"]["replicas"]
+        if kind == "Ingress":
+            assert change["path"] in ("/spec/ingressClassName", "/spec/rules", "/spec/tls", "/spec/defaultBackend")
+            field = change["path"].split("/")[-1]
+            if change["op"] == "remove":
+                del obj["spec"][field]
+            else:
+                obj["spec"][field] = change["value"]
+            state[key(kind) + "/spec"] = obj["spec"]
     state[key(kind) + "/version"] = int(obj["metadata"]["resourceVersion"]) + 1
     save_state()
     emit(object_for(kind))
