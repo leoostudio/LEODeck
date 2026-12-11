@@ -20,7 +20,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.11 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.11/LEO-Deck-0.2.11-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.11) · [从源码构建](#构建和运行)
+LEO Deck 0.2.12 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.12/LEO-Deck-0.2.12-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.12) · [从源码构建](#构建和运行)
 
 **首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
 

@@ -66,7 +66,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         splitView.autoresizingMask = [.width, .height]
         content.view.addSubview(splitView)
         window.contentViewController = content
-        layoutUpdates = Publishers.MergeMany(
+        let catalogInspectionChanges = workspace.$catalogInspection
+            .map { $0?.id }
+            .removeDuplicates()
+            .map { _ in () }
+            .eraseToAnyPublisher()
+        let visibilityChanges: [AnyPublisher<Void, Never>] = [
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
             workspace.$connection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingInspector.map { _ in () }.eraseToAnyPublisher(),
@@ -83,8 +88,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             workspace.$rbacSubjectRequest.map { _ in () }.eraseToAnyPublisher(),
             workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$relationInspection.map { _ in () }.eraseToAnyPublisher(),
-            workspace.$catalogInspection.map { $0?.id }.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
-        )
+            catalogInspectionChanges
+        ]
+        layoutUpdates = Publishers.MergeMany(visibilityChanges)
             .receive(on: DispatchQueue.main)
             .sink { [weak layout] _ in layout?.updateVisibility() }
         titleUpdates = workspace.$contextName.combineLatest(workspace.$namespace, workspace.$connection)
