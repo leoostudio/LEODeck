@@ -86,10 +86,28 @@ def object_for(kind, ns=namespace):
             "tls": [{"secretName": "shop-tls", "hosts": ["shop.example.com"]}, {"secretName": "default-tls"}],
             "fixtureUnrelated": {"enabled": True}
         })
+    elif kind == "Node":
+        spec = {"unschedulable": False}
+    elif kind == "Namespace":
+        spec = {"finalizers": ["kubernetes"]}
+    elif kind == "ResourceQuota":
+        spec = state.get(key(kind, ns) + "/spec", {"hard": {"pods": "8", "requests.cpu": "2"}, "scopes": ["NotBestEffort"]})
+    elif kind == "HorizontalPodAutoscaler":
+        spec = state.get(key(kind, ns) + "/spec", {
+            "minReplicas": 2, "maxReplicas": 7,
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "worker"},
+            "metrics": [
+                {"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 65}}},
+                {"type": "External", "external": {"metric": {"name": "queue-depth", "selector": {"matchLabels": {"queue": "payments"}}},
+                                                  "target": {"type": "AverageValue", "averageValue": "150"}}},
+            ],
+            "behavior": {"scaleDown": {"stabilizationWindowSeconds": 240, "policies": [{"type": "Pods", "value": 2, "periodSeconds": 30}]}},
+        })
     else:
         spec = {"payload": ["array", {"safe": True}]}
     result = {"apiVersion": {"Deployment": "apps/v1", "CronJob": "batch/v1", "Pod": "v1",
-                           "Widget": "example.test/v1", "Ingress": "networking.k8s.io/v1"}[kind],
+                           "Widget": "example.test/v1", "Ingress": "networking.k8s.io/v1",
+                           "Node": "v1", "Namespace": "v1", "ResourceQuota": "v1", "HorizontalPodAutoscaler": "autoscaling/v2"}[kind],
             "kind": kind, "metadata": {"name": "worker", "namespace": ns, "uid": uid(kind, ns),
                 "resourceVersion": str(version), "creationTimestamp": "2026-11-26T00:00:00Z",
                 "annotations": {"app.example/note": "fixture",
@@ -97,8 +115,20 @@ def object_for(kind, ns=namespace):
             "spec": spec, "status": {"phase": "Running"}}
     if kind == "Pod":
         result["metadata"]["ownerReferences"] = [{"kind": "ReplicaSet", "name": "worker-75f", "controller": True}]
-    if kind == "Widget":
+    if kind in ("Widget", "Node", "Namespace"):
         result["metadata"].update(state.get(key(kind, ns) + "/metadata", {}))
+    if kind in ("Node", "Namespace"):
+        result["metadata"].setdefault("labels", {"kubernetes.io/metadata.name": "worker", "team": "platform"})
+    if kind == "Namespace":
+        result["status"] = {"phase": "Active"}
+    if kind == "ResourceQuota":
+        result["status"] = {"used": {"pods": "3", "requests.cpu": "800m"}, "hard": spec["hard"]}
+    if kind == "HorizontalPodAutoscaler":
+        result["status"] = {"currentReplicas": 4, "desiredReplicas": 5, "currentMetrics": [
+            {"type": "External", "external": {"metric": {"name": "queue-depth", "selector": {"matchLabels": {"queue": "payments"}}},
+                                             "current": {"averageValue": "175"}}},
+            {"type": "Resource", "resource": {"name": "cpu", "current": {"averageUtilization": 76}}},
+        ], "conditions": [{"type": "ScalingActive", "status": "True"}]}
     return result
 
 
@@ -113,13 +143,14 @@ elif command == "auth":
     print("yes")
 elif command == "get":
     groups = {"deployments": "Deployment", "cronjobs": "CronJob", "pods": "Pod", "widgets": "Widget",
-              "ingresses": "Ingress"}
+              "ingresses": "Ingress", "nodes": "Node", "namespaces": "Namespace", "resourcequotas": "ResourceQuota",
+              "horizontalpodautoscalers": "HorizontalPodAutoscaler"}
     resource_type = operand.split("/", 1)[0].split(".", 1)[0]
-    if resource_type == "namespaces":
+    if resource_type == "namespaces" and "/" not in operand:
         print("qa\nother")
     elif resource_type in groups:
         kind = groups[resource_type]
-        scope = namespace or "qa"
+        scope = namespace if kind in ("Node", "Namespace") else namespace or "qa"
         if state.get(key(kind, scope) + "/deleted"):
             if "/" in operand:
                 fail("Error from server (NotFound): worker not found")
@@ -138,9 +169,12 @@ elif command == "get":
 elif command == "top":
     print("worker 1m 2Mi")
 elif command == "patch":
-    assert context == "dev-fixture" and namespace == "qa"
+    assert context == "dev-fixture"
     kind = {"widgets.v1.example.test/worker": "Widget", "deployments.v1.apps/worker": "Deployment",
-            "ingresses.v1.networking.k8s.io/worker": "Ingress"}[operand]
+            "ingresses.v1.networking.k8s.io/worker": "Ingress", "nodes.v1./worker": "Node",
+            "namespaces.v1./worker": "Namespace", "resourcequotas.v1./worker": "ResourceQuota",
+            "horizontalpodautoscalers.v2.autoscaling/worker": "HorizontalPodAutoscaler"}[operand]
+    assert namespace == ("" if kind in ("Node", "Namespace") else "qa")
     assert "--patch-file=/dev/stdin" in args and "--type=json" in args
     if state.pop("conflict_patch_once", False):
         state[key(kind) + "/version"] = 12
@@ -153,10 +187,10 @@ elif command == "patch":
         fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     assert all(item["path"] != "/status" for item in payload)
     if "--dry-run=server" in args:
-        assert kind == "Widget" and argument("-o") == "name"
+        assert kind in ("Widget", "Node", "Namespace", "ResourceQuota", "HorizontalPodAutoscaler") and argument("-o") == "name"
         if state.get("reject_widget_dry_run"):
             fail("Error from server (Invalid): fixture admission denied the change")
-        print("widget.example.test/worker")
+        print(operand)
         raise SystemExit()
     for change in payload[2:]:
         if change["path"] == "/spec" and kind == "Deployment":
@@ -185,6 +219,15 @@ elif command == "patch":
             state[key(kind) + "/metadata"] = {
                 field: obj["metadata"][field] for field in ("labels", "annotations") if field in obj["metadata"]
             }
+        if kind in ("Node", "Namespace"):
+            assert change["path"] == "/metadata/labels" and change["value"]["kubernetes.io/metadata.name"] == "worker"
+            state[key(kind) + "/metadata"] = {"labels": change["value"]}
+        if kind == "ResourceQuota":
+            assert change["path"] == "/spec/hard"
+            state[key(kind) + "/spec"] = dict(obj["spec"], hard=change["value"])
+        if kind == "HorizontalPodAutoscaler":
+            assert change["path"] == "/spec" and change["value"]["scaleTargetRef"] == obj["spec"]["scaleTargetRef"]
+            state[key(kind) + "/spec"] = change["value"]
     state[key(kind) + "/version"] = int(obj["metadata"]["resourceVersion"]) + 1
     save_state()
     emit(object_for(kind))
@@ -198,6 +241,18 @@ elif command == "delete":
     save_state()
     emit({"kind": "Status", "status": "Success"})
 elif command == "create":
+    if payload.get("kind") == "Namespace":
+        assert context == "dev-fixture" and namespace == ""
+        assert "-f" in args and argument("-f") == "-" and argument("-o") == "json"
+        name = payload["metadata"]["name"]
+        if state.get(key("created-namespace/" + name)):
+            fail("Error from server (AlreadyExists): namespace already exists")
+        if "--dry-run=server" not in args:
+            state[key("created-namespace/" + name)] = True
+            save_state()
+            payload["metadata"].update({"uid": "created-" + name, "resourceVersion": "1"})
+        emit(payload)
+        raise SystemExit()
     assert context == "dev-fixture" and namespace == "qa"
     assert argument("--raw") == "/apis/batch/v1/namespaces/qa/jobs"
     assert payload["metadata"]["namespace"] == "qa"

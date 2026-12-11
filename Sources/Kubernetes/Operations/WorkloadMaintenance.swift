@@ -119,7 +119,8 @@ struct MaintenancePreview: Sendable {
 
 enum WorkloadMaintenance {
     struct WriteUnverified: LocalizedError {
-        var errorDescription: String? { studioText("提交超时，结果待确认。请刷新资源检查实际状态。") }
+        var message: String? = nil
+        var errorDescription: String? { message ?? studioText("提交超时，结果待确认。请刷新资源检查实际状态。") }
     }
 
     private static let deploymentAnnotationsToKeep: Set<String> = [

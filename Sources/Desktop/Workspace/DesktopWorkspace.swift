@@ -199,6 +199,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var batchCollapsedMatches: Set<DesktopResourceRow.ID> = []
     @Published private(set) var listError: String?
     @Published private(set) var updatedAt: Date?
+    @Published private var clusterSupplement: DesktopClusterSupplement?
     @Published private(set) var watching = false
     @Published private(set) var watchIssue: String?
     @Published private(set) var watchFailureSince: ContinuousClock.Instant?
@@ -245,6 +246,9 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var foundInspection: DesktopResourceInspection?
     @Published private(set) var relationInspection: DesktopResourceInspection?
     @Published private(set) var catalogInspection: DesktopCatalogInspection?
+    @Published var catalogTypeSummary: DesktopCustomResourceInspectorTarget?
+    @Published var catalogInstanceListIsEmpty = false
+    @Published private(set) var catalogInspectorVisibilityOverride: Bool?
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
     @Published var search = ""
@@ -258,6 +262,7 @@ final class DesktopWorkspace: ObservableObject {
         didSet {
             if oldValue != selection, foundInspection == nil, xrayRequest == nil {
                 let resetsTab = [.pods, .persistentvolumeclaims, .services].contains(kind) || kind.hasReplicaWorkbench
+                    || kind.hasClusterWorkbench
                     || oldValue == nil || selection == nil
                 if isShowingCustomResources {
                     if resetsTab { inspectorTabBeforeCatalog = .overview }
@@ -311,6 +316,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var containerSessions: [DesktopContainerSession] = []
     @Published var activeContainerSession: UUID?
     @Published var maintenanceRequest: MaintenanceRequest?
+    @Published var menuBarMaintenanceChoice: MenuBarMaintenanceChoice?
+    @Published private(set) var menuBarRouteRevision = 0
     @Published var sessionTab = DesktopSessionTab.logs {
         didSet {
             if assistantTabSelected { assistantTabSelected = false }
@@ -629,9 +636,8 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var isCatalogInspectorVisible: Bool {
-        guard let catalogInspection else { return false }
-        return catalogInspectionScopeIsCurrent(catalogInspection.connection, namespace: catalogInspection.namespace)
-            && !sessionPaneExpanded
+        guard !closed, isShowingCustomResources, !showingCommandHistory, !changingContext, !sessionPaneExpanded else { return false }
+        return catalogInspectorVisibilityOverride ?? !catalogInspectorCompactLayout
     }
 
     var isWorkspaceInspectorVisible: Bool { isCatalogInspectorVisible || isInspectorVisible }
@@ -679,11 +685,19 @@ final class DesktopWorkspace: ObservableObject {
 
     func closeRightPane() {
         if isShowingCustomResources {
-            closeCatalogInspector()
+            catalogInspectorVisibilityOverride = false
+            dismissRelationInspection()
+            dismissCustomResourceMutation()
             return
         }
         compactInspectorOpen = false
         if !compactResourceLayout { showingInspector = false }
+    }
+
+    func showCatalogInspector() {
+        guard isShowingCustomResources, !showingCommandHistory else { return }
+        sessionPaneExpanded = false
+        catalogInspectorVisibilityOverride = true
     }
 
     func inspectCatalogResource(_ target: DesktopCustomResourceInspectorTarget, specializedRow: DesktopResourceRow? = nil,
@@ -691,6 +705,7 @@ final class DesktopWorkspace: ObservableObject {
         guard catalogInspectionScopeIsCurrent(connection, namespace: namespace),
               catalogTargetIsInScope(target, namespace: namespace) else { return }
         sessionPaneExpanded = false
+        if !isCatalogInspectorVisible { showCatalogInspector() }
         if catalogInspection?.target.identity == target.identity {
             dismissRelationInspection()
             updateCatalogInspection(target, specializedRow: specializedRow, in: connection,
@@ -719,7 +734,7 @@ final class DesktopWorkspace: ObservableObject {
         catalogInspection = inspection
     }
 
-    func closeCatalogInspector() {
+    func clearCatalogInspection() {
         guard catalogInspection != nil else { return }
         clearRelationInspection()
         activeWorkloadInspector = nil
@@ -953,10 +968,23 @@ final class DesktopWorkspace: ObservableObject {
         if warningsOnly {
             let abnormal = row.reference.kind.hasReplicaWorkbench
                 ? row.workloadStatus.severity.rawValue >= StudioStatusSeverity.attention.rawValue
-                : row.presentationStatus.needsAttention || row.warning || row.restarts > 0
+                : row.presentationStatus.needsAttention || row.warning || row.restarts > 0 || row.namespaceTerminating
+                    || row.autoscaler?.limited == true || row.autoscaler?.metricsUnavailable == true
             guard abnormal else { return false }
         }
-        return search.matches(kind == .events ? [row.name, row.summary] : [row.name])
+        switch row.reference.kind {
+        case .nodes:
+            return search.matches([row.name, row.nodeStatus?.internalIP ?? ""] + row.labels.map { $0 + "=" + $1 })
+        case .namespaces:
+            return search.matches([row.name] + row.labels.map { $0 + "=" + $1 })
+        case .events:
+            return search.matches([row.name, row.summary, row.namespace, row.eventDetail?.source ?? ""])
+        case .horizontalpodautoscalers:
+            return search.matches([row.name, row.namespace, row.autoscaler?.targetDisplay ?? ""]
+                + (row.autoscaler?.metrics.map(\.name) ?? []))
+        default:
+            return search.matches([row.name])
+        }
     }
 
     private struct ServiceEndpointCount {
@@ -1416,7 +1444,8 @@ final class DesktopWorkspace: ObservableObject {
 
     private func replaceConnection(with updated: DesktopConnection?) {
         // A connection can change without changing the Context's identity or chosen namespace.
-        closeCatalogInspector()
+        clearCatalogInspection()
+        catalogTypeSummary = nil
         resetSavedCatalogOrigin()
         aiAssistant.expire()
         connectionGeneration = UUID()
@@ -1490,7 +1519,7 @@ final class DesktopWorkspace: ObservableObject {
     private func applyNamespace(_ value: DesktopNamespace, source: NamespaceSource) {
         if namespaceSource != source { namespaceSource = source }
         guard value != namespace else { return }
-        closeCatalogInspector()
+        clearCatalogInspection()
         resetSavedCatalogOrigin()
         discardPulseReturn()
         aiAssistant.expire()
@@ -1519,6 +1548,100 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var crossNamespaceScope: DesktopNamespace { namespace.configuredNames == nil ? .all : namespace }
+
+    var clusterNamespaceScope: DesktopNamespace {
+        configuredNamespaces.isEmpty ? .all : .configured(configuredNamespaces)
+    }
+
+    var clusterData: DesktopClusterSupplement? {
+        guard var result = clusterSupplement, result.request == request, result.namespaceScope == clusterNamespaceScope,
+              hasResourceBrowser else { return nil }
+        if result.metricsAccess?.isVisible(in: inventoryAccess) != true { result.metrics.removeAll() }
+        if result.inventoryAccess?.isVisible(in: inventoryAccess) != true {
+            result.podsByNode = nil
+            result.quotasByNamespace = nil
+        }
+        return result
+    }
+
+    func reconcileClusterSelection(_ visible: [DesktopResourceRow.ID]) {
+        guard hasResourceBrowser, kind.hasClusterWorkbench, !batchMode, hasVisibleInventory,
+              pendingSelection == nil, relationInspection == nil, foundInspection == nil else { return }
+        if let selection, visible.contains(selection) { return }
+        if selection != nil || (!compactResourceLayout && showingInspector) { selection = visible.first }
+    }
+
+    func loadClusterSupplement(_ request: DesktopListRequest, scope: DesktopNamespace, revision: Int) async {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !closed && hasResourceBrowser && request == self.request
+                && scope == clusterNamespaceScope && revision == self.revision
+        }
+        guard isCurrent(), request.kind == .nodes || request.kind == .namespaces else { return }
+        var loaded = DesktopClusterSupplement(request: request, namespaceScope: scope)
+        if request.kind == .nodes {
+            let metricsScope = DesktopInventoryAccess.Scope(resource: .nodeMetrics, namespace: .all)
+            let podScope = DesktopInventoryAccess.Scope.list(.pods, namespace: scope)
+            let podStamp = inventoryAccess.stamp(for: podScope)
+            async let latestMetrics = readClusterData(in: request.connection, scope: metricsScope, revision: revision) {
+                try await DesktopNodeMetric.list(in: request.connection)
+            }
+            do {
+                let pods = try await sharedResources(.pods, in: request.connection, namespace: scope, revision: revision)
+                loaded.podsByNode = Dictionary(grouping: pods.value.filter { $0.node != nil }, by: { $0.node ?? "" })
+                loaded.inventoryAccess = podStamp
+            } catch is CancellationError { return }
+            catch { loaded.inventoryIssue = error.localizedDescription }
+            do {
+                let (metrics, stamp) = try await latestMetrics
+                loaded.metrics = Dictionary(metrics.map { ($0.metadata.name, $0) },
+                                            uniquingKeysWith: { a, b in a.timestamp >= b.timestamp ? a : b })
+                loaded.metricsAccess = stamp
+            } catch is CancellationError { return }
+            catch { loaded.metricsIssue = error.localizedDescription }
+        } else {
+            do {
+                let (quotas, stamp) = try await readClusterData(in: request.connection,
+                    scope: .list(.resourceQuota, namespace: scope), revision: revision) {
+                    try await DesktopResourceQuota.list(in: request.connection, namespace: scope)
+                }
+                loaded.quotasByNamespace = Dictionary(grouping: quotas, by: { $0.metadata.namespace })
+                loaded.inventoryAccess = stamp
+            } catch is CancellationError { return }
+            catch { loaded.inventoryIssue = error.localizedDescription }
+        }
+        guard isCurrent() else { return }
+        clusterSupplement = loaded
+    }
+
+    private func readClusterData<Value: Sendable>(in connection: DesktopConnection,
+                                                 scope: DesktopInventoryAccess.Scope, revision: Int,
+                                                 read: @Sendable () async throws -> Value)
+        async throws -> (Value, DesktopInventoryAccess.Stamp) {
+        guard !Task.isCancelled, !closed, self.connection == connection, self.revision == revision else {
+            throw CancellationError()
+        }
+        let stamp = inventoryAccess.stamp(for: scope)
+        do {
+            let result = try await read()
+            guard !Task.isCancelled, !closed, self.connection == connection, self.revision == revision,
+                  inventoryAccess.ticket(for: scope) == stamp.ticket else { throw CancellationError() }
+            confirmInventoryAccess(scope)
+            return (result, stamp)
+        } catch {
+            if !Task.isCancelled, self.revision == revision {
+                recordInventoryError(error, scope: scope, ticket: stamp.ticket, in: connection)
+            }
+            throw error
+        }
+    }
+
+    func readClusterQuotas(in namespace: String, connection: DesktopConnection, revision: Int)
+        async throws -> (rows: [DesktopResourceQuota], access: DesktopInventoryAccess.Stamp) {
+        guard self.connection == connection, canSelectNamespace(namespace) else { throw CancellationError() }
+        return try await readClusterData(in: connection, scope: .list(.resourceQuota, namespace: .named(namespace)), revision: revision) {
+            try await DesktopResourceQuota.list(in: connection, namespace: .named(namespace))
+        }
+    }
 
     func setKind(_ value: DesktopResourceKind) {
         guard showsResource(value) else { return }
@@ -2234,6 +2357,27 @@ final class DesktopWorkspace: ObservableObject {
         nodeMaintenance = .init(action: action, target: .init(connection: connection, resource: row.reference))
     }
 
+    var canCreateClusterNamespace: Bool {
+        !closed && !changingContext && !readOnly && hasResourceBrowser && kind == .namespaces
+            && configuredNamespaces.isEmpty && connection != nil
+    }
+
+    func canEditClusterResource(_ mode: ClusterResourceEditMode, row: DesktopResourceRow,
+                                quota: DesktopResourceQuota? = nil) -> Bool {
+        let target = quota?.reference ?? row.reference
+        return !closed && !changingContext && !readOnly && hasResourceBrowser && hasVisibleInventory
+            && !batchMode && row.reference.kind == kind && selectedRow?.reference == row.reference
+            && target.uid?.isEmpty == false && mode.allows(target) && !row.namespaceTerminating
+            && (target.namespace.isEmpty || canSelectNamespace(target.namespace))
+            && (quota == nil || (kind == .namespaces && row.reference.name == target.namespace))
+    }
+
+    func presentClusterEdit(_ mode: ClusterResourceEditMode, row: DesktopResourceRow, quota: DesktopResourceQuota? = nil) {
+        guard let connection, canEditClusterResource(mode, row: row, quota: quota) else { return }
+        resourceMutation = .init(action: .editYAML, target: .init(connection: connection, resource: quota?.reference ?? row.reference),
+                                 workspaceNamespace: namespace, clusterEditMode: mode)
+    }
+
     func presentResourceMutation(_ action: ResourceMutation, for row: DesktopResourceRow,
                                  ingressFocus: IngressEditFocus? = nil) {
         if action.changesCronSchedule, let connection {
@@ -2252,6 +2396,17 @@ final class DesktopWorkspace: ObservableObject {
         if mutation.customResourceEditMode != nil {
             return canEditInspectedCustomResource(mutation.target.resource) && namespace == mutation.workspaceNamespace
         }
+        if let mode = mutation.clusterEditMode, let row = selectedRow, namespace == mutation.workspaceNamespace {
+            let resource = mutation.target.resource
+            switch mode {
+            case .quota:
+                return hasResourceBrowser && hasVisibleInventory && !changingContext && !readOnly
+                    && kind == .namespaces && !row.namespaceTerminating && row.reference.name == resource.namespace
+                    && canSelectNamespace(resource.namespace) && mode.allows(resource)
+            case .labels, .autoscaler:
+                return row.reference == resource && canEditClusterResource(mode, row: row)
+            }
+        } else if mutation.clusterEditMode != nil { return false }
         return mutation.target.resource.kind.clusterScoped || namespace == mutation.workspaceNamespace
     }
 
@@ -2352,6 +2507,28 @@ final class DesktopWorkspace: ObservableObject {
         pendingSelection = resource
         inspectSelection()
         selectPending(reportMissing: !awaitingRefresh && filledRequest == request)
+    }
+
+    func openNamespaceEvents(_ name: String) {
+        guard kind == .namespaces, showsResource(.events), canSelectNamespace(name) else { return }
+        rememberNavigation()
+        restoringNavigation = nil
+        setKind(.events)
+        setNamespace(.named(name), source: .resourceNavigation)
+        clearNavigationFilters()
+    }
+
+    @discardableResult
+    func openMenuBarResources(_ route: MenuBarResourceRoute, scope: KubernetesLookupScope) -> Bool {
+        guard connection == scope.connection, namespace == .named(scope.namespace), showsResource(route.kind) else { return false }
+        if kind != route.kind || warningsOnly != route.warningsOnly { rememberNavigation() }
+        restoringNavigation = nil
+        setKind(route.kind)
+        setBatchMode(false)
+        clearNavigationFilters()
+        warningsOnly = route.warningsOnly && route.kind == .events
+        menuBarRouteRevision &+= 1
+        return true
     }
 
     private func clearNavigationFilters() {
@@ -2601,6 +2778,7 @@ final class DesktopWorkspace: ObservableObject {
         closeRBACSubjects()
         if isShowingCustomResources { closeAuxiliary() }
         if case .customResources = page {
+            catalogInspectorVisibilityOverride = nil
             inspectorTabBeforeCatalog = inspectorTab
             workloadInspectorBeforeCatalog = activeWorkloadInspector
             activeWorkloadInspector = nil
@@ -2612,7 +2790,8 @@ final class DesktopWorkspace: ObservableObject {
 
     func closeAuxiliary() {
         if isShowingCustomResources {
-            closeCatalogInspector()
+            clearCatalogInspection()
+            catalogTypeSummary = nil
             if let inspectorTabBeforeCatalog {
                 inspectorTab = inspectorTabBeforeCatalog
                 self.inspectorTabBeforeCatalog = nil
@@ -2634,6 +2813,10 @@ final class DesktopWorkspace: ObservableObject {
 
     func openCommandHistory(filter: CommandHistory.Filter? = nil) {
         dismissCustomResourceMutation()
+        if isShowingCustomResources {
+            clearCatalogInspection()
+            catalogTypeSummary = nil
+        }
         commandHistoryFilter = filter
         showingCommandHistory = true
     }
@@ -2972,7 +3155,8 @@ final class DesktopWorkspace: ObservableObject {
         if denial == .unauthorized && inventoryAccess.authenticationIssue != nil { return }
         inventoryAccess.reject(scope, denial: denial, issue: issue)
         if denial == .unauthorized {
-            closeCatalogInspector()
+            clearCatalogInspection()
+            catalogTypeSummary = nil
             resetSavedCatalogOrigin()
             listReads.cancelAll()
             metricReads.cancelAll()
@@ -3654,7 +3838,7 @@ final class DesktopWorkspace: ObservableObject {
         closed = true
         cancelPendingPodTerminal()
         aiAssistant.close()
-        closeCatalogInspector()
+        clearCatalogInspection()
         clearRelationInspection()
         localTerminal?.stop()
         localTerminal = nil

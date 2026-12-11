@@ -2,16 +2,19 @@ import SwiftUI
 
 struct QuickActionGrid<Tile: View>: View {
     let layout: QuickActionLayout
+    var showsGroupTitles = true
     @ViewBuilder let tile: (QuickActionItem) -> Tile
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             ForEach(layout.groups.filter { !$0.items.isEmpty }) { group in
                 VStack(alignment: .leading, spacing: 7) {
-                    Text(group.title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.isHeader)
+                    if showsGroupTitles {
+                        Text(group.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7),
                                              count: layout.columns == 1 ? 1 : 2), spacing: 7) {
                         ForEach(group.items, content: tile)

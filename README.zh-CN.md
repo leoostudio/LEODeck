@@ -20,7 +20,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.12 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.12/LEO-Deck-0.2.12-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.12) · [从源码构建](#构建和运行)
+LEO Deck 0.2.13 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.13/LEO-Deck-0.2.13-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.13) · [从源码构建](#构建和运行)
 
 **首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
 
@@ -107,9 +107,9 @@ Xcode 项目默认使用 LEO Deck 的公开 GitHub OAuth Client ID。若使用�
 ./scripts/test-kind-e2e.command
 ```
 
-脚本下载并校验固定版本的 kind，创建 Kubernetes 1.34 集群和两个测试命名空间，然后用受限服务账号验证权限撤销与恢复、Pod 日志重连和上一实例日志，以及 CronJob 暂停、手动触发和恢复。脚本退出时会删除集群和专用 kubeconfig。
+脚本下载并校验固定版本的 kind，创建 Kubernetes 1.34 集群和两个测试命名空间，然后用受限服务账号验证权限撤销与恢复、使用选中连接新增和修改 Secret、Pod 日志重连和上一实例日志，以及 CronJob 暂停、手动触发和恢复。脚本退出时会删除集群和专用 kubeconfig。
 
-也可以打开 GitHub 的 [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml)，选择 **Run workflow** 手动运行。运行摘要会列出三项测试结果，并确认集群节点和临时 kubeconfig 已清理。
+也可以打开 GitHub 的 [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml)，选择 **Run workflow** 手动运行。运行摘要会列出通过的测试，并确认集群节点和临时 kubeconfig 已清理。
 
 ### Apple 芯片 DMG
 

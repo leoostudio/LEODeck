@@ -1,9 +1,11 @@
 import SwiftUI
 
-struct DesktopClusterSetup: View {
-    @ObservedObject var workspace: DesktopWorkspace
+struct DesktopClusterSetup<ContextActions: View>: View {
     @ObservedObject var workbench: WorkbenchModel
+    let currentContext: String?
+    var offersPendingContexts = false
     let openToolsSettings: () -> Void
+    @ViewBuilder let contextActions: ([KubernetesContext]) -> ContextActions
 
     @Environment(\.colorScheme) private var scheme
 
@@ -60,10 +62,12 @@ struct DesktopClusterSetup: View {
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var hasKubectl: Bool { workbench.tools.kubectl != nil }
-    private static let installationGuide = URL(string: "https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/")!
+    private var installationGuide: URL { URL(string: "https://kubernetes.io/docs/tasks/tools/install-kubectl-macos/")! }
 
     var body: some View {
-        let contexts = workbench.contexts.filter { workbench.connection(for: $0) != nil }
+        let contexts = workbench.contexts.filter {
+            workbench.connection(for: $0) != nil || (offersPendingContexts && workbench.kubeconfigTrustRequest(for: $0.name) != nil)
+        }
         let phase = phase(availableContexts: contexts)
         GeometryReader { geometry in
             let compact = geometry.size.width < 560
@@ -176,7 +180,7 @@ struct DesktopClusterSetup: View {
     private func phase(availableContexts: [KubernetesContext]) -> Phase {
         if workbench.refreshing { return .detecting }
         if !hasKubectl { return .missingKubectl }
-        if workbench.kubeconfigTrustRequest(for: workspace.contextName) != nil { return .reviewTrust }
+        if workbench.kubeconfigTrustRequest(for: currentContext) != nil { return .reviewTrust }
         if !availableContexts.isEmpty { return .chooseContext }
         return workbench.pendingKubeconfigTrust.isEmpty ? .missingKubeconfig : .reviewTrust
     }
@@ -190,7 +194,7 @@ struct DesktopClusterSetup: View {
         } else {
             VStack(spacing: 10) {
                 if phase == .chooseContext {
-                    contextPicker(contexts)
+                    contextActions(contexts)
                 } else {
                     let (title, symbol, message, identifier) = switch phase {
                     case .missingKubectl:
@@ -213,12 +217,12 @@ struct DesktopClusterSetup: View {
                         .controlSize(.large)
                         .accessibilityIdentifier(identifier)
                     if phase == .reviewTrust, !contexts.isEmpty {
-                        contextPicker(contexts)
+                        contextActions(contexts)
                     }
                 }
                 HStack(spacing: 14) {
                     if phase == .missingKubectl {
-                        Link(destination: Self.installationGuide) {
+                        Link(destination: installationGuide) {
                             Label(studioText("kubectl 安装指南"), systemImage: "arrow.up.right")
                         }
                     }
@@ -233,17 +237,30 @@ struct DesktopClusterSetup: View {
             .frame(maxWidth: 470)
         }
     }
+}
 
-    private func contextPicker(_ contexts: [KubernetesContext]) -> some View {
+struct DesktopSetupContextMenu: View {
+    @ObservedObject var workbench: WorkbenchModel
+    let contexts: [KubernetesContext]
+    var selectedContext: String? = nil
+    let select: (KubernetesContext) -> Void
+
+    var body: some View {
         Menu {
             ForEach(contexts, id: \.name) { context in
                 let title = workbench.contextAlias(for: context) ?? context.label
-                Button(title == context.name ? title : title + " · " + context.name) {
-                    workspace.setContext(context, workbench: workbench)
+                let label = title == context.name ? title : title + " · " + context.name
+                Button {
+                    select(context)
+                } label: {
+                    if context.name == selectedContext { Label(label, systemImage: "checkmark") }
+                    else if workbench.kubeconfigTrustRequest(for: context.name) != nil {
+                        Label(label, systemImage: "lock.shield")
+                    } else { Text(verbatim: label) }
                 }
             }
         } label: {
-            Label(studioText("选择 Context…"), systemImage: "square.stack.3d.up")
+            Label(selectedContext ?? studioText("选择 Context…"), systemImage: "square.stack.3d.up")
         }
         .controlSize(.large)
         .accessibilityIdentifier("desktopClusterSetupChooseContext")

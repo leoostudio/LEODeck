@@ -23,6 +23,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     // Each desktop window owns its active context and namespace in DesktopWorkspace.
     private let model: WorkbenchModel
     private let maintenance: MaintenanceSessions
+    private let showQuickStartOnLaunch: Bool
     private let updates = StudioUpdateController()
     private let betaPreferences = DesktopBetaPreferences()
     private let panel = WorkbenchPanel()
@@ -39,14 +40,17 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var quickActionWindow: StudioQuickActionWindowController?
     private var desktopWindows: [DesktopWindowController] = []
 
-    init(model: WorkbenchModel) {
+    init(model: WorkbenchModel, showQuickStartOnLaunch: Bool = false) {
         self.model = model
+        self.showQuickStartOnLaunch = showQuickStartOnLaunch
         maintenance = MaintenanceSessions(workbench: model)
         super.init()
     }
 
     override convenience init() {
-        self.init(model: WorkbenchModel())
+        let files = EnvironmentFiles.applicationSupport
+        let showQuickStart = files.claimAutomaticQuickStart()
+        self.init(model: WorkbenchModel(files: files), showQuickStartOnLaunch: showQuickStart)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -68,6 +72,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let host = NSHostingController(rootView: WorkbenchView(
             model: model,
             maintenance: maintenance,
+            betaPreferences: betaPreferences,
             chooseFile: { [weak self] selection in self?.chooseFile(selection) },
             saveYAMLFile: { [weak self] name, selection in
                 guard let self else { selection(nil); return }
@@ -75,11 +80,23 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             },
             openSettings: { [weak self] in self?.showSettings() },
             openToolsSettings: { [weak self] in self?.presentSettings(.tools) },
+            openMenuBarSettings: { [weak self] in self?.presentSettings(.general) },
+            openEnvironmentSettings: { [weak self] in
+                guard let self else { return }
+                self.presentSettings(.environment, environment: self.model.activeContext.map(self.model.contextScope(for:)))
+            },
             openDesktop: { [weak self] in _ = self?.openDesktopFromMenu() },
+            openResource: { [weak self] route, scope in self?.openMenuBarResource(route, scope: scope) },
+            chooseMaintenanceTarget: { [weak self] choice in self?.openMenuBarMaintenance(choice) },
+            openCommandHistory: { [weak self] in self?.openDesktopFromMenu().workspace.openCommandHistory() },
             editQuickActions: { [weak self] in self?.presentQuickActionEditor() },
             openSessions: { [weak self] in
                 guard let self else { return }
-                self.openDesktopFromMenu().workspace.showSessions(self.maintenance.activeCount > 0 ? .forwards : .logs)
+                let scope = self.model.kubernetesLookupScope
+                let activeForward = self.maintenance.forwards.contains {
+                    $0.active && $0.target.connection == scope?.connection && $0.target.resource.namespace == scope?.namespace
+                }
+                self.openDesktopFromMenu().workspace.showSessions(activeForward ? .forwards : .logs)
             },
             openMaintenance: { [weak self] action, resource, input, scope in
                 self?.openMaintenanceFromMenu(action, resource: resource, input: input, scope: scope)
@@ -113,7 +130,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateLanguage() }
 
-        openDesktop()
+        if showQuickStartOnLaunch { _ = createDesktop(showQuickStart: true) }
+        else { openDesktop() }
         updates.applicationDidBecomeActive()
         Task { await model.refresh() }
     }
@@ -144,7 +162,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func showSettings() { presentSettings() }
 
     private func presentSettings(_ section: StudioSettingsSection? = nil, focusKubectlPath: Bool = false,
-                                 environment: DesktopContextKey? = nil) {
+                                 environment: DesktopContextKey? = nil, awsContext: String? = nil) {
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
@@ -157,6 +175,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let settingsWindow else { return }
         if section == .environment {
             settingsWindow.navigation.request(.environment(environment))
+        } else if let awsContext {
+            settingsWindow.navigation.request(.aws(awsContext))
         } else if let section {
             settingsWindow.navigation.request(.section(section, focusKubectl: focusKubectlPath))
         }
@@ -180,8 +200,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func openDesktop() {
         closePanel()
-        if let existing = NSApp.orderedWindows.lazy.compactMap({ $0.windowController as? DesktopWindowController }).first
-            ?? desktopWindows.last {
+        if let existing = preferredDesktop {
             showDesktop(existing)
         } else {
             newDesktop()
@@ -190,11 +209,25 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func newDesktop() { _ = createDesktop() }
 
-    private func createDesktop() -> DesktopWindowController {
+    private var preferredDesktop: DesktopWindowController? {
+        NSApp.orderedWindows.lazy.compactMap { $0.windowController as? DesktopWindowController }.first ?? desktopWindows.last
+    }
+
+    @objc private func showQuickStart() {
+        if let controller = desktopWindows.first(where: \.isShowingQuickStart) ?? preferredDesktop {
+            controller.showQuickStart()
+            showDesktop(controller)
+        } else {
+            _ = createDesktop(showQuickStart: true)
+        }
+    }
+
+    private func createDesktop(showQuickStart: Bool = false) -> DesktopWindowController {
         closePanel()
         let lastWindow = NSApp.mainWindow
         let controller = DesktopWindowController(
             workbench: model, maintenance: maintenance, betaPreferences: betaPreferences,
+            showQuickStart: showQuickStart,
             openQuickCommands: { [weak self] workspace in
                 self?.showQuickCommands(from: workspace)
             },
@@ -203,6 +236,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.presentSettings(.tools, focusKubectlPath: self.model.tools.kubectl == nil)
             },
             openAISettings: { [weak self] in self?.presentSettings(.aiAssistant) },
+            openAWSSettings: { [weak self] context in self?.presentSettings(.aws, awsContext: context) },
+            openTerminalSettings: { [weak self] in self?.presentSettings(.terminal) },
             openEnvironmentSettings: { [weak self] scope in self?.presentSettings(.environment, environment: scope) },
             didClose: { [weak self] closed in self?.desktopWindows.removeAll { $0 === closed } }
         )
@@ -226,16 +261,19 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func openDesktopFromMenu() -> DesktopWindowController {
         closePanel()
         guard let context = model.activeContext, let namespace = model.activeNamespace else {
-            if let existing = desktopWindows.last {
+            if let existing = desktopWindows.last(where: { !$0.isShowingQuickStart }) {
                 showDesktop(existing)
                 return existing
             }
             return createDesktop()
         }
         let desired = DesktopNamespace.named(namespace)
-        let controller = desktopWindows.first { $0.workspace.contextName == context.name && $0.workspace.namespace == desired }
+        let controller = desktopWindows.first {
+            !$0.isShowingQuickStart && $0.workspace.contextName == context.name && $0.workspace.namespace == desired
+        }
             ?? createDesktop()
         controller.workspace.setContext(context, workbench: model)
+        controller.workspace.synchronize(with: model)
         controller.workspace.setNamespace(desired, source: .fromMenuBar)
         showDesktop(controller)
         return controller
@@ -252,6 +290,20 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         workspace.maintenanceRequest = MaintenanceRequest(action: action, target: .init(connection: connection, resource: reference),
                                                            input: input,
                                                            workspaceNamespace: action == .forward ? .named(scope.namespace) : nil)
+    }
+
+    private func openMenuBarResource(_ route: MenuBarResourceRoute, scope: KubernetesLookupScope) {
+        guard scope == model.kubernetesLookupScope,
+              route.kind.group.betaFeature.map({ betaPreferences.enabled.contains($0) }) ?? true else { return }
+        openDesktopFromMenu().workspace.openMenuBarResources(route, scope: scope)
+    }
+
+    private func openMenuBarMaintenance(_ choice: MenuBarMaintenanceChoice) {
+        guard choice.scope == model.kubernetesLookupScope, !model.isReadOnly(choice.scope.connection),
+              let kind = choice.kinds.first, choice.action != nil else { return }
+        let workspace = openDesktopFromMenu().workspace
+        guard workspace.openMenuBarResources(.init(kind: kind), scope: choice.scope) else { return }
+        workspace.menuBarMaintenanceChoice = choice
     }
 
     private func showQuickCommands(from workspace: DesktopWorkspace) {
@@ -315,7 +367,9 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private var activeDesktop: DesktopWindowController? {
-        NSApp.keyWindow?.windowController as? DesktopWindowController
+        guard let desktop = NSApp.keyWindow?.windowController as? DesktopWindowController,
+              !desktop.isShowingQuickStart else { return nil }
+        return desktop
     }
 
     @objc private func closeActiveWindow() {
@@ -502,6 +556,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         mainMenu.addItem(windowItem)
         NSApp.windowsMenu = windowMenu
 
+        let helpItem = NSMenuItem()
+        let helpMenu = NSMenu(title: studioText("帮助"))
+        helpMenu.addItem(menuItem(studioText("快速入门"), #selector(showQuickStart), ""))
+        helpItem.submenu = helpMenu
+        mainMenu.addItem(helpItem)
+        NSApp.helpMenu = helpMenu
+
         NSApp.mainMenu = mainMenu
     }
 
@@ -537,7 +598,7 @@ extension LEOStudioDelegate: NSMenuItemValidation {
 
 @MainActor
 final class WorkbenchPanel: NSPanel {
-    private static let preferredSize = NSSize(width: 416, height: 540)
+    private static let preferredSize = NSSize(width: 444, height: 546)
     private static let expandedSize = NSSize(width: 656, height: 660)
 
     var onEscape: (() -> Void)?

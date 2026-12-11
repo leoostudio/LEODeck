@@ -277,7 +277,9 @@ elif op == "patch":
     row = next((row for row in rows if row["metadata"]["name"] == name), None)
     if row is None:
         fail("Error from server (NotFound): resource not found")
-    patch = json.load(sys.stdin)
+    patch_input = sys.stdin.read()
+    assert r"\/" not in patch_input, "kubectl may reject escaped slashes in a JSON patch"
+    patch = json.loads(patch_input)
     ambiguous = "The request is invalid: the server rejected our request due to an error in our request"
     rejection = control().get("configuration_patch_rejection")
     if rejection == "ambiguous":
@@ -288,6 +290,14 @@ elif op == "patch":
         fail('Error from server (Forbidden): admission webhook "fixture.invalid" denied the request')
     if rejection == "immutable":
         fail('The Secret "credentials" is invalid: data: Forbidden: field is immutable when `immutable` is set')
+    if rejection == "connection":
+        fail("The connection to the server was refused")
+    if rejection == "input":
+        fail("error: unable to read patch file: open /dev/stdin: no such file or directory")
+    if rejection == "parse":
+        fail('error: unable to parse "": yaml: found unknown escape character')
+    if rejection == "invalid":
+        fail('The Secret "credentials" is invalid: data[tls.key]: Required value')
     for step in patch:
         parent, _, key = step["path"].rpartition("/")
         owner = row[parent[1:]] if parent else row

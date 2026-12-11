@@ -421,6 +421,7 @@ struct DesktopEventDetail: Sendable {
     let reason: String?
     private(set) var message: String
     let lastObserved: Date?
+    let firstObserved: Date?
     let count: Int?
     private(set) var source: String?
 
@@ -449,6 +450,8 @@ struct DesktopEventDetail: Sendable {
         reason = object["reason"] as? String
         message = object["message"] as? String ?? object["note"] as? String ?? ""
         self.lastObserved = lastObserved
+        firstObserved = DesktopCronJobTiming.timestamp((object["firstTimestamp"] ?? object["deprecatedFirstTimestamp"]
+            ?? object["eventTime"] ?? (object["metadata"] as? [String: Any])?["creationTimestamp"]) as? String)
         let series = object["series"] as? [String: Any]
         let reportedCount = series?["count"] as? Int ?? object["count"] as? Int ?? object["deprecatedCount"] as? Int
         count = reportedCount.flatMap { $0 > 0 ? $0 : nil }
@@ -732,6 +735,8 @@ struct DesktopNodeStatus: Sendable {
     let schedulingDisabled: Bool
     let conditions: [String]
     let allocatable: DesktopCompute
+    let internalIP: String?
+    let podCapacity: String?
 
     init(spec: [String: Any], status: [String: Any]) {
         let reported = status["conditions"] as? [[String: Any]] ?? []
@@ -749,6 +754,8 @@ struct DesktopNodeStatus: Sendable {
             return type
         }.sorted()
         allocatable = .init(resources: status["allocatable"] as? [String: String] ?? [:])
+        podCapacity = allocatable.other["pods"]
+        internalIP = (status["addresses"] as? [[String: String]])?.first { $0["type"] == "InternalIP" }?["address"]
     }
 }
 
@@ -842,6 +849,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var service: DesktopServiceDetails?
     var servicePorts: [String] = []
     var eventDetail: DesktopEventDetail?
+    var autoscaler: DesktopHPADetails?
+    var namespaceTerminating: Bool { reference.kind == .namespaces && status == "Terminating" }
     var workloadProgress: DesktopWorkloadProgress?
     var workloadDetails: DesktopWorkloadDetails?
     private(set) var workloadHealth: DesktopWorkloadHealth?
@@ -1001,6 +1010,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
         pod = rendered?.pod
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
+        if kind == .horizontalpodautoscalers { autoscaler = .init(spec: spec, status: state) }
         workloadProgress = .init(kind: kind, metadata: metadata, spec: spec, state: state)
         if kind.hasReplicaWorkbench, let workloadProgress {
             workloadHealth = .read(kind: kind, progress: workloadProgress, spec: spec, state: state)
@@ -1749,6 +1759,23 @@ enum DesktopResourceReader {
             ["get", "namespaces", "-o", #"jsonpath={range .items[*]}{.metadata.name}{"\n"}{end}"#], in: connection
         )
         return values.split(whereSeparator: \.isNewline).map(String.init).filter(KubernetesResourceKind.validNamespace)
+    }
+
+    static func checkPodAccess(in connection: DesktopConnection, namespace: String) async throws -> CommandHistory.Diagnosis {
+        guard KubernetesResourceKind.validNamespace(namespace) else { return .failed }
+        let command = connection.command(["get", "pods", "-o", "name"], namespace: ["--namespace", namespace],
+                                         historySource: .settings)
+        let result = try await CommandRunner.runInMemory(command, outputLimit: 64 * 1024)
+        if !result.timedOut, !result.succeeded {
+            switch DesktopAccessDenial(diagnostic: result.errorText) {
+            case .forbidden: return .permission
+            case .unauthorized: return .authentication
+            case nil: break
+            }
+            // AWS CLI can report an expired SSO session before Kubernetes returns an HTTP status.
+            if result.errorText.localizedCaseInsensitiveContains("sso session") { return .authentication }
+        }
+        return CommandHistory.Diagnosis(result)
     }
 
     static func events(for resource: DesktopResourceReference, in connection: DesktopConnection)

@@ -114,3 +114,29 @@ struct DesktopPodMetric: Decodable, Sendable {
         return Dictionary(scoped.map { ($0.key, $0) }, uniquingKeysWith: { _, last in last })
     }
 }
+
+struct DesktopNodeMetric: Decodable, Sendable {
+    struct Metadata: Decodable, Sendable { let name: String }
+    private struct List: Decodable { let items: [DesktopNodeMetric] }
+
+    let metadata: Metadata
+    let timestamp: String
+    let usage: DesktopCompute
+
+    func fraction(_ key: KeyPath<DesktopCompute, String?>, of node: DesktopResourceRow, now: Date) -> Double? {
+        guard let date = DesktopCronJobTiming.timestamp(timestamp), (-10...120).contains(now.timeIntervalSince(date)),
+              DesktopCronJobTiming.timestamp(node.created).map({ date >= $0 }) != false,
+              let usage = usage[keyPath: key].flatMap(DesktopCompute.quantity),
+              let limit = node.nodeStatus?.allocatable[keyPath: key].flatMap(DesktopCompute.quantity),
+              usage >= 0, limit > 0, usage.isFinite, limit.isFinite else { return nil }
+        let fraction = usage / limit
+        return fraction.isFinite ? fraction : nil
+    }
+
+    static func list(in connection: DesktopConnection) async throws -> [Self] {
+        let command = connection.command(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
+            historyScope: .cluster, historyResource: "nodes.metrics.k8s.io", historyCategory: .diagnostics)
+        let data = try await DesktopResourceReader.read(command)
+        return try JSONDecoder().decode(List.self, from: data).items
+    }
+}

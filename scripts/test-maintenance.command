@@ -37,6 +37,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Tests/WorkspaceP2Regression.swift" \
     "$project_root/Tests/CustomResourceWorkspaceRegression.swift" \
     "$project_root/Tests/CustomResourceMutationRegression.swift" \
+    "$project_root/Tests/ClusterWorkbenchRegression.swift" \
     "$project_root/Tests/DescribeLabelRegression.swift" \
     "$project_root/Sources/App/StudioUpdates.swift" \
     "$project_root/Sources/App/StudioGitHubAuthorization.swift" \
@@ -49,10 +50,10 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
-    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \
+    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \
     "$project_root/Sources/Kubernetes/KubernetesConnection.swift" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
-    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
+    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics,DesktopPodTroubleshooting}.swift \
     "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \

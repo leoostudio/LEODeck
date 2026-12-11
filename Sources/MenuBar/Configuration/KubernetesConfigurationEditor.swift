@@ -347,11 +347,9 @@ struct KubernetesConfigurationEditor: View {
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
                 if let command = review.terminalCommand(in: scope) {
-                    Button(studioText(isSecret ? "复制命令模板" : "复制修改命令")) { model.copy(command) }
-                        .disabled(saving || failure != nil || !canWrite || scope.connection != model.connection(for: scope.context))
-                        .help(studioText(isSecret && review.changes.contains(where: { $0.operation != .remove })
-                                         ? "替换模板中的文件路径。运行模板需要 Python 3。" : "复制命令"))
-                        .accessibilityIdentifier("configurationCopyPatchCommand")
+                    ConfigurationPatchCopyActions(command: command, patchTemplate: review.terminalPatchTemplate,
+                                                  identifier: "configurationCopyPatchCommand", copy: model.copy)
+                        .disabled(saving || needsReload || !canWrite || scope.connection != model.connection(for: scope.context))
                 }
                 primaryAction(operation == .create ? studioText("确认新建") : studioText("确认保存")) { Task { await save(review) } }
                     .disabled(saving || failure != nil || !canWrite)
@@ -516,6 +514,23 @@ struct KubernetesConfigurationEditor: View {
         } catch {
             failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.uncertainWrite.errorDescription
         }
+    }
+}
+
+struct ConfigurationPatchCopyActions: View {
+    let command: String
+    let patchTemplate: String?
+    let identifier: String
+    let copy: (String) -> Void
+
+    var body: some View {
+        if let patchTemplate {
+            Button(studioText("复制补丁 JSON")) { copy(patchTemplate) }
+                .help(studioText("用 Base64 值替换 <BASE64>，将 JSON 保存为 secret-patch.json，再运行复制的 kubectl 命令。"))
+        }
+        Button(studioText("复制修改命令")) { copy(command) }
+            .help(studioText(patchTemplate == nil ? "复制命令" : "从保存 secret-patch.json 的目录运行命令。"))
+            .accessibilityIdentifier(identifier)
     }
 }
 

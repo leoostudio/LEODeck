@@ -93,6 +93,20 @@ struct DesktopCustomResourceBrowser: View {
         return selectedEntry.versions.first { $0.served && $0.name == versionName } ?? selectedEntry.preferredVersion
     }
 
+    private var hasEmptyInstanceList: Bool {
+        if case .success(let rows) = instanceResult { return rows.isEmpty }
+        return false
+    }
+
+    private var showsResultsSearch: Bool {
+        guard workspace.connection != nil else { return false }
+        if selectedEntry != nil {
+            return selectedVersion != nil && !hasEmptyInstanceList
+        }
+        if case .success = catalogResult { return !entries.isEmpty }
+        return true
+    }
+
     private var catalogEntries: [Catalog.Entry] {
         entries.filter { matches($0, query: resultSearch) }
     }
@@ -177,12 +191,15 @@ struct DesktopCustomResourceBrowser: View {
         }
         .onChange(of: resultSearch) { _, _ in reconcileSelection() }
         .onChange(of: healthFilter) { _, _ in reconcileSelection() }
-        .onChange(of: workspace.findRequest) { resultSearchFocused = true }
+        .onChange(of: hasEmptyInstanceList, initial: true) { _, isEmpty in
+            if workspace.catalogInstanceListIsEmpty != isEmpty { workspace.catalogInstanceListIsEmpty = isEmpty }
+        }
+        .onChange(of: workspace.findRequest) { resultSearchFocused = showsResultsSearch }
         .onChange(of: workspace.revision) {
             if selectedEntryID == nil { catalogRefresh &+= 1 }
         }
-        .onChange(of: workspace.catalogInspection?.id) { previous, current in
-            if previous != nil, current == nil, selectionIsVisible { focusedRow = selection }
+        .onChange(of: workspace.isCatalogInspectorVisible) { _, visible in
+            if !visible, selectionIsVisible { focusedRow = selection }
         }
         .task(id: catalogRequest) { [catalogRequest] in
             guard let catalogRequest else { return }
@@ -219,6 +236,7 @@ struct DesktopCustomResourceBrowser: View {
         if selectedEntryID != nil, selectedEntry == nil {
             showCatalog()
         } else {
+            updateTypeSummary()
             reconcileSelection()
             updateInspection()
         }
@@ -273,8 +291,13 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     private func refresh() {
-        if selectedEntry == nil { catalogRefresh &+= 1 }
-        else { instanceRefresh &+= 1 }
+        if selectedEntry == nil {
+            if entries.isEmpty { loadedCatalog = nil }
+            catalogRefresh &+= 1
+        } else {
+            if case .failure = instanceResult { loadedInstances = nil }
+            instanceRefresh &+= 1
+        }
     }
 
     private func changeScope(_ value: DesktopCustomResourceCatalogScope) {
@@ -291,6 +314,7 @@ struct DesktopCustomResourceBrowser: View {
         resultSearch = ""
         healthFilter = nil
         clearSelection()
+        updateTypeSummary()
         compactTypesPresented = false
     }
 
@@ -304,6 +328,7 @@ struct DesktopCustomResourceBrowser: View {
         resultSearch = ""
         healthFilter = nil
         clearSelection()
+        updateTypeSummary()
     }
 
     private func changeVersion(_ version: String) {
@@ -311,6 +336,7 @@ struct DesktopCustomResourceBrowser: View {
         versionName = version
         healthFilter = nil
         clearSelection()
+        updateTypeSummary()
     }
 
     private func selectDefinition(_ selection: Selection) {
@@ -331,7 +357,15 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     private func definitionTarget(_ entry: Catalog.Entry) -> DesktopCustomResourceInspectorTarget {
-        .definition(entry, entry.versions.first { $0.name == definitionVersionName } ?? entry.preferredVersion)
+        .definition(entry, entry.versions.first { $0.name == definitionVersionName } ?? defaultDefinitionVersion(entry))
+    }
+
+    private func defaultDefinitionVersion(_ entry: Catalog.Entry) -> Catalog.Version? {
+        entry.preferredVersion ?? entry.versions.first(where: \.storage) ?? entry.versions.first
+    }
+
+    private func updateTypeSummary() {
+        workspace.catalogTypeSummary = selectedEntry.map { .definition($0, selectedVersion ?? defaultDefinitionVersion($0)) }
     }
 
     private func inspectSelectedDefinition(_ entry: Catalog.Entry) {
@@ -364,7 +398,7 @@ struct DesktopCustomResourceBrowser: View {
             canEdit = allowEditing(entry)
         }
         guard target.identity == inspection.target.identity else {
-            workspace.closeCatalogInspector()
+            workspace.clearCatalogInspection()
             return
         }
         workspace.updateCatalogInspection(target, specializedRow: specializedRow, in: connection,
@@ -373,7 +407,7 @@ struct DesktopCustomResourceBrowser: View {
 
     private func clearSelection() {
         selection = nil
-        workspace.closeCatalogInspector()
+        workspace.clearCatalogInspection()
     }
 
     private func reconcileSelection() {
@@ -423,11 +457,14 @@ struct DesktopCustomResourceBrowser: View {
                     ForEach(groups) { group in
                         typeGroup(group)
                     }
-                    if groups.isEmpty, !catalogSearch.isEmpty {
+                    if groups.isEmpty, !entries.isEmpty, !catalogSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(studioText("没有匹配的资源类型"))
                             .font(.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 5)
+                        Button(studioText("清除搜索")) { catalogSearch = "" }
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(.vertical, 2)
@@ -543,7 +580,7 @@ struct DesktopCustomResourceBrowser: View {
                     .accessibilityAddTraits(.isHeader)
                 if let selectedEntry { sourceBadge(selectedEntry) }
                 Spacer(minLength: 2)
-                if let selectedEntry, selectedEntry.definition != nil {
+                if !hasEmptyInstanceList, let selectedEntry, selectedEntry.definition != nil {
                     Button { inspectSelectedDefinition(selectedEntry) } label: {
                         ViewThatFits(in: .horizontal) {
                             Label(studioText("定义与 Schema"), systemImage: "doc.text").fixedSize()
@@ -555,48 +592,85 @@ struct DesktopCustomResourceBrowser: View {
                     .accessibilityLabel(studioText("定义与 Schema"))
                     .accessibilityIdentifier("desktopCustomResourceInspectDefinition")
                 }
-                Button(action: refresh) {
-                    Label(studioText("刷新当前列表"), systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                let inspectorTitle = workspace.isCatalogInspectorVisible ? studioText("关闭检查器") : studioText("打开检查器")
+                Button {
+                    if workspace.isCatalogInspectorVisible { workspace.closeRightPane() }
+                    else { workspace.showCatalogInspector() }
+                } label: {
+                    Label(inspectorTitle, systemImage: "sidebar.right").labelStyle(.iconOnly)
                 }
                 .controlSize(.small)
-                .help(studioText("刷新当前列表"))
-                .disabled(workspace.connection == nil)
-                .accessibilityIdentifier("desktopCustomResourceRefresh")
+                .help(inspectorTitle)
+                .accessibilityLabel(inspectorTitle)
+                .accessibilityIdentifier("desktopCustomResourceToggleInspector")
+                if !hasEmptyInstanceList {
+                    Button(action: refresh) {
+                        Label(studioText("刷新当前列表"), systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    }
+                    .controlSize(.small)
+                    .help(studioText("刷新当前列表"))
+                    .disabled(workspace.connection == nil)
+                    .accessibilityIdentifier("desktopCustomResourceRefresh")
+                }
             }
             if let entry = selectedEntry {
-                Text(fullName(entry) + " · " + scopeTitle(entry))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).help(fullName(entry))
+                let context = fullName(entry) + " · " + instanceScopeTitle(entry)
+                Text(context)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .help(instanceRequest?.scope.namespace.configuredNames?.joined(separator: ", ") ?? context)
             }
-            HStack(spacing: 7) {
-                let placeholder = studioText(selectedEntry == nil ? "搜索资源定义或类型" : "搜索实例名或命名空间")
-                TextField(placeholder, text: $resultSearch)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($resultSearchFocused)
-                    .accessibilityIdentifier("desktopCustomResourceResultsSearch")
-                if let selectedEntry {
-                    let served = selectedEntry.versions.filter(\.served)
-                    if served.count > 1, let selectedVersion {
-                        Picker(studioText("API 版本"), selection: Binding(get: { selectedVersion.name }, set: changeVersion)) {
-                            ForEach(served, id: \.name) { Text($0.name).tag($0.name) }
-                        }
-                        .controlSize(.small)
-                        .fixedSize()
-                        .accessibilityIdentifier("desktopCustomResourceVersion")
-                    } else if let selectedVersion {
-                        Text("API \(selectedVersion.name)")
-                            .font(.caption.monospaced()).foregroundStyle(.secondary)
-                    }
-                }
+            if showsResultsSearch || selectedVersion != nil {
+                resultsControls
+            }
+            if let guidance = compactGuidance {
+                Text(guidance).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).help(guidance)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
     }
 
+    private var compactGuidance: String? {
+        guard workspace.catalogInspectorCompactLayout, !workspace.isCatalogInspectorVisible,
+              workspace.connection != nil, workspace.catalogInspection == nil else { return nil }
+        if selectedEntry == nil {
+            return entries.isEmpty ? nil : studioText("点击一行查看资源定义，或点击「查看实例」浏览对象。")
+        }
+        if let summary = selectedVersion?.schemaDescription, !summary.isEmpty { return summary }
+        return filteredInstances.isEmpty ? nil : studioText("选择一条实例可查看其状态、元数据和 YAML。")
+    }
+
+    private var resultsControls: some View {
+        HStack(spacing: 7) {
+            if showsResultsSearch {
+                let placeholder = studioText(selectedEntry == nil ? "搜索资源定义或类型" : "搜索实例名或命名空间")
+                TextField(placeholder, text: $resultSearch)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($resultSearchFocused)
+                    .accessibilityIdentifier("desktopCustomResourceResultsSearch")
+            }
+            if let selectedEntry, let selectedVersion {
+                let served = selectedEntry.versions.filter(\.served)
+                if served.count > 1 {
+                    Picker(studioText("API 版本"), selection: Binding(get: { selectedVersion.name }, set: changeVersion)) {
+                        ForEach(served, id: \.name) { Text($0.name).tag($0.name) }
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityIdentifier("desktopCustomResourceVersion")
+                } else {
+                    Text("API \(selectedVersion.name)")
+                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var contents: some View {
         if workspace.connection == nil {
-            ContentUnavailableView(studioText("选择 Context"), systemImage: "server.rack",
-                                   description: Text(studioText("请在顶部环境栏选择 Context。")))
+            emptyState(studioText("选择 Context"), icon: "server.rack",
+                       description: studioText("请在顶部环境栏选择 Context。")) { EmptyView() }
         } else if let entry = selectedEntry {
             instanceContent(entry)
         } else {
@@ -617,39 +691,64 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     @ViewBuilder private func catalogListing(_ catalog: Catalog) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if effectiveScope == .custom, let issue = catalog.crdIssue {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    notice(studioText("当前无法读取 CRD 定义"), issue: issue)
-                    Spacer(minLength: 4)
-                    Button(studioText("打开全部 API")) { changeScope(.all) }.controlSize(.small)
-                }
-                .padding(9)
-            } else {
-                if effectiveScope == .all, let issue = catalog.crdIssue {
-                    notice(studioText("当前无法读取 CRD 定义"), issue: issue).padding(9)
-                }
-                if let issue = catalog.discoveryIssue, effectiveScope == .all {
-                    notice(studioText("API 资源发现未完成"), issue: issue).padding(9)
-                }
-                if catalogEntries.isEmpty {
-                    let title = resultSearch.isEmpty
-                        ? studioText(effectiveScope == .custom ? "没有资源定义" : "没有可用的 API 资源")
-                        : studioText("没有匹配的资源类型")
-                    ContentUnavailableView(title, systemImage: "list.bullet.rectangle")
-                } else {
-                    definitionTable(catalogEntries)
-                    footer(studioText("\(catalogEntries.count) 种资源"))
+        if effectiveScope == .custom, let issue = catalog.crdIssue {
+            emptyState(studioText("当前无法读取 CRD 定义"), icon: "exclamationmark.triangle",
+                       description: issue, warning: true) {
+                HStack(spacing: 8) {
+                    Button(studioText("重试"), action: refresh)
+                    Button(studioText("打开全部 API")) { changeScope(.all) }
                 }
             }
-            Spacer(minLength: 0)
+        } else if effectiveScope == .all, entries.isEmpty, let issue = catalog.discoveryIssue ?? catalog.crdIssue {
+            errorContent(studioText("无法读取资源目录"), issue: issue, retry: refresh)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if effectiveScope == .all {
+                    if let issue = catalog.crdIssue {
+                        notice(studioText("当前无法读取 CRD 定义"), issue: issue).padding(9)
+                    }
+                    if let issue = catalog.discoveryIssue {
+                        notice(studioText("API 资源发现未完成，可能仅显示部分结果"), issue: issue).padding(9)
+                    }
+                }
+                catalogResults
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var catalogResults: some View {
+        if entries.isEmpty, effectiveScope == .custom {
+            emptyState(studioText("当前 Context 没有自定义资源定义"), icon: "list.bullet.rectangle",
+                       description: studioText("可以在全部 API 中浏览集群提供的其他资源类型。")) {
+                Button(studioText("打开全部 API")) { changeScope(.all) }
+            }
+        } else if entries.isEmpty {
+            emptyState(studioText("没有可用的 API 资源"), icon: "list.bullet.rectangle",
+                       description: studioText("当前 Context 的 API 目录为空。")) {
+                Button(studioText("刷新当前列表"), action: refresh)
+            }
+        } else if catalogEntries.isEmpty {
+            emptyState(studioText("没有匹配的资源类型"), icon: "magnifyingglass",
+                       description: studioText("请调整 Kind、API Group 或资源名称的搜索条件。")) {
+                Button(studioText("清除搜索")) { resultSearch = "" }
+            }
+        } else {
+            definitionTable(catalogEntries)
+            footer(studioText("\(catalogEntries.count) 种资源"))
+        }
     }
 
     @ViewBuilder private func instanceContent(_ entry: Catalog.Entry) -> some View {
         if selectedVersion == nil {
-            ContentUnavailableView(studioText("没有可用的 API 版本"), systemImage: "exclamationmark.circle")
+            emptyState(studioText("没有可用的 API 版本"), icon: "exclamationmark.circle",
+                       description: studioText("此资源类型没有提供查询服务的 API 版本。请查看定义中的版本配置。"), warning: true) {
+                if entry.definition != nil {
+                    Button(studioText("查看定义版本")) {
+                        inspectSelectedDefinition(entry)
+                        workspace.inspectorTab = .versions
+                    }
+                }
+            }
         } else {
             switch instanceResult {
             case nil:
@@ -658,16 +757,49 @@ struct DesktopCustomResourceBrowser: View {
                 let denied = (error as? DesktopReadError)?.accessDenial == .forbidden
                 errorContent(studioText(denied ? "当前范围无权列出实例" : "无法读取资源实例"),
                              issue: error.localizedDescription, retry: refresh)
+            case .success where hasEmptyInstanceList:
+                emptyInstances(entry)
             case .success:
                 VStack(spacing: 0) {
-                    if entry.source != .builtIn, !instances.isEmpty { healthFilters }
+                    if entry.source != .builtIn { healthFilters }
                     if filteredInstances.isEmpty {
-                        let title = instances.isEmpty ? studioText("当前范围没有实例") : studioText("没有匹配的实例")
-                        ContentUnavailableView(title, systemImage: "tray")
+                        emptyState(studioText("没有匹配的实例"), icon: "magnifyingglass",
+                                   description: studioText("当前范围内有实例。请调整搜索条件或状态筛选。")) {
+                            Button(studioText("清除筛选")) {
+                                resultSearch = ""
+                                healthFilter = nil
+                            }
+                        }
                     } else {
                         instanceTable(entry, rows: filteredInstances, column: selectedVersion?.summaryColumn)
                         footer(studioText("\(filteredInstances.count) 个实例"))
                     }
+                }
+            }
+        }
+    }
+
+    private func emptyInstances(_ entry: Catalog.Entry) -> some View {
+        let namespace = instanceRequest?.scope.namespace
+        let title: String
+        switch namespace {
+        case .named(let name): title = studioText("\(name) 命名空间中没有 \(entry.kind) 实例")
+        case .configured: title = studioText("已配置的命名空间范围内没有 \(entry.kind) 实例")
+        case .all, nil:
+            title = entry.namespaced ? studioText("所有命名空间中没有 \(entry.kind) 实例")
+                : studioText("当前集群中没有 \(entry.kind) 实例")
+        }
+        let mayChangeNamespace = entry.namespaced || namespace?.configuredNames != nil
+        let explanation = mayChangeNamespace
+            ? studioText("可以在顶部环境栏切换命名空间，或刷新列表。")
+            : studioText("可以刷新列表，确认集群中的最新结果。")
+        return emptyState(title, icon: "tray", description: explanation) {
+            HStack(spacing: 8) {
+                Button(studioText("刷新当前列表"), action: refresh)
+                    .accessibilityIdentifier("desktopCustomResourceRefresh")
+                if entry.definition != nil {
+                    Button(studioText("定义与 Schema")) { inspectSelectedDefinition(entry) }
+                        .accessibilityIdentifier("desktopCustomResourceInspectDefinition")
                 }
             }
         }
@@ -743,12 +875,26 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     private func errorContent(_ title: String, issue: String, retry: @escaping () -> Void) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: "exclamationmark.circle")
-        } description: {
-            Text(issue).lineLimit(6).textSelection(.enabled)
-        } actions: {
+        emptyState(title, icon: "exclamationmark.circle", description: issue, warning: true) {
             Button(studioText("重试"), action: retry)
+        }
+    }
+
+    private func emptyState<Actions: View>(_ title: String, icon: String, description: String, warning: Bool = false,
+                                           @ViewBuilder actions: () -> Actions) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Label {
+                    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                } icon: {
+                    Image(systemName: icon).foregroundStyle(warning ? palette.warning : palette.muted)
+                }
+                Text(description).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                actions().controlSize(.small)
+            }
+            .frame(maxWidth: 520, alignment: .leading)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -967,6 +1113,15 @@ struct DesktopCustomResourceBrowser: View {
 
     private func scopeTitle(_ entry: Catalog.Entry) -> String {
         studioText(entry.namespaced ? "命名空间级" : "集群级")
+    }
+
+    private func instanceScopeTitle(_ entry: Catalog.Entry) -> String {
+        switch instanceRequest?.scope.namespace {
+        case .named(let name): studioText("命名空间：\(name)")
+        case .configured(let names): studioText("已配置的命名空间（\(names.count)）")
+        case .all where entry.namespaced: studioText("全部命名空间")
+        case .all, nil: scopeTitle(entry)
+        }
     }
 
     private func allowEditing(_ entry: Catalog.Entry) -> Bool {

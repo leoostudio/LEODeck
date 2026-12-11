@@ -34,8 +34,11 @@ enum CustomResourceWorkspaceRegression {
         guard case .customResources(let request)? = workspace.auxiliaryPage else {
             throw Issue(message: "the regular entry must open Custom Resources without Beta features")
         }
-        try check(request.scope == .custom && !workspace.isWorkspaceInspectorVisible && !workspace.canShowInspector,
-                  "open with custom resource definitions and no inspector toggle or open pane")
+        try check(request.scope == .custom && workspace.isWorkspaceInspectorVisible && workspace.catalogInspection == nil,
+                  "the wide catalog opens its guide without a selected resource")
+        workspace.catalogInspectorCompactLayout = true
+        try check(!workspace.isWorkspaceInspectorVisible, "the compact catalog initially gives its space to the list")
+        workspace.catalogInspectorCompactLayout = false
         workspace.openAuxiliary(.helm)
         try check(workspace.isShowingCustomResources, "Helm still requires the Tools Beta feature")
 
@@ -53,6 +56,8 @@ enum CustomResourceWorkspaceRegression {
         try check(definitionYAML.contains("CustomResourceDefinition"), "CRD inspection includes YAML")
 
         let current = try require(entry.preferredVersion, "storage version")
+        try check(current.schemaDescription == "A certificate request managed by the fixture controller.",
+                  "the catalog retains the API version's resource description")
         let definitionTarget = DesktopCustomResourceInspectorTarget.definition(entry, current)
         workspace.inspectCatalogResource(definitionTarget, in: connection, namespace: workspace.namespace, allowEditing: true)
         let definitionInspection = try require(workspace.catalogInspection, "definition inspection")
@@ -64,8 +69,13 @@ enum CustomResourceWorkspaceRegression {
                   "same-target refresh preserves the selected tab and inspection identity")
         workspace.closeRightPane()
         workspace.updateCatalogInspection(definitionTarget, in: connection, namespace: workspace.namespace, allowEditing: false)
-        try check(!workspace.isWorkspaceInspectorVisible && workspace.catalogInspection == nil,
-                  "background refresh cannot reopen a dismissed inspector")
+        try check(!workspace.isWorkspaceInspectorVisible && workspace.catalogInspection?.id == definitionInspection.id,
+                  "background refresh preserves the selected detail without reopening a dismissed inspector")
+        workspace.clearCatalogInspection()
+        try check(!workspace.isWorkspaceInspectorVisible, "clearing the target respects a manual close")
+        workspace.showCatalogInspector()
+        try check(workspace.isWorkspaceInspectorVisible && workspace.catalogInspection == nil,
+                  "the guide can be reopened without selecting a resource")
 
         let pods = try require(catalog.entries.first { $0.id == "/pods" }, "built-in Pod API")
         let podVersion = try require(pods.preferredVersion, "core Pod v1")
@@ -73,6 +83,8 @@ enum CustomResourceWorkspaceRegression {
         let pod = try require(podRows.first { $0.row.name == "api-02" }, "fixture Pod")
         try check(pod.specializedRow?.reference.kind == .pods && pod.specializedRow?.pod != nil,
                   "the catalog supplies the existing typed Pod detail")
+        workspace.catalogInspectorCompactLayout = true
+        workspace.closeRightPane()
         workspace.inspectCatalogResource(.instance(pods, pod.row), specializedRow: pod.specializedRow,
                                          in: connection, namespace: workspace.namespace, allowEditing: false)
         try check(workspace.catalogInspection?.specializedRow?.reference == pod.row.reference &&
@@ -81,6 +93,7 @@ enum CustomResourceWorkspaceRegression {
         workspace.closeAuxiliary()
         try check(workspace.catalogInspection == nil && workspace.inspectorTab == .events,
                   "leaving the catalog restores the original inspector tab")
+        workspace.catalogInspectorCompactLayout = false
         workspace.openCustomResources()
         let otherPodAPI = DesktopAPIResource(name: "pods", singularName: "pod", kind: "Pod", group: "example.com",
                                              version: "v1", namespaced: true, shortNames: [])
@@ -104,6 +117,8 @@ enum CustomResourceWorkspaceRegression {
         ])
         try check(staleHealth == .unknown, "conditions from a previous generation do not mark an instance ready")
         let route = try require(catalog.entries.first { $0.kind == "HTTPRoute" }?.preferredVersion, "HTTPRoute version")
+        let emptyRoutes = try await DesktopCustomResourceCatalog.list(route, in: connection, namespace: .named("ops"))
+        try check(emptyRoutes.isEmpty, "an authorized empty namespace returns a successful empty inventory")
         let routeRow = try await DesktopCustomResourceCatalog.list(route, in: connection, namespace: .named("qa")).first
         let routeReference = try require(routeRow?.row.reference, "Gateway route instance")
         let routeDetail = try await DesktopCustomResourceCatalog.detail(for: routeReference, in: connection, columns: route.columns)
@@ -152,8 +167,8 @@ enum CustomResourceWorkspaceRegression {
         try check(workspace.isCurrent(editing), "edit is scoped to the inspected instance")
         try check(workspace.setNamespace(.named("ops")), "fixture allows the ops namespace")
         try check(!workspace.isCurrent(editing) && workspace.resourceMutation == nil && workspace.isShowingCustomResources
-                  && workspace.catalogInspection == nil && !workspace.isWorkspaceInspectorVisible,
-                  "namespace changes invalidate the edit without leaving the workspace")
+                  && workspace.catalogInspection == nil && workspace.isWorkspaceInspectorVisible,
+                  "namespace changes invalidate the edit and return the open pane to its guide")
 
         let restricted = try require(model.contexts.first { $0.name == "desktop-restricted" }, "restricted Context")
         workspace.setContext(restricted, workbench: model)

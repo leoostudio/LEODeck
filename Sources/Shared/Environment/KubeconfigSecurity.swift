@@ -38,10 +38,7 @@ struct KubeconfigScan: Sendable {
 
     static func load(using tools: Toolchain, executable: String) async throws -> Self {
         var entries = Entries()
-        let defaultPath = tools.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 }
-            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(".kube/config").path }
-            ?? EnvironmentFiles.defaultKubeconfig
-        let paths = sourcePaths(tools.kubeconfig ?? defaultPath)
+        let paths = sourcePaths(using: tools)
         for path in paths {
             try Task.checkCancellation()
             let source = URL(fileURLWithPath: path)
@@ -62,6 +59,39 @@ struct KubeconfigScan: Sendable {
         }
         try Task.checkCancellation()
         return try entries.scan(sources: paths)
+    }
+
+    static func sourceIssue(using tools: Toolchain) -> String? {
+        let files = FileManager.default
+        var foundSource = false
+        for path in sourcePaths(using: tools) {
+            do {
+                _ = try files.attributesOfItem(atPath: path)
+                foundSource = true
+                if !files.isReadableFile(atPath: path) {
+                    return studioText("无法访问 kubeconfig。请重新选择文件或检查文件夹访问权限。")
+                }
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain {
+                switch error.code {
+                case NSFileReadNoPermissionError:
+                    return studioText("无法访问 kubeconfig。请重新选择文件或检查文件夹访问权限。")
+                case NSFileNoSuchFileError, NSFileReadNoSuchFileError:
+                    continue
+                default:
+                    foundSource = true
+                }
+            } catch {
+                foundSource = true
+            }
+        }
+        return foundSource ? nil : studioText("找不到 kubeconfig 文件。")
+    }
+
+    private static func sourcePaths(using tools: Toolchain) -> [String] {
+        let defaultPath = tools.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(".kube/config").path }
+            ?? EnvironmentFiles.defaultKubeconfig
+        return sourcePaths(tools.kubeconfig ?? defaultPath)
     }
 
     static func sourcePaths(_ kubeconfig: String) -> [String] {

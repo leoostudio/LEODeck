@@ -40,7 +40,7 @@ jobs:
           kubectl version --client
           xcodebuild -version
 
-      - name: Run all three Kubernetes E2E tests
+      - name: Run Kubernetes E2E tests
         id: e2e
         env:
           DOCKER_CONTEXT: colima
@@ -50,7 +50,7 @@ jobs:
           mkdir "$TMPDIR"
           log="$RUNNER_TEMP/kind-e2e.log"
           ./scripts/test-kind-e2e.command 2>&1 | tee "$log"
-          test "$(grep -c '^PASS kind E2E:' "$log")" -eq 3
+          test "$(grep -c '^PASS kind E2E:' "$log")" -eq 5
           grep '^PASS kind E2E:' "$log" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify cluster nodes and temporary credentials were removed

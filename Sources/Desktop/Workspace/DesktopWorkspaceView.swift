@@ -23,6 +23,7 @@ struct DesktopWorkspaceView: View {
     @State private var podHoverHelp = PodHoverHelpController()
     @State private var pulseScrollSection: String?
     @State private var pulseCommandFilter = CommandHistory.Filter(includeBackground: false)
+    @State private var reviewedMenuBarTarget: MaintenanceRequest?
 
     private struct ColumnEdit: Identifiable {
         let id = UUID()
@@ -101,6 +102,19 @@ struct DesktopWorkspaceView: View {
         let services = Set(workspace.rows.lazy.filter { $0.service?.kind != .externalName }.map(\.reference))
         return services.isEmpty ? nil : .init(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations],
                                              services: services)
+    }
+
+    private struct ClusterSupplementPlan: Equatable {
+        let refresh: RefreshPlan
+        let namespace: DesktopNamespace
+        let seconds: Int
+    }
+
+    private var clusterSupplementPlan: ClusterSupplementPlan? {
+        guard workspace.hasResourceBrowser, let kind = refreshPlan.request?.kind,
+              kind == .nodes || kind == .namespaces else { return nil }
+        return .init(refresh: refreshPlan, namespace: workspace.clusterNamespaceScope,
+                     seconds: workspace.refreshIntervals[kind == .nodes ? .podMetrics : .workloadRelations])
     }
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
@@ -189,6 +203,16 @@ struct DesktopWorkspaceView: View {
         }
         .onChange(of: resourceSearchFocused) { workspace.resourceSearchActive = resourceSearchFocused }
         .task(id: listRefreshPlan) { [plan = listRefreshPlan] in await refresh(plan) }
+        .task(id: clusterSupplementPlan) { [plan = clusterSupplementPlan] in
+            guard let plan, let request = plan.refresh.request else { return }
+            repeat {
+                await CommandHistory.$source.withValue(.backgroundRefresh) {
+                    await workspace.loadClusterSupplement(request, scope: plan.namespace, revision: plan.refresh.revision)
+                }
+                guard plan.refresh.repeats else { return }
+                do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
+            } while !Task.isCancelled && plan == clusterSupplementPlan
+        }
         .task(id: pvcRefreshPlan) { [plan = pvcRefreshPlan] in
             guard let plan, let request = plan.refresh.request else { return }
             repeat {
@@ -268,6 +292,12 @@ struct DesktopWorkspaceView: View {
             DesktopResourceMutationSheet(request: request, workspace: workspace, workbench: workbench)
         }
         .sheet(item: $workspace.configurationEdit) { edit in configurationEditor(edit) }
+        .sheet(item: $workspace.menuBarMaintenanceChoice, onDismiss: openReviewedMenuBarTarget) { choice in
+            DesktopMenuBarMaintenancePicker(choice: choice, workspace: workspace, workbench: workbench) { request in
+                reviewedMenuBarTarget = request
+                workspace.menuBarMaintenanceChoice = nil
+            }
+        }
         .modifier(DesktopSessionSheets(workspace: workspace, workbench: workbench))
         .sheet(item: $workspace.terminalAction) { action in
             DesktopTerminalSheet(action: action, readOnly: workbench.isReadOnly(action.connection)) { command in
@@ -291,6 +321,14 @@ struct DesktopWorkspaceView: View {
         }
     }
 
+    private func openReviewedMenuBarTarget() {
+        guard let request = reviewedMenuBarTarget else { return }
+        reviewedMenuBarTarget = nil
+        guard workspace.matches(request.target.connection, workbench: workbench),
+              workspace.namespace == request.workspaceNamespace, !workbench.isReadOnly(request.target.connection) else { return }
+        workspace.maintenanceRequest = request
+    }
+
     @ViewBuilder private var resourceArea: some View {
         if workspace.showingCommandHistory {
             DesktopCommandHistory(findRequest: workspace.commandHistoryFindRequest, filter: workspace.commandHistoryFilter,
@@ -300,26 +338,32 @@ struct DesktopWorkspaceView: View {
         } else if workspace.isShowingBatchArchive, let scope = workspace.batchArchiveScope {
             DesktopBatchArchiveBrowser(workspace: workspace, archive: workbench.batchLogArchive, scope: scope)
                 .id(scope)
-        } else if workspace.connection == nil || workspace.showingPulse {
-            clusterSetupArea
         } else if let page = workspace.auxiliaryPage {
             switch page {
-            case .helm:
+            case .customResources(let request):
+                DesktopCustomResourceBrowser(workspace: workspace, initialScope: request.scope)
+                    .id(request.id)
+            case .helm where workspace.connection != nil:
                 DesktopHelmBrowser(workspace: workspace, executable: workbench.tools.helm)
                     .id(workspace.auxiliaryRevision)
-            case .snapshots:
+            case .snapshots where workspace.connection != nil:
                 DesktopSnapshotHistory(workspace: workspace, store: workbench.snapshotStore)
                     .id(workspace.connection?.environmentScope)
                     .id(workspace.namespace)
                     .id(workspace.auxiliaryRevision)
-            case .customResources(let request):
-                DesktopCustomResourceBrowser(workspace: workspace, initialScope: request.scope)
-                    .id(request.id)
+            case .helm, .snapshots:
+                clusterSetupArea
             }
+        } else if workspace.connection == nil || workspace.showingPulse {
+            clusterSetupArea
         } else if let request = workspace.xrayRequest {
             DesktopXRay(workspace: workspace, request: request)
         } else if let request = workspace.rbacSubjectRequest {
             DesktopRBACSubjects(workspace: workspace, request: request).id(request.id)
+        } else if workspace.kind.hasClusterWorkbench, !workspace.batchMode, let connection = workspace.connection {
+            DesktopClusterWorkbench(workspace: workspace, workbench: workbench, connection: connection,
+                                    searchFocus: $resourceSearchFocused, filterMenu: { clusterFilterMenu })
+                .id(workspace.kind)
         } else {
             let visibleRows = workspace.visibleRows
             GeometryReader { geometry in
@@ -356,7 +400,11 @@ struct DesktopWorkspaceView: View {
             if workspace.isBatchPage, workspace.hasResourceBrowser, workspace.batchArchiveScope != nil {
                 batchArchiveButton
             }
-            DesktopClusterSetup(workspace: workspace, workbench: workbench, openToolsSettings: openToolsSettings)
+            DesktopClusterSetup(workbench: workbench, currentContext: workspace.contextName, openToolsSettings: openToolsSettings) { contexts in
+                DesktopSetupContextMenu(workbench: workbench, contexts: contexts) { context in
+                    workspace.setContext(context, workbench: workbench)
+                }
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -664,6 +712,27 @@ struct DesktopWorkspaceView: View {
             .accessibilityLabel(studioText("列表选项"))
         }
         .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var clusterFilterMenu: some View {
+        Menu {
+            Button(studioText("标签…")) {
+                labels = workspace.labelSelector
+                editingLabels = true
+            }
+            Picker(studioText("匹配方式"), selection: $workspace.searchMode) {
+                ForEach(DesktopSearchMode.allCases) { mode in Text(mode.title).tag(mode) }
+            }
+            Toggle(studioText("反向筛选"), isOn: $workspace.invertSearch)
+            if workspace.kind != .events { Toggle(studioText("仅异常"), isOn: $workspace.warningsOnly) }
+            Divider()
+            Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh)
+        } label: {
+            Label(studioText("高级筛选"), systemImage: workspace.labelSelector.isEmpty ? "line.3.horizontal.decrease.circle" : "tag.fill")
+                .labelStyle(.iconOnly)
+        }
+        .accessibilityLabel(studioText("高级筛选")).accessibilityIdentifier("desktopAdvancedFilter")
+        .popover(isPresented: $editingLabels, arrowEdge: .bottom) { labelSelectorEditor }
     }
 
     private var compactResourceFilterOptions: some View { listFilterMenu() }
@@ -3235,7 +3304,6 @@ struct DesktopResourceSidebar: View {
     private static let iconHeight: CGFloat = 30
 
     @ObservedObject var workspace: DesktopWorkspace
-    @ObservedObject var workbench: WorkbenchModel
     let openQuickCommands: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -3268,11 +3336,8 @@ struct DesktopResourceSidebar: View {
     }
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var selectedTint: Color {
-        guard workspace.connection != nil else { return palette.reference }
-        return workspace.environmentColor(in: workbench)?.foreground ?? palette.reference
-    }
-    private var selectionBackground: Color { selectedTint.opacity(scheme == .dark ? 0.12 : 0.08) }
+    private var selectedTint: Color { palette.ink }
+    private var selectionBackground: Color { palette.ink.opacity(scheme == .dark ? 0.13 : 0.08) }
 
     private var selectedKind: DesktopResourceKind? {
         workspace.showingCommandHistory || workspace.showingPulse || workspace.rbacSubjectRequest != nil ||
@@ -3292,7 +3357,7 @@ struct DesktopResourceSidebar: View {
             ]),
             NavigationSection(id: "网络", items: [.services, .ingresses].map(resourceItem)),
             NavigationSection(id: "配置与存储", items: [.configmaps, .secrets, .persistentvolumeclaims].map(resourceItem)),
-            NavigationSection(id: "集群", items: [.events, .nodes, .namespaces, .horizontalpodautoscalers].map(resourceItem)),
+            NavigationSection(id: "集群", items: [.nodes, .namespaces, .events, .horizontalpodautoscalers].map(resourceItem)),
             NavigationSection(id: "权限", items: [
                 NavigationItem(id: "desktopOpenRBACSubjects", title: studioText("RBAC 主体"),
                                symbol: "person.2", aliases: ["RBAC Subjects", "RBAC 主体"], betaFeature: .rbac,
@@ -3333,7 +3398,7 @@ struct DesktopResourceSidebar: View {
         case .clusterrolebindings: symbol = "link.circle"
         default: symbol = kind.symbol
         }
-        return NavigationItem(id: DesktopSidebarLayout.resourceID(kind), title: kind.title, symbol: symbol,
+        return NavigationItem(id: DesktopSidebarLayout.resourceID(kind), title: kind.hasClusterWorkbench ? kind.clusterTitle : kind.title, symbol: symbol,
                               aliases: kind.aliases + [kind.rawValue], betaFeature: kind.group.betaFeature,
                               isSelected: selectedKind == kind) {
             workspace.setKind(kind)
@@ -4162,10 +4227,18 @@ struct DesktopWorkspaceRightPane: View {
     let workbench: WorkbenchModel
     var presentation: Presentation = .docked
     @Environment(\.colorScheme) private var scheme
+    @FocusState private var clusterBackFocused: Bool
 
     private var backToResources: (() -> Void)? {
         if case .legacyCompact(let back) = presentation { return back }
         return nil
+    }
+
+    private var clusterBack: (() -> Void)? {
+        guard workspace.hasResourceBrowser, workspace.kind.hasClusterWorkbench, !workspace.batchMode,
+              workspace.xrayRequest == nil, workspace.relationBackTarget == nil,
+              workspace.relationInspection == nil, workspace.foundInspection == nil else { return nil }
+        return backToResources
     }
 
     private var isVisible: Bool {
@@ -4184,9 +4257,17 @@ struct DesktopWorkspaceRightPane: View {
         if isVisible {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    Text(studioText("检查器"))
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(WorkbenchPalette(scheme: scheme).ink)
+                    if let clusterBack {
+                        Button(action: clusterBack) {
+                            Label(studioText("返回资源列表"), systemImage: "chevron.left")
+                        }
+                        .buttonStyle(.plain)
+                        .focused($clusterBackFocused)
+                        .onAppear { clusterBackFocused = true }
+                        .accessibilityIdentifier("desktopBackToResources")
+                    } else {
+                        Text(studioText("检查器"))
+                    }
                     Spacer(minLength: 0)
                     if workspace.isShowingCustomResources {
                         closeButton(title: studioText("关闭检查器"))
@@ -4195,10 +4276,13 @@ struct DesktopWorkspaceRightPane: View {
                         closeButton(title: studioText("收起右栏"))
                     }
                 }
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(WorkbenchPalette(scheme: scheme).ink)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 Divider()
-                DesktopInspectorPane(workspace: workspace, workbench: workbench, backToResources: backToResources)
+                DesktopInspectorPane(workspace: workspace, workbench: workbench,
+                                     backToResources: clusterBack == nil ? backToResources : nil)
             }
             .background(Color(nsColor: .windowBackgroundColor))
             .accessibilityElement(children: .contain)
@@ -4294,12 +4378,29 @@ struct DesktopInspectorPane: View {
             } else {
                 ProgressView().controlSize(.small)
             }
-        } else if let inspection = workspace.catalogInspection {
-            catalogContent(inspection, width: width)
-                .id(inspection.id)
+        } else if workspace.isShowingCustomResources {
+            if let inspection = workspace.catalogInspection {
+                catalogContent(inspection, width: width)
+                    .id(inspection.id)
+            } else {
+                DesktopCatalogInspectorGuide(workspace: workspace)
+            }
         } else if workspace.hasResourceBrowser, let row = workspace.selectedRow, let connection = workspace.connection {
-            DesktopInspector(workspace: workspace, workbench: workbench, row: row, connection: connection, width: width)
-                .id(row.id)
+            if row.reference.kind.hasClusterWorkbench, !workspace.batchMode, workspace.inspectorTab == .overview {
+                DesktopClusterInspector(workspace: workspace, workbench: workbench, row: row, connection: connection)
+                    .id(row.reference)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    if row.reference.kind.hasClusterWorkbench, !workspace.batchMode {
+                        Button(studioText("返回资源详情"), systemImage: "chevron.left") {
+                            workspace.inspectSelection(tab: .overview)
+                        }
+                        .buttonStyle(.link).padding(8)
+                    }
+                    DesktopInspector(workspace: workspace, workbench: workbench, row: row, connection: connection, width: width)
+                        .id(row.id)
+                }
+            }
         } else {
             ContentUnavailableView(studioText("选择资源"), systemImage: "sidebar.right",
                                    description: Text(studioText("在列表中选中一条资源查看详情。")))

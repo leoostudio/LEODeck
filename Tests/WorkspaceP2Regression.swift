@@ -36,7 +36,47 @@ enum WorkspaceP2Regression {
         try await verifyRefreshPresentation(in: root)
         try await verifyPartialBatchReturn(in: root)
         try await verifyConfiguredNamespaces(in: root)
+        try await verifyMenuBarHandoff(in: root)
         print("PASS workspace connection replacement, versioned configuration, and Finder and relation refresh")
+    }
+
+    private static func verifyMenuBarHandoff(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let beta = DesktopBetaPreferences(defaults: fixture.defaults)
+        let desktop = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: beta)
+        defer { desktop.close() }
+        try await fixture.changeConnection(to: "menu-handoff", in: desktop)
+        let connection = try require(desktop.connection, "handoff connection")
+        let qa = KubernetesLookupScope(connection: connection, namespace: "qa")
+        let ops = KubernetesLookupScope(connection: connection, namespace: "ops")
+        let warning = try require(MenuBarResourceRoute(.warnings), "warning route")
+        beta.setEnabled(false, for: .cluster)
+        try check(!desktop.openMenuBarResources(warning, scope: qa), "respect the cluster Beta feature")
+        beta.setEnabled(true, for: .cluster)
+        desktop.setNamespace(.named("qa"), source: .fromMenuBar)
+        desktop.search = "previous-search"
+        desktop.applyLabels("team=previous")
+        try check(!desktop.openMenuBarResources(warning, scope: ops) && desktop.namespace == .named("qa"),
+                  "do not apply a route captured for a different namespace")
+        try check(desktop.openMenuBarResources(warning, scope: qa) && desktop.kind == .events && desktop.warningsOnly
+                  && desktop.search.isEmpty && desktop.labelSelector.isEmpty, "warning route scopes the real inventory and clears previous filters")
+        let revision = desktop.menuBarRouteRevision
+        try check(desktop.openMenuBarResources(.init(kind: .events), scope: qa)
+                  && !desktop.warningsOnly && desktop.menuBarRouteRevision != revision, "unfiltered events reset a prior warning handoff")
+        let choice = MenuBarMaintenanceChoice(preset: .forward, scope: qa, localPort: 8080)
+        let service = DesktopResourceReference(kind: .services, name: "example", namespace: "qa", uid: "service-1")
+        let request = try require(choice.request(for: service), "reviewable service")
+        if case .forward(let local, let remote, _) = request.input {
+            try check(local == "8080" && remote.isEmpty && request.workspaceNamespace == .named("qa"),
+                      "carry preferred local port and require review of the endpoint in the captured namespace")
+        } else { throw Failure(message: "expected forward review") }
+        try check(choice.request(for: .init(kind: .services, name: "example", namespace: "ops", uid: "other")) == nil
+                  && choice.request(for: .init(kind: .services, name: "example", namespace: "qa", uid: nil)) == nil,
+                  "reject out-of-scope and unidentified resources")
+        try check(MenuBarCommandSearch.matches("Docker   容器", in: ["docker ps", "运行中的容器"])
+                  && !MenuBarCommandSearch.matches("Docker AWS", in: ["docker ps", "运行中的容器"]), "search across aliases with all tokens required")
+        print("PASS menu bar command search, Beta gating, warning handoff and scoped maintenance target validation")
     }
 
     private static func verifyInspectorCacheObservation(in root: URL) async throws {
@@ -1616,7 +1656,7 @@ enum WorkspaceP2Regression {
         }
 
         try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
-        for (rejection, expected) in [("connection", ConfigurationFailure.permissionCheckFailed),
+        for (rejection, expected) in [("connection", ConfigurationFailure.connection),
                                       ("authentication", .authentication), ("permission", .permission)] {
             try JSONEncoder().encode(["configuration_can_i_rejection": rejection]).write(to: control)
             do {
@@ -1646,7 +1686,9 @@ enum WorkspaceP2Regression {
 
         let removal = try modified.reviewRemoving(extra.configurationKey)
         for (rejection, expected) in [("ambiguous", ConfigurationFailure.write), ("authentication", .authentication),
-                                      ("admission", .admissionDenied), ("immutable", .immutable)] {
+                                      ("admission", .admissionDenied), ("immutable", .immutable),
+                                      ("connection", .connection), ("input", .patchInput), ("parse", .patchInput),
+                                      ("invalid", .invalidResource)] {
             try JSONEncoder().encode(["configuration_patch_rejection": rejection]).write(to: control)
             try await expectFailure(removal, expected)
         }

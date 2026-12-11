@@ -113,20 +113,12 @@ private enum PulseBucket: Identifiable {
     }
 }
 
-private struct PulseNodeMetric: Decodable, Sendable {
-    struct Metadata: Decodable, Sendable { let name: String }
-    struct List: Decodable { let items: [PulseNodeMetric] }
-    let metadata: Metadata
-    let timestamp: String
-    let usage: DesktopCompute
-}
-
 private struct PulseResult: Sendable {
     let connection: DesktopConnection
     let access: DesktopInventoryAccess.Scope
     var ticket: DesktopInventoryAccess.Ticket
     var rows: [DesktopResourceRow] = []
-    var samples: [PulseNodeMetric] = []
+    var samples: [DesktopNodeMetric] = []
     var podMetrics: [String: DesktopPodMetric] = [:]
     var updatedAt: Date?
     var error: String?
@@ -1001,11 +993,9 @@ struct DesktopPulse: View {
         var value = PulseResult(connection: plan.connection, access: access, ticket: ticket)
         do {
             if section == .nodeMetrics {
-                let command = plan.connection.command(["get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"],
-                    historyScope: .cluster, historyResource: "nodes.metrics.k8s.io", historyCategory: .diagnostics)
-                let data = try await DesktopResourceReader.read(command)
+                let samples = try await DesktopNodeMetric.list(in: plan.connection)
                 guard isCurrent(plan), workspace.inventoryAccess.ticket(for: access) == ticket else { return nil }
-                value.samples = try JSONDecoder().decode(PulseNodeMetric.List.self, from: data).items
+                value.samples = samples
                 workspace.confirmInventoryAccess(access, ticket: ticket, in: plan.connection)
                 value.updatedAt = .now
             } else if section == .podMetrics {

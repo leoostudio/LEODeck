@@ -461,11 +461,9 @@ struct DesktopConfigurationEditor: View {
                         .disabled(busy || !canWrite)
                 }
                 if let command = staged.review.terminalCommand(in: staged.scope) {
-                    Button(studioText(isSecret ? "复制命令模板" : "复制修改命令")) { model.copy(command) }
-                        .disabled(busy || !canWrite || failedWrite)
-                        .help(studioText(isSecret && staged.review.changes.contains(where: { $0.operation != .remove })
-                                         ? "替换模板中的文件路径。运行模板需要 Python 3。" : "复制命令"))
-                        .accessibilityIdentifier("desktopConfigurationCopyPatchCommand")
+                    ConfigurationPatchCopyActions(command: command, patchTemplate: staged.review.terminalPatchTemplate,
+                                                  identifier: "desktopConfigurationCopyPatchCommand", copy: model.copy)
+                        .disabled(busy || !canWrite || failure == .conflict || failure == .uncertainWrite)
                 }
                 Button(studioText(removedKey != nil ? "确认删除" : creating ? "确认新建" : "确认保存"),
                        role: removedKey == nil ? nil : .destructive) { Task { await save(staged) } }

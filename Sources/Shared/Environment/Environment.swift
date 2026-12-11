@@ -594,6 +594,15 @@ struct EnvironmentFiles {
     var shellScript: URL { directory.appendingPathComponent("environment.zsh") }
     var kubeDirectory: URL { directory.appendingPathComponent("kube", isDirectory: true) }
 
+    func claimAutomaticQuickStart(defaults: UserDefaults = .standard) -> Bool {
+        let key = "desktop.quickStartSeen"
+        guard !defaults.bool(forKey: key) else { return false }
+        // WorkbenchModel writes environment.json even on a fresh launch. Check before creating it.
+        let hasUsedApp = FileManager.default.fileExists(atPath: settings.path)
+        defaults.set(true, forKey: key)
+        return !hasUsedApp
+    }
+
     static let defaultKubeconfig = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".kube/config").path
 

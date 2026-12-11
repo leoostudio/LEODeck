@@ -21,6 +21,7 @@ struct DesktopResourceMutationSheet: View {
     @State private var showsIngressYAML = false
     @State private var cadence: DesktopCronCadenceDraft?
     @State private var metadataForm = DesktopResourceMetadataForm.Draft()
+    @State private var clusterDraft: ClusterResourceDraft?
     @State private var customDraftForCopy: String?
 
     private var target: MaintenanceTarget { request.target }
@@ -32,9 +33,22 @@ struct DesktopResourceMutationSheet: View {
     }
 
     var body: some View {
+        Group {
+            if request.clusterEditMode != nil {
+                clusterSheet
+            } else {
+                standardSheet
+            }
+        }
+        .interactiveDismissDisabled(working)
+        .task(id: attempt) { await load() }
+        .task(id: preview?.requestID) { await loadIngressServices() }
+    }
+
+    private var standardSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(editsMetadata ? studioText("编辑标签与注解") :
-                      action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : action.title,
+                      action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : request.title,
                   systemImage: action.icon).font(.headline)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
@@ -47,69 +61,133 @@ struct DesktopResourceMutationSheet: View {
                     .accessibilityIdentifier("resourceMutationVersion")
             }
             Divider()
-            if readOnly {
-                Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock").foregroundStyle(.secondary)
-            } else if !current {
-                Label(ResourceMutationFailure.changedScope.localizedDescription, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            }
-            if let problem {
-                Text(problem)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("resourceMutationError")
-            }
-            if let preview {
-                input(preview)
-            } else if problem == nil, current, !readOnly {
-                ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
-            }
-            HStack {
-                if let customDraftForCopy, requiresReload || attempt > 0 {
-                    Button(studioText("复制未保存的草稿")) { workbench.copy(customDraftForCopy) }
-                }
-                if requiresReload {
-                    Button(studioText("重新读取并核对")) { attempt += 1 }
-                        .disabled(working || readOnly || !current)
-                        .accessibilityIdentifier("resourceMutationReload")
-                } else if review != nil {
-                    Button(studioText("继续编辑")) { review = nil; problem = nil }
-                        .disabled(working)
-                }
-                Spacer()
-                if working { ProgressView().controlSize(.small) }
-                Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
-                    .disabled(working)
-                if let preview, let command = ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) {
-                    Button(studioText("复制删除命令")) { workbench.copy(command) }
-                        .disabled(working || requiresReload || !current || readOnly || problem != nil)
-                        .accessibilityIdentifier("resourceMutationCopyDeletionCommand")
-                }
-                if action == .editIngress, review == nil, ingressDraft?.changed == true {
-                    Label(studioText("有待预览的草稿"), systemImage: "circle.dotted")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if action.editsManifest, review == nil {
-                    Button(studioText(action == .editIngress ? "预览变更" : "预览改动")) { prepareReview() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(preview == nil || working || requiresReload || !current || readOnly ||
-                                  (action == .editIngress && (ingressDraft?.changed != true || ingressForm.input != nil)))
-                        .accessibilityIdentifier("resourceMutationReview")
-                } else {
-                    Button(confirmLabel, role: action == .delete ? .destructive : nil) { confirm() }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(preview == nil || working || requiresReload || !current || readOnly ||
-                                  (action == .configureCronSchedule && scheduleChange == nil))
-                        .accessibilityIdentifier("resourceMutationConfirm")
-                }
-            }
+            mutationContent
+            footer
         }
         .padding(20)
         .frame(minWidth: action.editsManifest ? 700 : 470,
                minHeight: action.editsManifest ? 540 : nil)
-        .interactiveDismissDisabled(working)
-        .task(id: attempt) { await load() }
-        .task(id: preview?.requestID) { await loadIngressServices() }
+    }
+
+    private var clusterSheet: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(request.title, systemImage: action.icon).font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Text(target.argument)
+                    .font(.callout.monospaced())
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(target.argument).textSelection(.enabled)
+                HStack(spacing: 14) {
+                    clusterScope("Context", value: target.connection.context.name)
+                    clusterScope(studioText("命名空间"), value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
+                    if current, let authentication = workbench.awsAuthentication(for: target.connection.context) {
+                        clusterScope("AWS Profile", value: authentication.label)
+                    }
+                    if let preview {
+                        clusterScope(studioText("资源版本"), value: preview.identity.version)
+                            .accessibilityIdentifier("resourceMutationVersion")
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        mutationContent
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .id("clusterMutationContent")
+                }
+                .id(review != nil)
+                .onChange(of: problem) {
+                    if problem != nil { proxy.scrollTo("clusterMutationContent", anchor: .top) }
+                }
+            }
+            Divider()
+            footer
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+        }
+        .frame(width: 540, height: 400)
+        .foregroundStyle(palette.ink)
+        .background(palette.surface)
+    }
+
+    private func clusterScope(_ title: String, value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title).foregroundStyle(.secondary).fixedSize()
+            Text(value).monospacedDigit().lineLimit(1).truncationMode(.middle)
+        }
+        .font(.caption)
+        .help(title + " " + value)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var mutationContent: some View {
+        if readOnly {
+            Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock").foregroundStyle(.secondary)
+        } else if !current {
+            Label(ResourceMutationFailure.changedScope.localizedDescription, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+        }
+        if let problem {
+            Text(problem)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("resourceMutationError")
+        }
+        if let preview {
+            input(preview)
+        } else if problem == nil, current, !readOnly {
+            ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            if let customDraftForCopy, requiresReload || attempt > 0 {
+                Button(studioText("复制未保存的草稿")) { workbench.copy(customDraftForCopy) }
+            }
+            if requiresReload {
+                Button(studioText("重新读取并核对")) { attempt += 1 }
+                    .disabled(working || readOnly || !current)
+                    .accessibilityIdentifier("resourceMutationReload")
+            } else if review != nil {
+                Button(studioText("继续编辑")) { review = nil; problem = nil }
+                    .disabled(working)
+            }
+            Spacer()
+            if working { ProgressView().controlSize(.small) }
+            Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                .disabled(working)
+            if let preview, let command = ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) {
+                Button(studioText("复制删除命令")) { workbench.copy(command) }
+                    .disabled(working || requiresReload || !current || readOnly || problem != nil)
+                    .accessibilityIdentifier("resourceMutationCopyDeletionCommand")
+            }
+            if action == .editIngress, review == nil, ingressDraft?.changed == true {
+                Label(studioText("有待预览的草稿"), systemImage: "circle.dotted")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if action.editsManifest, review == nil {
+                Button(studioText(action == .editIngress ? "预览变更" : "预览改动")) { prepareReview() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(preview == nil || working || requiresReload || !current || readOnly ||
+                              (action == .editIngress && (ingressDraft?.changed != true || ingressForm.input != nil)))
+                    .accessibilityIdentifier("resourceMutationReview")
+            } else {
+                Button(confirmLabel, role: action == .delete ? .destructive : nil) { confirm() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(preview == nil || working || requiresReload || !current || readOnly ||
+                              (action == .configureCronSchedule && scheduleChange == nil))
+                    .accessibilityIdentifier("resourceMutationConfirm")
+            }
+        }
     }
 
     private var confirmLabel: String {
@@ -129,6 +207,7 @@ struct DesktopResourceMutationSheet: View {
         case .editYAML, .editIngress:
             if let review {
                 if action == .editIngress { ingressReview(review) }
+                else if request.clusterEditMode != nil { clusterReview(review, preview: preview) }
                 else { manifestReview(review) }
             } else if action == .editIngress, let loadedDraft = ingressDraft {
                 let binding = Binding(get: { ingressDraft ?? loadedDraft }, set: { value in
@@ -136,6 +215,9 @@ struct DesktopResourceMutationSheet: View {
                 })
                 DesktopIngressMutationForm(draft: binding, state: $ingressForm, services: ingressServices,
                                             editable: !working && !requiresReload && !readOnly && current)
+            } else if let form = clusterDraft {
+                clusterForm(Binding(get: { clusterDraft ?? form }, set: { clusterDraft = $0 }))
+                    .disabled(working || requiresReload || readOnly || !current)
             } else if editsMetadata {
                 DesktopResourceMetadataForm(draft: $metadataForm)
                     .disabled(working || requiresReload || readOnly || !current)
@@ -256,6 +338,111 @@ struct DesktopResourceMutationSheet: View {
         }
     }
 
+    private func clusterForm(_ draft: Binding<ClusterResourceDraft>) -> some View {
+        let value = draft.wrappedValue
+        let palette = WorkbenchPalette(scheme: scheme)
+        return VStack(alignment: .leading, spacing: 8) {
+            if value.mode == .labels {
+                Text(studioText("标签 · 每行一个 key=value")).font(.caption.weight(.semibold))
+                TextEditor(text: draft.labelText)
+                    .font(.callout.monospaced())
+                    .frame(height: 108)
+                    .accessibilityLabel(studioText("标签 · 每行一个 key=value"))
+                    .accessibilityIdentifier("desktopClusterLabelInput")
+                    .clipShape(.rect(cornerRadius: 5))
+                    .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(palette.border).allowsHitTesting(false) }
+                if !value.reservedLabels.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(studioText("系统标签"), systemImage: "lock").font(.caption.weight(.semibold))
+                        Text(value.reservedLabels.sorted(by: { $0.key < $1.key }).map { $0.key + "=" + $0.value }
+                            .joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(palette.well, in: .rect(cornerRadius: 5))
+                }
+            } else {
+                if value.mode == .autoscaler {
+                    Text(studioText("留空使用默认最少副本或默认缩容窗口。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    ForEach(draft.fields) { $field in
+                        GridRow {
+                            Text(field.label)
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: 200, alignment: .leading)
+                            HStack(spacing: 5) {
+                                let usesDefault = field.id == "minReplicas" || field.id == "stabilizationWindowSeconds"
+                                TextField(field.label, text: $field.value,
+                                          prompt: Text(usesDefault ? studioText("控制器默认") : ""))
+                                    .font(.callout.monospacedDigit())
+                                    .accessibilityIdentifier("desktopClusterEdit-" + field.id)
+                                if !field.unit.isEmpty {
+                                    Text(field.unit).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func clusterReview(_ review: ResourceYAMLReview, preview: ResourceMutationPreview) -> some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        return VStack(alignment: .leading, spacing: 10) {
+            if review.serverPreflightPassed {
+                Label(studioText("服务端校验通过"), systemImage: "checkmark.circle")
+                    .font(.callout.weight(.semibold)).foregroundStyle(palette.positive)
+            }
+            if review.clusterDifferences.contains(where: { diff in
+                guard let usage = preview.clusterQuotaUsage[diff.id].flatMap(DesktopCompute.quantity),
+                      let limit = diff.after.flatMap(DesktopCompute.quantity) else { return false }
+                return limit < usage
+            }) {
+                Label(studioText("新配额低于部分资源的当前用量。"), systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(palette.warning)
+            }
+            VStack(spacing: 0) {
+                clusterDiffRow(
+                    field: Text(studioText("改动字段")), before: Text(studioText("原值")), after: Text(studioText("新值"))
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.muted)
+                .background(palette.well)
+                ForEach(review.clusterDifferences) { diff in
+                    Divider()
+                    clusterDiffRow(
+                        field: Text(diff.label ?? diff.id),
+                        before: Text(diff.before.map { $0 + diff.unit } ?? "—").font(.callout.monospaced())
+                            .foregroundColor(palette.muted),
+                        after: Text(diff.after.map { $0 + diff.unit } ?? "—").font(.callout.monospaced())
+                            .foregroundColor(diff.after == nil ? palette.muted : palette.positive)
+                    )
+                    .font(.callout)
+                }
+            }
+            .textSelection(.enabled)
+            .clipShape(.rect(cornerRadius: 6))
+            .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(palette.border).allowsHitTesting(false) }
+        }
+        .accessibilityIdentifier("desktopClusterEditPreview")
+    }
+
+    private func clusterDiffRow(field: Text, before: Text, after: Text) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            field.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            before.fixedSize(horizontal: false, vertical: true).frame(width: 124, alignment: .leading)
+            after.fixedSize(horizontal: false, vertical: true).frame(width: 124, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+
     private func manifest(_ title: String, text: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.caption.bold())
@@ -278,6 +465,7 @@ struct DesktopResourceMutationSheet: View {
         yamlIssue = nil
         requiresReload = false
         ingressDraft = nil
+        clusterDraft = nil
         ingressServices = []
         showsIngressYAML = false
         do {
@@ -293,7 +481,9 @@ struct DesktopResourceMutationSheet: View {
             if let timing = result.cronTiming, action == .configureCronSchedule, cadence == nil {
                 cadence = .init(expression: timing.expression)
             }
-            if editsMetadata {
+            if let mode = request.clusterEditMode {
+                clusterDraft = try ResourceMutations.clusterDraft(mode, preview: result)
+            } else if editsMetadata {
                 metadataForm = .init(try ResourceMutations.editableMetadata(in: result))
             }
             preview = result
@@ -335,6 +525,7 @@ struct DesktopResourceMutationSheet: View {
         let source = draft
         let ingress = ingressDraft
         let metadata = metadataForm
+        let cluster = clusterDraft
         working = true
         problem = nil
         yamlIssue = nil
@@ -344,23 +535,24 @@ struct DesktopResourceMutationSheet: View {
                 try validate()
                 var prepared: ResourceYAMLReview
                 if let ingress { prepared = try await ResourceMutations.review(ingress, preview: preview) }
+                else if let cluster { prepared = try ResourceMutations.review(cluster, preview: preview) }
                 else if editsMetadata { prepared = try await ResourceMutations.review(metadata.value(), preview: preview) }
                 else { prepared = try await ResourceMutations.review(source, preview: preview) }
-                if request.customResourceEditMode != nil {
-                    customDraftForCopy = editsMetadata ? prepared.after : source
+                if request.needsServerPreflight {
+                    if request.customResourceEditMode != nil { customDraftForCopy = editsMetadata ? prepared.after : source }
                     prepared = try await ResourceMutations.validateOnServer(prepared, request: request,
                                                                              preview: preview, validate: validate)
                 }
                 try validate()
                 guard draft.utf8.elementsEqual(source.utf8), ingress?.document == ingressDraft?.document,
-                      !editsMetadata || metadata == metadataForm else { return }
+                      cluster == clusterDraft, !editsMetadata || metadata == metadataForm else { return }
                 showsIngressYAML = false
                 review = prepared
             } catch let diagnostic as YAMLDiagnostic {
                 if editsMetadata { showFailure(diagnostic, record: false) }
                 else if draft.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
             } catch {
-                if request.customResourceEditMode != nil,
+                if request.needsServerPreflight,
                    let failure = error as? ResourceMutationFailure, failure == .conflict || failure == .targetChanged {
                     requiresReload = true
                 }
@@ -385,16 +577,17 @@ struct DesktopResourceMutationSheet: View {
                     }, onCreatedJob: { job, source in
                         workbench.batchLogArchive.registerManualJob(job, cron: source.resource, connection: source.connection)
                     }, validate: validate)
-                workspace.maintenance.record(action.title, target: target, detail: detail,
+                workspace.maintenance.record(request.title, target: target, detail: detail,
                                              outcome: action == .delete ? .submitted : .succeeded)
                 workspace.maintenance.workloadChanged.send(target)
-                if !action.changesCronSchedule, request.customResourceEditMode == nil { workspace.showSessions(.activity) }
+                if !action.changesCronSchedule, !request.needsServerPreflight { workspace.showSessions(.activity) }
                 dismiss()
             } catch {
                 if action.changesCronSchedule {
                     if case ResourceMutationFailure.scheduleUnverified = error { workspace.cronScheduleChangeUnverified(target) }
                     else { workspace.resourceDidChange(target) }
                 }
+                if request.clusterEditMode != nil { workspace.resourceDidChange(target) }
                 showFailure(error, record: true)
             }
         }
@@ -409,7 +602,7 @@ struct DesktopResourceMutationSheet: View {
         if record {
             requiresReload = true
             let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
-            workspace.maintenance.record(action.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
+            workspace.maintenance.record(request.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
                                              ?? studioText("提交失败。"), outcome: outcome)
         }
     }

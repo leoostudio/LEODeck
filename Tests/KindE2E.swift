@@ -54,8 +54,126 @@ enum KindE2E {
             throw DesktopReadError("Could not open a workspace for the kind context.")
         }
         try await verifyNamespaceAccess(workspace, connection: connection, admin: admin, reader: reader)
+        try await verifySecretWrites(workspace, connection: connection, model: model, admin: admin, in: directory)
         try await verifyPodLogs(workspace, reader: reader)
         try await verifyCronJob(workspace, connection: connection, model: model, admin: admin, reader: reader)
+        try await verifyClusterWorkbenchWrites(admin: admin, executable: wrapper.path, in: directory)
+    }
+
+    private static func verifyClusterWorkbenchWrites(admin: Kubectl, executable: String, in directory: URL) async throws {
+        let connection = DesktopConnection(
+            context: .init(name: admin.context, context: .init(cluster: admin.context, user: "kind-admin", namespace: qa)),
+            executable: executable, environment: ["PATH": "/usr/bin:/bin", "KUBECONFIG": admin.config])
+        let proposal = try ClusterNamespaceCreation(name: "e2e-cluster-ui", team: "platform")
+        let preview = try await proposal.submit(in: connection, dryRun: true, validate: {})
+        let created = try await proposal.submit(in: connection, dryRun: false, validate: {})
+        try check(preview.labels["team"] == "platform" && created.labels["team"] == "platform"
+            && created.reference.uid != nil, "Preview and create the namespace with a real API server.")
+        let namespace = proposal.name
+        let manifest = directory.appendingPathComponent("cluster-workbench.json")
+        try Data(#"""
+        {"apiVersion":"v1","kind":"List","items":[
+          {"apiVersion":"v1","kind":"ResourceQuota","metadata":{"name":"budget"},"spec":{"hard":{"pods":"12"}}},
+          {"apiVersion":"v1","kind":"ResourceQuota","metadata":{"name":"empty-budget"},"spec":{}},
+          {"apiVersion":"autoscaling/v2","kind":"HorizontalPodAutoscaler","metadata":{"name":"api"},
+           "spec":{"scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"api"},"minReplicas":1,"maxReplicas":5,
+               "metrics":[{"type":"Resource","resource":{"name":"cpu","target":{"type":"Utilization","averageUtilization":65}}}]}}
+        ]}
+        """#.utf8).write(to: manifest)
+        try await admin.call(["-n", namespace, "create", "-f", manifest.path])
+        func edit(_ reference: DesktopResourceReference, _ mode: ClusterResourceEditMode,
+                  change: (inout ClusterResourceDraft) -> Void) async throws -> DesktopResourceRow {
+            let request = ResourceMutationRequest(action: .editYAML, target: .init(connection: connection, resource: reference),
+                                                  workspaceNamespace: .named(namespace), clusterEditMode: mode)
+            let before = try await ResourceMutations.prepare(request)
+            var draft = try ResourceMutations.clusterDraft(mode, preview: before)
+            change(&draft)
+            let review = try ResourceMutations.review(draft, preview: before)
+            let server = try await ResourceMutations.validateOnServer(review, request: request, preview: before, validate: {})
+            _ = try await ResourceMutations.execute(request, preview: before, review: server, validate: {})
+            return try await DesktopResourceReader.row(reference, in: connection)
+        }
+        let labeled = try await edit(created.reference, .labels) { $0.labelText = "team=sre" }
+        try check(labeled.labels["team"] == "sre" && labeled.labels["kubernetes.io/metadata.name"] == namespace,
+                  "The namespace label edit preserves Kubernetes-owned metadata.")
+        let quotaScope = DesktopNamespace.named(namespace)
+        let initialQuotas = try await DesktopResourceQuota.list(in: connection, namespace: quotaScope)
+        try check(initialQuotas.contains { $0.metadata.name == "empty-budget" && $0.hardLimits.isEmpty },
+                  "An API quota without hard limits does not prevent the inventory from loading.")
+        guard let quota = initialQuotas.first(where: { $0.metadata.name == "budget" }) else {
+            throw DesktopReadError("Could not load the test quota.")
+        }
+        _ = try await edit(quota.reference, .quota) { $0.fields[0].value = "16" }
+        let quotas = try await DesktopResourceQuota.list(in: connection, namespace: quotaScope)
+        try check(quotas.first(where: { $0.metadata.name == "budget" })?.hardLimits["pods"] == "16",
+                  "The real ResourceQuota accepts and retains its new hard limit.")
+        guard let hpa = try await DesktopResourceReader.list(.horizontalpodautoscalers, in: connection, namespace: quotaScope).first else {
+            throw DesktopReadError("Could not load the test HPA.")
+        }
+        let updated = try await edit(hpa.reference, .autoscaler) { draft in
+            draft.fields[1].value = "8"
+            draft.fields[3].value = "70"
+        }
+        try check(updated.autoscaler?.maximum == 8 && updated.autoscaler?.metrics.first?.goal == "70",
+                  "The real autoscaling/v2 API accepts the typed policy change.")
+        print("PASS kind E2E: server dry run and live namespace, labels, quota, and HPA writes")
+    }
+
+    private static func verifySecretWrites(_ workspace: DesktopWorkspace, connection: DesktopConnection,
+                                           model: WorkbenchModel, admin: Kubectl, in directory: URL) async throws {
+        try check(workspace.setNamespace(.named(qa)), "Could not select QA for Secret saves.")
+        guard let scope = model.lookupScope(for: connection.context, namespace: qa), scope.connection == connection else {
+            throw DesktopReadError("Could not resolve the workspace's QA write connection.")
+        }
+        let resource = KubernetesResource(kind: .secret, name: "configuration-write")
+        let isCurrent = { workspace.namespace == .named(qa) && workspace.matches(connection, workbench: model) }
+        func save(_ review: ConfigurationReview) async throws -> KubernetesConfiguration {
+            try await model.saveConfiguration(review.hidingSecretValues(), resource: resource, in: scope, validate: isCurrent)
+        }
+        try await admin.call(["-n", ops, "create", "secret", "generic", resource.name, "--from-literal=keep=ops-value"])
+        let draft = KubernetesConfiguration.newDraft(for: resource, in: scope)
+        let created = try await save(draft.review([], operation: .create))
+        try check(created.metadata.namespace == qa && created.data?.isEmpty != false, "Create an empty QA Secret.")
+        try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
+
+        // A client can represent the empty map explicitly even though the server omits it when applying a patch.
+        let empty = KubernetesConfiguration(kind: created.kind, metadata: created.metadata, type: created.type,
+                                            data: [:], binaryData: nil, immutable: created.immutable)
+        var entry = ConfigurationEntry(section: .data, format: .text, key: "first.key", value: "fixture value")
+        let added = try await save(empty.reviewEntry(entry, replacing: nil))
+        try check(added.data?[entry.key] == Data(entry.value.utf8).base64EncodedString(), "Save the first key.")
+
+        let other = ConfigurationEntry(section: .data, format: .base64, key: "keep", value: "//8=")
+        let withOther = try await save(added.reviewEntry(other, replacing: nil))
+        try check(withOther.data?[other.key] == other.value, "Save binary data with a slash in its Base64 value.")
+        entry.value = "updated fixture\n"
+        let changed = try await save(withOther.reviewEntry(entry, replacing: entry.configurationKey))
+        try check(changed.data?[other.key] == withOther.data?[other.key] &&
+                  changed.data?[entry.key] == Data(entry.value.utf8).base64EncodedString(), "Change only the selected key.")
+        do {
+            _ = try await save(withOther.reviewRemoving(entry.configurationKey))
+            throw DesktopReadError("A stale Secret patch should fail.")
+        } catch ConfigurationFailure.conflict {}
+
+        entry.value = "updated through the copied command"
+        let review = try changed.reviewEntry(entry, replacing: entry.configurationKey)
+        guard let command = review.terminalCommand(in: scope), let template = review.terminalPatchTemplate else {
+            throw DesktopReadError("Could not build the copied Secret patch.")
+        }
+        let patch = template.replacingOccurrences(of: "<BASE64>", with: Data(entry.value.utf8).base64EncodedString())
+        try Data(patch.utf8).write(to: directory.appendingPathComponent(ConfigurationReview.secretPatchFilename))
+        let copy = Command(executable: "/bin/sh", arguments: ["-c", command], environment: ["PATH": "/usr/bin:/bin"],
+                           workingDirectory: directory)
+        let result = try await CommandRunner.runInMemory(copy)
+        try check(result.succeeded, "The copied kubectl command should update the QA Secret.")
+        let reloaded = try await model.loadConfiguration(resource, in: scope, validate: isCurrent)
+        try check(reloaded.data?[entry.key] == Data(entry.value.utf8).base64EncodedString() &&
+                  reloaded.data?[other.key] == withOther.data?[other.key], "Read back the copied command's change.")
+        let opsValue = try await admin.call(["-n", ops, "get", resource.argument, "-o", "jsonpath={.data.keep}"])
+        try check(opsValue == Data("ops-value".utf8).base64EncodedString(), "Leave the same-named Ops Secret unchanged.")
+        try check(workspace.setNamespace(.all), "Could not restore the aggregate for Pod checks.")
+        try await load(workspace)
+        print("PASS kind E2E: Secret create, add, update, conflict and copied kubectl command in the selected namespace")
     }
 
     private static func verifyNamespaceAccess(_ workspace: DesktopWorkspace, connection: DesktopConnection,

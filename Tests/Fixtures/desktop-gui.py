@@ -106,7 +106,8 @@ def inventory(items):
 
 def certificate_definition():
     field = '.status.conditions[?(@.type=="Ready")].status'
-    schema = {"openAPIV3Schema": {"type": "object", "properties": {"spec": {
+    schema = {"openAPIV3Schema": {"type": "object", "description": "A certificate request managed by the fixture controller.",
+                                 "properties": {"spec": {
         "type": "object", "required": ["secretName"], "properties": {"secretName": {
             "type": "string", "description": "Name of the fixture Secret",
         }},

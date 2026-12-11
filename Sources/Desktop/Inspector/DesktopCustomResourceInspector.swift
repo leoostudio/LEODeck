@@ -1,5 +1,76 @@
 import SwiftUI
 
+struct DesktopCatalogInspectorGuide: View {
+    @ObservedObject var workspace: DesktopWorkspace
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if let summary = workspace.catalogTypeSummary {
+                    typeSummary(summary)
+                } else {
+                    Text(studioText("关于自定义资源"))
+                        .font(.title3.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    description(studioText("CRD 定义一种 Kubernetes 资源类型，实例是该类型下的对象。"))
+                    if workspace.connection != nil {
+                        description(studioText("点击目录中的一行查看定义，或点击「查看实例」浏览该类型的对象。"))
+                    } else {
+                        description(studioText("请在顶部环境栏选择 Context。"))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopCatalogInspectorGuide")
+    }
+
+    private func typeSummary(_ summary: DesktopCustomResourceInspectorTarget) -> some View {
+        let entry = summary.entry
+        let version = summary.definitionVersion
+        return Group {
+            Text(entry.kind)
+                .font(.title3.weight(.semibold))
+                .textSelection(.enabled)
+                .accessibilityAddTraits(.isHeader)
+            if let explanation = version?.schemaDescription, !explanation.isEmpty {
+                description(explanation)
+            }
+            VStack(spacing: 6) {
+                fact("API Group", entry.group.isEmpty ? "core" : entry.group)
+                if let version {
+                    fact(studioText("API 版本"), version.served ? version.name : version.name + " · " + studioText("未提供服务"))
+                }
+                fact(studioText("范围"), studioText(entry.namespaced ? "命名空间级" : "集群级"))
+            }
+            description(studioText("此处会显示选中实例的状态、元数据和 YAML。"))
+            if entry.definition != nil, !workspace.catalogInstanceListIsEmpty {
+                Button(studioText("定义与 Schema")) {
+                    guard let connection = workspace.connection else { return }
+                    workspace.inspectCatalogResource(summary, in: connection, namespace: workspace.namespace, allowEditing: false)
+                    workspace.inspectorTab = .schema
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private func description(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+    }
+
+    private func fact(_ title: String, _ value: String) -> some View {
+        LabeledContent {
+            Text(value).textSelection(.enabled).multilineTextAlignment(.trailing)
+        } label: {
+            Text(title).foregroundStyle(.secondary)
+        }
+        .font(.caption)
+    }
+}
+
 struct DesktopCustomResourceInspector: View {
     let target: DesktopCustomResourceInspectorTarget
     let connection: DesktopConnection
@@ -256,6 +327,9 @@ struct DesktopCustomResourceInspector: View {
             }
         } else {
             let entry = target.entry
+            if let explanation = target.definitionVersion?.schemaDescription, !explanation.isEmpty {
+                Text(explanation).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             section(studioText("资源详情")) {
                 fact("Kind", entry.kind)
                 fact("API Group", entry.group.isEmpty ? "core" : entry.group)
@@ -279,8 +353,8 @@ struct DesktopCustomResourceInspector: View {
                 fact("UID", row.reference.uid ?? "")
                 fact("resourceVersion", row.resourceVersion ?? "")
             }
-            section(studioText("标签")) { pairs(row.labels) }
-            section(studioText("注解")) { pairs(row.annotations) }
+            section(studioText("标签")) { pairs(row.labels, emptyMessage: studioText("暂无标签")) }
+            section(studioText("注解")) { pairs(row.annotations, emptyMessage: studioText("暂无注解")) }
         }
     }
 
@@ -288,7 +362,8 @@ struct DesktopCustomResourceInspector: View {
         switch events?.result(for: eventRequest) {
         case .success(let rows):
             if rows.isEmpty {
-                Text(studioText("没有相关事件")).foregroundStyle(.secondary)
+                Text(studioText("当前查询范围内没有相关事件。"))
+                    .font(.callout).foregroundStyle(.secondary)
             }
             ForEach(rows) { row in
                 let event = row.eventDetail
@@ -329,9 +404,12 @@ struct DesktopCustomResourceInspector: View {
     }
 
     @ViewBuilder private var schema: some View {
-        if let version = target.definitionVersion, !version.schema.isEmpty {
+        if let version = target.definitionVersion {
             Label(version.api.groupVersion, systemImage: "list.bullet.rectangle")
                 .font(.caption).foregroundStyle(.secondary)
+            if let explanation = version.schemaDescription, !explanation.isEmpty {
+                Text(explanation).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             ForEach(version.schema) { field in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(field.path).font(.callout.monospaced().bold()).textSelection(.enabled)
@@ -346,8 +424,11 @@ struct DesktopCustomResourceInspector: View {
                 }
                 Divider()
             }
-        } else {
-            Text(studioText("此版本没有可显示的 Schema")).foregroundStyle(.secondary)
+        }
+        if target.definitionVersion?.schema.isEmpty != false {
+            Text(studioText("此版本没有可显示的 Schema 字段。"))
+                .font(.callout).foregroundStyle(.secondary)
+            Button(studioText("查看定义 YAML")) { selectedTab = .yaml }.controlSize(.small)
         }
     }
 
@@ -367,17 +448,21 @@ struct DesktopCustomResourceInspector: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func yamlDocument(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Button { workbench.copy(text) } label: {
-                Label(studioText("复制 YAML"), systemImage: "document.on.document")
+    @ViewBuilder private func yamlDocument(_ text: String) -> some View {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(studioText("没有可显示的 YAML 内容。"))
+                .font(.callout).foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 7) {
+                Button { workbench.copy(text) } label: {
+                    Label(studioText("复制 YAML"), systemImage: "document.on.document")
+                }
+                .controlSize(.small)
+                YAMLDocumentView(text: text)
+                    .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
+                    .clipShape(.rect(cornerRadius: 6))
+                    .accessibilityIdentifier("desktopCustomResourceYAML")
             }
-            .controlSize(.small)
-            .disabled(text.isEmpty)
-            YAMLDocumentView(text: text)
-                .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
-                .clipShape(.rect(cornerRadius: 6))
-                .accessibilityIdentifier("desktopCustomResourceYAML")
         }
     }
 
@@ -456,9 +541,9 @@ struct DesktopCustomResourceInspector: View {
         .font(.caption)
     }
 
-    private func pairs(_ entries: [String: String]) -> some View {
+    private func pairs(_ entries: [String: String], emptyMessage: String) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            if entries.isEmpty { Text("—").foregroundStyle(.secondary) }
+            if entries.isEmpty { Text(emptyMessage).font(.callout).foregroundStyle(.secondary) }
             ForEach(entries.keys.sorted(), id: \.self) { key in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(key).font(.caption.monospaced().weight(.semibold))

@@ -65,6 +65,10 @@ struct ResourceMutationRequest: Identifiable, Sendable {
     let workspaceNamespace: DesktopNamespace
     var ingressFocus: IngressEditFocus? = nil
     var customResourceEditMode: CustomResourceEditMode? = nil
+    var clusterEditMode: ClusterResourceEditMode? = nil
+
+    var needsServerPreflight: Bool { customResourceEditMode != nil || clusterEditMode != nil }
+    var title: String { clusterEditMode?.title ?? action.title }
 }
 
 struct ResourceMutationPreview: Sendable {
@@ -77,6 +81,7 @@ struct ResourceMutationPreview: Sendable {
     var schedule: String? = nil
     var cronTiming: DesktopCronJobTiming? = nil
     var podController: String? = nil
+    var clusterQuotaUsage: [String: String] = [:]
 }
 
 struct ResourceMutationIdentity: Sendable, Equatable {
@@ -94,7 +99,11 @@ struct ResourceYAMLReview: Sendable {
     let after: String
     let fields: [String]
     var ingressChanges: [IngressConfiguration.Change] = []
-    fileprivate(set) var customResourcePreflightPassed = false
+    fileprivate(set) var serverPreflightPassed = false
+    fileprivate(set) var clusterEditMode: ClusterResourceEditMode?
+    fileprivate(set) var clusterDifferences: [ClusterEditDifference] = []
+
+    var customResourcePreflightPassed: Bool { serverPreflightPassed && clusterEditMode == nil }
 }
 
 struct ResourceMetadataDraft: Equatable, Sendable {
@@ -145,14 +154,24 @@ enum ResourceMutations {
            request.action != .editYAML || !supportsCustomResourceEditing(resource) {
             throw ResourceMutationFailure.targetChanged
         }
+        if let mode = request.clusterEditMode,
+           request.action != .editYAML || request.customResourceEditMode != nil || !mode.allows(resource) {
+            throw ResourceMutationFailure.targetChanged
+        }
         switch request.action {
         case .editYAML, .editIngress:
             try await WorkloadMaintenance.requireAccess("patch", resource: resource.authorizedName, target: target)
             let object = try await readObject(target)
             let identity = try matchingIdentity(object, resource: resource)
+            if request.clusterEditMode == .labels, resource.kind == .namespaces,
+               fields(object["status"])["phase"] as? String == "Terminating" {
+                throw ResourceMutationFailure.protectedFields
+            }
             let original = try json(editableObject(object, resource: resource))
-            let yaml = try await ConfigurationYAMLParser.renderResource(original)
-            return .init(requestID: request.id, identity: identity, yaml: yaml, original: original, job: nil, jobName: nil)
+            let yaml = request.clusterEditMode == nil ? try await ConfigurationYAMLParser.renderResource(original) : nil
+            let usage = request.clusterEditMode == .quota ? fields(object["status"])["used"] as? [String: String] : nil
+            return .init(requestID: request.id, identity: identity, yaml: yaml, original: original, job: nil, jobName: nil,
+                         clusterQuotaUsage: usage ?? [:])
         case .delete:
             try await WorkloadMaintenance.requireAccess("delete", resource: resource.authorizedName, target: target)
             if resource.kind == .pods {
@@ -217,6 +236,30 @@ enum ResourceMutations {
         let metadata = fields(try object(original)["metadata"])
         return .init(labels: metadata["labels"] as? [String: String] ?? [:],
                      annotations: metadata["annotations"] as? [String: String] ?? [:])
+    }
+
+    static func clusterDraft(_ mode: ClusterResourceEditMode, preview: ResourceMutationPreview) throws -> ClusterResourceDraft {
+        guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
+        return try .init(mode: mode, object: object(original))
+    }
+
+    static func review(_ draft: ClusterResourceDraft, preview: ResourceMutationPreview) throws -> ResourceYAMLReview {
+        guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
+        let before = try object(original)
+        let (after, differences) = try draft.edited(before)
+        let key = draft.mode == .labels ? "metadata.labels" : draft.mode == .quota ? "spec.hard" : "spec"
+        let path = key.split(separator: ".").map(String.init)
+        func value(in object: [String: Any]) -> Any? {
+            path.reduce(object as Any?) { fields($0)[$1] }
+        }
+        guard !differences.isEmpty,
+              let patch = change(at: "/" + path.joined(separator: "/"), from: value(in: before), to: value(in: after)) else {
+            throw ResourceMutationFailure.noChanges
+        }
+        var review = try manifestReview(preview, changes: [patch], fields: [key], before: "", after: "")
+        review.clusterEditMode = draft.mode
+        review.clusterDifferences = differences
+        return review
     }
 
     static func review(_ draft: ResourceMetadataDraft, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
@@ -336,10 +379,11 @@ enum ResourceMutations {
     @MainActor
     static func validateOnServer(_ review: ResourceYAMLReview, request: ResourceMutationRequest,
                                  preview: ResourceMutationPreview, validate: () throws -> Void) async throws -> ResourceYAMLReview {
-        guard request.action == .editYAML, request.customResourceEditMode != nil,
+        guard request.action == .editYAML, request.needsServerPreflight,
               review.requestID == request.id, preview.requestID == request.id,
               review.identity == preview.identity, request.target.resource.uid == review.identity.uid,
-              supportsCustomResourceEditing(request.target.resource) else {
+              request.clusterEditMode == review.clusterEditMode,
+              request.clusterEditMode?.allows(request.target.resource) ?? supportsCustomResourceEditing(request.target.resource) else {
             throw ResourceMutationFailure.targetChanged
         }
         if request.customResourceEditMode == .metadata,
@@ -363,7 +407,7 @@ enum ResourceMutations {
             throw DesktopReadError(result: result)
         }
         var validated = review
-        validated.customResourcePreflightPassed = true
+        validated.serverPreflightPassed = true
         return validated
     }
 
@@ -384,10 +428,11 @@ enum ResourceMutations {
         let target = request.target
         switch request.action {
         case .editYAML, .editIngress:
-            guard let review, review.requestID == request.id, review.identity == preview.identity else {
+            guard let review, review.requestID == request.id, review.identity == preview.identity,
+                  review.clusterEditMode == request.clusterEditMode else {
                 throw ResourceMutationFailure.targetChanged
             }
-            if request.customResourceEditMode != nil, !review.customResourcePreflightPassed {
+            if request.needsServerPreflight, !review.serverPreflightPassed {
                 throw ResourceMutationFailure.targetChanged
             }
             try await WorkloadMaintenance.runWrite(target.command(patchArguments(target, preview.identity)), input: review.patch)

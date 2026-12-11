@@ -8,6 +8,13 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
     private let openEnvironmentSettings: (DesktopContextKey?) -> Void
+    private let openToolsSettings: () -> Void
+    private let openAWSSettings: (String) -> Void
+    private let openAISettings: () -> Void
+    private let openTerminalSettings: () -> Void
+    private let workspaceContent = NSViewController()
+    private var quickStartContent: NSViewController?
+    var isShowingQuickStart: Bool { quickStartContent != nil }
     private var paneAccessory: DesktopToolbarAccessory?
     private var finderButton: DesktopToolbarButton?
     private var finderOverlay: DesktopResourceFinderOverlay?
@@ -26,14 +33,21 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private var inspectorClick: Task<Void, Never>?
 
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
+         showQuickStart: Bool = false,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
          openToolsSettings: @escaping () -> Void,
          openAISettings: @escaping () -> Void,
+         openAWSSettings: @escaping (String) -> Void,
+         openTerminalSettings: @escaping () -> Void,
          openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
         self.didClose = didClose
         self.openEnvironmentSettings = openEnvironmentSettings
+        self.openToolsSettings = openToolsSettings
+        self.openAWSSettings = openAWSSettings
+        self.openAISettings = openAISettings
+        self.openTerminalSettings = openTerminalSettings
         let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences, startsOnPulse: true)
         self.workspace = workspace
         let visibleFrame = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
@@ -58,19 +72,15 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
                                         openAISettings: openAISettings,
                                         refreshResources: { [weak self] in self?.refreshResources() })
         self.layout = layout
-        let content = NSViewController()
+        let content = workspaceContent
         content.view = NSView()
         content.addChild(layout.controller)
         let splitView = layout.controller.view
         splitView.frame = content.view.bounds
         splitView.autoresizingMask = [.width, .height]
         content.view.addSubview(splitView)
-        window.contentViewController = content
-        let catalogInspectionChanges = workspace.$catalogInspection
-            .map { $0?.id }
-            .removeDuplicates()
-            .map { _ in () }
-            .eraseToAnyPublisher()
+        if showQuickStart { self.showQuickStart() }
+        else { window.contentViewController = content }
         let visibilityChanges: [AnyPublisher<Void, Never>] = [
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
             workspace.$connection.map { _ in () }.eraseToAnyPublisher(),
@@ -88,7 +98,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             workspace.$rbacSubjectRequest.map { _ in () }.eraseToAnyPublisher(),
             workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$relationInspection.map { _ in () }.eraseToAnyPublisher(),
-            catalogInspectionChanges
+            workspace.$catalogInspectorVisibilityOverride.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
         ]
         layoutUpdates = Publishers.MergeMany(visibilityChanges)
             .receive(on: DispatchQueue.main)
@@ -125,6 +135,49 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    func showQuickStart() {
+        guard let window, quickStartContent == nil else { return }
+        let frame = window.frame
+        closeResourceFinder()
+        let host = NSHostingController(rootView: DesktopQuickStartView(
+            workbench: workbench, openToolsSettings: openToolsSettings, openAWSSettings: openAWSSettings,
+            openAISettings: openAISettings, openTerminalSettings: openTerminalSettings,
+            openPods: { [weak self] in self?.openQuickStartPods(connection: $0, namespace: $1) ?? false },
+            dismiss: { [weak self] in self?.dismissQuickStart() }
+        ).studioLocalized())
+        host.sizingOptions = []
+        quickStartContent = host
+        for index in window.titlebarAccessoryViewControllers.indices.reversed() {
+            window.removeTitlebarAccessoryViewController(at: index)
+        }
+        scopeControls = nil
+        paneAccessory = nil
+        finderButton = nil
+        window.contentViewController = host
+        if window.frame != frame { window.setFrame(frame, display: true) }
+    }
+
+    private func dismissQuickStart() {
+        guard let window, isShowingQuickStart else { return }
+        let frame = window.frame
+        quickStartContent = nil
+        window.contentViewController = workspaceContent
+        installToolbar()
+        if window.frame != frame { window.setFrame(frame, display: true) }
+    }
+
+    private func openQuickStartPods(connection: DesktopConnection, namespace: String) -> Bool {
+        let context = connection.context
+        guard !workbench.refreshing, workbench.connection(for: context) == connection,
+              workbench.selectDesktopScope(context: context, namespace: namespace) else { return false }
+        workspace.setContext(context, workbench: workbench)
+        workspace.synchronize(with: workbench)
+        guard workspace.setNamespace(.named(namespace)) else { return false }
+        workspace.setKind(.pods)
+        dismissQuickStart()
+        return true
+    }
+
     func updateLocalizedLabels() {
         window?.title = workspace.contextName.map {
             "\($0) / \(workspace.namespace.title) · \(DeckBrand.name)"
@@ -133,7 +186,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func installToolbar() {
-        guard let window else { return }
+        guard !isShowingQuickStart, let window else { return }
         closeResourceFinder()
         if window.toolbar == nil {
             let toolbar = NSToolbar(identifier: "LEOStudioDesktop")
@@ -161,7 +214,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func installPaneAccessory(assistantEnabled: Bool) {
-        guard let window, let finderButton else { return }
+        guard !isShowingQuickStart, let window, let finderButton else { return }
         if let paneAccessory, let index = window.titlebarAccessoryViewControllers.firstIndex(of: paneAccessory) {
             window.removeTitlebarAccessoryViewController(at: index)
         }
@@ -230,7 +283,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleInput(_ event: NSEvent) -> Bool {
-        guard let window, window.isKeyWindow, event.window == nil || event.window === window,
+        guard !isShowingQuickStart, let window, window.isKeyWindow, event.window == nil || event.window === window,
               window.attachedSheet == nil else {
             doubleShift.reset()
             return false
@@ -537,8 +590,7 @@ private final class DesktopSplitLayout {
          openQuickCommands: @escaping () -> Void,
          openToolsSettings: @escaping () -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
-        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
-                                                           openQuickCommands: openQuickCommands))
+        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
                                                        openToolsSettings: openToolsSettings))
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
@@ -735,7 +787,10 @@ private final class DesktopSplitLayout {
         }
         let kind = workspace.relationInspection?.target.kind ?? workspace.foundInspection?.target.kind
             ?? workspace.xraySelection?.kind ?? workspace.kind
-        let mode: DesktopInspectorSplitView.WidthMode = isCatalog ? .catalog : (kind.configurationKind == nil ? .standard : .configuration)
+        let mode: DesktopInspectorSplitView.WidthMode
+        if isCatalog { mode = .catalog }
+        else if workspace.hasResourceBrowser && workspace.kind.hasClusterWorkbench && !workspace.batchMode { mode = .cluster }
+        else { mode = kind.configurationKind == nil ? .standard : .configuration }
         let changedMode = resourceSplit.widthMode != mode
         resourceSplit.widthMode = mode
         let maximum = mode.maximumWidth(available: available)
@@ -747,7 +802,7 @@ private final class DesktopSplitLayout {
         set(inspector, collapsed: false)
         if restoreWidth || wasCollapsed || changedMode {
             resourceSplit.layoutSubtreeIfNeeded()
-            let rememberedWidth = preferredInspectorWidths[mode] ?? (isCatalog ? nil : preferredInspectorWidths[.standard])
+            let rememberedWidth = preferredInspectorWidths[mode] ?? (mode == .configuration ? preferredInspectorWidths[.standard] : nil)
             let preferred = rememberedWidth ?? mode.defaultWidth(available: available)
             let width = min(preferred, maximum)
             resourceSplit.setInspectorWidth(width)
@@ -782,7 +837,7 @@ private final class DesktopInspectorSplitController: NSSplitViewController {
 
 private final class DesktopInspectorSplitView: NSSplitView {
     enum WidthMode {
-        case standard, configuration, catalog
+        case standard, configuration, catalog, cluster
 
         var minimumWidth: CGFloat {
             self == .catalog ? DesktopCatalogInspectorLayout.minimumWidth : DesktopInspectorSplitView.minimumInspectorWidth
@@ -793,6 +848,7 @@ private final class DesktopInspectorSplitView: NSSplitView {
             case .standard: floor(available * 0.618034)
             case .configuration: floor(available * 0.70)
             case .catalog: min(DesktopCatalogInspectorLayout.dockMaximum, available - DesktopCatalogInspectorLayout.browserMinimum)
+            case .cluster: floor(available * 0.52)
             }
         }
 
@@ -801,6 +857,7 @@ private final class DesktopInspectorSplitView: NSSplitView {
             case .standard: maximumWidth(available: available)
             case .configuration: floor(available / 2)
             case .catalog: DesktopCatalogInspectorLayout.defaultDockWidth(in: available)
+            case .cluster: max(minimumWidth, floor(available * 0.36))
             }
         }
     }

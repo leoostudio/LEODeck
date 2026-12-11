@@ -20,7 +20,7 @@ In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI 
 
 ## Install
 
-LEO Deck 0.2.12 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.12/LEO-Deck-0.2.12-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.12) · [Build from source](#build-and-launch)
+LEO Deck 0.2.13 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.13/LEO-Deck-0.2.13-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.13) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -107,9 +107,9 @@ On macOS 26 or later, use Xcode, Python 3, a running local Docker engine, and `k
 ./scripts/test-kind-e2e.command
 ```
 
-The script downloads and verifies a pinned kind binary, creates a Kubernetes 1.34 cluster, and uses a restricted service account in two test namespaces. It checks permission revocation and restoration, Pod log reconnection and previous-instance logs, and CronJob suspend, manual trigger, and resume. The cluster and its dedicated kubeconfigs are removed when the script exits.
+The script downloads and verifies a pinned kind binary, creates a Kubernetes 1.34 cluster, and uses a restricted service account in two test namespaces. It checks permission revocation and restoration, Secret creation and edits through the selected connection, Pod log reconnection and previous-instance logs, and CronJob suspend, manual trigger, and resume. The cluster and its dedicated kubeconfigs are removed when the script exits.
 
-To run the same checks on GitHub, open [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml) and select **Run workflow**. The run summary lists the three passing scenarios and confirms that the cluster nodes and temporary kubeconfigs were removed.
+To run the same checks on GitHub, open [Kubernetes end-to-end tests](https://github.com/leoostudio/LEODeck/actions/workflows/kind-e2e.yml) and select **Run workflow**. The run summary lists the passing scenarios and confirms that the cluster nodes and temporary kubeconfigs were removed.
 
 ### Apple Silicon DMG
 

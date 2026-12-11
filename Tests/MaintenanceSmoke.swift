@@ -27,6 +27,7 @@ struct MaintenanceSmoke {
         verifyBatchSelectionRegression()
         try await BatchLogArchiveRegression.run(in: root)
         verifyLatestCronJob()
+        try await verifyQuickStart(in: root)
         try verifyPreferences(in: root)
         try verifyDefaultNamespace()
         try await verifyKubeconfigSecurity(in: root)
@@ -57,6 +58,7 @@ struct MaintenanceSmoke {
         try await verifyFocusedConfiguration(in: root)
         try await verifyResourceMutations(in: root)
         try await verifyCustomResourceMutationPreflight(in: root)
+        try await verifyClusterWorkbenchEdits(in: root)
         try await CustomResourceWorkspaceRegression.run(in: root)
         try await verifyP2(in: root)
         try await verifyOperationsP2Regression(in: root)
@@ -644,6 +646,12 @@ struct MaintenanceSmoke {
         try Data("""
         #!/bin/sh
         printf '%s\\n' "$KUBECONFIG" "$@" > \(Shell.quote(invocation.path))
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --patch-file=*) exec /bin/cat "${1#*=}" > \(Shell.quote(payload.path));;
+            esac
+            shift
+        done
         /bin/cat > \(Shell.quote(payload.path))
         """.utf8).write(to: fixture)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
@@ -656,7 +664,7 @@ struct MaintenanceSmoke {
         func run(_ command: String?) async throws -> Any {
             guard let command else { fatalError("Expected a configuration command") }
             let result = try await CommandRunner.runInMemory(.init(executable: "/bin/zsh", arguments: ["-c", command],
-                                                                    environment: ["PATH": fixturePath]))
+                                                                    environment: ["PATH": "/usr/bin:/bin"], workingDirectory: root))
             check(result.succeeded, "Copied command should run against the local fixture: \(result.errorText)")
             let args = try String(contentsOf: invocation, encoding: .utf8).split(separator: "\n").map(String.init)
             check(Array(args.prefix(5)) == [snapshot.path, "--context", context.name, "--namespace", "qa"],
@@ -682,26 +690,30 @@ struct MaintenanceSmoke {
 
         let token = ConfigurationEntry(section: .data, format: .text, key: "token", value: "secret-draft-marker")
         let added = ConfigurationEntry(section: .data, format: .text, key: "extra", value: "secret-add-marker")
-        let template = try secret.review([token, added]).hidingSecretValues().terminalCommand(in: scope) ?? ""
+        let review = try secret.review([token, added]).hidingSecretValues()
+        let commandLine = review.terminalCommand(in: scope) ?? ""
+        let template = review.terminalPatchTemplate ?? ""
         let forbidden = [token.value, added.value, Data(token.value.utf8).base64EncodedString(),
                          Data(added.value.utf8).base64EncodedString(), "b2xk", "a2VlcA=="]
-        check(forbidden.allSatisfy { !template.contains($0) }, "Secret command never copies old or new data, even encoded")
-        let file = root.appendingPathComponent("token's file")
+        check(forbidden.allSatisfy { !template.contains($0) && !commandLine.contains($0) },
+              "Secret command and patch template never copy old or new data, even encoded")
+        check(commandLine.contains("--patch-file=./secret-patch.json") && !commandLine.contains("python"),
+              "Secret command runs kubectl directly with a user-provided patch file")
+        let file = root.appendingPathComponent(ConfigurationReview.secretPatchFilename)
         let bytes = Data([0, 0xff, 0x0a])
-        try bytes.write(to: file)
-        let secretCommand = template.replacingOccurrences(of: "/path/to/token", with: file.path)
-            .replacingOccurrences(of: "/path/to/extra", with: file.path)
-        let secretPatch = try await run(secretCommand) as! [[String: Any]]
+        try Data(template.replacingOccurrences(of: "<BASE64>", with: bytes.base64EncodedString()).utf8).write(to: file)
+        let secretPatch = try await run(commandLine) as! [[String: Any]]
         checkPreconditions(secretPatch)
         check(secretPatch.count == 5 && secretPatch.contains { $0["op"] as? String == "remove" && $0["path"] as? String == "/data/keep" } &&
               secretPatch.filter { $0["value"] as? String == bytes.base64EncodedString() }.count == 2,
-              "Secret template reads exact file bytes, updates changed keys, and supports removals")
+              "Secret patch file passes binary values, updates changed keys, and supports removals")
 
         let emptySecret = KubernetesConfiguration(kind: "Secret", metadata: secret.metadata, type: "Opaque",
-                                                   data: nil, binaryData: nil, immutable: nil)
-        let firstSecretKey = try emptySecret.reviewEntry(token, replacing: nil).terminalCommand(in: scope)?
-            .replacingOccurrences(of: "/path/to/token", with: file.path)
-        let firstPatch = try await run(firstSecretKey) as! [[String: Any]]
+                                                   data: [:], binaryData: nil, immutable: nil)
+        let firstSecretKey = try emptySecret.reviewEntry(token, replacing: nil)
+        let firstTemplate = firstSecretKey.terminalPatchTemplate ?? ""
+        try Data(firstTemplate.replacingOccurrences(of: "<BASE64>", with: bytes.base64EncodedString()).utf8).write(to: file)
+        let firstPatch = try await run(firstSecretKey.terminalCommand(in: scope)) as! [[String: Any]]
         check(firstPatch.last?["path"] as? String == "/data" &&
               (firstPatch.last?["value"] as? [String: String]) == ["token": bytes.base64EncodedString()],
               "Secret templates can create the first data key")
@@ -959,6 +971,45 @@ struct MaintenanceSmoke {
             fatalError("An OAuth token with extra permissions cannot be used for public releases")
         } catch StudioGitHubOAuth.Failure.invalidResponse {}
         print("PASS GitHub OAuth device flow, token renewal, account identity, and minimal scopes")
+    }
+
+    static func verifyQuickStart(in root: URL) async throws {
+        let suite = "LEODeckTests.quickStart.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { fatalError("Could not create isolated preferences") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fresh = EnvironmentFiles(directory: root.appendingPathComponent("quick-start-new"))
+        check(fresh.claimAutomaticQuickStart(defaults: defaults), "a fresh profile gets the quick start")
+        check(!fresh.claimAutomaticQuickStart(defaults: defaults), "closing the guide before setup still consumes the automatic offer")
+        _ = WorkbenchModel(files: fresh)
+        check(FileManager.default.fileExists(atPath: fresh.settings.path), "initializing the model writes the new profile")
+        let legacy = EnvironmentFiles(directory: root.appendingPathComponent("quick-start-existing"))
+        try legacy.save(Preferences())
+        defaults.removePersistentDomain(forName: suite)
+        check(!legacy.claimAutomaticQuickStart(defaults: defaults), "an upgrade with old settings and no marker skips the guide")
+
+        let stub = root.appendingPathComponent("quick-start-kubectl")
+        let script = #"""
+        #!/bin/sh
+        [ "$1" = --context ] && [ "$2" = test ] && [ "$4" = --kubeconfig ] && [ "$5" = "$KUBECONFIG" ] &&
+            [ "$6" = --namespace ] && [ "$8" = get ] && [ "$9" = pods ] && [ "${10}" = -o ] && [ "${11}" = name ] || exit 3
+        case "$7" in
+          empty) exit 0 ;;
+          private) printf 'Error from server (Forbidden)\n' >&2 ;;
+          expired) printf 'Error from server (Unauthorized)\n' >&2 ;;
+          unreachable) printf 'Unable to connect to the server: connection refused\n' >&2 ;;
+        esac
+        exit 1
+        """#
+        try Data(script.utf8).write(to: stub)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stub.path)
+        let context = KubernetesContext(name: "test", context: .init(cluster: "test", user: "test", namespace: nil))
+        let connection = KubernetesConnection(context: context, executable: stub.path, environment: [:],
+                                              kubeconfigSnapshot: root.appendingPathComponent("quick-start-kubeconfig"))
+        for (namespace, expected) in [("empty", CommandHistory.Diagnosis.success), ("private", .permission),
+                                      ("expired", .authentication), ("unreachable", .connection)] {
+            let result = try await DesktopResourceReader.checkPodAccess(in: connection, namespace: namespace)
+            check(result == expected, "quick-start validation uses the selected snapshot and namespace: \(namespace)")
+        }
     }
 
     static func verifyDefaultNamespace() throws {

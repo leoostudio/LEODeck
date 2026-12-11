@@ -169,6 +169,7 @@ struct DesktopCustomResourceCatalog: Sendable {
         let columns: [PrinterColumn]
         let schema: [SchemaField]
         var specializedKind: DesktopResourceKind? = nil
+        var schemaDescription: String? = nil
 
         var id: String { name }
 
@@ -438,7 +439,8 @@ struct DesktopCustomResourceCatalog: Sendable {
                                          group: group, version: name, namespaced: namespaced, shortNames: shortNames)
             let schema = (version["schema"] as? [String: Any])?["openAPIV3Schema"] as? [String: Any]
             return .init(name: name, served: served, storage: storage, api: api,
-                         columns: printerColumns(version), schema: schema.map(schemaFields) ?? [])
+                         columns: printerColumns(version), schema: schema.map(schemaFields) ?? [],
+                         schemaDescription: (schema?["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
         }.sorted { precedes($0.name, $1.name) }
         let state = object["status"] as? [String: Any] ?? [:]
         let definition = Definition(name: name, created: metadata["creationTimestamp"] as? String ?? "",

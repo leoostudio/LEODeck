@@ -1,5 +1,59 @@
 import Foundation
 
+struct MenuBarResourceRoute: Equatable {
+    let kind: DesktopResourceKind
+    var warningsOnly = false
+
+    init(kind: DesktopResourceKind, warningsOnly: Bool = false) {
+        self.kind = kind
+        self.warningsOnly = warningsOnly
+    }
+
+    init?(_ query: Query) {
+        switch query {
+        case .pods: self.init(kind: .pods)
+        case .deployments: self.init(kind: .deployments)
+        case .services: self.init(kind: .services)
+        case .ingress: self.init(kind: .ingresses)
+        case .claims: self.init(kind: .persistentvolumeclaims)
+        case .nodes: self.init(kind: .nodes)
+        case .autoscalers: self.init(kind: .horizontalpodautoscalers)
+        case .events: self.init(kind: .events)
+        case .warnings: self.init(kind: .events, warningsOnly: true)
+        case .identity, .podMetrics, .nodeMetrics, .containers, .ports: return nil
+        }
+    }
+}
+
+struct MenuBarMaintenanceChoice: Identifiable {
+    let id = UUID()
+    let preset: CommandPreset
+    let scope: KubernetesLookupScope
+    var localPort: Int?
+
+    var action: MaintenanceAction? { MaintenanceAction(preset) }
+    var kinds: [DesktopResourceKind] {
+        preset.resourceKinds.compactMap { kind in DesktopResourceKind.allCases.first { $0.presetKind == kind } }
+    }
+
+    func request(for resource: DesktopResourceReference) -> MaintenanceRequest? {
+        guard let action, kinds.contains(resource.kind), resource.namespace == scope.namespace,
+              resource.uid?.isEmpty == false else { return nil }
+        let input: MaintenanceInput = action == .forward
+            ? .forward(local: localPort.map(String.init) ?? "", remote: "") : .value("")
+        return .init(action: action, target: .init(connection: scope.connection, resource: resource), input: input,
+                     workspaceNamespace: .named(scope.namespace))
+    }
+}
+
+enum MenuBarCommandSearch {
+    static func matches(_ query: String, in terms: [String]) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            terms.contains { $0.localizedStandardContains(String(word)) }
+        }
+    }
+}
+
 enum MenuBarField: String, CaseIterable, Codable, Identifiable, Sendable {
     case environment, namespace, awsProfile
 

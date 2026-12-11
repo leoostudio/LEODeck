@@ -1,6 +1,6 @@
 import SwiftUI
 
-private struct MaintenanceScopeHeader: View {
+struct MaintenanceScopeHeader: View {
     let title: String
     let context: String
     let scope: String
@@ -212,6 +212,7 @@ struct DesktopNodeMaintenanceSheet: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @State private var preview: NodeMaintenancePreview?
     @State private var problem: String?
     @State private var submitting = false
@@ -251,8 +252,10 @@ struct DesktopNodeMaintenanceSheet: View {
                 Spacer()
                 if submitting { ProgressView().controlSize(.small) }
                 Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(submitting)
-                Button(studioText("确认 \(action.title)"), role: action == .drain ? .destructive : nil) { submit() }
+                Button(action == .drain ? studioText("确认排空节点") : studioText("确认 \(action.title)"),
+                       role: action == .drain ? .destructive : nil) { submit() }
                     .buttonStyle(.borderedProminent).disabled(!canConfirm)
+                    .tint(action == .drain ? Color(red: 0.68, green: 0.13, blue: 0.23) : Color.accentColor)
                     .accessibilityIdentifier("desktopNodeConfirm")
             }
         }
@@ -262,11 +265,22 @@ struct DesktopNodeMaintenanceSheet: View {
     }
 
     private func drainPreview(_ pods: [DrainPod]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let palette = WorkbenchPalette(scheme: scheme)
+        return VStack(alignment: .leading, spacing: 7) {
             Text(studioText("先禁止调度，再通过 Eviction 请求驱逐 Pod。DaemonSet 和静态 Pod 会保留。"))
                 .font(.caption).foregroundStyle(.secondary)
             if pods.isEmpty { Text(studioText("此节点上没有 Pod")).font(.callout) }
             else {
+                let blocked = pods.count { $0.disposition.isBlocked }
+                let planned = pods.count { $0.disposition == .evict }
+                let terminating = pods.count { $0.disposition == .terminating }
+                let retained = pods.count - blocked - planned - terminating
+                HStack(spacing: 8) {
+                    drainCount(studioText("将请求驱逐"), planned, color: palette.warning)
+                    drainCount(studioText("保留"), retained, color: palette.reference)
+                    if terminating > 0 { drainCount(studioText("正在终止"), terminating, color: palette.muted) }
+                    if blocked > 0 { drainCount(studioText("阻塞"), blocked, color: palette.critical) }
+                }
                 List(pods) { pod in
                     VStack(alignment: .leading) {
                         Text(pod.title).font(.callout.monospaced())
@@ -274,9 +288,16 @@ struct DesktopNodeMaintenanceSheet: View {
                             .foregroundStyle(pod.disposition.isBlocked ? .orange : .secondary)
                     }
                 }
-                .frame(minHeight: 120, idealHeight: 175, maxHeight: 260)
+                .frame(height: min(240, max(56, CGFloat(pods.count) * 44 + 8)))
             }
         }
+    }
+
+    private func drainCount(_ title: String, _ count: Int, color: Color) -> some View {
+        Text(title + " " + count.formatted())
+            .font(.caption.weight(.semibold).monospacedDigit()).foregroundStyle(color)
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .background(color.opacity(0.12), in: .rect(cornerRadius: 4))
     }
 
     private func validate() throws {

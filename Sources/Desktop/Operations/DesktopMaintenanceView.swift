@@ -82,31 +82,15 @@ struct DesktopMaintenanceSheet: View {
             }
 
             Divider()
-            if workbench.isReadOnly(target.connection) {
-                Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock")
-                    .foregroundStyle(.secondary)
-            } else if !current {
-                Text(ResourceMutationFailure.changedScope.localizedDescription).foregroundStyle(.orange)
-            }
-            if action == .forward, workloadUID != nil {
-                forwardPodPicker.disabled(submitting || !current || workbench.isReadOnly(target.connection))
-            }
-            if let preview {
-                inputs(preview)
-            } else if error == nil {
-                ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
-            }
-
-            if let error {
+            if action == .forward {
                 ScrollView {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.red).textSelection(.enabled)
+                    reviewFields
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(2)
                 }
-                .frame(minHeight: 30, maxHeight: 100)
-                if preview == nil {
-                    Button(studioText("重新读取并核对")) { attempt += 1 }
-                        .disabled(submitting)
-                }
+                .frame(height: 280)
+            } else {
+                reviewFields
             }
 
             HStack {
@@ -136,6 +120,37 @@ struct DesktopMaintenanceSheet: View {
             if action == .forward, preview != nil, !submitting { error = nil }
         }
         .onDisappear(perform: cancelPendingForward)
+    }
+
+    private var reviewFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if workbench.isReadOnly(target.connection) {
+                Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock")
+                    .foregroundStyle(.secondary)
+            } else if !current {
+                Text(ResourceMutationFailure.changedScope.localizedDescription).foregroundStyle(.orange)
+            }
+            if action == .forward, workloadUID != nil {
+                forwardPodPicker.disabled(submitting || !current || workbench.isReadOnly(target.connection))
+            }
+            if let preview {
+                inputs(preview)
+            } else if error == nil {
+                ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
+            }
+
+            if let error {
+                ScrollView {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red).textSelection(.enabled)
+                }
+                .frame(minHeight: 30, maxHeight: 100)
+                if preview == nil {
+                    Button(studioText("重新读取并核对")) { attempt += 1 }
+                        .disabled(submitting)
+                }
+            }
+        }
     }
 
     @ViewBuilder private func inputs(_ preview: MaintenancePreview) -> some View {
@@ -678,6 +693,123 @@ struct DesktopPodRebuildSheet: View {
         progress = detail
         workspace.maintenance.record(title, target: target, detail: detail, outcome: outcome)
         workspace.maintenance.workloadChanged.send(target)
+    }
+}
+
+struct DesktopMenuBarMaintenancePicker: View {
+    let choice: MenuBarMaintenanceChoice
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    let review: (MaintenanceRequest) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind: DesktopResourceKind?
+    @State private var rows: [DesktopResourceRow] = []
+    @State private var search = ""
+    @State private var selection: DesktopResourceRow.ID?
+    @State private var issue: String?
+    @State private var loading = true
+    @State private var attempt = 0
+
+    private struct Lookup: Equatable {
+        let kind: DesktopResourceKind?
+        let revision: Int
+        let attempt: Int
+        let current: Bool
+    }
+
+    private var current: Bool {
+        workspace.menuBarMaintenanceChoice?.id == choice.id
+            && workspace.matches(choice.scope.connection, workbench: workbench)
+            && workspace.namespace == .named(choice.scope.namespace)
+            && !workbench.isReadOnly(choice.scope.connection)
+    }
+
+    private var selectedKind: DesktopResourceKind? { kind ?? choice.kinds.first }
+    private var lookup: Lookup { .init(kind: selectedKind, revision: workspace.revision, attempt: attempt, current: current) }
+    private var filteredRows: [DesktopResourceRow] {
+        current ? rows.filter { MenuBarCommandSearch.matches(search, in: [$0.reference.name]) } : []
+    }
+    private var request: MaintenanceRequest? {
+        filteredRows.first { $0.id == selection && $0.reference.kind == selectedKind }
+            .flatMap { choice.request(for: $0.reference) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            MaintenanceScopeHeader(title: choice.preset.title, context: choice.scope.connection.context.name,
+                                   scope: choice.scope.namespace, resource: studioText("选择目标资源"))
+            HStack {
+                if choice.kinds.count > 1 {
+                    Picker(studioText("资源类型"), selection: $kind) {
+                        ForEach(choice.kinds) { resource in Text(resource.title).tag(Optional(resource)) }
+                    }
+                    .accessibilityIdentifier("desktopMenuBarMaintenanceKind")
+                }
+                TextField(studioText("筛选名称"), text: $search)
+                    .textFieldStyle(.roundedBorder).accessibilityIdentifier("desktopMenuBarMaintenanceSearch")
+            }
+            .disabled(!current)
+            Group {
+                if !current {
+                    Text(ResourceMutationFailure.changedScope.localizedDescription).foregroundStyle(.secondary)
+                } else if loading {
+                    ProgressView(studioText("正在读取资源…")).controlSize(.small)
+                } else if let issue {
+                    VStack(alignment: .leading) {
+                        Text(issue).foregroundStyle(.red).textSelection(.enabled)
+                        Button(studioText("重新读取并核对")) { attempt += 1 }
+                    }
+                } else if filteredRows.isEmpty {
+                    Text(studioText("没有匹配的资源")).foregroundStyle(.secondary)
+                } else {
+                    List(filteredRows, selection: $selection) { row in
+                        HStack {
+                            Text(row.reference.name).font(.callout.monospaced())
+                            Spacer()
+                            Text(row.status).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .tag(row.id)
+                        .accessibilityIdentifier("desktopMenuBarMaintenanceTarget-" + row.reference.name)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)
+            HStack {
+                Spacer()
+                Button(studioText("取消"), role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(studioText("预览操作")) {
+                    if !loading, current, let request { review(request) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(loading || request == nil || !current)
+                .accessibilityIdentifier("desktopMenuBarMaintenanceReview")
+            }
+        }
+        .padding(16).frame(width: 470)
+        .task(id: lookup) { [plan = lookup] in await load(plan) }
+        .onAppear { kind = choice.kinds.first }
+    }
+
+    private func load(_ plan: Lookup) async {
+        guard plan == lookup, plan.current, let kind = plan.kind else { return }
+        rows = []
+        selection = nil
+        issue = nil
+        loading = true
+        do {
+            let result = try await workspace.readResourceRows(kind, in: choice.scope.connection,
+                                                               namespace: .named(choice.scope.namespace), revision: plan.revision)
+            guard !Task.isCancelled, plan == lookup else { return }
+            rows = result.filter { choice.request(for: $0.reference) != nil }
+                .sorted { $0.reference.name.localizedStandardCompare($1.reference.name) == .orderedAscending }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, plan == lookup else { return }
+            issue = error.localizedDescription
+        }
+        loading = false
     }
 }
 

@@ -183,7 +183,7 @@ struct KubernetesConfiguration: Decodable {
             guard !changes.isEmpty else { throw ConfigurationFailure.unchanged }
             guard immutable != true else { throw ConfigurationFailure.immutable }
             type = nil
-            input = try JSONEncoder().encode(operations)
+            input = try PatchOperation.encoded(operations)
         }
         return ConfigurationReview(changes: changes, operation: operation, secretType: type,
                                    kind: kind, metadata: metadata, input: input,
@@ -241,8 +241,8 @@ struct KubernetesConfiguration: Decodable {
         try validateDataSize(data: updatedData, binaryData: updatedBinaryData)
 
         let sectionPath = "/" + entry.section.rawValue
-        let sectionExists = entry.section == .data ? data != nil : binaryData != nil
-        let change = sectionExists
+        // The API's JSON representation can omit an empty data map.
+        let change = !values(in: entry.section).isEmpty
             ? PatchOperation(op: key == nil ? "add" : "replace", path: entry.configurationKey.patchPath, value: .string(newValue))
             : PatchOperation(op: "add", path: sectionPath, value: .map([entry.key: newValue]))
         let operations = patchPreconditions + [change]
@@ -250,7 +250,7 @@ struct KubernetesConfiguration: Decodable {
         let diff = ConfigurationChange(section: entry.section, key: entry.key,
                                        old: isSecret ? oldValue.map { _ in "" } : oldValue, new: isSecret ? "" : newValue)
         return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
-                                   metadata: metadata, input: try JSONEncoder().encode(operations),
+                                   metadata: metadata, input: try PatchOperation.encoded(operations),
                                    secretPatch: secretPatchTemplate(for: [diff]))
     }
 
@@ -261,7 +261,7 @@ struct KubernetesConfiguration: Decodable {
         let operations = patchPreconditions + [PatchOperation(op: "remove", path: key.patchPath)]
         let diff = ConfigurationChange(section: key.section, key: key.name, old: isSecret ? "" : oldValue, new: nil)
         return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
-                                   metadata: metadata, input: try JSONEncoder().encode(operations),
+                                   metadata: metadata, input: try PatchOperation.encoded(operations),
                                    secretPatch: isSecret ? operations : nil)
     }
 
@@ -273,15 +273,16 @@ struct KubernetesConfiguration: Decodable {
     private func secretPatchTemplate(for changes: [ConfigurationChange]) -> [PatchOperation]? {
         guard isSecret, changes.allSatisfy({ $0.section == .data }) else { return nil }
         // Build the template from key names and operation types. The save payload can contain the whole Secret.
-        if data == nil {
-            let keys = Dictionary(uniqueKeysWithValues: changes.map { ($0.key, "") })
+        let placeholder = "<BASE64>"
+        if data?.isEmpty != false {
+            let keys = Dictionary(uniqueKeysWithValues: changes.map { ($0.key, placeholder) })
             return patchPreconditions + [PatchOperation(op: "add", path: "/data", value: .map(keys))]
         }
         return patchPreconditions + changes.map { change in
             let path = ConfigurationKey(section: change.section, name: change.key).patchPath
             switch change.operation {
-            case .add: return PatchOperation(op: "add", path: path, value: .string(""))
-            case .update: return PatchOperation(op: "replace", path: path, value: .string(""))
+            case .add: return PatchOperation(op: "add", path: path, value: .string(placeholder))
+            case .update: return PatchOperation(op: "replace", path: path, value: .string(placeholder))
             case .remove: return PatchOperation(op: "remove", path: path)
             }
         }
@@ -300,6 +301,8 @@ struct KubernetesConfiguration: Decodable {
 }
 
 struct ConfigurationReview {
+    static let secretPatchFilename = "secret-patch.json"
+
     let changes: [ConfigurationChange]
     let operation: ConfigurationOperation
     let secretType: String?
@@ -308,62 +311,28 @@ struct ConfigurationReview {
     fileprivate let input: Data
     fileprivate let secretPatch: [PatchOperation]?
 
+    var terminalPatchTemplate: String? {
+        guard let secretPatch, changes.contains(where: { $0.operation != .remove }) else { return nil }
+        return (try? PatchOperation.encoded(secretPatch, prettyPrinted: true)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     func terminalCommand(in scope: KubernetesLookupScope) -> String? {
         guard operation == .edit, scope.namespace == metadata.namespace,
               let resourceKind = ConfigurationInventory.kinds.first(where: { $0.title == kind }) else { return nil }
         let resource = KubernetesResource(kind: resourceKind, name: metadata.name)
-        let arguments = ["patch", resource.argument, "--type=json", "--patch-file=/dev/stdin", "-o", "name"]
-        let command = scope.connection.terminalCommand(arguments, namespace: scope.namespace)
+        let patch = ["patch", resource.argument, "--type=json", "-o", "name"]
         if resourceKind == .configMap {
+            let command = scope.connection.terminalCommand(patch + ["--patch-file=/dev/stdin"], namespace: scope.namespace)
             return Shell.pipeJSON(input, to: command)
         }
         guard let secretPatch else { return nil }
-        let files = Dictionary(uniqueKeysWithValues: changes.filter { $0.operation != .remove }.map { change in
-            (change.key, "/path/to/" + change.key)
-        })
-        let encoder = JSONEncoder()
-        if files.isEmpty {
-            return (try? encoder.encode(secretPatch)).map { Shell.pipeJSON($0, to: command) }
+        if changes.contains(where: { $0.operation != .remove }) {
+            return scope.connection.terminalCommand(patch + ["--patch-file=./" + Self.secretPatchFilename],
+                                                    namespace: scope.namespace)
         }
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let input = try? encoder.encode(SecretCommandInput(files: files, patch: secretPatch)) else { return nil }
-        return """
-            (
-              set -o pipefail
-              python3 -c \(Shell.quote(Self.secretPatchScript)) <<'LEODECK_SECRET_PATCH' | \(command)
-            \(String(decoding: input, as: UTF8.self))
-            LEODECK_SECRET_PATCH
-            )
-            """
+        let command = scope.connection.terminalCommand(patch + ["--patch-file=/dev/stdin"], namespace: scope.namespace)
+        return (try? PatchOperation.encoded(secretPatch)).map { Shell.pipeJSON($0, to: command) }
     }
-
-    private struct SecretCommandInput: Encodable {
-        let files: [String: String]
-        let patch: [PatchOperation]
-    }
-
-    private static let secretPatchScript = """
-        import base64, json, pathlib, sys
-
-        template = json.load(sys.stdin)
-        patch = template["patch"]
-        files = template["files"]
-
-        def encode(key):
-            return base64.b64encode(pathlib.Path(files[key]).read_bytes()).decode("ascii")
-
-        for operation in patch:
-            if operation["op"] not in ("add", "replace"):
-                continue
-            path = operation["path"]
-            if path == "/data":
-                operation["value"] = {key: encode(key) for key in operation["value"]}
-            else:
-                key = path.split("/")[-1].replace("~1", "/").replace("~0", "~")
-                operation["value"] = encode(key)
-
-        print(json.dumps(patch))
-        """
 
     func hidingSecretValues() -> Self {
         .init(changes: changes.map {
@@ -599,11 +568,19 @@ private struct PatchOperation: Encodable {
     let op: String
     let path: String
     var value: Value? = nil
+
+    static func encoded(_ operations: [Self], prettyPrinted: Bool = false) throws -> Data {
+        let encoder = JSONEncoder()
+        // kubectl's YAML conversion can reject JSON's escaped forward slash in a patch array.
+        encoder.outputFormatting = prettyPrinted ? [.withoutEscapingSlashes, .prettyPrinted, .sortedKeys] : [.withoutEscapingSlashes]
+        return try encoder.encode(operations)
+    }
 }
 
 enum ConfigurationFailure: LocalizedError {
     case environmentChanged, immutable, invalidName, invalidKey, duplicateKey, invalidBase64, unchanged
     case read, conflict, alreadyExists, permission, permissionCheckFailed, authentication, admissionDenied, readOnly, write, uncertainWrite
+    case connection, credentialPlugin, patchInput, invalidResource
     case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
     case yamlImportKind, yamlImportNamespace, yamlDuplicateResource, yamlTooLarge
     case invalidTLSCertificate, invalidTLSPrivateKey, unsupportedTLSAlgorithm, unsupportedTLSDSAKey, mismatchedTLSKey
@@ -624,9 +601,13 @@ enum ConfigurationFailure: LocalizedError {
         case .permission: studioText("当前身份缺少所需的 Kubernetes 权限。")
         case .permissionCheckFailed: studioText("无法确认 Kubernetes 权限。请检查连接和账户设置后重试。")
         case .authentication: studioText("认证失败，请检查 kubeconfig 和凭据，或重新登录凭据插件。")
+        case .connection: studioText("无法连接 Kubernetes API，请检查地址、网络和 TLS 配置。")
+        case .credentialPlugin: studioText("找不到 kubeconfig 的凭据插件。请检查插件安装和 PATH。")
+        case .patchInput: studioText("kubectl 无法读取或解析修改补丁。请检查当前 kubectl 和补丁格式。")
+        case .invalidResource: studioText("资源未通过 Kubernetes 校验。请检查键、值和资源类型。")
         case .admissionDenied: studioText("集群准入策略拒绝了本次修改。")
         case .readOnly: studioText("此 Context 已启用只读模式。")
-        case .write: studioText("集群拒绝了本次修改。请检查字段格式或集群策略。")
+        case .write: studioText("kubectl 未能完成配置修改。请在命令历史中检查执行结果。")
         case .uncertainWrite: studioText("未能确认操作结果。请先重新读取资源并核对。")
         case .invalidYAML: studioText("YAML 无法读取。请检查缩进、重复字段，并将数值或布尔值加引号作为字符串。")
         case .yamlFields: studioText("此编辑器支持 data、binaryData、Secret 的 stringData，以及新建时的 Secret 类型。")
@@ -775,7 +756,7 @@ extension WorkbenchModel {
         guard !result.timedOut, !result.truncated else { throw ConfigurationFailure.permissionCheckFailed }
         let answer = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isWhitespace).first
         if result.succeeded, answer == "yes" { return }
-        if configurationAuthenticationFailed(result.errorText.lowercased()) { throw ConfigurationFailure.authentication }
+        if let failure = configurationConnectionFailure(result.errorText.lowercased()) { throw failure }
         if answer == "no" { throw ConfigurationFailure.permission }
         throw ConfigurationFailure.permissionCheckFailed
     }
@@ -807,22 +788,26 @@ extension WorkbenchModel {
         if result.timedOut || result.truncated { throw ConfigurationFailure.uncertainWrite }
         if !result.succeeded {
             let message = result.errorText.lowercased()
+            if message.contains("denied"), message.contains("admission webhook") || message.contains("validatingadmissionpolicy")
+                || message.contains("validating admission policy") { throw ConfigurationFailure.admissionDenied }
+            if ["timeout", "timed out", "connection reset", "deadline exceeded"].contains(where: message.contains) {
+                throw ConfigurationFailure.uncertainWrite
+            }
+            if let failure = configurationConnectionFailure(message) { throw failure }
+            if arguments.first == "patch", message.contains("unable to read patch file")
+                || message.hasPrefix("error: unable to parse") { throw ConfigurationFailure.patchInput }
             if message.contains("alreadyexists") || message.contains("already exists") { throw ConfigurationFailure.alreadyExists }
             if message.contains("test failed") || message.contains("test operation") || message.contains("conflict")
                 || message.contains("precondition") || message.contains("object has been modified") || message.contains("notfound") {
                 throw ConfigurationFailure.conflict
             }
             if message.contains("field is immutable") { throw ConfigurationFailure.immutable }
-            if message.contains("denied"), message.contains("admission webhook") || message.contains("validatingadmissionpolicy")
-                || message.contains("validating admission policy") { throw ConfigurationFailure.admissionDenied }
-            if configurationAuthenticationFailed(message) { throw ConfigurationFailure.authentication }
-            if message.contains("forbidden") { throw ConfigurationFailure.permission }
             if arguments.first == "patch", message.contains("the server rejected our request due to an error in our request") {
                 throw ConfigurationPatchRejected()
             }
-            if message.contains("timeout") || message.contains("timed out") || message.contains("connection reset") {
-                throw ConfigurationFailure.uncertainWrite
-            }
+            if message.contains("error from server (invalid)") || message.contains(" is invalid:") ||
+                message.contains("illegal base64 data") { throw ConfigurationFailure.invalidResource }
+            if message.contains("forbidden") { throw ConfigurationFailure.permission }
             throw ConfigurationFailure.write
         }
         return result.stdout
@@ -832,13 +817,19 @@ extension WorkbenchModel {
         guard !result.timedOut, !result.truncated else { throw ConfigurationFailure.read }
         guard !result.succeeded else { return }
         let message = result.errorText.lowercased()
-        if configurationAuthenticationFailed(message) { throw ConfigurationFailure.authentication }
+        if let failure = configurationConnectionFailure(message) { throw failure }
         if message.contains("forbidden") { throw ConfigurationFailure.permission }
         throw ConfigurationFailure.read
     }
 
-    private func configurationAuthenticationFailed(_ message: String) -> Bool {
-        message.contains("unauthorized") || message.contains("must be logged in") || message.contains("provide credentials")
-            || message.contains("expiredtoken") || message.contains("token has expired") || message.contains("getting credentials")
+    private func configurationConnectionFailure(_ message: String) -> ConfigurationFailure? {
+        if message.contains("exec: executable"), message.contains("not found") { return .credentialPlugin }
+        if ["unauthorized", "must be logged in", "provide credentials", "expiredtoken", "token has expired",
+            "getting credentials"].contains(where: message.contains) { return .authentication }
+        if ["unable to connect", "connection refused", "x509:"].contains(where: message.contains)
+            || (message.contains("connection to the server") && message.contains("was refused")) {
+            return .connection
+        }
+        return nil
     }
 }

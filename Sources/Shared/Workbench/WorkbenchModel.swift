@@ -305,6 +305,7 @@ final class WorkbenchModel: ObservableObject {
     @Published private(set) var kubeconfigIssue: String?
     @Published private(set) var pendingKubeconfigTrust: [KubeconfigTrustRequest] = []
     @Published private(set) var namespaceIssue: String?
+    @Published private(set) var namespaceDiagnosis: CommandHistory.Diagnosis?
     @Published private(set) var storageIssue: String?
     @Published private(set) var output: QueryOutput?
     @Published private(set) var page = WorkbenchPage.quick
@@ -521,7 +522,9 @@ final class WorkbenchModel: ObservableObject {
             }
             config = scan.config
             batchLogArchive.updateConnections(contexts.compactMap(connection(for:)))
-            kubeconfigIssue = nil
+            kubeconfigIssue = scan.candidates.isEmpty
+                ? KubeconfigScan.sourceIssue(using: toolchain) ?? studioText("kubeconfig 中没有可用的 Context。")
+                : nil
             if let selection = menuBarNamespaceSelection, selection.scope != activeContext.map(contextScope(for:)) {
                 menuBarNamespaceSelection = nil
             }
@@ -529,7 +532,7 @@ final class WorkbenchModel: ObservableObject {
         } catch {
             guard !Task.isCancelled, discoveryID == request else { return }
             clearKubeconfigDiscovery()
-            kubeconfigIssue = studioText("无法读取 kubeconfig。")
+            kubeconfigIssue = KubeconfigScan.sourceIssue(using: toolchain) ?? studioText("无法读取 kubeconfig。")
         }
         updateManagedTerminal()
         if let snapshotMigrationIssue { storageIssue = snapshotMigrationIssue }
@@ -882,6 +885,7 @@ final class WorkbenchModel: ObservableObject {
         namespaceRequestID = request
         loadingNamespaces = true
         namespaceIssue = nil
+        namespaceDiagnosis = nil
         let command = connection.command(["get", "namespaces", "-o", "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}"],
                                          historySource: .backgroundRefresh)
         let result = try? await CommandRunner.run(command)
@@ -894,6 +898,7 @@ final class WorkbenchModel: ObservableObject {
         } else {
             let details = result?.output ?? ""
             namespaceIssue = details.isEmpty ? studioText("读取失败，可以手动填写 namespace。") : details
+            namespaceDiagnosis = result.map(CommandHistory.Diagnosis.init)
         }
     }
 
@@ -1126,6 +1131,7 @@ final class WorkbenchModel: ObservableObject {
         loadingNamespaces = false
         namespaces = []
         namespaceIssue = nil
+        namespaceDiagnosis = nil
     }
 
     @discardableResult
