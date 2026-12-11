@@ -54,12 +54,17 @@ enum ResourceMutation: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum CustomResourceEditMode: Equatable, Sendable {
+    case yaml, metadata
+}
+
 struct ResourceMutationRequest: Identifiable, Sendable {
     let id = UUID()
     let action: ResourceMutation
     let target: MaintenanceTarget
     let workspaceNamespace: DesktopNamespace
     var ingressFocus: IngressEditFocus? = nil
+    var customResourceEditMode: CustomResourceEditMode? = nil
 }
 
 struct ResourceMutationPreview: Sendable {
@@ -89,11 +94,18 @@ struct ResourceYAMLReview: Sendable {
     let after: String
     let fields: [String]
     var ingressChanges: [IngressConfiguration.Change] = []
+    fileprivate(set) var customResourcePreflightPassed = false
+}
+
+struct ResourceMetadataDraft: Equatable, Sendable {
+    var labels: [String: String]
+    var annotations: [String: String]
 }
 
 enum ResourceMutationFailure: LocalizedError {
     case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
     case schedulePermissionDenied, scheduleUnverified, invalidCronExpression, legacyCronTimeZone
+    case invalidMetadataKeys
 
     var maintenanceOutcome: MaintenanceRecord.Outcome {
         self == .scheduleUnverified ? .attention : .failed
@@ -111,6 +123,7 @@ enum ResourceMutationFailure: LocalizedError {
         case .scheduleUnverified: studioText("已提交调度变更，暂未能核实状态。请刷新资源。")
         case .invalidCronExpression: studioText("请输入有效的五段 Cron 表达式或 Kubernetes 支持的预设。")
         case .legacyCronTimeZone: studioText("请在 YAML 中将表达式里的 TZ 或 CRON_TZ 迁移到 spec.timeZone 后再配置周期。")
+        case .invalidMetadataKeys: studioText("标签和注解的键必须填写，且同一组内不能重复。")
         }
     }
 }
@@ -126,6 +139,10 @@ enum ResourceMutations {
         guard request.action.supports(resource.kind), resource.uid?.isEmpty == false,
               KubernetesResourceKind.validName(resource.name),
               resource.kind.clusterScoped ? resource.namespace.isEmpty : KubernetesResourceKind.validNamespace(resource.namespace) else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        if request.customResourceEditMode != nil,
+           request.action != .editYAML || !supportsCustomResourceEditing(resource) {
             throw ResourceMutationFailure.targetChanged
         }
         switch request.action {
@@ -183,6 +200,33 @@ enum ResourceMutations {
 
     static func validateYAML(_ yaml: String, preview: ResourceMutationPreview) async throws {
         _ = try await validatedObjects(yaml, preview: preview)
+    }
+
+    static func canEditCustomResource(_ target: MaintenanceTarget) async throws -> Bool {
+        guard supportsCustomResourceEditing(target.resource) else { return false }
+        return try await WorkloadMaintenance.canAccess("patch", resource: target.resource.authorizedName, target: target)
+    }
+
+    private static func supportsCustomResourceEditing(_ resource: DesktopResourceReference) -> Bool {
+        guard resource.uid?.isEmpty == false, case .discovered(let api) = resource.kind else { return false }
+        return !api.group.isEmpty && (api.group != "apiextensions.k8s.io" || api.name != "customresourcedefinitions")
+    }
+
+    static func editableMetadata(in preview: ResourceMutationPreview) throws -> ResourceMetadataDraft {
+        guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
+        let metadata = fields(try object(original)["metadata"])
+        return .init(labels: metadata["labels"] as? [String: String] ?? [:],
+                     annotations: metadata["annotations"] as? [String: String] ?? [:])
+    }
+
+    static func review(_ draft: ResourceMetadataDraft, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
+        guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
+        var edited = try object(original)
+        var metadata = fields(edited["metadata"])
+        metadata["labels"] = draft.labels
+        metadata["annotations"] = draft.annotations
+        edited["metadata"] = metadata
+        return try await review(ConfigurationYAMLParser.renderResource(json(edited)), preview: preview)
     }
 
     private static func validatedObjects(_ source: String, preview: ResourceMutationPreview) async throws
@@ -290,9 +334,48 @@ enum ResourceMutations {
     }
 
     @MainActor
+    static func validateOnServer(_ review: ResourceYAMLReview, request: ResourceMutationRequest,
+                                 preview: ResourceMutationPreview, validate: () throws -> Void) async throws -> ResourceYAMLReview {
+        guard request.action == .editYAML, request.customResourceEditMode != nil,
+              review.requestID == request.id, preview.requestID == request.id,
+              review.identity == preview.identity, request.target.resource.uid == review.identity.uid,
+              supportsCustomResourceEditing(request.target.resource) else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        if request.customResourceEditMode == .metadata,
+           !review.fields.allSatisfy({ $0 == "metadata.labels" || $0 == "metadata.annotations" }) {
+            throw ResourceMutationFailure.protectedFields
+        }
+        try validate()
+        let target = request.target
+        guard try await readIdentity(target) == review.identity else { throw ResourceMutationFailure.conflict }
+        try validate()
+        let result = try await CommandRunner.runInMemory(
+            target.command(patchArguments(target, review.identity) + ["--dry-run=server", "-o", "name"]),
+            input: review.patch, timeout: 20)
+        try Task.checkCancellation()
+        try validate()
+        guard result.succeeded, !result.timedOut, !result.truncated else {
+            if !result.timedOut, !result.truncated,
+               let current = try? await readIdentity(target), current != review.identity {
+                throw ResourceMutationFailure.conflict
+            }
+            throw DesktopReadError(result: result)
+        }
+        var validated = review
+        validated.customResourcePreflightPassed = true
+        return validated
+    }
+
+    private static func patchArguments(_ target: MaintenanceTarget, _ identity: ResourceMutationIdentity) -> [String] {
+        ["patch", target.resource.versionedName(identity.apiVersion), "--type=json", "--patch-file=/dev/stdin"]
+    }
+
+    @MainActor
     static func execute(_ request: ResourceMutationRequest, preview: ResourceMutationPreview,
                         review: ResourceYAMLReview?, scheduleExpression: String? = nil,
                         onVerifiedSchedule: (DesktopResourceRow) -> Void = { _ in },
+                        onCreatedJob: (DesktopResourceRow, MaintenanceTarget) -> Void = { _, _ in },
                         validate: () throws -> Void) async throws -> String {
         guard request.id == preview.requestID, request.target.resource.uid == preview.identity.uid else {
             throw ResourceMutationFailure.targetChanged
@@ -304,19 +387,18 @@ enum ResourceMutations {
             guard let review, review.requestID == request.id, review.identity == preview.identity else {
                 throw ResourceMutationFailure.targetChanged
             }
-            let name = target.resource.versionedName(preview.identity.apiVersion)
-            try await WorkloadMaintenance.runWrite(target.command(["patch", name, "--type=json", "--patch-file=/dev/stdin"]),
-                                                   input: review.patch)
+            if request.customResourceEditMode != nil, !review.customResourcePreflightPassed {
+                throw ResourceMutationFailure.targetChanged
+            }
+            try await WorkloadMaintenance.runWrite(target.command(patchArguments(target, preview.identity)), input: review.patch)
             guard let updated = try? await readIdentity(target),
                   updated.uid == preview.identity.uid, updated.version != preview.identity.version else {
                 throw DesktopReadError(studioText("已提交修改，暂未能核实新版本。请刷新资源。"))
             }
             return studioText("已保存并核对资源新版本")
         case .delete:
-            let path = target.resource.apiPath(apiVersion: preview.identity.apiVersion)
-            let options = try json(["apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background",
-                                    "preconditions": ["uid": preview.identity.uid, "resourceVersion": preview.identity.version]])
-            try await WorkloadMaintenance.runWrite(target.command(["delete", "--raw", path, "-f", "-"]), input: options)
+            let command = try deletionCommand(request, preview: preview)
+            try await WorkloadMaintenance.runWrite(target.command(command.arguments), input: command.input)
             return studioText("已提交普通删除")
         case .triggerCronJob:
             guard let job = preview.job, let name = preview.jobName else { throw ResourceMutationFailure.invalidJob }
@@ -330,6 +412,7 @@ enum ResourceMutations {
             guard metadata["name"] as? String == name, metadata["namespace"] as? String == target.resource.namespace else {
                 throw DesktopReadError(studioText("已提交 Job，暂未能核实结果。请刷新资源。"))
             }
+            if let created, let row = DesktopResourceRow(kind: .jobs, object: created) { onCreatedJob(row, target) }
             return studioText("已创建 Job \(name)")
         case .configureCronSchedule, .suspendCronJob, .resumeCronJob:
             let field: String
@@ -372,6 +455,23 @@ enum ResourceMutations {
             onVerifiedSchedule(updated)
             return detail
         }
+    }
+
+    static func configurationDeletionTerminalCommand(_ request: ResourceMutationRequest, preview: ResourceMutationPreview) -> String? {
+        let target = request.target
+        guard target.resource.kind.configurationKind != nil,
+              let command = try? deletionCommand(request, preview: preview) else { return nil }
+        return command.terminalCommand(in: target.connection, namespace: target.resource.namespace)
+    }
+
+    private static func deletionCommand(_ request: ResourceMutationRequest, preview: ResourceMutationPreview) throws -> ResourceDeletionCommand {
+        let resource = request.target.resource
+        guard request.action == .delete, request.id == preview.requestID, resource.uid == preview.identity.uid else {
+            throw ResourceMutationFailure.targetChanged
+        }
+        return try ResourceDeletionCommand(path: resource.apiPath(apiVersion: preview.identity.apiVersion),
+                                           uid: preview.identity.uid, resourceVersion: preview.identity.version,
+                                           propagationPolicy: "Background")
     }
 
     private static let identityJSONPath = #"jsonpath={.apiVersion}{"\n"}{.kind}{"\n"}{.metadata.name}{"\n"}{.metadata.namespace}{"\n"}{.metadata.uid}{"\n"}{.metadata.resourceVersion}"#
@@ -464,7 +564,7 @@ enum ResourceMutations {
     }
 }
 
-private extension DesktopResourceKind {
+extension DesktopResourceKind {
     var objectKind: String {
         switch self {
         case .pods: "Pod"
@@ -491,7 +591,9 @@ private extension DesktopResourceKind {
         case .discovered(let api): api.kind
         }
     }
+}
 
+private extension DesktopResourceKind {
     var apiResource: String {
         if case .discovered(let api) = self { return api.name }
         return rawValue

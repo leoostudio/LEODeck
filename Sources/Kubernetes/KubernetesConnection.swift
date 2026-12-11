@@ -31,8 +31,13 @@ struct KubernetesConnection: Hashable, Sendable {
     var environmentOverrides = CommandEnvironmentOverrides()
     var kubeconfigSnapshot: URL? = nil
     var readOnlyPolicyTarget: String? = nil
+    var preferenceScope: DesktopContextKey? = nil
 
-    /// Keep the original KUBECONFIG for preferences and use the captured effective config for subprocesses.
+    var environmentScope: DesktopContextKey {
+        preferenceScope ?? DesktopContextKey(context, kubeconfig: environment["KUBECONFIG"])
+    }
+
+    /// Use the captured effective config for subprocesses.
     var commandEnvironment: [String: String] {
         guard let kubeconfigSnapshot else { return environment }
         var captured = environment

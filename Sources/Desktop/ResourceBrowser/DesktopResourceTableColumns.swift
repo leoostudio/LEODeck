@@ -51,7 +51,7 @@ struct DesktopResourceColumn: Codable, Identifiable, Hashable, Sendable {
 }
 
 struct DesktopColumnLayout: Codable, Equatable, Sendable {
-    let scope: DesktopContextKey
+    var scope: DesktopContextKey
     let resource: String
     var columns: [DesktopResourceColumn]
 

@@ -39,20 +39,21 @@ struct MenuBarPresentation: Equatable {
     init(preferences: Preferences, config: KubernetesConfig, kubeconfig: String? = nil,
          selection: MenuBarNamespaceSelection? = nil) {
         let settings = preferences.menuBar ?? MenuBarSettings()
-        let context = config.selectedContext(named: preferences.contextName)
+        let context = config.selectedContext(for: preferences, kubeconfig: kubeconfig)
         let environment = context.map {
-            preferences.contextAlias(for: DesktopContextKey($0, kubeconfig: kubeconfig)) ?? $0.label
+            preferences.contextAlias(for: config.preferenceScope(for: $0, kubeconfig: kubeconfig)) ?? $0.label
         }
         let environmentDetails = context.flatMap { context in
             environment.map { $0 == context.name ? $0 : "\($0) (\(context.name))" }
         }
         let namespace = context.map { context in
-            let current = preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: selection)
-            let alias = preferences.namespaceAlias(for: current.name, in: DesktopContextKey(context, kubeconfig: kubeconfig))
+            let scope = config.preferenceScope(for: context, kubeconfig: kubeconfig)
+            let current = preferences.menuBarNamespace(for: context, scope: scope, selection: selection)
+            let alias = preferences.namespaceAlias(for: current.name, in: scope)
             return NamespacePresentation(name: current.name, alias: alias, source: current.source)
         }
         let aws = context.flatMap {
-            AWSIntegration.authentication(for: $0, config: config, kubeconfig: kubeconfig, preferences: preferences.awsSettings,
+            AWSIntegration.authentication(for: $0, config: config, preferences: preferences.awsSettings,
                                           inherited: ProcessInfo.processInfo.environment)
         }
         let candidates: [(MenuBarField, String?, String?)] = [

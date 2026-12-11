@@ -189,7 +189,7 @@ struct WorkbenchView: View {
             }
             Divider()
             ForEach(model.contexts) { context in
-                choice(context.name, selected: model.preferences.contextName == context.name) {
+                choice(context.name, selected: model.preferences.contextName == context.name && model.activeContext == context) {
                     model.selectContext(context)
                     namespace = ""
                 }

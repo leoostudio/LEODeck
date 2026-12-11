@@ -20,9 +20,12 @@ struct DesktopResourceMutationSheet: View {
     @State private var ingressServices: [DesktopResourceRow] = []
     @State private var showsIngressYAML = false
     @State private var cadence: DesktopCronCadenceDraft?
+    @State private var metadataForm = DesktopResourceMetadataForm.Draft()
+    @State private var customDraftForCopy: String?
 
     private var target: MaintenanceTarget { request.target }
     private var action: ResourceMutation { request.action }
+    private var editsMetadata: Bool { request.customResourceEditMode == .metadata }
     private var readOnly: Bool { workbench.isReadOnly(target.connection) }
     private var current: Bool {
         workspace.isCurrent(request) && workbench.connection(for: target.connection.context) == target.connection
@@ -30,7 +33,8 @@ struct DesktopResourceMutationSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : action.title,
+            Label(editsMetadata ? studioText("编辑标签与注解") :
+                      action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : action.title,
                   systemImage: action.icon).font(.headline)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
@@ -61,6 +65,9 @@ struct DesktopResourceMutationSheet: View {
                 ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
             }
             HStack {
+                if let customDraftForCopy, requiresReload || attempt > 0 {
+                    Button(studioText("复制未保存的草稿")) { workbench.copy(customDraftForCopy) }
+                }
                 if requiresReload {
                     Button(studioText("重新读取并核对")) { attempt += 1 }
                         .disabled(working || readOnly || !current)
@@ -73,6 +80,11 @@ struct DesktopResourceMutationSheet: View {
                 if working { ProgressView().controlSize(.small) }
                 Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                     .disabled(working)
+                if let preview, let command = ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) {
+                    Button(studioText("复制删除命令")) { workbench.copy(command) }
+                        .disabled(working || requiresReload || !current || readOnly || problem != nil)
+                        .accessibilityIdentifier("resourceMutationCopyDeletionCommand")
+                }
                 if action == .editIngress, review == nil, ingressDraft?.changed == true {
                     Label(studioText("有待预览的草稿"), systemImage: "circle.dotted")
                         .font(.caption).foregroundStyle(.secondary)
@@ -124,6 +136,9 @@ struct DesktopResourceMutationSheet: View {
                 })
                 DesktopIngressMutationForm(draft: binding, state: $ingressForm, services: ingressServices,
                                             editable: !working && !requiresReload && !readOnly && current)
+            } else if editsMetadata {
+                DesktopResourceMetadataForm(draft: $metadataForm)
+                    .disabled(working || requiresReload || readOnly || !current)
             } else if action == .editYAML {
                 Text(studioText("可编辑资源字段、标签和注解。资源身份与状态字段受保护。"))
                     .font(.caption).foregroundStyle(.secondary)
@@ -153,6 +168,8 @@ struct DesktopResourceMutationSheet: View {
                     .accessibilityIdentifier("resourceMutationJob")
             }
             Text(studioText("使用已核对的 Job 模板创建一次性任务，CronJob 的调度配置会保留。"))
+                .foregroundStyle(.secondary)
+            Text(studioText("创建后自动归档关联 Pod 的日志到当前 Mac。"))
                 .foregroundStyle(.secondary)
         case .configureCronSchedule:
             if let timing = preview.cronTiming, let loadedCadence = cadence {
@@ -225,6 +242,11 @@ struct DesktopResourceMutationSheet: View {
 
     private func manifestReview(_ review: ResourceYAMLReview) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if review.customResourcePreflightPassed {
+                Label(studioText("服务端校验通过"), systemImage: "checkmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(WorkbenchPalette(scheme: scheme).positive)
+            }
             Text(studioText("改动字段")).font(.headline)
             Text(review.fields.joined(separator: " · ")).font(.caption.monospaced()).textSelection(.enabled)
             HStack(spacing: 12) {
@@ -271,6 +293,9 @@ struct DesktopResourceMutationSheet: View {
             if let timing = result.cronTiming, action == .configureCronSchedule, cadence == nil {
                 cadence = .init(expression: timing.expression)
             }
+            if editsMetadata {
+                metadataForm = .init(try ResourceMutations.editableMetadata(in: result))
+            }
             preview = result
             draft = result.yaml ?? ""
         } catch is CancellationError {
@@ -309,6 +334,7 @@ struct DesktopResourceMutationSheet: View {
         guard action != .editIngress || (ingressDraft?.changed == true && ingressForm.input == nil) else { return }
         let source = draft
         let ingress = ingressDraft
+        let metadata = metadataForm
         working = true
         problem = nil
         yamlIssue = nil
@@ -316,15 +342,28 @@ struct DesktopResourceMutationSheet: View {
             defer { working = false }
             do {
                 try validate()
-                let prepared = if let ingress { try await ResourceMutations.review(ingress, preview: preview) }
-                    else { try await ResourceMutations.review(source, preview: preview) }
+                var prepared: ResourceYAMLReview
+                if let ingress { prepared = try await ResourceMutations.review(ingress, preview: preview) }
+                else if editsMetadata { prepared = try await ResourceMutations.review(metadata.value(), preview: preview) }
+                else { prepared = try await ResourceMutations.review(source, preview: preview) }
+                if request.customResourceEditMode != nil {
+                    customDraftForCopy = editsMetadata ? prepared.after : source
+                    prepared = try await ResourceMutations.validateOnServer(prepared, request: request,
+                                                                             preview: preview, validate: validate)
+                }
                 try validate()
-                guard draft.utf8.elementsEqual(source.utf8), ingress?.document == ingressDraft?.document else { return }
+                guard draft.utf8.elementsEqual(source.utf8), ingress?.document == ingressDraft?.document,
+                      !editsMetadata || metadata == metadataForm else { return }
                 showsIngressYAML = false
                 review = prepared
             } catch let diagnostic as YAMLDiagnostic {
-                if draft.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
+                if editsMetadata { showFailure(diagnostic, record: false) }
+                else if draft.utf8.elementsEqual(source.utf8) { yamlIssue = diagnostic }
             } catch {
+                if request.customResourceEditMode != nil,
+                   let failure = error as? ResourceMutationFailure, failure == .conflict || failure == .targetChanged {
+                    requiresReload = true
+                }
                 showFailure(error, record: false)
             }
         }
@@ -343,11 +382,13 @@ struct DesktopResourceMutationSheet: View {
                 let detail = try await ResourceMutations.execute(request, preview: preview, review: review, scheduleExpression: expression,
                     onVerifiedSchedule: { row in
                         if current { workspace.applyVerifiedCronSchedule(row, in: target.connection) }
+                    }, onCreatedJob: { job, source in
+                        workbench.batchLogArchive.registerManualJob(job, cron: source.resource, connection: source.connection)
                     }, validate: validate)
                 workspace.maintenance.record(action.title, target: target, detail: detail,
                                              outcome: action == .delete ? .submitted : .succeeded)
                 workspace.maintenance.workloadChanged.send(target)
-                if !action.changesCronSchedule { workspace.showSessions(.activity) }
+                if !action.changesCronSchedule, request.customResourceEditMode == nil { workspace.showSessions(.activity) }
                 dismiss()
             } catch {
                 if action.changesCronSchedule {
@@ -370,6 +411,78 @@ struct DesktopResourceMutationSheet: View {
             let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
             workspace.maintenance.record(action.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
                                              ?? studioText("提交失败。"), outcome: outcome)
+        }
+    }
+}
+
+private struct DesktopResourceMetadataForm: View {
+    struct Draft: Equatable {
+        struct Field: Identifiable, Equatable {
+            let id = UUID()
+            var key = ""
+            var value = ""
+        }
+
+        var labels: [Field] = []
+        var annotations: [Field] = []
+
+        init() {}
+
+        init(_ value: ResourceMetadataDraft) {
+            labels = value.labels.sorted(by: { $0.key < $1.key }).map { .init(key: $0.key, value: $0.value) }
+            annotations = value.annotations.sorted(by: { $0.key < $1.key }).map { .init(key: $0.key, value: $0.value) }
+        }
+
+        func value() throws -> ResourceMetadataDraft {
+            try .init(labels: dictionary(labels), annotations: dictionary(annotations))
+        }
+
+        private func dictionary(_ fields: [Field]) throws -> [String: String] {
+            var result: [String: String] = [:]
+            for field in fields where !field.key.isEmpty || !field.value.isEmpty {
+                guard !field.key.isEmpty, result[field.key] == nil else { throw ResourceMutationFailure.invalidMetadataKeys }
+                result[field.key] = field.value
+            }
+            return result
+        }
+    }
+
+    @Binding var draft: Draft
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                fields(studioText("标签"), rows: $draft.labels, add: studioText("添加标签"))
+                fields(studioText("注解"), rows: $draft.annotations, add: studioText("添加注解"))
+            }
+            .padding(2)
+        }
+        .frame(minHeight: 280)
+        .accessibilityIdentifier("customResourceMetadataEditor")
+    }
+
+    private func fields(_ title: String, rows: Binding<[Draft.Field]>, add: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.headline)
+            ForEach(rows) { $row in
+                HStack(spacing: 8) {
+                    TextField(studioText("键"), text: $row.key)
+                        .font(.callout.monospaced())
+                    TextField(studioText("值"), text: $row.value)
+                    Button {
+                        rows.wrappedValue.removeAll { $0.id == row.id }
+                    } label: {
+                        Label(studioText("移除键值"), systemImage: "minus.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help(studioText("移除键值"))
+                }
+            }
+            Button {
+                rows.wrappedValue.append(.init())
+            } label: {
+                Label(add, systemImage: "plus")
+            }
         }
     }
 }

@@ -48,7 +48,7 @@ struct DesktopAPIResource: Decodable, Hashable, Sendable {
         let warning: String?
     }
 
-    static func discover(in connection: DesktopConnection) async throws -> Catalog {
+    static func discover(in connection: DesktopConnection, includingBuiltIn: Bool = false) async throws -> Catalog {
         struct JSONList: Decodable {
             let kind: String
             let resources: [DesktopAPIResource]?
@@ -70,11 +70,15 @@ struct DesktopAPIResource: Decodable, Hashable, Sendable {
             throw DesktopReadError(result: result)
         }
         guard !result.truncated, result.succeeded || !resources.isEmpty else { throw DesktopReadError(result: result) }
-        let extra = resources.filter { api in
-            api.isValid && !DesktopResourceKind.allCases.contains { $0.rawValue == api.name && $0.apiGroup == api.group }
+        let visible = resources.filter { api in
+            api.isValid && (includingBuiltIn || !DesktopResourceKind.allCases.contains {
+                $0.rawValue == api.name && $0.apiGroup == api.group
+            })
         }
-        var arguments: Set<String> = []
-        return Catalog(resources: extra.filter { arguments.insert($0.argument).inserted }.sorted {
+        var keys: Set<String> = []
+        return Catalog(resources: visible.filter {
+            keys.insert(includingBuiltIn ? $0.groupVersion + "/" + $0.name : $0.argument).inserted
+        }.sorted {
             ($0.kind.lowercased(), $0.group, $0.version) < ($1.kind.lowercased(), $1.group, $1.version)
         }, warning: result.succeeded ? nil : DesktopReadError(result: result).localizedDescription)
     }

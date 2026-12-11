@@ -313,6 +313,8 @@ final class WorkbenchModel: ObservableObject {
     @Published private(set) var terminalIssue: String?
 
     let files: EnvironmentFiles
+    let snapshotStore: DesktopSnapshotStore
+    private let searchHistoryDefaults: UserDefaults
     private var discoveryID = UUID()
     private var namespaceRequestID = UUID()
     private var awsProfilesRequestID = UUID()
@@ -323,14 +325,24 @@ final class WorkbenchModel: ObservableObject {
     private var activeKubeconfigTargets: [String: (url: URL, policyTarget: String)] = [:]
     private var discoveredKubeconfigTargets: [String: String] = [:]
 
-    init(files: EnvironmentFiles = .applicationSupport) {
+    let batchLogArchive: BatchLogArchive
+
+    init(files: EnvironmentFiles = .applicationSupport, searchHistoryDefaults: UserDefaults = .standard) {
         self.files = files
+        self.searchHistoryDefaults = searchHistoryDefaults
+        snapshotStore = DesktopSnapshotStore(directory: files.directory)
+        batchLogArchive = BatchLogArchive(directory: files.directory)
         do {
             preferences = try files.load()
+            preferences.recordPreMigrationContextScopes()
             if preferences.awsIntegration == nil, preferences.awsProfile != nil || !preferences.awsExecutable.isEmpty {
                 preferences.awsSettings = preferences.awsSettings
             }
             tools = Toolchain(preferences: preferences, files: files)
+            if preferences.legacyNamespaceKubeconfig == nil,
+               !preferences.namespaces.isEmpty || (preferences.contextName != nil && preferences.selectedContextScope == nil) {
+                preferences.legacyNamespaceKubeconfig = tools.kubeconfig ?? EnvironmentFiles.defaultKubeconfig
+            }
             if preferences.legacyContextAliasKubeconfig == nil, preferences.menuBar?.environmentNames.isEmpty == false {
                 preferences.legacyContextAliasKubeconfig = tools.kubeconfig ?? EnvironmentFiles.defaultKubeconfig
             }
@@ -349,17 +361,17 @@ final class WorkbenchModel: ObservableObject {
     }
 
     var activeContext: KubernetesContext? {
-        config.selectedContext(named: preferences.contextName)
+        config.selectedContext(for: preferences, kubeconfig: tools.kubeconfig)
     }
 
     var activeNamespace: String? { activeMenuBarNamespace?.name }
 
     var activeMenuBarNamespace: NamespaceDefault? {
-        activeContext.map { preferences.menuBarNamespace(for: $0, kubeconfig: tools.kubeconfig, selection: menuBarNamespaceSelection) }
+        activeContext.map { preferences.menuBarNamespace(for: $0, scope: contextScope(for: $0), selection: menuBarNamespaceSelection) }
     }
 
     var menuBarDefaultNamespace: String? {
-        activeContext.map { preferences.menuBarDefaultNamespace(for: $0, kubeconfig: tools.kubeconfig).name }
+        activeContext.map { preferences.menuBarDefaultNamespace(for: $0, scope: contextScope(for: $0)).name }
     }
 
     var menuBarNamespacePresentation: NamespacePresentation? {
@@ -413,12 +425,11 @@ final class WorkbenchModel: ObservableObject {
     var activeAWSAuthentication: AWSContextAuthentication? { activeContext.flatMap(awsAuthentication) }
 
     func awsAuthentication(for context: KubernetesContext) -> AWSContextAuthentication? {
-        AWSIntegration.authentication(for: context, config: config, kubeconfig: tools.kubeconfig,
-                                      preferences: preferences.awsSettings, inherited: tools.environment)
+        AWSIntegration.authentication(for: context, config: config, preferences: preferences.awsSettings, inherited: tools.environment)
     }
 
     func awsContextSettings(for context: KubernetesContext) -> AWSPreferences.ContextSettings {
-        preferences.awsSettings.contexts[.init(context, kubeconfig: tools.kubeconfig)] ?? .init()
+        preferences.awsSettings.settings(in: contextScope(for: context))
     }
 
     func awsLoginCommand(for context: KubernetesContext?) -> String? {
@@ -462,7 +473,6 @@ final class WorkbenchModel: ObservableObject {
         discoveryID = request
         refreshing = true
         let previousConnection = activeContext.flatMap(connection)
-        let previousScope = activeContext.map(contextScope(for:))
         let toolchain = Toolchain(preferences: preferences, files: files)
         if toolchain.kubeconfig != tools.kubeconfig || toolchain.kubectl != tools.kubectl {
             clearKubeconfigDiscovery()
@@ -476,10 +486,17 @@ final class WorkbenchModel: ObservableObject {
             updateManagedTerminal()
             return
         }
+        var snapshotMigrationIssue: String?
         do {
             let scan = try await KubeconfigScan.load(using: toolchain, executable: executable)
             guard !Task.isCancelled, discoveryID == request,
                   tools.kubeconfig == toolchain.kubeconfig, tools.kubectl == executable else { return }
+            let migration = LegacyContextMigration(scan: scan, recordedScopes: preferences.preMigrationContextScopes ?? [])
+            if migration.hasRecordedScopes {
+                do { try await snapshotStore.migrateScopes(using: migration) }
+                catch { snapshotMigrationIssue = error.localizedDescription }
+                guard !Task.isCancelled, discoveryID == request else { return }
+            }
             let trusted = preferences.trustedKubeconfigDefinitions ?? []
             let pending = scan.candidates.values.compactMap(\.trust).filter { !trusted.contains($0.id) }
             let eligible = scan.candidates.filter { _, candidate in candidate.trust.map { trusted.contains($0.id) } ?? true }
@@ -494,9 +511,18 @@ final class WorkbenchModel: ObservableObject {
             activeKubeconfigTargets = targets
             discoveredKubeconfigTargets = scan.candidates.mapValues(\.policyTarget)
             pendingKubeconfigTrust = pending.sorted { $0.context.localizedStandardCompare($1.context) == .orderedAscending }
+            var migrated = preferences
+            let contextChanged = migrated.migrateContextPreferences(from: scan)
+            let workspaceChanged = migrated.migrateWorkspaceData(using: migration)
+            if contextChanged || workspaceChanged { persist(migrated) }
+            if migration.hasRecordedScopes, let data = searchHistoryDefaults.data(forKey: DesktopResourceSearchHistory.storageKey),
+               let updated = DesktopResourceSearchHistory.dataByMigrating(data, using: migration) {
+                searchHistoryDefaults.set(updated, forKey: DesktopResourceSearchHistory.storageKey)
+            }
             config = scan.config
+            batchLogArchive.updateConnections(contexts.compactMap(connection(for:)))
             kubeconfigIssue = nil
-            if activeContext.map(contextScope(for:)) != previousScope {
+            if let selection = menuBarNamespaceSelection, selection.scope != activeContext.map(contextScope(for:)) {
                 menuBarNamespaceSelection = nil
             }
             if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
@@ -506,6 +532,7 @@ final class WorkbenchModel: ObservableObject {
             kubeconfigIssue = studioText("无法读取 kubeconfig。")
         }
         updateManagedTerminal()
+        if let snapshotMigrationIssue { storageIssue = snapshotMigrationIssue }
     }
 
     func approveKubeconfigTrust(_ request: KubeconfigTrustRequest) async {
@@ -520,6 +547,7 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func removeKubeconfigSnapshots() {
+        batchLogArchive.stop()
         kubeconfigSnapshots?.removeSnapshots()
         terminalKubeconfigSnapshots?.removeSnapshots()
     }
@@ -529,6 +557,7 @@ final class WorkbenchModel: ObservableObject {
         discoveredKubeconfigTargets = [:]
         pendingKubeconfigTrust = []
         config = .empty
+        batchLogArchive.updateConnections([])
         resetNamespaces()
     }
 
@@ -572,14 +601,14 @@ final class WorkbenchModel: ObservableObject {
 
     @discardableResult
     func saveAWSIntegration(executable: String, defaultProfile: String,
-                            contextChanges: [AWSPreferences.ContextKey: AWSPreferences.ContextSettings] = [:]) -> Bool {
+                            contextChanges: [DesktopContextKey: AWSPreferences.ContextSettings] = [:]) -> Bool {
         var settings = preferences.awsSettings
         settings.executable = executable.trimmed
         settings.defaultProfile = defaultProfile.trimmed.isEmpty ? nil : defaultProfile.trimmed
-        let currentKeys = Set(contexts.map { AWSPreferences.ContextKey($0, kubeconfig: tools.kubeconfig) })
+        let currentKeys = Set(config.preferenceScopes.values)
         guard contextChanges.keys.allSatisfy(currentKeys.contains) else { return false }
         for (key, value) in contextChanges {
-            settings.contexts[key] = value == .init() ? nil : value
+            settings.configure(value, in: key)
         }
         return persistAWSSettings(settings)
     }
@@ -594,10 +623,9 @@ final class WorkbenchModel: ObservableObject {
 
     @discardableResult
     func saveAWSContextSettings(_ settings: AWSPreferences.ContextSettings, for context: KubernetesContext) -> Bool {
-        guard contexts.contains(context) else { return false }
+        guard contexts.contains(context), let scope = config.preferenceScopes[context.name] else { return false }
         var aws = preferences.awsSettings
-        let key = AWSPreferences.ContextKey(context, kubeconfig: tools.kubeconfig)
-        aws.contexts[key] = settings == .init() ? nil : settings
+        aws.configure(settings, in: scope)
         return persistAWSSettings(aws)
     }
 
@@ -621,42 +649,47 @@ final class WorkbenchModel: ObservableObject {
             awsProfilesIssue = nil
         }
         if !settings.isEnabled, output?.query == .identity { dismissOutput() }
+        batchLogArchive.updateConnections(contexts.compactMap(connection(for:)))
         if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
         return true
     }
 
     func selectContext(_ context: KubernetesContext?) {
-        let previousContext = activeContext
+        let previousScope = activeContext.map(contextScope(for:))
         var next = preferences
         next.contextName = context?.name
+        next.selectedContextScope = context.map(contextScope(for:))
         if persistWithTerminalSelection(next) {
-            if previousContext?.name != activeContext?.name { menuBarNamespaceSelection = nil }
+            if previousScope != activeContext.map(contextScope(for:)) { menuBarNamespaceSelection = nil }
             resetNamespaces()
         }
     }
 
     func selectNamespace(_ namespace: String?) {
         guard let context = activeContext else { return }
+        let scope = contextScope(for: context)
         var next = preferences
-        next.namespaces[context.name] = namespace
+        next.rememberNamespace(namespace, in: scope)
         if persistWithTerminalSelection(next) {
             menuBarNamespaceSelection = namespace.map {
-                MenuBarNamespaceSelection(scope: contextScope(for: context), namespace: $0, source: .manual)
+                MenuBarNamespaceSelection(scope: scope, namespace: $0, source: .manual)
             }
         }
     }
 
     @discardableResult
     func selectDesktopScope(context: KubernetesContext, namespace: String?) -> Bool {
+        let scope = contextScope(for: context)
         var next = preferences
         next.contextName = context.name
-        if let namespace { next.namespaces[context.name] = namespace }
-        let changedContext = activeContext?.name != context.name
-        if next.contextName != preferences.contextName || next.namespaces != preferences.namespaces {
+        next.selectedContextScope = scope
+        if let namespace { next.rememberNamespace(namespace, in: scope) }
+        let changedContext = activeContext.map(contextScope(for:)) != scope
+        if next.selectedContextScope != preferences.selectedContextScope || next.rememberedNamespaces != preferences.rememberedNamespaces {
             guard persistWithTerminalSelection(next) else { return false }
         }
         if let namespace {
-            menuBarNamespaceSelection = MenuBarNamespaceSelection(scope: contextScope(for: context), namespace: namespace, source: .fromWorkspace)
+            menuBarNamespaceSelection = MenuBarNamespaceSelection(scope: scope, namespace: namespace, source: .fromWorkspace)
         } else if changedContext {
             menuBarNamespaceSelection = nil
         }
@@ -677,7 +710,7 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func contextScope(for context: KubernetesContext) -> DesktopContextKey {
-        DesktopContextKey(context, kubeconfig: tools.kubeconfig)
+        config.preferenceScope(for: context, kubeconfig: tools.kubeconfig)
     }
 
     func contextAlias(for context: KubernetesContext) -> String? {
@@ -744,7 +777,7 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func batchDisplayTimeZoneID(for connection: DesktopConnection) -> String? {
-        preferences.contextSettings?[DesktopContextKey(connection)]?.batchDisplayTimeZone
+        preferences.contextSettings?[connection.environmentScope]?.batchDisplayTimeZone
     }
 
     func batchDisplayTimeZone(for connection: DesktopConnection) -> TimeZone {
@@ -756,7 +789,7 @@ final class WorkbenchModel: ObservableObject {
         guard self.connection(for: connection.context) == connection,
               identifier.map({ TimeZone(identifier: $0) != nil }) ?? true else { return false }
         var next = preferences
-        let scope = DesktopContextKey(connection)
+        let scope = connection.environmentScope
         var settings = next.contextSettings ?? [:]
         var scoped = settings[scope] ?? DesktopContextSettings()
         guard scoped.batchDisplayTimeZone != identifier else { return true }
@@ -774,6 +807,28 @@ final class WorkbenchModel: ObservableObject {
         return names
     }
 
+    func namespaceConfiguration(in scope: DesktopContextKey) -> DesktopNamespaceConfiguration {
+        let settings = preferences.contextSettings?[scope]
+        let aliases = namespaceDisplayNames(in: scope)
+        let styles = settings?.namespaceAppearances ?? [:]
+        let configured = settings?.configuredNamespaces ?? []
+        let names = configured.union(aliases.keys).union(styles.keys)
+        return DesktopNamespaceConfiguration(defaultNamespace: settings?.defaultNamespace,
+            namespaces: names.sorted().map {
+                .init(name: $0, included: configured.contains($0), alias: aliases[$0], appearance: styles[$0])
+            })
+    }
+
+    func importNamespaceConfiguration(_ incoming: DesktopNamespaceConfiguration, into scope: DesktopContextKey,
+                                      replacingConflicts: Bool, reviewed baseline: DesktopNamespaceConfiguration) -> Bool {
+        guard incoming.isValid, baseline == namespaceConfiguration(in: scope) else { return false }
+        let merged = baseline.merging(incoming, replacingConflicts: replacingConflicts)
+        let defaultUpdate: DesktopDefaultNamespaceUpdate = merged.defaultNamespace == baseline.defaultNamespace
+            ? .unchanged : .set(merged.defaultNamespace)
+        return saveContextSettings(displayName: nil, readOnly: nil, defaultNamespace: defaultUpdate,
+                                   namespaceChanges: merged.changes(from: baseline), for: scope)
+    }
+
     func saveNamespaceSettings(displayName: String?, appearance: DesktopScopeAppearance?,
                                for namespace: String, in scope: DesktopContextKey) -> Bool {
         saveContextSettings(displayName: nil, readOnly: nil,
@@ -785,12 +840,7 @@ final class WorkbenchModel: ObservableObject {
         next.kubectlExecutable = kubectl.trimmed
         next.kubeconfig = Toolchain.kubeconfigPaths(kubeconfig).joined(separator: ":")
         let newTools = Toolchain(preferences: next, files: files)
-        let sourceChanged = newTools.kubeconfig != tools.kubeconfig
-        let discoveryChanged = sourceChanged || newTools.kubectl != tools.kubectl
-        if sourceChanged {
-            next.contextName = nil
-            next.namespaces = [:]
-        }
+        let discoveryChanged = newTools.kubeconfig != tools.kubeconfig || newTools.kubectl != tools.kubectl
         if discoveryChanged {
             next.terminalKubeconfig = nil
             next.terminalEnvironment = nil
@@ -802,7 +852,6 @@ final class WorkbenchModel: ObservableObject {
             clearKubeconfigDiscovery()
         }
         tools = newTools
-        if sourceChanged { menuBarNamespaceSelection = nil }
         Task { await refresh() }
         return true
     }
@@ -863,7 +912,7 @@ final class WorkbenchModel: ObservableObject {
         let overrides = awsAuthentication(for: context).map { awsIntegration.environmentOverrides(for: $0) } ?? .init()
         return KubernetesConnection(context: context, executable: executable, environment: overrides.applying(to: tools.environment),
                                     environmentOverrides: overrides, kubeconfigSnapshot: captured.url,
-                                    readOnlyPolicyTarget: captured.policyTarget)
+                                    readOnlyPolicyTarget: captured.policyTarget, preferenceScope: contextScope(for: context))
     }
 
     func isReadOnly(_ contextName: String?) -> Bool {
@@ -875,7 +924,7 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func isReadOnly(_ connection: KubernetesConnection) -> Bool {
-        preferences.isContextReadOnly(DesktopContextKey(connection), target: connection.readOnlyPolicyTarget)
+        preferences.isContextReadOnly(connection.environmentScope, target: connection.readOnlyPolicyTarget)
     }
 
     func isReadOnly(_ scope: DesktopContextKey) -> Bool {
@@ -1105,6 +1154,14 @@ final class WorkbenchModel: ObservableObject {
         return persist(next)
     }
 
+    func recordResourceSearch(_ query: DesktopResourceSearchHistory.Query, in scope: DesktopContextKey) {
+        let key = DesktopResourceSearchHistory.storageKey
+        let data = searchHistoryDefaults.data(forKey: key) ?? Data()
+        if let updated = DesktopResourceSearchHistory.dataByRecording(query, in: scope, from: data) {
+            searchHistoryDefaults.set(updated, forKey: key)
+        }
+    }
+
     func setDesktopRefreshInterval(_ seconds: Int, for source: DesktopRefreshIntervals.Source) {
         var next = preferences
         var intervals = next.desktopRefreshIntervals ?? .init()
@@ -1154,8 +1211,7 @@ final class WorkbenchModel: ObservableObject {
         _ preferences: Preferences, tools: Toolchain, config: KubernetesConfig
     ) throws -> Preferences {
         var next = preferences
-        let name = next.contextName ?? config.currentContext
-        let context = config.selectedContext(named: name)
+        let context = config.selectedContext(for: next, kubeconfig: tools.kubeconfig)
         guard let context, let captured = activeKubeconfigTargets[context.name] else {
             next.terminalKubeconfig = nil
             next.terminalEnvironment = nil
@@ -1166,14 +1222,14 @@ final class WorkbenchModel: ObservableObject {
         terminalKubeconfigSnapshots = store
         let base = try store.url(for: Data(contentsOf: captured.url), replacingExisting: true).path
         next.terminalKubeconfig = base
-        let override = next.namespaceOverride(for: context, kubeconfig: tools.kubeconfig)
+        let override = next.namespaceOverride(in: config.preferenceScope(for: context, kubeconfig: tools.kubeconfig))
         if next.contextName != nil || override != nil {
             next.terminalKubeconfig = try files.terminalKubeconfig(
                 context: context, namespace: override, base: base
             )
         }
         let settings = preferences.awsSettings
-        next.terminalEnvironment = AWSIntegration.authentication(for: context, config: config, kubeconfig: tools.kubeconfig,
+        next.terminalEnvironment = AWSIntegration.authentication(for: context, config: config,
             preferences: settings, inherited: tools.environment
         ).map { TerminalEnvironment(AWSIntegration(preferences: settings, tools: tools).environmentOverrides(for: $0)) }
         return next

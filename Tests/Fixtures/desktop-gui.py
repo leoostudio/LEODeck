@@ -11,9 +11,14 @@ from urllib.parse import parse_qs, urlsplit
 
 
 CONTEXT = "desktop-fixture"
+RESTRICTED_CONTEXT = "desktop-restricted"
 CONFIG = "fixture.kubeconfig"
 NAMESPACES = ("qa", "ops")
 QA_PODS = ("api-01", "api-02", "api-03", "api-02-worker")
+CERT_GROUP = "cert-manager.io"
+CRD_GROUP = "apiextensions.k8s.io"
+GATEWAY_GROUP = "gateway.networking.k8s.io"
+FLUX_GROUP = "helm.toolkit.fluxcd.io"
 
 
 def fail(message):
@@ -31,6 +36,7 @@ def prepare():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", required=True, type=Path, metavar="EMPTY_DIRECTORY")
     parser.add_argument("--no-kubeconfig", action="store_true", help="Start disconnected with a missing fixture-local path")
+    parser.add_argument("--custom-resources", action="store_true", help="Include an isolated CRD and a restricted Context")
     options = parser.parse_args()
     root = options.prepare
     if not root.is_dir() or root.is_symlink() or any(root.iterdir()):
@@ -41,13 +47,21 @@ def prepare():
         shutil.copyfileobj(source, stream)
     kubectl.chmod(0o700)
     config = root / CONFIG
-    write_json(config, {
+    document = {
         "apiVersion": "v1",
         "kind": "Config",
         "current-context": CONTEXT,
         "contexts": [{"name": CONTEXT, "context": {"cluster": CONTEXT, "namespace": "qa"}}],
         "clusters": [{"name": CONTEXT, "cluster": {"server": "https://desktop-fixture.invalid"}}],
-    })
+    }
+    if options.custom_resources:
+        (root / "custom-resources").touch()
+        document["contexts"][0]["context"]["user"] = "fixture"
+        document["contexts"].append({"name": RESTRICTED_CONTEXT, "context": {
+            "cluster": CONTEXT, "namespace": "qa", "user": "fixture",
+        }})
+        document["users"] = [{"name": "fixture", "user": {"token": "desktop-fixture-only"}}]
+    write_json(config, document)
     write_json(root / "environment.json", {
         "awsExecutable": "",
         "contextName": CONTEXT,
@@ -90,6 +104,180 @@ def inventory(items):
     return {"metadata": {"resourceVersion": "20"}, "items": items}
 
 
+def certificate_definition():
+    field = '.status.conditions[?(@.type=="Ready")].status'
+    schema = {"openAPIV3Schema": {"type": "object", "properties": {"spec": {
+        "type": "object", "required": ["secretName"], "properties": {"secretName": {
+            "type": "string", "description": "Name of the fixture Secret",
+        }},
+    }}}}
+    return {
+        "apiVersion": f"{CRD_GROUP}/v1", "kind": "CustomResourceDefinition",
+        "metadata": metadata("CustomResourceDefinition", f"certificates.{CERT_GROUP}", ""),
+        "spec": {
+            "group": CERT_GROUP, "scope": "Namespaced",
+            "names": {"kind": "Certificate", "plural": "certificates", "singular": "certificate", "shortNames": ["cert"]},
+            "versions": [
+                {"name": "v1", "served": True, "storage": True, "schema": schema, "additionalPrinterColumns": [
+                    {"name": "Ready", "type": "string", "jsonPath": field},
+                    {"name": "Secret", "type": "string", "jsonPath": ".spec.secretName"},
+                ]},
+                {"name": "v1beta1", "served": True, "storage": False, "schema": schema, "additionalPrinterColumns": [
+                    {"name": "Legacy Secret", "type": "string", "jsonPath": ".spec.secretName"},
+                ]},
+                {"name": "v1alpha1", "served": False, "storage": False, "schema": schema},
+            ],
+        },
+        "status": {"conditions": [{"type": "Established", "status": "True", "reason": "InitialNamesAccepted"}]},
+    }
+
+
+def fixture_api_resources():
+    values = [
+        ("pods", "pod", "Pod", "", "v1", True),
+        ("certificates", "certificate", "Certificate", CERT_GROUP, "v1", True),
+        ("certificates", "certificate", "Certificate", CERT_GROUP, "v1beta1", True),
+        ("httproutes", "httproute", "HTTPRoute", GATEWAY_GROUP, "v1", True),
+        ("helmreleases", "helmrelease", "HelmRelease", FLUX_GROUP, "v2", True),
+        ("customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition", CRD_GROUP, "v1", False),
+    ]
+    return [{"name": name, "singularName": singular, "kind": kind, "group": group,
+             "version": version, "namespaced": namespaced, "verbs": ["get", "list", "patch"]}
+            for name, singular, kind, group, version, namespaced in values]
+
+
+def certificates(root, version, namespace):
+    saved = root / "certificate-edit.json"
+    items = []
+    for scope in (NAMESPACES if not namespace else [namespace]):
+        examples = [("checkout-tls", "True", "Issued", "The fixture certificate is ready")]
+        if scope == "qa":
+            examples += [
+                ("preview-tls", "False", "Issuing", "Waiting for the ACME challenge to complete"),
+                ("edge-tls", "False", "Failed", "The issuer could not verify the DNS record"),
+                ("sandbox-tls", "Unknown", "", ""),
+            ]
+        for name, status, reason, message in examples:
+            item = {
+                "apiVersion": f"{CERT_GROUP}/{version}", "kind": "Certificate",
+                "metadata": metadata("Certificate", name, scope),
+                "spec": {"secretName": name},
+                "status": {"conditions": [{"type": "Ready", "status": status, "reason": reason,
+                                           "message": message}] if reason else []},
+            }
+            if saved.is_file() and (scope, name) == ("qa", "checkout-tls"):
+                previous = json.loads(saved.read_text())
+                item.update({key: previous[key] for key in ("metadata", "spec")})
+            items.append(item)
+    return items
+
+
+def additional_custom_resources():
+    return {
+        GATEWAY_GROUP: ("httproutes", "HTTPRoute", "v1", "checkout-route", "hostname", "checkout.example.test", {
+            "parents": [{"parentRef": {"name": "public-gateway"}, "conditions": [
+                {"type": "Accepted", "status": "True", "reason": "Accepted", "observedGeneration": 2},
+                {"type": "ResolvedRefs", "status": "False", "reason": "BackendNotFound", "observedGeneration": 2},
+            ]}],
+        }),
+        FLUX_GROUP: ("helmreleases", "HelmRelease", "v2", "checkout", "interval", "10m", {
+            "conditions": [{"type": "Ready", "status": "True", "reason": "UpgradeSucceeded"}],
+        }),
+    }
+
+
+def additional_definition(group, example):
+    plural, kind, version, _, field, _, _ = example
+    return {
+        "apiVersion": f"{CRD_GROUP}/v1", "kind": "CustomResourceDefinition",
+        "metadata": metadata("CustomResourceDefinition", f"{plural}.{group}", ""),
+        "spec": {"group": group, "scope": "Namespaced", "names": {"kind": kind, "plural": plural}, "versions": [
+            {"name": version, "served": True, "storage": True, "additionalPrinterColumns": [
+                {"name": field.title(), "type": "string", "jsonPath": f".spec.{field}"},
+            ]},
+        ]},
+    }
+
+
+def custom_get(root, context, group, version, namespace, resource, name="", output=""):
+    examples = additional_custom_resources()
+    if group == CRD_GROUP and resource == "customresourcedefinitions":
+        if context == RESTRICTED_CONTEXT:
+            fail("Error from server (Forbidden): fixture CRD definitions are restricted")
+        definitions = [certificate_definition(), *(additional_definition(group, example) for group, example in examples.items())]
+        record(root, "crd-get" if name else "crd-list", resource=resource, version=version)
+        if name:
+            definition = next((item for item in definitions if item["metadata"]["name"] == name), None)
+            if not definition:
+                fail("Error from server (NotFound): unknown fixture definition")
+            emit(definition)
+        else:
+            emit({"apiVersion": f"{CRD_GROUP}/v1", "kind": "CustomResourceDefinitionList", **inventory(definitions)})
+        return True
+    if group in examples:
+        plural, kind, served, instance, field, value, state = examples[group]
+        if version != served or resource != plural or (name and name != instance):
+            fail("Error from server (NotFound): unknown fixture resource")
+        api = f"{group}/{version}"
+        item = {"apiVersion": api, "kind": kind, "metadata": {**metadata(kind, instance, "qa"), "generation": 2},
+                "spec": {field: value}, "status": state}
+        emit(item if name else {"apiVersion": api, "kind": f"{kind}List", **inventory([item] if namespace != "ops" else [])})
+        return True
+    if group != CERT_GROUP or resource != "certificates":
+        return False
+    if version not in ("v1", "v1beta1"):
+        fail("Error from server (NotFound): fixture API version is not served")
+    if context == RESTRICTED_CONTEXT and namespace != "qa":
+        fail("Error from server (Forbidden): fixture Certificates are only readable in qa")
+    matches = certificates(root, version, namespace)
+    record(root, "certificate-get" if name else "certificate-list", namespace, name=name, version=version, context=context)
+    if name:
+        item = next((item for item in matches if item["metadata"]["name"] == name), None)
+        if item is None:
+            fail("Error from server (NotFound): fixture Certificate not found")
+        if output.startswith("jsonpath="):
+            fields = item["metadata"]
+            print("\n".join([item["apiVersion"], item["kind"], fields["name"], fields["namespace"],
+                             fields["uid"], fields["resourceVersion"]]))
+        else:
+            emit(item)
+    else:
+        emit({"apiVersion": f"{CERT_GROUP}/{version}", "kind": "CertificateList", **inventory(matches)})
+    return True
+
+
+def fixture_patch(root, context, args, namespace, operand):
+    qualified = {f"certificates.{version}.{CERT_GROUP}/checkout-tls": version for version in ("v1", "v1beta1")}
+    if context != CONTEXT or namespace != "qa" or operand not in qualified:
+        fail("Error from server (Forbidden): fixture patch target is restricted")
+    version = qualified[operand]
+    dry_run = "--dry-run=server" in args
+    record(root, "certificate-dry-run" if dry_run else "certificate-patch", namespace, version=version)
+    item = certificates(root, version, namespace)[0]
+    if dry_run and (root / "deny-certificate-dry-run").is_file():
+        fail("Error from server (Invalid): fixture admission denied the edit")
+    for operation in json.load(sys.stdin):
+        parts = [part.replace("~1", "/").replace("~0", "~") for part in operation["path"].split("/")[1:]]
+        leaf = item
+        for part in parts[:-1]:
+            leaf = leaf[part]
+        key = parts[-1]
+        kind = operation["op"]
+        if kind == "test":
+            if leaf.get(key) != operation["value"]:
+                fail("Error from server (Conflict): fixture resourceVersion changed")
+        elif kind in ("replace", "add"):
+            leaf[key] = operation["value"]
+        elif kind == "remove":
+            leaf.pop(key)
+        else:
+            fail("unsupported fixture patch")
+    if not dry_run:
+        item["metadata"]["resourceVersion"] = str(int(item["metadata"]["resourceVersion"]) + 1)
+        (root / "certificate-edit.json").write_text(json.dumps(item))
+    print(f"certificate.{CERT_GROUP}/checkout-tls")
+
+
 def rows(resource, namespace):
     if resource == "pods":
         return [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
@@ -116,20 +304,23 @@ def kubectl(args):
 
     if args[:2] == ["config", "view"]:
         # Only this fixture's known file is read, even if the app passes the user's regular config path.
-        if os.environ.get("KUBECONFIG") != str(root / CONFIG):
+        supplied = os.environ.get("KUBECONFIG")
+        if not supplied or Path(supplied).resolve() != root / CONFIG:
             fail("fixture kubeconfig is unavailable")
         emit(json.loads((root / CONFIG).read_text()))
         return
 
     namespace = flag("--namespace")
-    if flag("--context") != CONTEXT or namespace not in ("", *NAMESPACES):
+    context = flag("--context")
+    custom = (root / "custom-resources").is_file()
+    if context not in ((CONTEXT, RESTRICTED_CONTEXT) if custom else (CONTEXT,)) or namespace not in ("", *NAMESPACES):
         fail("fixture scope mismatch")
-    op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "describe", "logs", "top"}), "")
+    op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "describe", "logs", "top", "patch"}), "")
     operand = args[args.index(op) + 1] if op and args.index(op) + 1 < len(args) else ""
     if op == "api-resources":
-        emit({"kind": "APIResourceList", "resources": []})
+        emit({"kind": "APIResourceList", "resources": fixture_api_resources() if custom else []})
     elif op == "auth" and operand == "can-i":
-        print("yes")
+        print("no" if custom and context == RESTRICTED_CONTEXT and "patch" in args else "yes")
     elif op == "get" and operand == "namespaces":
         print("\n".join(NAMESPACES))
     elif op == "get" and operand == "--raw":
@@ -141,12 +332,40 @@ def kubectl(args):
             fail("fixture raw scope mismatch")
         if "watch" in parse_qs(path.query):
             record(root, "watch", scope, resource=resource)
+            if custom and parts[:2] == ["apis", CERT_GROUP] and resource == "certificates" \
+                    and (root / "watch-certificate-event").is_file():
+                item = certificates(root, parts[2], scope)[0]
+                emit({"type": "MODIFIED", "object": item})
+                return
             # Let the app exercise its polling fallback with a stable, sortable inventory.
             fail("fixture uses polling")
+        if custom and parts[:1] == ["apis"] and len(parts) >= 4:
+            group, version = parts[1:3]
+            rest = parts[5:] if scope else parts[3:]
+            if custom_get(root, context, group, version, scope, *rest):
+                return
         record(root, "list", scope, resource=resource)
         emit(inventory([] if "metrics.k8s.io" in parts else rows(resource, scope)))
     elif op == "get":
         resource, _, name = operand.partition("/")
+        if custom and resource == "events" and flag("--field-selector").startswith("involvedObject.uid=desktop-"):
+            uid = flag("--field-selector").split("=", 1)[1]
+            record(root, "certificate-events", namespace, uid=uid)
+            emit(inventory([{
+                "apiVersion": "v1", "kind": "Event", "metadata": metadata("Event", "certificate-issued", namespace),
+                "involvedObject": {"kind": "Certificate", "uid": uid, "namespace": namespace, "name": "checkout-tls"},
+                "type": "Normal", "reason": "Issued", "message": "Fixture certificate issued",
+                "lastTimestamp": "2026-12-01T00:00:00Z", "count": 1,
+            }]))
+            return
+        if custom:
+            qualified = resource.split(".", 2)
+            if len(qualified) == 3:
+                plural, version, group = qualified
+                if group in (CERT_GROUP, CRD_GROUP) and custom_get(
+                    root, context, group, version, namespace, plural, name, flag("-o"),
+                ):
+                    return
         resource = "pods" if resource == "pod" else resource.split(".")[0]
         matches = rows(resource, namespace)
         if not name:
@@ -169,6 +388,8 @@ def kubectl(args):
         print("fixture-node 50m 200Mi")
     elif op == "describe":
         print("Name: " + operand.split("/")[-1] + "\nNamespace: " + namespace + "\nStatus: Running")
+    elif op == "patch" and custom:
+        fixture_patch(root, context, args, namespace, operand)
     else:
         record(root, "unsupported", namespace)
         fail("unsupported fixture command; all writes are disabled")

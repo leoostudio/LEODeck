@@ -240,7 +240,7 @@ struct StudioSettingsView: View {
     @State private var awsDefaultProfile = ""
     @State private var awsContextProfile = ""
     @State private var manualAWSProfileSelection: AWSPreferences.ProfileSelection?
-    @State private var awsContextChanges: [AWSPreferences.ContextKey: AWSPreferences.ContextSettings] = [:]
+    @State private var awsContextChanges: [DesktopContextKey: AWSPreferences.ContextSettings] = [:]
     @State private var confirmingAWSDisable = false
     @State private var awsSaved = false
     @State private var kubectlPath = ""
@@ -888,7 +888,7 @@ struct StudioSettingsView: View {
                     }
                     .accessibilityIdentifier("settingsAWSContext")
                     awsContextDetails(context)
-                        .id(context.name)
+                        .id(model.contextScope(for: context))
                         .onAppear { manualAWSProfileSelection = nil }
                 } else {
                     note(studioText("先在集群连接中加载 kubeconfig。"))
@@ -899,8 +899,8 @@ struct StudioSettingsView: View {
     }
 
     @ViewBuilder private func awsContextDetails(_ context: KubernetesContext) -> some View {
-        let key = AWSPreferences.ContextKey(context, kubeconfig: model.tools.kubeconfig)
-        let settings = awsContextChanges[key] ?? model.awsContextSettings(for: context)
+        let scope = model.contextScope(for: context)
+        let settings = awsContextChanges[scope] ?? model.awsContextSettings(for: context)
         let plugin = model.config.credentialPlugin(for: context)
         if AWSIntegration.automaticallyDetected(plugin) {
             LabeledContent(studioText("凭据插件"), value: "aws eks get-token")
@@ -908,13 +908,13 @@ struct StudioSettingsView: View {
             Toggle(studioText("对此 Context 启用 AWS 认证集成"), isOn: Binding(get: { settings.explicitlyEnabled }, set: { enabled in
                 var next = settings
                 next.explicitlyEnabled = enabled
-                stageAWSContext(next, for: context)
+                stageAWSContext(next, in: scope)
             }))
             .accessibilityIdentifier("settingsAWSContextOverride")
             note(studioText("适用于 kubeconfig 通过自定义凭据脚本使用 AWS 的 Context。"))
         }
         let saved = model.awsAuthentication(for: context)
-        let proposed = proposedAWSAuthentication(for: context, key: key, settings: settings)
+        let proposed = proposedAWSAuthentication(for: context, scope: scope, settings: settings)
         if saved != nil || proposed != nil {
             LabeledContent(studioText("当前生效的 Profile"), value: saved?.label ?? studioText("未启用"))
             if proposed?.label != saved?.label {
@@ -928,7 +928,7 @@ struct StudioSettingsView: View {
                     Menu(studioText("更改 Profile")) {
                         ForEach(authentication.profileOptions(discovered: model.profiles)) { option in
                             Button {
-                                stageAWSProfile(option.id, for: context, settings: settings)
+                                stageAWSProfile(option.id, in: scope, settings: settings)
                                 manualAWSProfileSelection = nil
                             } label: {
                                 if option.id == authentication.selection { Label(option.title, systemImage: "checkmark") }
@@ -947,7 +947,7 @@ struct StudioSettingsView: View {
                         TextField(studioText("手动输入 Profile…"), text: Binding(get: { awsContextProfile }, set: { value in
                             awsContextProfile = value
                             let name = value.trimmed
-                            stageAWSProfile(name.isEmpty ? previousSelection : .named(name), for: context, settings: settings)
+                            stageAWSProfile(name.isEmpty ? previousSelection : .named(name), in: scope, settings: settings)
                         }))
                         .textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("settingsAWSManualProfile")
@@ -967,25 +967,24 @@ struct StudioSettingsView: View {
         }
     }
 
-    private func proposedAWSAuthentication(for context: KubernetesContext, key: AWSPreferences.ContextKey,
+    private func proposedAWSAuthentication(for context: KubernetesContext, scope: DesktopContextKey,
                                            settings: AWSPreferences.ContextSettings) -> AWSContextAuthentication? {
         var preferences = model.preferences.awsSettings
-        preferences.contexts[key] = settings
+        preferences.configure(settings, in: scope)
         preferences.defaultProfile = awsDefaultProfile.trimmed.isEmpty ? nil : awsDefaultProfile.trimmed
-        return AWSIntegration.authentication(for: context, config: model.config, kubeconfig: model.tools.kubeconfig,
+        return AWSIntegration.authentication(for: context, config: model.config,
                                              preferences: preferences, inherited: model.tools.environment)
     }
 
-    private func stageAWSContext(_ settings: AWSPreferences.ContextSettings, for context: KubernetesContext) {
-        let key = AWSPreferences.ContextKey(context, kubeconfig: model.tools.kubeconfig)
-        awsContextChanges[key] = settings == model.awsContextSettings(for: context) ? nil : settings
+    private func stageAWSContext(_ settings: AWSPreferences.ContextSettings, in scope: DesktopContextKey) {
+        awsContextChanges[scope] = settings == model.preferences.awsSettings.settings(in: scope) ? nil : settings
     }
 
-    private func stageAWSProfile(_ selection: AWSPreferences.ProfileSelection, for context: KubernetesContext,
+    private func stageAWSProfile(_ selection: AWSPreferences.ProfileSelection, in scope: DesktopContextKey,
                                  settings: AWSPreferences.ContextSettings) {
         var next = settings
         next.profile = selection
-        stageAWSContext(next, for: context)
+        stageAWSContext(next, in: scope)
     }
 
     private var kubeconfigEditor: some View {
@@ -1020,6 +1019,7 @@ struct StudioSettingsView: View {
 
             HStack(spacing: 12) {
                 Button {
+                    includeInheritedKubeconfigPaths()
                     let entry = KubeconfigEntry(path: "")
                     kubeconfigEntries.append(entry)
                     focusedKubeconfigEntry = entry.id
@@ -1042,7 +1042,7 @@ struct StudioSettingsView: View {
             if !model.refreshing, !kubeconfigPathsChanged, model.tools.kubectl != nil, let issue = model.kubeconfigIssue {
                 note(String(issue.prefix(350))).textSelection(.enabled)
             }
-            note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。更换配置会清除已记住的 Namespace。"))
+            note(studioText("按列表顺序加载。列表为空时使用 KUBECONFIG 或默认路径。"))
             note(studioText("请仅添加可信的 kubeconfig。凭据插件可以执行本机命令。"))
             if !toolPathsChanged && !model.pendingKubeconfigTrust.isEmpty {
                 ForEach(model.pendingKubeconfigTrust) { request in
@@ -1196,9 +1196,18 @@ struct StudioSettingsView: View {
     }
 
     private func appendKubeconfigPaths(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        includeInheritedKubeconfigPaths()
         var seen = Set(draftKubeconfigPaths.map(Toolchain.expand))
         let added = paths.filter { seen.insert(Toolchain.expand($0)).inserted }
         kubeconfigEntries.append(contentsOf: added.map { KubeconfigEntry(path: $0) })
+    }
+
+    private func includeInheritedKubeconfigPaths() {
+        guard savedKubeconfigPaths.isEmpty, kubeconfigEntries.isEmpty else { return }
+        let paths = model.tools.kubeconfig.map(Toolchain.kubeconfigPaths)
+            ?? [EnvironmentFiles.defaultKubeconfig].filter { FileManager.default.fileExists(atPath: $0) }
+        kubeconfigEntries = paths.map { KubeconfigEntry(path: $0) }
     }
 
     private func moveKubeconfigEntry(_ id: UUID, by offset: Int) {

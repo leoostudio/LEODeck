@@ -49,7 +49,8 @@ context = value("--context")
 namespace = value("--namespace")
 cmd = next((a for a in args if a in ("get", "api-resources", "auth", "patch", "delete", "create", "top", "port-forward")), "")
 operand = args[args.index(cmd) + 1] if cmd and args.index(cmd) + 1 < len(args) else ""
-payload = json.load(sys.stdin) if cmd in ("patch", "delete", "create") else None
+body = sys.stdin.read() if cmd in ("patch", "delete", "create") else None
+payload = json.loads(body) if body is not None else None
 with (root / "p2-commands.jsonl").open("a") as log:
     log.write(json.dumps({"context": context, "namespace": namespace, "command": cmd, "args": args,
                           "payload": payload}) + "\n")
@@ -106,6 +107,25 @@ def namespaced_pods(ns):
     return rows
 
 
+def rebuild_pod():
+    mode = state["pod_rebuild"]
+    if mode == "deployment" and state.get("pod_rebuild_evicted"):
+        return None
+    kind = {"stateful": "StatefulSet", "job": "Job", "bare": None}.get(mode, "ReplicaSet")
+    item = pod("rebuildable", "qa", owner=kind)
+    meta = item["metadata"]
+    if kind:
+        owner = meta["ownerReferences"][0]
+        owner["uid"] = metadata(kind, "controller", "qa")["uid"]
+        owner["apiVersion"] = "batch/v1" if kind == "Job" else "apps/v1"
+    if mode == "empty_dir":
+        item["spec"]["volumes"] = [{"name": "cache", "emptyDir": {}}]
+    if state.get("pod_rebuild_replaced") or state.get("pod_rebuild_evicted"):
+        meta["uid"] = "new-pod-uid"
+        item["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+    return item
+
+
 def role(kind, name, ns):
     return {"kind": kind, "apiVersion": rbac + "/v1", "metadata": metadata(kind, name, ns),
             "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"] if dev else ["get"]}]}
@@ -132,7 +152,9 @@ if cmd == "api-resources":
 elif cmd == "auth":
     verb = args[args.index("can-i") + 1]
     resource = args[args.index("can-i") + 2]
-    if not dev or (verb == "delete" and resource == "pods/delta"):
+    if not dev or (verb == "delete" and resource == "pods/delta") or (
+        resource == "pods/rebuildable" and state.get("pod_eviction_denied")
+    ):
         print("no")
         raise SystemExit(1)
     print("yes")
@@ -145,7 +167,13 @@ elif cmd == "get":
         assert not namespace
         emit_object(node()) if name else inventory([node()])
     elif resource == "pods":
-        if value("--field-selector"):
+        if name == "rebuildable" and dev and namespace == "qa" and "pod_rebuild" in state:
+            found = rebuild_pod()
+            if found:
+                emit_object(found)
+            elif "--ignore-not-found" not in args:
+                fail("Error from server (NotFound): pod not found")
+        elif value("--field-selector"):
             assert value("--field-selector") == "spec.nodeName=shared-node" and "--all-namespaces" in args
             inventory(namespaced_pods("ops"))
             if dev and (change := state.pop("change_after_pod_read", None)):
@@ -169,6 +197,20 @@ elif cmd == "get":
                 emit_object(found)
             else:
                 inventory(items)
+    elif state.get("pod_rebuild") and dev and namespace == "qa" and resource in ("deployments", "replicasets", "statefulsets"):
+        kind = {"deployments": "Deployment", "replicasets": "ReplicaSet", "statefulsets": "StatefulSet"}[resource]
+        meta = metadata(kind, name, namespace)
+        if kind == "ReplicaSet":
+            meta["ownerReferences"] = [{"name": "app", "kind": "Deployment", "controller": True,
+                                        "apiVersion": "apps/v1", "uid": metadata("Deployment", "app", "qa")["uid"]}]
+        spec = {"replicas": 1, "template": {"metadata": {"annotations": {"preserve": "yes"}}}}
+        if kind == "StatefulSet":
+            spec["updateStrategy"] = {"type": "OnDelete"}
+        else:
+            spec["strategy"] = {"type": "RollingUpdate"}
+        replicas = int(not state.get("pod_rebuild_pending"))
+        emit_object({"kind": kind, "apiVersion": "apps/v1", "metadata": meta, "spec": spec,
+                     "status": {"readyReplicas": replicas, "availableReplicas": replicas}})
     elif resource == "serviceaccounts":
         sa = {"kind": "ServiceAccount", "apiVersion": "v1", "metadata": metadata("ServiceAccount", "robot", "qa")}
         inventory([sa] if not namespace or namespace == "qa" else [])
@@ -205,6 +247,18 @@ elif cmd == "delete":
     state["delete/" + name] = True
     persist()
     emit({"status": "Success"})
+elif cmd == "patch" and operand == "deployments/app":
+    assert dev and namespace == "qa"
+    assert r"\/" not in body, "kubectl's YAML parser rejects escaped slashes in JSON Patch arrays"
+    record = metadata("Deployment", "app", "qa")
+    assert payload[:2] == [{"op": "test", "path": "/metadata/uid", "value": record["uid"]},
+                           {"op": "test", "path": "/metadata/resourceVersion", "value": record["resourceVersion"]}]
+    assert payload[2]["path"] == "/spec/template/metadata"
+    annotations = payload[2]["value"]["annotations"]
+    assert annotations["preserve"] == "yes" and "kubectl.kubernetes.io/restartedAt" in annotations
+    state["pod_workload_restarted"] = True
+    persist()
+    emit({"status": "Success"})
 elif cmd == "patch":
     assert dev and not namespace and operand == "nodes/shared-node"
     record = node()["metadata"]
@@ -215,6 +269,16 @@ elif cmd == "patch":
     state["node_version"] = int(record["resourceVersion"]) + 1
     persist()
     emit(node())
+elif cmd == "create" and namespace == "qa" and "pod_rebuild" in state:
+    name = "rebuildable"
+    assert dev and value("--raw") == f"/api/v1/namespaces/qa/pods/{name}/eviction"
+    assert payload == {"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": name, "namespace": "qa"},
+                       "deleteOptions": {"preconditions": {"uid": metadata("Pod", name, "qa")["uid"]}}}
+    if state.get("pod_rebuild_pdb"):
+        fail("Error from server (TooManyRequests): Cannot evict pod as it would violate the pod disruption budget.")
+    state["pod_rebuild_evicted"] = True
+    persist()
+    emit({"status": "Success"})
 elif cmd == "create":
     assert dev and namespace == "ops"
     name = payload["metadata"]["name"]

@@ -176,7 +176,9 @@ struct DesktopBatchSheet: View {
                     }
                     entries[index].status = .running
                     do {
-                        let detail = try await BatchResourceOperations.execute(item, validate: validate)
+                        let detail = try await BatchResourceOperations.execute(item, onCreatedJob: { job, source in
+                            workbench.batchLogArchive.registerManualJob(job, cron: source.resource, connection: source.connection)
+                        }, validate: validate)
                         entries[index].status = .success(detail)
                         let outcome: MaintenanceRecord.Outcome = request.action == .restart || request.action == .delete
                             ? .submitted : .succeeded

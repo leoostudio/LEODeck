@@ -82,7 +82,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             workspace.$xraySelection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$rbacSubjectRequest.map { _ in () }.eraseToAnyPublisher(),
             workspace.$foundInspection.map { _ in () }.eraseToAnyPublisher(),
-            workspace.$relationInspection.map { _ in () }.eraseToAnyPublisher()
+            workspace.$relationInspection.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$catalogInspection.map { $0?.id }.removeDuplicates().map { _ in () }.eraseToAnyPublisher()
         )
             .receive(on: DispatchQueue.main)
             .sink { [weak layout] _ in layout?.updateVisibility() }
@@ -416,12 +417,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         finderOverlay = nil
         finderScreenChanges = nil
         if let request = workspace.resourceFinder, let query = finderQuery {
-            let defaults = UserDefaults.standard
-            let key = DesktopResourceSearchHistory.storageKey
-            if let updated = DesktopResourceSearchHistory.dataByRecording(query, in: DesktopContextKey(request.connection),
-                                                                        from: defaults.data(forKey: key) ?? Data()) {
-                defaults.set(updated, forKey: key)
-            }
+            workbench.recordResourceSearch(query, in: request.connection.environmentScope)
         }
         finderQuery = nil
         workspace.resourceFinder = nil
@@ -683,7 +679,7 @@ private final class DesktopSplitLayout {
         guard visible == sidebar.isCollapsed else { return }
         let split = controller.splitView
         let remainingWidth = split.bounds.width - (visible ? DesktopResourceSidebar.width + split.dividerThickness : 0)
-        if remainingWidth > 0 && remainingWidth < compactThreshold {
+        if remainingWidth > 0 && remainingWidth < activeCompactThreshold {
             updateCompactMode(remainingWidth)
             set(inspector, collapsed: true)
         }
@@ -704,8 +700,16 @@ private final class DesktopSplitLayout {
         2 * DesktopInspectorSplitView.minimumInspectorWidth + resourceSplit.dividerThickness
     }
 
+    private var activeCompactThreshold: CGFloat {
+        workspace?.isShowingCustomResources == true ? DesktopCatalogInspectorLayout.dockMinimum : compactThreshold
+    }
+
     private func updateCompactMode(_ width: CGFloat) {
         guard let workspace else { return }
+        let catalogCompact = width < DesktopCatalogInspectorLayout.dockMinimum
+        if catalogCompact != workspace.catalogInspectorCompactLayout {
+            workspace.catalogInspectorCompactLayout = catalogCompact
+        }
         let compact = width < compactThreshold
         guard compact != workspace.compactResourceLayout else { return }
         workspace.compactInspectorOpen = compact && workspace.showingInspector && workspace.hasInspectorContent
@@ -714,27 +718,31 @@ private final class DesktopSplitLayout {
 
     private func updateInspector(restoreWidth: Bool = false) {
         guard let workspace else { return }
+        let isCatalog = workspace.isShowingCustomResources
+        resourceSplit.suppressesCollapsedInspectorDivider = isCatalog
         let wasCollapsed = inspector.isCollapsed
         let available = centerWidth - resourceSplit.dividerThickness
-        guard workspace.isInspectorVisible, !workspace.compactResourceLayout, centerWidth >= compactThreshold else {
+        guard workspace.isWorkspaceInspectorVisible, centerWidth >= activeCompactThreshold else {
             set(inspector, collapsed: true)
             if table.minimumThickness != Self.tableMinimum { table.minimumThickness = Self.tableMinimum }
             return
         }
         let kind = workspace.relationInspection?.target.kind ?? workspace.foundInspection?.target.kind
             ?? workspace.xraySelection?.kind ?? workspace.kind
-        let mode: DesktopInspectorSplitView.WidthMode = kind.configurationKind == nil ? .standard : .configuration
+        let mode: DesktopInspectorSplitView.WidthMode = isCatalog ? .catalog : (kind.configurationKind == nil ? .standard : .configuration)
         let changedMode = resourceSplit.widthMode != mode
         resourceSplit.widthMode = mode
         let maximum = mode.maximumWidth(available: available)
-        let tableMinimum = min(Self.tableMinimum, available - maximum)
+        let tableMinimum = isCatalog ? DesktopCatalogInspectorLayout.browserMinimum : min(Self.tableMinimum, available - maximum)
         if table.minimumThickness != tableMinimum { table.minimumThickness = tableMinimum }
+        if inspector.minimumThickness > maximum { inspector.minimumThickness = mode.minimumWidth }
         if inspector.maximumThickness != maximum { inspector.maximumThickness = maximum }
+        if inspector.minimumThickness != mode.minimumWidth { inspector.minimumThickness = mode.minimumWidth }
         set(inspector, collapsed: false)
         if restoreWidth || wasCollapsed || changedMode {
             resourceSplit.layoutSubtreeIfNeeded()
-            let preferred = preferredInspectorWidths[mode] ?? preferredInspectorWidths[.standard]
-                ?? mode.defaultWidth(available: available)
+            let rememberedWidth = preferredInspectorWidths[mode] ?? (isCatalog ? nil : preferredInspectorWidths[.standard])
+            let preferred = rememberedWidth ?? mode.defaultWidth(available: available)
             let width = min(preferred, maximum)
             resourceSplit.setInspectorWidth(width)
         }
@@ -756,26 +764,52 @@ private final class DesktopInspectorSplitController: NSSplitViewController {
         _ = super.splitView(splitView, canCollapseSubview: subview)
         return false
     }
+
+    override func splitView(_ splitView: NSSplitView, effectiveRect proposedEffectiveRect: NSRect,
+                            forDrawnRect drawnRect: NSRect, ofDividerAt dividerIndex: Int) -> NSRect {
+        let area = super.splitView(splitView, effectiveRect: proposedEffectiveRect,
+                                   forDrawnRect: drawnRect, ofDividerAt: dividerIndex)
+        if (splitView as? DesktopInspectorSplitView)?.isCollapsedInspectorDividerSuppressed == true { return .zero }
+        return area
+    }
 }
 
 private final class DesktopInspectorSplitView: NSSplitView {
     enum WidthMode {
-        case standard, configuration
+        case standard, configuration, catalog
+
+        var minimumWidth: CGFloat {
+            self == .catalog ? DesktopCatalogInspectorLayout.minimumWidth : DesktopInspectorSplitView.minimumInspectorWidth
+        }
 
         func maximumWidth(available: CGFloat) -> CGFloat {
-            floor(available * (self == .configuration ? 0.70 : 0.618034))
+            switch self {
+            case .standard: floor(available * 0.618034)
+            case .configuration: floor(available * 0.70)
+            case .catalog: min(DesktopCatalogInspectorLayout.dockMaximum, available - DesktopCatalogInspectorLayout.browserMinimum)
+            }
         }
 
         func defaultWidth(available: CGFloat) -> CGFloat {
-            self == .configuration ? floor(available / 2) : maximumWidth(available: available)
+            switch self {
+            case .standard: maximumWidth(available: available)
+            case .configuration: floor(available / 2)
+            case .catalog: DesktopCatalogInspectorLayout.defaultDockWidth(in: available)
+            }
         }
     }
 
     static let minimumInspectorWidth: CGFloat = 380
     private static let collapseDragDistance: CGFloat = 12
     var widthMode: WidthMode = .standard
+    var suppressesCollapsedInspectorDivider = false
     var didResizeInspector: ((CGFloat) -> Void)?
     var didRequestInspectorCollapse: (() -> Void)?
+
+    var isCollapsedInspectorDividerSuppressed: Bool {
+        // A collapsed split item still accepts divider drags from the window edge by default.
+        suppressesCollapsedInspectorDivider && arrangedSubviews.last.map(isSubviewCollapsed) == true
+    }
 
     func setInspectorWidth(_ width: CGFloat) {
         let panes = arrangedSubviews
@@ -785,6 +819,7 @@ private final class DesktopInspectorSplitView: NSSplitView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isCollapsedInspectorDividerSuppressed else { return }
         let panes = arrangedSubviews
         let pointer = convert(event.locationInWindow, from: nil)
         guard let window, panes.count == 2, !isSubviewCollapsed(panes[1]),
@@ -809,15 +844,16 @@ private final class DesktopInspectorSplitView: NSSplitView {
 
             let available = bounds.width - dividerThickness
             let maximum = widthMode.maximumWidth(available: available)
-            guard maximum >= Self.minimumInspectorWidth else { return }
+            let minimum = widthMode.minimumWidth
+            guard maximum >= minimum else { return }
             let distance = convert(dragEvent.locationInWindow, from: nil).x - pointer.x
             let proposedWidth = startingWidth - distance
-            if released, proposedWidth <= Self.minimumInspectorWidth - Self.collapseDragDistance {
+            if released, proposedWidth <= minimum - Self.collapseDragDistance {
                 didRequestInspectorCollapse?()
                 return
             }
 
-            let width = min(max(proposedWidth, Self.minimumInspectorWidth), maximum)
+            let width = min(max(proposedWidth, minimum), maximum)
             setInspectorWidth(width)
             if released, panes[1].frame.width != startingWidth {
                 didResizeInspector?(panes[1].frame.width)
@@ -974,11 +1010,11 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
     private var updates: AnyCancellable?
 
     private var selectedContext: KubernetesContext? {
-        workbench.contexts.first { $0.name == workspace.contextName }
+        workspace.selectedContext(in: workbench)
     }
     private var currentNamespacePresentation: NamespacePresentation {
         if let connection = workspace.connection, let name = workspace.namespace.name {
-            let alias = workbench.preferences.namespaceAlias(for: name, in: DesktopContextKey(connection))
+            let alias = workbench.preferences.namespaceAlias(for: name, in: connection.environmentScope)
             return NamespacePresentation(name: name, alias: alias, source: workspace.namespaceSource)
         }
         return NamespacePresentation(name: workspace.namespace.title, alias: nil, source: workspace.namespaceSource)
@@ -1013,17 +1049,16 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
 
     private func updatePresentation() {
         let previousSize = intrinsicContentSize
-        let contextName = workspace.contextName
         let context = selectedContext
         let contextAppearance = context.map { workbench.preferences.contextAppearance(in: workbench.contextScope(for: $0)) }
             ?? DesktopScopeAppearance()
         let hasNamespaces = !workspace.configuredNamespaces.isEmpty
         let namespaceAppearance = workspace.connection.map {
-            workbench.preferences.namespaceAppearance(for: hasNamespaces ? workspace.namespace.name : nil, in: DesktopContextKey($0))
+            workbench.preferences.namespaceAppearance(for: hasNamespaces ? workspace.namespace.name : nil, in: $0.environmentScope)
         } ?? contextAppearance
-        let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label } ?? contextName
+        let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label }
         let contextPrompt = studioText("选择 Context")
-        let contextHelp = contextName.map { "\(contextPrompt)\n\(scopeTitle($0, displayName: contextLabel))" } ?? contextPrompt
+        let contextHelp = context.map { "\(contextPrompt)\n\(scopeTitle($0.name, displayName: contextLabel))" } ?? contextPrompt
         contextButton.present(value: contextLabel ?? studioText("选择 Context…"), help: contextHelp,
                               appearance: contextAppearance, placeholder: contextLabel == nil)
 
@@ -1058,9 +1093,10 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
 
     @objc private func showContexts() {
         let menu = NSMenu()
+        let selection = selectedContext
         for context in workbench.contexts {
             let title = scopeTitle(context.name, displayName: workbench.contextAlias(for: context) ?? context.label)
-            let item = menuItem(title, action: .context(context), checked: workspace.contextName == context.name)
+            let item = menuItem(title, action: .context(context), checked: selection == context)
             item.setScopeAppearance(workbench.preferences.contextAppearance(in: workbench.contextScope(for: context)), defaultIcon: .server)
             item.toolTip = title
             menu.addItem(item)
@@ -1106,7 +1142,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             menu.addItem(hint)
         } else {
             menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
-            let preferred = preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig, configuredNamespaces: configured).name
+            let preferred = preferences.workspaceNamespace(for: context, scope: scope, configuredNamespaces: configured).name
             let title = scopeTitle(preferred, displayName: aliases[preferred])
             let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(preferred) ? nil : title),
                                  action: .useEnvironmentDefaultNamespace)

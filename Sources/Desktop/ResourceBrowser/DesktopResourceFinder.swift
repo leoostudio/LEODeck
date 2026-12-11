@@ -129,7 +129,7 @@ struct DesktopResourceFinder: View {
         return loaded
     }
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var searchContext: DesktopContextKey { .init(connection) }
+    private var searchContext: DesktopContextKey { connection.environmentScope }
     private var currentQuery: DesktopResourceSearchHistory.Query {
         .init(kind: kind, scope: availableSearchScope, name: name, labels: labels)
     }
@@ -462,7 +462,7 @@ struct DesktopResourceFinder: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(namespaceChoices, id: \.self) { namespace in
-                        let appearance = workbench.preferences.namespaceAppearance(for: namespace.name, in: searchContext)
+                        let appearance = workbench.preferences.namespaceAppearance(for: namespace.name, in: connection.environmentScope)
                         Toggle(isOn: Binding(get: { draftScope?.selection.contains(namespace) == true }, set: { selected in
                             draftScope?.set(namespace, selected: selected)
                         })) {
@@ -759,9 +759,7 @@ struct DesktopResourceFinder: View {
     }
 
     private func recordCurrentSearch() {
-        if let data = DesktopResourceSearchHistory.dataByRecording(currentQuery, in: searchContext, from: historyData) {
-            historyData = data
-        }
+        workbench.recordResourceSearch(currentQuery, in: searchContext)
     }
 
     private func closeScopeEditor() {

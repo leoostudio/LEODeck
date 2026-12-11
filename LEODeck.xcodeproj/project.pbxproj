@@ -26,6 +26,8 @@
         0000000000000000000002B2 /* AIProviderCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B1; };
         00000000000000000000017D /* KubernetesConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000017C; };
         000000000000000000000105 /* DesktopSearchShortcut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000115; };
+        000000000000000000000B91 /* BatchLogArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000B92; };
+        000000000000000000000B93 /* DesktopBatchLogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000B94; };
         000000000000000000000015 /* CommandRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000025; };
         000000000000000000000016 /* CommandEditors.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000026; };
         000000000000000000000017 /* MenuBarPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000027; };
@@ -44,6 +46,7 @@
         000000000000000000000095 /* DesktopResources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A5; };
         000000000000000000000096 /* DesktopWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A6; };
         000000000000000000000097 /* DesktopLogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A7; };
+        000000000000000000000344 /* DesktopCustomResourceInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000345; };
         000000000000000000000098 /* DesktopInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A8; };
         000000000000000000000230 /* DesktopPodTroubleshooting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022F; };
         000000000000000000000164 /* DesktopPodDescribeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000162; };
@@ -69,6 +72,8 @@
         0000000000000000000000E5 /* ConsoleTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F5; };
         000000000000000000000106 /* YAMLSyntax.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000116; };
         000000000000000000000107 /* YAMLCodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000117; };
+        000000000000000000000340 /* DesktopCustomResourceBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000341; };
+        000000000000000000000342 /* DesktopCustomResourceCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000343; };
         0000000000000000000000E6 /* DesktopResourceDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F6; };
         0000000000000000000000E7 /* DesktopResourceRelations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F7; };
         000000000000000000000173 /* DesktopCronSchedule.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000172; };
@@ -95,6 +100,7 @@
         000000000000000000000102 /* DesktopBatchAndNodeMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000112; };
         000000000000000000000103 /* BatchResourceOperations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000113; };
         000000000000000000000104 /* NodeMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000114; };
+        758F37F9DAA5449BAABA7B62 /* PodMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A50A8A92F346D8B5B01198; };
         000000000000000000000201 /* DesktopForwardPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000200; };
         000000000000000000000203 /* DesktopResourceSearchModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000202; };
         000000000000000000000205 /* DesktopResourceTableColumns.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000204; };
@@ -130,6 +136,8 @@
         000000000000000000000224 /* DesktopContainerSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopContainerSession.swift; sourceTree = "<group>"; };
         00000000000000000000017C /* KubernetesConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubernetesConnection.swift; sourceTree = "<group>"; };
         000000000000000000000115 /* DesktopSearchShortcut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSearchShortcut.swift; sourceTree = "<group>"; };
+        000000000000000000000B92 /* BatchLogArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchLogArchive.swift; sourceTree = "<group>"; };
+        000000000000000000000B94 /* DesktopBatchLogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopBatchLogs.swift; sourceTree = "<group>"; };
         000000000000000000000025 /* CommandRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandRunner.swift; sourceTree = "<group>"; };
         000000000000000000000026 /* CommandEditors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandEditors.swift; sourceTree = "<group>"; };
         000000000000000000000027 /* MenuBarPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPresentation.swift; sourceTree = "<group>"; };
@@ -148,6 +156,7 @@
         0000000000000000000000A5 /* DesktopResources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResources.swift; sourceTree = "<group>"; };
         0000000000000000000000A6 /* DesktopWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspace.swift; sourceTree = "<group>"; };
         0000000000000000000000A7 /* DesktopLogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLogs.swift; sourceTree = "<group>"; };
+        000000000000000000000345 /* DesktopCustomResourceInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCustomResourceInspector.swift; sourceTree = "<group>"; };
         0000000000000000000000A8 /* DesktopInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopInspector.swift; sourceTree = "<group>"; };
         00000000000000000000022F /* DesktopPodTroubleshooting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPodTroubleshooting.swift; sourceTree = "<group>"; };
         000000000000000000000162 /* DesktopPodDescribeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPodDescribeView.swift; sourceTree = "<group>"; };
@@ -174,6 +183,8 @@
         0000000000000000000000F5 /* ConsoleTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConsoleTextView.swift; sourceTree = "<group>"; };
         000000000000000000000116 /* YAMLSyntax.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLSyntax.swift; sourceTree = "<group>"; };
         000000000000000000000117 /* YAMLCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLCodeView.swift; sourceTree = "<group>"; };
+        000000000000000000000341 /* DesktopCustomResourceBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCustomResourceBrowser.swift; sourceTree = "<group>"; };
+        000000000000000000000343 /* DesktopCustomResourceCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCustomResourceCatalog.swift; sourceTree = "<group>"; };
         0000000000000000000000F6 /* DesktopResourceDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceDiscovery.swift; sourceTree = "<group>"; };
         0000000000000000000000F7 /* DesktopResourceRelations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceRelations.swift; sourceTree = "<group>"; };
         000000000000000000000172 /* DesktopCronSchedule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCronSchedule.swift; sourceTree = "<group>"; };
@@ -200,6 +211,7 @@
         000000000000000000000112 /* DesktopBatchAndNodeMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopBatchAndNodeMaintenance.swift; sourceTree = "<group>"; };
         000000000000000000000113 /* BatchResourceOperations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchResourceOperations.swift; sourceTree = "<group>"; };
         000000000000000000000114 /* NodeMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeMaintenance.swift; sourceTree = "<group>"; };
+        90A50A8A92F346D8B5B01198 /* PodMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodMaintenance.swift; sourceTree = "<group>"; };
         000000000000000000000200 /* DesktopForwardPreset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopForwardPreset.swift; sourceTree = "<group>"; };
         000000000000000000000202 /* DesktopResourceSearchModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceSearchModels.swift; sourceTree = "<group>"; };
         000000000000000000000204 /* DesktopResourceTableColumns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceTableColumns.swift; sourceTree = "<group>"; };
@@ -290,6 +302,8 @@
                 000000000000000000000152 /* DesktopColumnEditor.swift */,
                 CD114D93236E44DA81420002 /* DesktopPVCs.swift */,
                 CD114D93236E44DA81420004 /* DesktopPVCViews.swift */,
+                000000000000000000000341 /* DesktopCustomResourceBrowser.swift */,
+                000000000000000000000343 /* DesktopCustomResourceCatalog.swift */,
                 0000000000000000000000F6 /* DesktopResourceDiscovery.swift */,
                 000000000000000000000176 /* DesktopResourceFinder.swift */,
                 0000000000000000000000A5 /* DesktopResources.swift */,
@@ -304,6 +318,7 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000172 /* DesktopCronSchedule.swift */,
+                000000000000000000000345 /* DesktopCustomResourceInspector.swift */,
                 0000000000000000000000A8 /* DesktopInspector.swift */,
                 00000000000000000000022F /* DesktopPodTroubleshooting.swift */,
                 000000000000000000000162 /* DesktopPodDescribeView.swift */,
@@ -337,6 +352,7 @@
                 000000000000000000000135 /* DesktopContainerTerminal.swift */,
                 000000000000000000000174 /* DesktopLocalTerminal.swift */,
                 0000000000000000000000A7 /* DesktopLogs.swift */,
+                000000000000000000000B94 /* DesktopBatchLogs.swift */,
                 000000000000000000000222 /* DesktopLogSession.swift */,
                 000000000000000000000134 /* DesktopPTY.swift */,
             );
@@ -361,7 +377,6 @@
         00000000000000000000020C /* Settings */ = {
             isa = PBXGroup;
             children = (
-                000000000000000000000150 /* DesktopContextPreferences.swift */,
                 0000000000000000000000F3 /* QuickActionSettings.swift */,
                 000000000000000000000181 /* StudioEnvironmentSettings.swift */,
                 000000000000000000000028 /* StudioSettingsView.swift */,
@@ -434,8 +449,10 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000113 /* BatchResourceOperations.swift */,
+                000000000000000000000B92 /* BatchLogArchive.swift */,
                 0000000000000000000000D2 /* MaintenanceSessions.swift */,
                 000000000000000000000114 /* NodeMaintenance.swift */,
+                90A50A8A92F346D8B5B01198 /* PodMaintenance.swift */,
                 0000000000000000000000F8 /* ResourceMutations.swift */,
                 2D79526263FB49FCB2762CB5 /* IngressConfiguration.swift */,
                 0000000000000000000000D1 /* WorkloadMaintenance.swift */,
@@ -477,6 +494,7 @@
             isa = PBXGroup;
             children = (
                 00000000000000000000017A /* AWSIntegration.swift */,
+                000000000000000000000150 /* DesktopContextPreferences.swift */,
                 000000000000000000000024 /* Environment.swift */,
                 000000000000000000000218 /* KubeconfigSecurity.swift */,
             );
@@ -594,6 +612,8 @@
                 00000000000000000000017B /* AWSIntegration.swift in Sources */,
                 000000000000000000000219 /* KubeconfigSecurity.swift in Sources */,
                 000000000000000000000221 /* DesktopWorkspaceRequests.swift in Sources */,
+                000000000000000000000B91 /* BatchLogArchive.swift in Sources */,
+                000000000000000000000B93 /* DesktopBatchLogs.swift in Sources */,
                 000000000000000000000223 /* DesktopLogSession.swift in Sources */,
                 000000000000000000000228 /* AIModelClient.swift in Sources */,
                 00000000000000000000022A /* DesktopAIAssistant.swift in Sources */,
@@ -617,6 +637,7 @@
                 CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */,
                 000000000000000000000096,
                 000000000000000000000097,
+                000000000000000000000344 /* DesktopCustomResourceInspector.swift in Sources */,
                 000000000000000000000098,
                 000000000000000000000230 /* DesktopPodTroubleshooting.swift in Sources */,
                 000000000000000000000164 /* DesktopPodDescribeView.swift in Sources */,
@@ -638,6 +659,8 @@
                 0000000000000000000000E3 /* QuickActionSettings.swift in Sources */,
                 0000000000000000000000E2 /* PodLogPresentation.swift in Sources */,
                 0000000000000000000000E1 /* QuickActions.swift in Sources */,
+                000000000000000000000340 /* DesktopCustomResourceBrowser.swift in Sources */,
+                000000000000000000000342 /* DesktopCustomResourceCatalog.swift in Sources */,
                 0000000000000000000000E6 /* DesktopResourceDiscovery.swift in Sources */,
                 0000000000000000000000E7 /* DesktopResourceRelations.swift in Sources */,
                 000000000000000000000173 /* DesktopCronSchedule.swift in Sources */,
@@ -672,6 +695,7 @@
                 000000000000000000000102 /* DesktopBatchAndNodeMaintenance.swift in Sources */,
                 000000000000000000000103 /* BatchResourceOperations.swift in Sources */,
                 000000000000000000000104 /* NodeMaintenance.swift in Sources */,
+                758F37F9DAA5449BAABA7B62 /* PodMaintenance.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };
@@ -711,12 +735,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 12;
+                CURRENT_PROJECT_VERSION = 13;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.10;
+                MARKETING_VERSION = 0.2.11;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -728,12 +752,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 12;
+                CURRENT_PROJECT_VERSION = 13;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.10;
+                MARKETING_VERSION = 0.2.11;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

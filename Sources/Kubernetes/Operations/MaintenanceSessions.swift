@@ -151,7 +151,7 @@ final class MaintenanceSessions: ObservableObject {
     }
 
     private func isReadOnly(_ connection: DesktopConnection) -> Bool {
-        forwardPolicy.isContextReadOnly(DesktopContextKey(connection), target: connection.readOnlyPolicyTarget)
+        forwardPolicy.isContextReadOnly(connection.environmentScope, target: connection.readOnlyPolicyTarget)
     }
 
     func record(_ action: String, target: MaintenanceTarget, detail: String, failed: Bool) {

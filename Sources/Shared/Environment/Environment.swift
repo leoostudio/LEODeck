@@ -6,6 +6,7 @@ struct KubernetesConfig: Decodable, Sendable {
     var users: [KubernetesUser]?
     var clusters: [Cluster]?
     var currentContext: String?
+    var preferenceScopes: [String: DesktopContextKey] = [:]
 
     enum CodingKeys: String, CodingKey {
         case contexts, users, clusters
@@ -17,6 +18,21 @@ struct KubernetesConfig: Decodable, Sendable {
     func selectedContext(named selection: String?) -> KubernetesContext? {
         guard let name = selection ?? currentContext else { return nil }
         return contexts?.first { $0.name.utf8.elementsEqual(name.utf8) }
+    }
+
+    func preferenceScope(for context: KubernetesContext, kubeconfig: String?) -> DesktopContextKey {
+        preferenceScopes[context.name] ?? DesktopContextKey(context, kubeconfig: kubeconfig)
+    }
+
+    func selectedContext(for preferences: Preferences, kubeconfig: String?) -> KubernetesContext? {
+        guard let context = selectedContext(named: preferences.contextName) else { return nil }
+        guard preferences.contextName != nil else { return context }
+        let scope = preferenceScope(for: context, kubeconfig: kubeconfig)
+        if let selected = preferences.selectedContextScope {
+            return selected == scope || selected.usesSameDefinitions(as: scope) ? context : nil
+        }
+        let currentSources = kubeconfig ?? EnvironmentFiles.defaultKubeconfig
+        return preferences.legacyNamespaceKubeconfig.map { $0 == currentSources } == false ? nil : context
     }
 
     func credentialPlugin(for context: KubernetesContext) -> KubernetesUser.Exec? {
@@ -175,6 +191,9 @@ struct Preferences: Codable, Sendable {
     var awsProfile: String?
     var contextName: String?
     var namespaces: [String: String] = [:]
+    var selectedContextScope: DesktopContextKey?
+    var rememberedNamespaces: [DesktopContextKey: String]?
+    var legacyNamespaceKubeconfig: String?
     var awsExecutable = ""
     var awsIntegration: AWSPreferences?
     var kubectlExecutable = ""
@@ -197,6 +216,7 @@ struct Preferences: Codable, Sendable {
     var legacyContextAliasKubeconfig: String?
     var trustedKubeconfigDefinitions: Set<String>?
     var kubeconfigReadOnlyTargets: [String: Bool]?
+    var preMigrationContextScopes: Set<DesktopContextKey>?
 
     var aiProvider: AIProviderConfiguration? {
         switch aiConnectionMode ?? .api {
@@ -210,7 +230,8 @@ struct Preferences: Codable, Sendable {
         if let scoped = contextSettings?[scope]?.displayName {
             return scoped.isEmpty ? nil : scoped
         }
-        guard legacyContextAliasKubeconfig == nil || legacyContextAliasKubeconfig == scope.kubeconfig else { return nil }
+        guard scope.preferenceTarget == nil,
+              legacyContextAliasKubeconfig == nil || legacyContextAliasKubeconfig == scope.kubeconfig else { return nil }
         return menuBar?.environmentNames[scope.context]
     }
 
@@ -252,14 +273,29 @@ struct Preferences: Codable, Sendable {
         return contextSettings?[scope]?.readOnly ?? (readOnlyContexts?.contains(scope.context) == true)
     }
 
-    func namespaceOverride(for context: KubernetesContext, kubeconfig: String?) -> String? {
-        namespaces[context.name] ?? contextSettings?[DesktopContextKey(context, kubeconfig: kubeconfig)]?.defaultNamespace
+    func rememberedNamespace(in scope: DesktopContextKey) -> String? {
+        if let remembered = rememberedNamespaces?[scope] { return remembered }
+        guard scope.preferenceTarget == nil,
+              legacyNamespaceKubeconfig == nil || legacyNamespaceKubeconfig == scope.kubeconfig else { return nil }
+        return namespaces[scope.context]
     }
 
-    func workspaceNamespace(for context: KubernetesContext, kubeconfig: String?,
+    mutating func rememberNamespace(_ namespace: String?, in scope: DesktopContextKey) {
+        var selections = rememberedNamespaces ?? [:]
+        selections[scope] = namespace
+        rememberedNamespaces = selections
+        if scope.preferenceTarget == nil && (legacyNamespaceKubeconfig == nil || legacyNamespaceKubeconfig == scope.kubeconfig) {
+            namespaces[scope.context] = nil
+        }
+    }
+
+    func namespaceOverride(in scope: DesktopContextKey) -> String? {
+        rememberedNamespace(in: scope) ?? contextSettings?[scope]?.defaultNamespace
+    }
+
+    func workspaceNamespace(for context: KubernetesContext, scope: DesktopContextKey,
                             defaultUpdate: DesktopDefaultNamespaceUpdate = .unchanged,
                             configuredNamespaces: [String] = []) -> NamespaceDefault {
-        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
         let configured = switch defaultUpdate {
         case .unchanged: contextSettings?[scope]?.defaultNamespace
         case .set(let name): name
@@ -267,7 +303,7 @@ struct Preferences: Codable, Sendable {
         if let name = configured, KubernetesResourceKind.validNamespace(name) {
             return NamespaceDefault(name: name, source: .environment)
         }
-        if let name = namespaces[context.name], configuredNamespaces.isEmpty || configuredNamespaces.contains(name) {
+        if let name = rememberedNamespace(in: scope), configuredNamespaces.isEmpty || configuredNamespaces.contains(name) {
             return NamespaceDefault(name: name, source: .menuBar)
         }
         let inherited = kubeconfigNamespace(for: context)
@@ -277,18 +313,16 @@ struct Preferences: Codable, Sendable {
         return inherited
     }
 
-    func menuBarNamespace(for context: KubernetesContext, kubeconfig: String?,
+    func menuBarNamespace(for context: KubernetesContext, scope: DesktopContextKey,
                           selection: MenuBarNamespaceSelection? = nil) -> NamespaceDefault {
-        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
-        if let name = namespaces[context.name] {
+        if let name = rememberedNamespace(in: scope) {
             let source = selection?.scope == scope && selection?.namespace == name ? selection?.source : nil
             return NamespaceDefault(name: name, source: source ?? .menuBar)
         }
-        return menuBarDefaultNamespace(for: context, kubeconfig: kubeconfig)
+        return menuBarDefaultNamespace(for: context, scope: scope)
     }
 
-    func menuBarDefaultNamespace(for context: KubernetesContext, kubeconfig: String?) -> NamespaceDefault {
-        let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
+    func menuBarDefaultNamespace(for context: KubernetesContext, scope: DesktopContextKey) -> NamespaceDefault {
         if let name = contextSettings?[scope]?.defaultNamespace {
             return NamespaceDefault(name: name, source: .environment)
         }
@@ -309,6 +343,111 @@ struct Preferences: Codable, Sendable {
             awsProfile = nil
             awsExecutable = ""
         }
+    }
+}
+
+extension Preferences {
+    mutating func recordPreMigrationContextScopes() {
+        guard preMigrationContextScopes == nil else { return }
+        var scopes = Set((contextSettings ?? [:]).keys)
+        scopes.formUnion((rememberedNamespaces ?? [:]).keys)
+        scopes.formUnion((namespaceAliases ?? []).map(\.scope))
+        if let selectedContextScope { scopes.insert(selectedContextScope) }
+        preMigrationContextScopes = scopes.filter { $0.preferenceTarget != nil && $0.definitionSources != nil }
+    }
+
+    mutating func migrateWorkspaceData(using migration: LegacyContextMigration) -> Bool {
+        guard migration.hasRecordedScopes else { return false }
+        var changed = false
+        if var aws = awsIntegration, aws.migrateContexts(using: migration) {
+            awsIntegration = aws
+            changed = true
+        }
+        if var presets = forwardPresets {
+            var updated = false
+            for index in presets.indices {
+                if let scope = migration.destination(for: presets[index].scope) {
+                    presets[index].scope = scope
+                    updated = true
+                }
+            }
+            if updated {
+                forwardPresets = presets
+                changed = true
+            }
+        }
+        if var columns = resourceColumns {
+            let candidates = columns.indices.compactMap { index in
+                migration.destination(for: columns[index].scope).map { (scope: $0, index: index) }
+            }
+            var updated = false
+            for (scope, layouts) in Dictionary(grouping: candidates, by: { $0.scope }) {
+                let byResource = Dictionary(grouping: layouts.map(\.index), by: { columns[$0].resource })
+                for (resource, indices) in byResource where indices.count == 1 {
+                    if !columns.contains(where: { $0.scope == scope && $0.resource == resource }) {
+                        columns[indices[0]].scope = scope
+                        updated = true
+                    }
+                }
+            }
+            if updated {
+                resourceColumns = columns
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    mutating func migrateContextPreferences(from scan: KubeconfigScan) -> Bool {
+        func matches(_ kubeconfig: String, candidate: KubeconfigScan.Candidate) -> Bool {
+            let paths = KubeconfigScan.sourcePaths(kubeconfig)
+            let included = Set(paths)
+            // A legacy list must contain the winning definitions in the same merge order.
+            return candidate.sources.isSubset(of: included) && scan.sources.filter(included.contains) == paths
+        }
+
+        var changed = false
+        let legacyKeys = Set((contextSettings ?? [:]).keys).union((namespaceAliases ?? []).map(\.scope))
+        for (name, candidate) in scan.candidates {
+            let scope = candidate.preferenceScope
+            if contextSettings?[scope] == nil {
+                let compatible = legacyKeys.filter {
+                    scope.matchesLegacyContext($0) && matches($0.kubeconfig, candidate: candidate)
+                }
+                let exact = compatible.filter { KubeconfigScan.sourcePaths($0.kubeconfig) == scan.sources }
+                let legacy = exact.count == 1 ? exact.first : compatible.count == 1 ? compatible.first : nil
+                if let legacy {
+                    var settings = contextSettings ?? [:]
+                    settings[scope] = settings.removeValue(forKey: legacy) ?? .init()
+                    contextSettings = settings
+                    namespaceAliases = namespaceAliases?.map { alias in
+                        guard alias.scope == legacy else { return alias }
+                        return .init(scope: scope, namespace: alias.namespace, displayName: alias.displayName)
+                    }
+                    changed = true
+                }
+            }
+            if let aliasSource = legacyContextAliasKubeconfig, matches(aliasSource, candidate: candidate),
+               let alias = menuBar?.environmentNames.removeValue(forKey: name) {
+                var settings = contextSettings ?? [:]
+                var scoped = settings[scope] ?? .init()
+                if scoped.displayName == nil { scoped.displayName = alias }
+                settings[scope] = scoped
+                contextSettings = settings
+                changed = true
+            }
+            if let selectionSource = legacyNamespaceKubeconfig, matches(selectionSource, candidate: candidate) {
+                if let namespace = namespaces.removeValue(forKey: name) {
+                    if rememberedNamespaces?[scope] == nil { rememberNamespace(namespace, in: scope) }
+                    changed = true
+                }
+                if contextName == name, selectedContextScope == nil {
+                    selectedContextScope = scope
+                    changed = true
+                }
+            }
+        }
+        return changed
     }
 }
 

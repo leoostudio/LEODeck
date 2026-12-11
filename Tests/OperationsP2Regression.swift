@@ -21,6 +21,70 @@ extension MaintenanceSmoke {
         try await verifyReadOnlyForwards(in: root, model: model, registry: registry,
                                          dev: devConnection, prod: prodConnection)
         print("PASS drain Node identity and cordon checks, accepted eviction count, and read-only forward shutdown")
+        try await verifyPodMaintenance(in: root, connection: devConnection)
+        print("PASS Pod eviction RBAC, PDB, identity, recovery and owning workload restart")
+    }
+
+    private static func verifyPodMaintenance(in root: URL, connection: DesktopConnection) async throws {
+        let state = root.appendingPathComponent("p2-state.json")
+        let original = try Data(contentsOf: state)
+        defer { try? original.write(to: state, options: .atomic) }
+        func configure(_ mode: String = "deployment", _ options: [String: Bool] = [:]) throws {
+            var values: [String: Any] = options
+            values["pod_rebuild"] = mode
+            try JSONSerialization.data(withJSONObject: values).write(to: state, options: .atomic)
+        }
+        func applied(_ key: String) throws -> Bool {
+            let values = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any]
+            return values?[key] as? Bool == true
+        }
+        let target = MaintenanceTarget(connection: connection, resource: .init(
+            kind: .pods, name: "rebuildable", namespace: "qa", uid: "\(connection.context.name)-qa-Pod-rebuildable"))
+        let request = PodRebuildRequest(target: target, workspaceNamespace: .named("qa"))
+        for (mode, reason) in [("bare", "无控制器"), ("job", "属于 Job"), ("empty_dir", "emptyDir")] {
+            try configure(mode)
+            try await expectError(reason) { _ = try await PodMaintenance.prepare(request) }
+        }
+        try configure("deployment", ["pod_eviction_denied": true])
+        try await expectError("权限不足") { _ = try await PodMaintenance.prepare(request) }
+
+        try configure()
+        let preview = try await PodMaintenance.prepare(request)
+        check(preview.workload.kind == .deployments && preview.workload.name == "app" && preview.replicas.ready == 1,
+              "a Pod is resolved through the owning ReplicaSet to its Deployment")
+        try await expectError("只读模式") {
+            try await PodMaintenance.rebuild(request, preview: preview, validate: { throw ConfigurationFailure.readOnly })
+        }
+        try configure("deployment", ["pod_rebuild_replaced": true])
+        try await expectError("资源身份") { try await PodMaintenance.rebuild(request, preview: preview, validate: {}) }
+        try configure("deployment", ["pod_rebuild_pdb": true])
+        try await expectError("PodDisruptionBudget") { try await PodMaintenance.rebuild(request, preview: preview, validate: {}) }
+        let evictedAfterRejection = try applied("pod_rebuild_evicted")
+        check(!evictedAfterRejection, "PDB denial sends no replacement write")
+
+        try configure("deployment", ["pod_rebuild_pending": true])
+        try await PodMaintenance.rebuild(request, preview: preview, validate: {})
+        var originalRemoved = false
+        let pending = try await PodMaintenance.waitForRecovery(request, preview: preview, wait: .zero) { originalRemoved = true }
+        check(originalRemoved && pending == nil, "accepted eviction and removal do not imply available replica recovery")
+
+        try configure("stateful")
+        let stateful = try await PodMaintenance.prepare(request)
+        let statefulRestart = MaintenanceRequest(action: .restart, target: .init(connection: connection, resource: stateful.workload))
+        let statefulRestartPreview = try await WorkloadMaintenance.prepare(statefulRestart)
+        check(statefulRestartPreview.updateStrategy == "OnDelete", "OnDelete is available in the restart preview")
+        try await PodMaintenance.rebuild(request, preview: stateful, validate: {})
+        originalRemoved = false
+        let recovered = try await PodMaintenance.waitForRecovery(request, preview: stateful, wait: .zero) { originalRemoved = true }
+        check(originalRemoved && recovered?.ready == 1, "StatefulSet recovery recognizes a ready same-name Pod with a new UID")
+
+        try configure()
+        let owner = try await PodMaintenance.workload(for: target)
+        let restart = MaintenanceRequest(action: .restart, target: .init(connection: connection, resource: owner))
+        let rollout = try await WorkloadMaintenance.prepare(restart)
+        try await WorkloadMaintenance.execute(restart, preview: rollout, value: "")
+        let restarted = try applied("pod_workload_restarted")
+        check(restarted && owner == preview.workload, "restart patches the owning workload template")
     }
 
     private static func verifyDrainSafety(in root: URL, connection: DesktopConnection) async throws {

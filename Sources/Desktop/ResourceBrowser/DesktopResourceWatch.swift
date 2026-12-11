@@ -16,16 +16,10 @@ struct DesktopWatchSource: Sendable {
     func path(resourceVersion: String? = nil) -> String {
         let kind = request.kind
         var components = URLComponents()
-        var version = kind == .horizontalpodautoscalers ? "v2" : "v1"
-        var resourceName = kind.rawValue
-        if case .discovered(let resource) = kind {
-            version = resource.version
-            resourceName = resource.name
-        }
-        let api = kind.apiGroup.isEmpty ? "/api/" + version : "/apis/" + kind.apiGroup + "/" + version
+        let api = kind.apiGroup.isEmpty ? "/api/" + kind.apiVersion : "/apis/" + kind.apiGroup + "/" + kind.apiVersion
         var namespace = ""
         if !kind.clusterScoped, case .named(let name) = request.namespace { namespace = "/namespaces/" + name }
-        components.path = api + namespace + "/" + resourceName
+        components.path = api + namespace + "/" + kind.resourcePlural
         var query: [URLQueryItem] = []
         if !request.selector.isEmpty { query.append(.init(name: "labelSelector", value: request.selector)) }
         if let resourceVersion {

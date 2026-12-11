@@ -11,7 +11,7 @@ struct DesktopForwardToolbar: View {
 
     private var presets: [DesktopForwardPreset] {
         guard let connection = workspace.connection else { return [] }
-        let scope = DesktopContextKey(connection)
+        let scope = connection.environmentScope
         return (workbench.preferences.forwardPresets ?? [])
             .filter { $0.scope == scope && workspace.namespace.contains($0.namespace) }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }

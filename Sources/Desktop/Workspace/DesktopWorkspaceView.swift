@@ -38,7 +38,7 @@ struct DesktopWorkspaceView: View {
     private var columns: [DesktopResourceColumn] {
         guard let connection = workspace.connection else { return defaultColumns }
         guard let saved = workbench.preferences.resourceColumns?.first(where: {
-            $0.scope == DesktopContextKey(connection) && $0.resource == DesktopColumnLayout.resourceKey(workspace.kind)
+            $0.scope == connection.environmentScope && $0.resource == DesktopColumnLayout.resourceKey(workspace.kind)
         })?.columns else { return defaultColumns }
         guard workspace.kind.hasReplicaWorkbench, !saved.contains(where: { $0.kind == .ready }) else { return saved }
         return saved.map { $0.kind == .summary ? .init(kind: .ready, visible: $0.visible) : $0 }
@@ -139,6 +139,10 @@ struct DesktopWorkspaceView: View {
         workspace.compactResourceLayout && workspace.isInspectorVisible
     }
 
+    private var showingCompactCatalogDetails: Bool {
+        workspace.catalogInspectorCompactLayout && workspace.isCatalogInspectorVisible
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
             resourceArea
@@ -146,10 +150,18 @@ struct DesktopWorkspaceView: View {
                 .accessibilityHidden(showingCompactDetails)
                 .allowsHitTesting(!showingCompactDetails)
             if showingCompactDetails {
-                DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench, backToResources: {
+                DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench, presentation: .legacyCompact({
                     workspace.closeRightPane()
                     if workspace.xrayRequest == nil { resourceTableFocused = true }
-                })
+                }))
+            } else if showingCompactCatalogDetails {
+                GeometryReader { geometry in
+                    DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench, presentation: .catalogCompact)
+                        .frame(width: DesktopCatalogInspectorLayout.drawerWidth(in: geometry.size.width))
+                        .overlay(alignment: .leading) { Rectangle().fill(palette.border).frame(width: 1) }
+                        .shadow(color: .black.opacity(0.24), radius: 8, x: -3)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                }
             }
         }
         .onChange(of: showingCompactDetails, initial: true) { _, showing in
@@ -176,9 +188,6 @@ struct DesktopWorkspaceView: View {
             else { resourceTableFocused = true }
         }
         .onChange(of: resourceSearchFocused) { workspace.resourceSearchActive = resourceSearchFocused }
-        .task(id: workspace.shows(.moreResources) ? workspace.connection : nil) { [connection = workspace.connection] in
-            await CommandHistory.$source.withValue(.backgroundRefresh) { await workspace.discover(for: connection) }
-        }
         .task(id: listRefreshPlan) { [plan = listRefreshPlan] in await refresh(plan) }
         .task(id: pvcRefreshPlan) { [plan = pvcRefreshPlan] in
             guard let plan, let request = plan.refresh.request else { return }
@@ -235,16 +244,13 @@ struct DesktopWorkspaceView: View {
         .task(id: workspace.xraySelection) {
             await workspace.loadXRaySelection(workspace.xraySelection, request: workspace.xrayRequest)
         }
-        .sheet(isPresented: $workspace.showingResourceCatalog) {
-            DesktopResourceCatalog(workspace: workspace, workbench: workbench, openToolsSettings: openToolsSettings)
-        }
         .sheet(item: $columnEdit) { edit in
             DesktopColumnEditor(kind: edit.kind, namespaceAvailable: !edit.kind.clusterScoped,
                 defaults: DesktopColumnLayout.defaults(edit.kind), save: { columns in
                     guard workspace.matches(edit.connection, workbench: workbench), workspace.kind == edit.kind else {
                         return ResourceMutationFailure.changedScope.localizedDescription
                     }
-                    let layout = DesktopColumnLayout(scope: DesktopContextKey(edit.connection),
+                    let layout = DesktopColumnLayout(scope: edit.connection.environmentScope,
                         resource: DesktopColumnLayout.resourceKey(edit.kind), columns: columns)
                     return workbench.saveDesktopColumns(layout) ? nil : workbench.storageIssue ?? studioText("保存失败")
                 }, draft: edit.columns)
@@ -254,6 +260,9 @@ struct DesktopWorkspaceView: View {
         }
         .sheet(item: $workspace.nodeMaintenance) { request in
             DesktopNodeMaintenanceSheet(request: request, workspace: workspace, workbench: workbench)
+        }
+        .sheet(item: $workspace.podRebuild) { request in
+            DesktopPodRebuildSheet(request: request, workspace: workspace, workbench: workbench)
         }
         .sheet(item: $workspace.resourceMutation) { request in
             DesktopResourceMutationSheet(request: request, workspace: workspace, workbench: workbench)
@@ -288,6 +297,9 @@ struct DesktopWorkspaceView: View {
                                   close: workspace.closeCommandHistory)
         } else if workspace.showingPulse && workspace.pulseScope != nil {
             DesktopPulse(workspace: workspace, scrollSection: $pulseScrollSection, commandFilter: $pulseCommandFilter)
+        } else if workspace.isShowingBatchArchive, let scope = workspace.batchArchiveScope {
+            DesktopBatchArchiveBrowser(workspace: workspace, archive: workbench.batchLogArchive, scope: scope)
+                .id(scope)
         } else if workspace.connection == nil || workspace.showingPulse {
             clusterSetupArea
         } else if let page = workspace.auxiliaryPage {
@@ -296,8 +308,13 @@ struct DesktopWorkspaceView: View {
                 DesktopHelmBrowser(workspace: workspace, executable: workbench.tools.helm)
                     .id(workspace.auxiliaryRevision)
             case .snapshots:
-                DesktopSnapshotHistory(workspace: workspace, store: DesktopSnapshotStore(directory: workbench.files.directory))
+                DesktopSnapshotHistory(workspace: workspace, store: workbench.snapshotStore)
+                    .id(workspace.connection?.environmentScope)
+                    .id(workspace.namespace)
                     .id(workspace.auxiliaryRevision)
+            case .customResources(let request):
+                DesktopCustomResourceBrowser(workspace: workspace, initialScope: request.scope)
+                    .id(request.id)
             }
         } else if let request = workspace.xrayRequest {
             DesktopXRay(workspace: workspace, request: request)
@@ -336,6 +353,9 @@ struct DesktopWorkspaceView: View {
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
             }
+            if workspace.isBatchPage, workspace.hasResourceBrowser, workspace.batchArchiveScope != nil {
+                batchArchiveButton
+            }
             DesktopClusterSetup(workspace: workspace, workbench: workbench, openToolsSettings: openToolsSettings)
         }
         .padding(16)
@@ -349,6 +369,7 @@ struct DesktopWorkspaceView: View {
         switch workspace.auxiliaryPage {
         case .helm: return "Helm"
         case .snapshots: return studioText("资源快照")
+        case .customResources: return studioText("自定义资源")
         case nil: return workspace.resourceTitle
         }
     }
@@ -514,11 +535,20 @@ struct DesktopWorkspaceView: View {
         }
     }
 
+    private var batchArchiveButton: some View {
+        Button(action: workspace.openBatchArchive) {
+            Label(studioText("本地归档"), systemImage: "archivebox")
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopOpenBatchArchive")
+    }
+
     private func workloadFilters(width: CGFloat) -> some View {
         let showsPodMode = workspace.usesPodList && width >= 460
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 resourceSearchField
+                if workspace.isBatchPage { batchArchiveButton }
                 listFilterMenu(workload: true, showsPodMode: showsPodMode)
                 if showsPodMode { podListMode.pickerStyle(.segmented).labelsHidden().fixedSize() }
             }
@@ -526,7 +556,7 @@ struct DesktopWorkspaceView: View {
                 if workspace.isBatchPage, let connection = workspace.connection {
                     batchStatusFilters
                     DesktopBatchTimeZonePicker(workbench: workbench, connection: connection)
-                        .id(DesktopContextKey(connection))
+                        .id(connection.environmentScope)
                 }
                 else if workspace.kind == .pods { podStatusFilters }
                 else { workloadStatusFilters }
@@ -2474,7 +2504,12 @@ struct DesktopWorkspaceView: View {
                 .background(tint.opacity(0.12), in: .rect(cornerRadius: 6))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(row.name)
+                HStack(spacing: 5) {
+                    Text(row.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(row.name)
+                    if !plan, let connection = workspace.connection {
+                        DesktopBatchArchiveIndicator(archive: workbench.batchLogArchive, job: row.reference, connection: connection)
+                    }
+                }
                 Text([row.namespace, descriptor ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 if inlineTimes { batchTimeCell(row) }
@@ -2746,7 +2781,7 @@ struct DesktopWorkspaceView: View {
         switch edit.action {
         case .editResource(let startsInYAML):
             existingConfigurationEditor(edit, startsInYAML: startsInYAML)
-        case .addKey, .changeKey, .create:
+        case .addKey, .changeKey, .removeKey, .create:
             DesktopConfigurationEditor(model: workbench, edit: edit, namespaceChoices: workspace.namespaceChoices,
                 isCurrent: { workspace.configurationIsCurrent(edit) },
                 onCancel: { workspace.configurationEdit = nil },
@@ -3279,9 +3314,11 @@ struct DesktopResourceSidebar: View {
                                isSelected: !workspace.showingCommandHistory && workspace.auxiliaryPage == .snapshots) {
                     workspace.openAuxiliary(.snapshots)
                 },
-                NavigationItem(id: "desktopResourceCatalog", title: studioText("浏览 API 资源…"), symbol: "list.bullet.rectangle",
-                               aliases: ["Browse API Resources", "浏览 API 资源", "CRD"], betaFeature: .moreResources,
-                               isSelected: selectedKind?.group == .discovered, activate: workspace.openResourceCatalog)
+                NavigationItem(id: "desktopResourceCatalog", title: studioText("自定义资源"), symbol: "list.bullet.rectangle",
+                               aliases: ["Custom Resources", "CRD", "CRDs", "Browse API Resources", "浏览 API 资源", "API 资源目录"],
+                               isSelected: !workspace.showingCommandHistory
+                                   && (workspace.isShowingCustomResources || selectedKind?.group == .discovered),
+                               activate: workspace.openCustomResources)
             ])
         ]
     }
@@ -4099,33 +4136,83 @@ struct DesktopWindowStatusBar: View {
     }
 }
 
+enum DesktopCatalogInspectorLayout {
+    static let dockMinimum: CGFloat = 857
+    static let browserMinimum: CGFloat = 548
+    static let minimumWidth: CGFloat = 270
+    static let dockMaximum: CGFloat = 560
+
+    static func defaultDockWidth(in available: CGFloat) -> CGFloat {
+        min(440, max(minimumWidth, floor(available * 0.32)))
+    }
+
+    static func drawerWidth(in available: CGFloat) -> CGFloat {
+        min(available, min(320, max(minimumWidth, floor(available * 0.36))))
+    }
+}
+
 struct DesktopWorkspaceRightPane: View {
+    enum Presentation {
+        case docked
+        case legacyCompact(() -> Void)
+        case catalogCompact
+    }
+
     @ObservedObject var workspace: DesktopWorkspace
     let workbench: WorkbenchModel
-    var backToResources: (() -> Void)? = nil
+    var presentation: Presentation = .docked
     @Environment(\.colorScheme) private var scheme
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text(studioText("检查器"))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(WorkbenchPalette(scheme: scheme).ink)
-                Spacer(minLength: 0)
-                Button(action: backToResources ?? workspace.closeRightPane) {
-                    Label(studioText("收起右栏"), systemImage: "xmark").labelStyle(.iconOnly)
-                }
-                .buttonStyle(.borderless)
-                .help(studioText("收起右栏"))
-                .accessibilityIdentifier("desktopCloseRightPane")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            Divider()
-            DesktopInspectorPane(workspace: workspace, workbench: workbench, backToResources: backToResources)
+    private var backToResources: (() -> Void)? {
+        if case .legacyCompact(let back) = presentation { return back }
+        return nil
+    }
+
+    private var isVisible: Bool {
+        switch presentation {
+        case .docked:
+            let compact = workspace.isShowingCustomResources ? workspace.catalogInspectorCompactLayout : workspace.compactResourceLayout
+            return workspace.isWorkspaceInspectorVisible && !compact
+        case .legacyCompact:
+            return workspace.isInspectorVisible && workspace.compactResourceLayout
+        case .catalogCompact:
+            return workspace.isCatalogInspectorVisible && workspace.catalogInspectorCompactLayout
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .accessibilityIdentifier("desktopWorkspaceRightPane")
+    }
+
+    var body: some View {
+        if isVisible {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(studioText("检查器"))
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(WorkbenchPalette(scheme: scheme).ink)
+                    Spacer(minLength: 0)
+                    if workspace.isShowingCustomResources {
+                        closeButton(title: studioText("关闭检查器"))
+                            .keyboardShortcut(.cancelAction)
+                    } else {
+                        closeButton(title: studioText("收起右栏"))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider()
+                DesktopInspectorPane(workspace: workspace, workbench: workbench, backToResources: backToResources)
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("desktopWorkspaceRightPane")
+        }
+    }
+
+    private func closeButton(title: String) -> some View {
+        Button(action: backToResources ?? workspace.closeRightPane) {
+            Label(title, systemImage: "xmark").labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .help(title)
+        .accessibilityIdentifier("desktopCloseRightPane")
     }
 }
 
@@ -4138,23 +4225,21 @@ struct DesktopInspectorPane: View {
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 0) {
-                if workspace.isInspectorVisible && (backToResources != nil || !workspace.compactResourceLayout) {
-                    if let source = workspace.relationBackTarget {
-                        relationBackBar(source)
-                    } else if let backToResources {
-                        Button(action: backToResources) {
-                            Label(studioText(workspace.xrayRequest == nil ? "返回资源列表" : "返回依赖树"), systemImage: "chevron.left")
-                        }
-                        .buttonStyle(.plain)
-                        .focused($backFocused)
-                        .onAppear { backFocused = true }
-                        .accessibilityIdentifier("desktopBackToResources")
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        Divider()
+                if !workspace.isShowingBatchArchive, let source = workspace.relationBackTarget {
+                    relationBackBar(source)
+                } else if let backToResources {
+                    Button(action: backToResources) {
+                        Label(studioText(workspace.xrayRequest == nil ? "返回资源列表" : "返回依赖树"), systemImage: "chevron.left")
                     }
-                    content(width: max(0, geometry.size.width))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .buttonStyle(.plain)
+                    .focused($backFocused)
+                    .onAppear { backFocused = true }
+                    .accessibilityIdentifier("desktopBackToResources")
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    Divider()
                 }
+                content(width: max(0, geometry.size.width))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: max(0, geometry.size.width), height: max(0, geometry.size.height), alignment: .topLeading)
             .clipped()
@@ -4188,7 +4273,14 @@ struct DesktopInspectorPane: View {
     }
 
     @ViewBuilder private func content(width: CGFloat) -> some View {
-        if let inspection = workspace.relationInspection {
+        if workspace.isShowingBatchArchive {
+            if let scope = workspace.batchArchiveScope, let id = workspace.batchArchiveSelection,
+               workbench.batchLogArchive.runs(scope: scope, namespace: workspace.namespace).contains(where: { $0.id == id }) {
+                DesktopBatchArchiveDetail(archive: workbench.batchLogArchive, runID: id).id(id)
+            } else {
+                ContentUnavailableView(studioText("选择一次运行查看本地日志"), systemImage: "archivebox")
+            }
+        } else if let inspection = workspace.relationInspection {
             inspectionContent(inspection, from: .relation, width: width)
         } else if let inspection = workspace.foundInspection {
             inspectionContent(inspection, from: .finder, width: width)
@@ -4202,12 +4294,27 @@ struct DesktopInspectorPane: View {
             } else {
                 ProgressView().controlSize(.small)
             }
+        } else if let inspection = workspace.catalogInspection {
+            catalogContent(inspection, width: width)
+                .id(inspection.id)
         } else if workspace.hasResourceBrowser, let row = workspace.selectedRow, let connection = workspace.connection {
             DesktopInspector(workspace: workspace, workbench: workbench, row: row, connection: connection, width: width)
                 .id(row.id)
         } else {
             ContentUnavailableView(studioText("选择资源"), systemImage: "sidebar.right",
                                    description: Text(studioText("在列表中选中一条资源查看详情。")))
+        }
+    }
+
+    @ViewBuilder private func catalogContent(_ inspection: DesktopCatalogInspection, width: CGFloat) -> some View {
+        if let row = inspection.specializedRow {
+            DesktopInspector(workspace: workspace, workbench: workbench, row: row, connection: inspection.connection,
+                             width: width, isListSelection: false)
+        } else {
+            DesktopCustomResourceInspector(target: inspection.target, connection: inspection.connection,
+                                           eventNamespace: inspection.namespace, workbench: workbench,
+                                           allowEditing: inspection.allowEditing, selectedTab: $workspace.inspectorTab,
+                                           onEdit: { row, mode in workspace.presentCustomResourceMutation(for: row, mode: mode) })
         }
     }
 
@@ -4361,6 +4468,18 @@ struct DesktopPodActions: View {
             Button(studioText("检查权限")) { workspace.openRBACSubjects(checkResource: row.reference) }
         }
         Divider()
+        Button(studioText("重建此 Pod") + "…", systemImage: "arrow.clockwise", role: .destructive) {
+            workspace.presentPodRebuild(row, in: connection)
+        }
+        .disabled(operationIssue != nil)
+        .help(operationIssue ?? studioText("重建此 Pod"))
+        .accessibilityIdentifier("podMaintenance.rebuild")
+        Button(studioText("重启所属工作负载") + "…", systemImage: "arrow.trianglehead.clockwise.rotate.90", role: .destructive) {
+            workspace.presentPodWorkloadRestart(row, in: connection)
+        }
+        .disabled(operationIssue != nil)
+        .help(operationIssue ?? studioText("重启所属工作负载"))
+        .accessibilityIdentifier("podMaintenance.restartWorkload")
         Button(studioText("删除 Pod…"), systemImage: "trash", role: .destructive) {
             workspace.presentPodDeletion(row, in: connection)
         }
@@ -4481,94 +4600,6 @@ private struct DesktopTerminalSheet: View {
                 guard !Task.isCancelled else { return }
                 verificationIssue = error.localizedDescription
             }
-        }
-    }
-}
-
-
-struct DesktopResourceCatalog: View {
-    @ObservedObject var workspace: DesktopWorkspace
-    let workbench: WorkbenchModel
-    let openToolsSettings: () -> Void
-    @Environment(\.colorScheme) private var scheme
-    @State private var search = ""
-
-    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
-
-    private var matches: [DesktopAPIResource] {
-        let term = search.trimmed
-        return workspace.discovered.filter { api in
-            term.isEmpty || ([api.name, api.singularName, api.kind, api.groupVersion] + api.shortNames)
-                .contains { $0.localizedStandardContains(term) }
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(studioText("API 资源目录")).font(.headline)
-                Spacer()
-                if let connection = workspace.connection {
-                    Label(connection.context.name, systemImage: "server.rack")
-                        .font(.caption.monospaced()).lineLimit(1)
-                        .foregroundStyle(palette.reference)
-                    Button {
-                        Task { await workspace.discover(for: connection) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(workspace.discovering)
-                    .accessibilityLabel(studioText("刷新 API 资源目录"))
-                }
-            }
-            if workspace.connection == nil {
-                DesktopClusterSetup(workspace: workspace, workbench: workbench, openToolsSettings: openToolsSettings)
-            } else {
-                catalogResults
-            }
-            HStack {
-                Spacer()
-                Button(studioText("完成")) { workspace.showingResourceCatalog = false }.keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(16).frame(minWidth: 500, minHeight: 380)
-    }
-
-    @ViewBuilder private var catalogResults: some View {
-        TextField(studioText("搜索 API 资源"), text: $search)
-            .textFieldStyle(.roundedBorder).accessibilityIdentifier("desktopCatalogSearch")
-        if let issue = workspace.discoveryIssue {
-            StudioStatusLabel(.init(title: issue, severity: .attention))
-                .font(.caption).textSelection(.enabled).lineLimit(4).help(issue)
-        }
-        if workspace.discovering && matches.isEmpty {
-            ProgressView(studioText("正在发现 API 资源…")).frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if matches.isEmpty {
-            if workspace.discoveryIssue == nil {
-                ContentUnavailableView(studioText("没有匹配的 API 资源"), systemImage: "square.stack.3d.up")
-            } else { Spacer() }
-        } else {
-            List(matches, id: \.argument) { api in
-                Button {
-                    workspace.setKind(.discovered(api))
-                    workspace.showingResourceCatalog = false
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(api.kind).font(.body.weight(.medium))
-                            Text(api.name + " · " + api.groupVersion)
-                                .font(.caption.monospaced()).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Label(api.namespaced ? studioText("命名空间级") : studioText("集群级"),
-                              systemImage: api.namespaced ? "square.stack.3d.up" : "server.rack")
-                            .font(.caption).foregroundStyle(palette.reference)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .accessibilityIdentifier("desktopDiscoveredResources")
         }
     }
 }

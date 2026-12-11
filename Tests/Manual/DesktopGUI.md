@@ -33,4 +33,4 @@ Turn on VoiceOver for the isolated app walkthrough. Use the VoiceOver cursor to 
 fixture=$(python3 Tests/Fixtures/desktop-gui.py --prepare "$(mktemp -d /tmp/leodeck-desktop.XXXXXX)" --no-kubeconfig)
 ```
 
-Start the isolated app with that fixture. Activate **Configure Kubeconfig…** (`desktopConfigureKubeconfig`) and verify it opens **Settings → Tools**, where `settingsAddKubeconfigFiles` is present. Set the kubeconfig path to `$fixture/fixture.kubeconfig` and verify that the workspace loads the QA Pod table. The initial preference targets an absent path inside the fixture directory.
+Start the isolated app with that fixture. Activate **Configure Kubeconfig…** (`desktopConfigureKubeconfig`) and verify it opens **Settings → Cluster Connection**, where `settingsAddKubeconfigFiles` is present. Add `$fixture/fixture.kubeconfig`, select **Save and Scan Again**, and verify that the workspace loads the QA Pod table. The initial preference targets an absent path inside the fixture directory.

@@ -27,6 +27,11 @@ struct ConfigurationKey: Hashable {
     let section: ConfigurationSection
     let name: String
 
+    var patchPath: String {
+        "/" + section.rawValue + "/" + name.replacingOccurrences(of: "~", with: "~0")
+            .replacingOccurrences(of: "/", with: "~1")
+    }
+
     var syntax: ConfigurationValueSyntax {
         guard section == .data else { return .base64 }
         switch (name as NSString).pathExtension.lowercased() {
@@ -86,7 +91,11 @@ struct ConfigurationChange: Identifiable {
 }
 
 struct KubernetesConfiguration: Decodable {
-    struct Metadata: Decodable {
+    private static let maximumDataBytes = 1024 * 1024
+    // JSON escaping and object metadata can expand a valid configuration beyond the default pipe limit.
+    static let responseLimit = ConfigurationYAMLFile.maximumBytes
+
+    struct Metadata: Decodable, Equatable {
         let name: String
         let namespace: String
         let uid: String
@@ -147,12 +156,10 @@ struct KubernetesConfiguration: Decodable {
         guard operation == .create ? Self.validObjectName(metadata.name) : !metadata.uid.isEmpty && !metadata.resourceVersion.isEmpty
         else { throw ConfigurationFailure.invalidName }
         let maps = try encodedData(entries)
+        try validateDataSize(data: maps[.data] ?? [:], binaryData: maps[.binaryData] ?? [:])
 
         var changes: [ConfigurationChange] = []
-        var operations = [
-            PatchOperation(op: "test", path: "/metadata/uid", value: .string(metadata.uid)),
-            PatchOperation(op: "test", path: "/metadata/resourceVersion", value: .string(metadata.resourceVersion))
-        ]
+        var operations = patchPreconditions
         for section in ConfigurationSection.allCases {
             let old = values(in: section)
             let new = maps[section] ?? [:]
@@ -179,7 +186,8 @@ struct KubernetesConfiguration: Decodable {
             input = try JSONEncoder().encode(operations)
         }
         return ConfigurationReview(changes: changes, operation: operation, secretType: type,
-                                   kind: kind, name: metadata.name, namespace: metadata.namespace, input: input)
+                                   kind: kind, metadata: metadata, input: input,
+                                   secretPatch: operation == .edit ? secretPatchTemplate(for: changes) : nil)
     }
 
     func encodedData(_ entries: [ConfigurationEntry],
@@ -224,25 +232,70 @@ struct KubernetesConfiguration: Decodable {
         let oldValue = values(in: entry.section)[entry.key]
         if let oldValue, oldValue.utf8.elementsEqual(newValue.utf8) { throw ConfigurationFailure.unchanged }
 
+        var updatedData = data ?? [:]
+        var updatedBinaryData = binaryData ?? [:]
+        switch entry.section {
+        case .data: updatedData[entry.key] = newValue
+        case .binaryData: updatedBinaryData[entry.key] = newValue
+        }
+        try validateDataSize(data: updatedData, binaryData: updatedBinaryData)
+
         let sectionPath = "/" + entry.section.rawValue
         let sectionExists = entry.section == .data ? data != nil : binaryData != nil
         let change = sectionExists
-            ? PatchOperation(op: key == nil ? "add" : "replace", path: sectionPath + "/" + entry.key, value: .string(newValue))
+            ? PatchOperation(op: key == nil ? "add" : "replace", path: entry.configurationKey.patchPath, value: .string(newValue))
             : PatchOperation(op: "add", path: sectionPath, value: .map([entry.key: newValue]))
-        let operations = [
-            PatchOperation(op: "test", path: "/metadata/uid", value: .string(metadata.uid)),
-            PatchOperation(op: "test", path: "/metadata/resourceVersion", value: .string(metadata.resourceVersion)),
-            change
-        ]
+        let operations = patchPreconditions + [change]
         // Preserve the operation in the review while keeping Secret values out of the diff.
         let diff = ConfigurationChange(section: entry.section, key: entry.key,
                                        old: isSecret ? oldValue.map { _ in "" } : oldValue, new: isSecret ? "" : newValue)
         return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
-                                   name: metadata.name, namespace: metadata.namespace, input: try JSONEncoder().encode(operations))
+                                   metadata: metadata, input: try JSONEncoder().encode(operations),
+                                   secretPatch: secretPatchTemplate(for: [diff]))
+    }
+
+    func reviewRemoving(_ key: ConfigurationKey) throws -> ConfigurationReview {
+        guard immutable != true else { throw ConfigurationFailure.immutable }
+        guard !metadata.uid.isEmpty, !metadata.resourceVersion.isEmpty,
+              let oldValue = values(in: key.section)[key.name] else { throw ConfigurationFailure.conflict }
+        let operations = patchPreconditions + [PatchOperation(op: "remove", path: key.patchPath)]
+        let diff = ConfigurationChange(section: key.section, key: key.name, old: isSecret ? "" : oldValue, new: nil)
+        return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
+                                   metadata: metadata, input: try JSONEncoder().encode(operations),
+                                   secretPatch: isSecret ? operations : nil)
+    }
+
+    private var patchPreconditions: [PatchOperation] {
+        [PatchOperation(op: "test", path: "/metadata/uid", value: .string(metadata.uid)),
+         PatchOperation(op: "test", path: "/metadata/resourceVersion", value: .string(metadata.resourceVersion))]
+    }
+
+    private func secretPatchTemplate(for changes: [ConfigurationChange]) -> [PatchOperation]? {
+        guard isSecret, changes.allSatisfy({ $0.section == .data }) else { return nil }
+        // Build the template from key names and operation types. The save payload can contain the whole Secret.
+        if data == nil {
+            let keys = Dictionary(uniqueKeysWithValues: changes.map { ($0.key, "") })
+            return patchPreconditions + [PatchOperation(op: "add", path: "/data", value: .map(keys))]
+        }
+        return patchPreconditions + changes.map { change in
+            let path = ConfigurationKey(section: change.section, name: change.key).patchPath
+            switch change.operation {
+            case .add: return PatchOperation(op: "add", path: path, value: .string(""))
+            case .update: return PatchOperation(op: "replace", path: path, value: .string(""))
+            case .remove: return PatchOperation(op: "remove", path: path)
+            }
+        }
     }
 
     private func values(in section: ConfigurationSection) -> [String: String] {
         (section == .data ? data : binaryData) ?? [:]
+    }
+
+    private func validateDataSize(data: [String: String], binaryData: [String: String]) throws {
+        let textBytes = isSecret ? 0 : data.values.reduce(0) { $0 + $1.utf8.count }
+        let encodedValues = isSecret ? data.values : binaryData.values
+        let binaryBytes = encodedValues.reduce(0) { $0 + (Data(base64Encoded: $1)?.count ?? 0) }
+        guard textBytes + binaryBytes <= Self.maximumDataBytes else { throw ConfigurationFailure.dataTooLarge }
     }
 }
 
@@ -251,14 +304,72 @@ struct ConfigurationReview {
     let operation: ConfigurationOperation
     let secretType: String?
     fileprivate let kind: String
-    fileprivate let name: String
-    fileprivate let namespace: String
+    fileprivate let metadata: KubernetesConfiguration.Metadata
     fileprivate let input: Data
+    fileprivate let secretPatch: [PatchOperation]?
+
+    func terminalCommand(in scope: KubernetesLookupScope) -> String? {
+        guard operation == .edit, scope.namespace == metadata.namespace,
+              let resourceKind = ConfigurationInventory.kinds.first(where: { $0.title == kind }) else { return nil }
+        let resource = KubernetesResource(kind: resourceKind, name: metadata.name)
+        let arguments = ["patch", resource.argument, "--type=json", "--patch-file=/dev/stdin", "-o", "name"]
+        let command = scope.connection.terminalCommand(arguments, namespace: scope.namespace)
+        if resourceKind == .configMap {
+            return Shell.pipeJSON(input, to: command)
+        }
+        guard let secretPatch else { return nil }
+        let files = Dictionary(uniqueKeysWithValues: changes.filter { $0.operation != .remove }.map { change in
+            (change.key, "/path/to/" + change.key)
+        })
+        let encoder = JSONEncoder()
+        if files.isEmpty {
+            return (try? encoder.encode(secretPatch)).map { Shell.pipeJSON($0, to: command) }
+        }
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let input = try? encoder.encode(SecretCommandInput(files: files, patch: secretPatch)) else { return nil }
+        return """
+            (
+              set -o pipefail
+              python3 -c \(Shell.quote(Self.secretPatchScript)) <<'LEODECK_SECRET_PATCH' | \(command)
+            \(String(decoding: input, as: UTF8.self))
+            LEODECK_SECRET_PATCH
+            )
+            """
+    }
+
+    private struct SecretCommandInput: Encodable {
+        let files: [String: String]
+        let patch: [PatchOperation]
+    }
+
+    private static let secretPatchScript = """
+        import base64, json, pathlib, sys
+
+        template = json.load(sys.stdin)
+        patch = template["patch"]
+        files = template["files"]
+
+        def encode(key):
+            return base64.b64encode(pathlib.Path(files[key]).read_bytes()).decode("ascii")
+
+        for operation in patch:
+            if operation["op"] not in ("add", "replace"):
+                continue
+            path = operation["path"]
+            if path == "/data":
+                operation["value"] = {key: encode(key) for key in operation["value"]}
+            else:
+                key = path.split("/")[-1].replace("~1", "/").replace("~0", "~")
+                operation["value"] = encode(key)
+
+        print(json.dumps(patch))
+        """
 
     func hidingSecretValues() -> Self {
         .init(changes: changes.map {
             .init(section: $0.section, key: $0.key, old: $0.old.map { _ in "" }, new: $0.new.map { _ in "" })
-        }, operation: operation, secretType: secretType, kind: kind, name: name, namespace: namespace, input: input)
+        }, operation: operation, secretType: secretType, kind: kind, metadata: metadata, input: input,
+              secretPatch: secretPatch)
     }
 }
 
@@ -433,17 +544,42 @@ struct ConfigurationDeletion {
     fileprivate let scope: KubernetesLookupScope
     fileprivate let uid: String
     fileprivate let resourceVersion: String
-}
 
-private struct ConfigurationDeleteOptions: Encodable {
-    struct Preconditions: Encodable {
-        let uid: String
-        let resourceVersion: String
+    fileprivate func command() throws -> ResourceDeletionCommand {
+        let path = "/api/v1/namespaces/\(scope.namespace)/\(resource.kind.rawValue)s/\(resource.name)"
+        return try ResourceDeletionCommand(path: path, uid: uid, resourceVersion: resourceVersion)
     }
 
-    let apiVersion = "v1"
-    let kind = "DeleteOptions"
-    let preconditions: Preconditions
+    func terminalCommand() -> String? {
+        (try? command())?.terminalCommand(in: scope.connection, namespace: scope.namespace)
+    }
+}
+
+struct ResourceDeletionCommand {
+    private struct Options: Encodable {
+        struct Preconditions: Encodable {
+            let uid: String
+            let resourceVersion: String
+        }
+
+        let apiVersion = "v1"
+        let kind = "DeleteOptions"
+        let preconditions: Preconditions
+        let propagationPolicy: String?
+    }
+
+    let arguments: [String]
+    let input: Data
+
+    init(path: String, uid: String, resourceVersion: String, propagationPolicy: String? = nil) throws {
+        arguments = ["delete", "--raw", path, "-f", "-"]
+        input = try JSONEncoder().encode(Options(preconditions: .init(uid: uid, resourceVersion: resourceVersion),
+                                                 propagationPolicy: propagationPolicy))
+    }
+
+    func terminalCommand(in connection: KubernetesConnection, namespace: String) -> String {
+        Shell.pipeJSON(input, to: connection.terminalCommand(arguments, namespace: namespace)) + " >/dev/null"
+    }
 }
 
 private struct PatchOperation: Encodable {
@@ -462,16 +598,16 @@ private struct PatchOperation: Encodable {
 
     let op: String
     let path: String
-    let value: Value
+    var value: Value? = nil
 }
 
 enum ConfigurationFailure: LocalizedError {
     case environmentChanged, immutable, invalidName, invalidKey, duplicateKey, invalidBase64, unchanged
-    case read, conflict, alreadyExists, permission, readOnly, write, uncertainWrite
+    case read, conflict, alreadyExists, permission, permissionCheckFailed, authentication, admissionDenied, readOnly, write, uncertainWrite
     case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
     case yamlImportKind, yamlImportNamespace, yamlDuplicateResource, yamlTooLarge
     case invalidTLSCertificate, invalidTLSPrivateKey, unsupportedTLSAlgorithm, unsupportedTLSDSAKey, mismatchedTLSKey
-    case invalidTLSFile, tlsMaterialTooLarge, missingSecretValue
+    case invalidTLSFile, tlsMaterialTooLarge, missingSecretValue, dataTooLarge
 
     var errorDescription: String? {
         switch self {
@@ -486,6 +622,9 @@ enum ConfigurationFailure: LocalizedError {
         case .conflict: studioText("资源已被修改、替换或删除。请重新加载并核对后再提交。")
         case .alreadyExists: studioText("此命名空间已有同名资源。请返回修改名称，或选择编辑已有资源。")
         case .permission: studioText("当前身份缺少所需的 Kubernetes 权限。")
+        case .permissionCheckFailed: studioText("无法确认 Kubernetes 权限。请检查连接和账户设置后重试。")
+        case .authentication: studioText("认证失败，请检查 kubeconfig 和凭据，或重新登录凭据插件。")
+        case .admissionDenied: studioText("集群准入策略拒绝了本次修改。")
         case .readOnly: studioText("此 Context 已启用只读模式。")
         case .write: studioText("集群拒绝了本次修改。请检查字段格式或集群策略。")
         case .uncertainWrite: studioText("未能确认操作结果。请先重新读取资源并核对。")
@@ -506,9 +645,12 @@ enum ConfigurationFailure: LocalizedError {
         case .invalidTLSFile: studioText("无法读取文件。请选择不超过 1 MiB 的 PEM 文件。")
         case .tlsMaterialTooLarge: studioText("证书和私钥的总大小不能超过 1 MiB。")
         case .missingSecretValue: studioText("请输入 Secret 值，或选择保存为空值。")
+        case .dataTooLarge: studioText("配置数据总大小不能超过 1 MiB。")
         }
     }
 }
+
+private struct ConfigurationPatchRejected: Error {}
 
 @MainActor
 extension WorkbenchModel {
@@ -537,11 +679,10 @@ extension WorkbenchModel {
               let command = configurationCommand(arguments, scope: scope, validate: validate) else {
             throw ConfigurationFailure.environmentChanged
         }
-        let result = try await CommandRunner.runInMemory(command)
+        let result = try await CommandRunner.runInMemory(command, outputLimit: KubernetesConfiguration.responseLimit)
         try Task.checkCancellation()
         guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
-        if configurationPermissionDenied(result.errorText) { throw ConfigurationFailure.permission }
-        guard result.succeeded, !result.truncated else { throw ConfigurationFailure.read }
+        try checkConfigurationRead(result)
         if allowMissing && result.stdout.isEmpty { return nil }
         guard let document = try? JSONDecoder().decode(KubernetesConfiguration.self, from: result.stdout),
               document.matches(resource, scope: scope) else { throw ConfigurationFailure.read }
@@ -551,7 +692,7 @@ extension WorkbenchModel {
     func saveConfiguration(_ review: ConfigurationReview, resource: KubernetesResource, in scope: KubernetesLookupScope,
                            validate: (() -> Bool)? = nil) async throws -> KubernetesConfiguration {
         guard resource.kind == .configMap || resource.kind == .secret, configurationScopeIsCurrent(scope, validate: validate),
-              review.name == resource.name, review.kind == resource.kind.title, review.namespace == scope.namespace else {
+              review.metadata.name == resource.name, review.kind == resource.kind.title, review.metadata.namespace == scope.namespace else {
             throw ConfigurationFailure.environmentChanged
         }
         let arguments: [String]
@@ -562,7 +703,15 @@ extension WorkbenchModel {
         case .edit: arguments = ["patch", resource.argument, "--type=json", "--patch-file=/dev/stdin", "-o", "json"]
         case .delete: throw ConfigurationFailure.write
         }
-        let output = try await configurationWrite(arguments, input: review.input, in: scope, validate: validate)
+        let output: Data
+        do {
+            output = try await configurationWrite(arguments, input: review.input, in: scope, validate: validate)
+        } catch is ConfigurationPatchRejected {
+            // Kubernetes can hide a failed JSON Patch test behind a generic HTTP 422 message.
+            // Recheck identity without retrieving configuration values or resubmitting the patch.
+            let current = try await readConfigurationMetadata(resource, in: scope, allowMissing: true, validate: validate)
+            throw current == review.metadata ? ConfigurationFailure.write : ConfigurationFailure.conflict
+        }
         guard let document = try? JSONDecoder().decode(KubernetesConfiguration.self, from: output),
               document.matches(resource, scope: scope) else { throw ConfigurationFailure.uncertainWrite }
         return document
@@ -570,34 +719,39 @@ extension WorkbenchModel {
 
     func prepareConfigurationDeletion(_ resource: KubernetesResource, in scope: KubernetesLookupScope)
         async throws -> ConfigurationDeletion {
+        guard let metadata = try await readConfigurationMetadata(resource, in: scope, allowMissing: false) else {
+            throw ConfigurationFailure.read
+        }
+        return ConfigurationDeletion(resource: resource, scope: scope, uid: metadata.uid, resourceVersion: metadata.resourceVersion)
+    }
+
+    private func readConfigurationMetadata(_ resource: KubernetesResource, in scope: KubernetesLookupScope,
+                                           allowMissing: Bool, validate: (() -> Bool)? = nil) async throws -> KubernetesConfiguration.Metadata? {
         try Task.checkCancellation()
         let fields = [".metadata.name", ".metadata.namespace", ".metadata.uid", ".metadata.resourceVersion"]
         let expression = fields.map { "{\($0)}" }.joined(separator: #"{"\n"}"#)
-        guard resource.kind == .configMap || resource.kind == .secret, scope == kubernetesLookupScope,
-              KubernetesConfiguration.validObjectName(resource.name),
-              let command = kubectlCommand(["get", resource.argument, "-o", "jsonpath=" + expression]) else {
+        let arguments = ["get", resource.argument, "-o", "jsonpath=" + expression] + (allowMissing ? ["--ignore-not-found=true"] : [])
+        guard resource.kind == .configMap || resource.kind == .secret, KubernetesConfiguration.validObjectName(resource.name),
+              let command = configurationCommand(arguments, scope: scope, validate: validate) else {
             throw ConfigurationFailure.environmentChanged
         }
         let result = try await CommandRunner.runInMemory(command)
         try Task.checkCancellation()
-        guard scope == kubernetesLookupScope else { throw ConfigurationFailure.environmentChanged }
-        if configurationPermissionDenied(result.errorText) { throw ConfigurationFailure.permission }
+        guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
+        try checkConfigurationRead(result)
+        if allowMissing && result.stdout.isEmpty { return nil }
         let parts = String(decoding: result.stdout, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
-        guard result.succeeded, !result.truncated, parts.count == 4,
-              parts[0] == resource.name, parts[1] == scope.namespace,
+        guard parts.count == 4, parts[0] == resource.name, parts[1] == scope.namespace,
               !parts[2].isEmpty, !parts[3].isEmpty else { throw ConfigurationFailure.read }
-        return ConfigurationDeletion(resource: resource, scope: scope, uid: String(parts[2]), resourceVersion: String(parts[3]))
+        return .init(name: String(parts[0]), namespace: String(parts[1]), uid: String(parts[2]), resourceVersion: String(parts[3]))
     }
 
     func deleteConfiguration(_ deletion: ConfigurationDeletion) async throws {
-        let resource = deletion.resource
         let scope = deletion.scope
-        guard scope == kubernetesLookupScope,
-              KubernetesConfiguration.validObjectName(resource.name) else { throw ConfigurationFailure.environmentChanged }
-        let options = ConfigurationDeleteOptions(preconditions: .init(uid: deletion.uid, resourceVersion: deletion.resourceVersion))
-        let path = try configurationCollectionPath(resource.kind, in: scope) + "/" + resource.name
-        _ = try await configurationWrite(["delete", "--raw", path, "-f", "-"],
-                                         input: JSONEncoder().encode(options), in: scope)
+        guard scope == kubernetesLookupScope, KubernetesConfiguration.validObjectName(scope.namespace),
+              KubernetesConfiguration.validObjectName(deletion.resource.name) else { throw ConfigurationFailure.environmentChanged }
+        let command = try deletion.command()
+        _ = try await configurationWrite(command.arguments, input: command.input, in: scope)
     }
 
     private func configurationCollectionPath(_ kind: KubernetesResourceKind, in scope: KubernetesLookupScope) throws -> String {
@@ -610,7 +764,7 @@ extension WorkbenchModel {
     func verifyConfigurationPatchPermission(_ resource: KubernetesResource, in scope: KubernetesLookupScope,
                                             validate: (() -> Bool)?) async throws {
         guard !isReadOnly(scope.connection) else { throw ConfigurationFailure.readOnly }
-        let args = ["auth", "can-i", "patch", resource.argument, "--quiet"]
+        let args = ["auth", "can-i", "patch", resource.argument]
         guard let command = configurationCommand(args, scope: scope, validate: validate) else {
             throw ConfigurationFailure.environmentChanged
         }
@@ -618,7 +772,12 @@ extension WorkbenchModel {
         try Task.checkCancellation()
         guard configurationScopeIsCurrent(scope, validate: validate) else { throw ConfigurationFailure.environmentChanged }
         guard !isReadOnly(scope.connection) else { throw ConfigurationFailure.readOnly }
-        guard result.succeeded, !result.truncated else { throw ConfigurationFailure.permission }
+        guard !result.timedOut, !result.truncated else { throw ConfigurationFailure.permissionCheckFailed }
+        let answer = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isWhitespace).first
+        if result.succeeded, answer == "yes" { return }
+        if configurationAuthenticationFailed(result.errorText.lowercased()) { throw ConfigurationFailure.authentication }
+        if answer == "no" { throw ConfigurationFailure.permission }
+        throw ConfigurationFailure.permissionCheckFailed
     }
 
     private func configurationScopeIsCurrent(_ scope: KubernetesLookupScope, validate: (() -> Bool)?) -> Bool {
@@ -640,7 +799,7 @@ extension WorkbenchModel {
         }
         let result: CommandResult
         do {
-            result = try await CommandRunner.runInMemory(command, input: input)
+            result = try await CommandRunner.runInMemory(command, input: input, outputLimit: KubernetesConfiguration.responseLimit)
         } catch {
             throw ConfigurationFailure.uncertainWrite
         }
@@ -653,8 +812,14 @@ extension WorkbenchModel {
                 || message.contains("precondition") || message.contains("object has been modified") || message.contains("notfound") {
                 throw ConfigurationFailure.conflict
             }
-            if configurationPermissionDenied(message) { throw ConfigurationFailure.permission }
-            if message.contains("immutable") { throw ConfigurationFailure.immutable }
+            if message.contains("field is immutable") { throw ConfigurationFailure.immutable }
+            if message.contains("denied"), message.contains("admission webhook") || message.contains("validatingadmissionpolicy")
+                || message.contains("validating admission policy") { throw ConfigurationFailure.admissionDenied }
+            if configurationAuthenticationFailed(message) { throw ConfigurationFailure.authentication }
+            if message.contains("forbidden") { throw ConfigurationFailure.permission }
+            if arguments.first == "patch", message.contains("the server rejected our request due to an error in our request") {
+                throw ConfigurationPatchRejected()
+            }
             if message.contains("timeout") || message.contains("timed out") || message.contains("connection reset") {
                 throw ConfigurationFailure.uncertainWrite
             }
@@ -663,7 +828,17 @@ extension WorkbenchModel {
         return result.stdout
     }
 
-    private func configurationPermissionDenied(_ message: String) -> Bool {
-        message.localizedCaseInsensitiveContains("forbidden") || message.localizedCaseInsensitiveContains("unauthorized")
+    private func checkConfigurationRead(_ result: CommandResult) throws {
+        guard !result.timedOut, !result.truncated else { throw ConfigurationFailure.read }
+        guard !result.succeeded else { return }
+        let message = result.errorText.lowercased()
+        if configurationAuthenticationFailed(message) { throw ConfigurationFailure.authentication }
+        if message.contains("forbidden") { throw ConfigurationFailure.permission }
+        throw ConfigurationFailure.read
+    }
+
+    private func configurationAuthenticationFailed(_ message: String) -> Bool {
+        message.contains("unauthorized") || message.contains("must be logged in") || message.contains("provide credentials")
+            || message.contains("expiredtoken") || message.contains("token has expired") || message.contains("getting credentials")
     }
 }

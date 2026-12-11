@@ -118,7 +118,7 @@ enum NodeMaintenance {
                 // Pod eviction cannot carry a Node precondition. Recheck the reviewed Node before every request.
                 try await requireCordonedNode(target)
                 try validate()
-                try await evict(pod.reference, connection: target.connection)
+                try await PodMaintenance.evict(.init(connection: target.connection, resource: pod.reference))
                 accepted += 1
             }
             let clock = ContinuousClock()
@@ -184,16 +184,6 @@ enum NodeMaintenance {
         ]
         try await WorkloadMaintenance.runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]),
                                                input: try JSONSerialization.data(withJSONObject: changes))
-    }
-
-    private static func evict(_ pod: DesktopResourceReference, connection: DesktopConnection) async throws {
-        guard let uid = pod.uid else { throw ResourceMutationFailure.targetChanged }
-        let path = "/api/v1/namespaces/" + pod.namespace + "/pods/" + pod.name + "/eviction"
-        let manifest: [String: Any] = ["apiVersion": "policy/v1", "kind": "Eviction",
-            "metadata": ["name": pod.name, "namespace": pod.namespace], "deleteOptions": ["preconditions": ["uid": uid]]]
-        let target = MaintenanceTarget(connection: connection, resource: pod)
-        try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]),
-                                               input: try JSONSerialization.data(withJSONObject: manifest))
     }
 
     private static func readPods(_ target: MaintenanceTarget) async throws -> [DrainPod] {

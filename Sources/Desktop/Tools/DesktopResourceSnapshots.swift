@@ -2,7 +2,7 @@ import Foundation
 
 struct DesktopResourceSnapshot: Codable, Identifiable, Sendable {
     let id: UUID
-    let scope: DesktopContextKey
+    var scope: DesktopContextKey
     let kind: String
     let name: String
     let namespace: String
@@ -79,7 +79,7 @@ actor DesktopSnapshotStore {
 
     func save(_ yaml: String, connection: DesktopConnection, resource: DesktopResourceReference) throws -> DesktopResourceSnapshot {
         guard let uid = resource.uid, !uid.isEmpty else { throw ResourceMutationFailure.targetChanged }
-        let record = DesktopResourceSnapshot(id: UUID(), scope: DesktopContextKey(connection),
+        let record = DesktopResourceSnapshot(id: UUID(), scope: connection.environmentScope,
             kind: resource.kind.rawValue, name: resource.name, namespace: resource.namespace, uid: uid, date: Date())
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -93,17 +93,31 @@ actor DesktopSnapshotStore {
     }
 
     func list(scope: DesktopContextKey, namespace: DesktopNamespace) throws -> [DesktopResourceSnapshot] {
+        try records().filter { record in
+            record.scope == scope && (record.namespace.isEmpty || namespace.contains(record.namespace))
+        }.sorted { $0.date > $1.date }
+    }
+
+    func migrateScopes(using migration: LegacyContextMigration) throws {
+        for var record in try records() {
+            if let scope = migration.destination(for: record.scope) {
+                record.scope = scope
+                try JSONEncoder().encode(record).write(to: metadataLocation(record.id), options: .atomic)
+            }
+        }
+    }
+
+    private func records() throws -> [DesktopResourceSnapshot] {
         let manager = FileManager.default
         guard manager.fileExists(atPath: directory.path) else { return [] }
         let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
         return entries.compactMap { entry -> DesktopResourceSnapshot? in
             guard let id = UUID(uuidString: entry.lastPathComponent),
-                  let data = try? Data(contentsOf: entry.appendingPathComponent("snapshot.json")),
+                  let data = try? Data(contentsOf: metadataLocation(id)),
                   let record = try? JSONDecoder().decode(DesktopResourceSnapshot.self, from: data),
-                  record.id == id, record.scope == scope,
-                  record.namespace.isEmpty || namespace.contains(record.namespace) else { return nil }
+                  record.id == id else { return nil }
             return record
-        }.sorted { $0.date > $1.date }
+        }
     }
 
     func yaml(for snapshot: DesktopResourceSnapshot, scope: DesktopContextKey) throws -> String {
@@ -113,6 +127,10 @@ actor DesktopSnapshotStore {
 
     private func location(_ id: UUID) -> URL {
         directory.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    private func metadataLocation(_ id: UUID) -> URL {
+        location(id).appendingPathComponent("snapshot.json")
     }
 }
 

@@ -29,9 +29,12 @@ struct DesktopMaintenanceSheet: View {
     @State private var editingPreset = false
     @State private var presetName = ""
     @State private var presetMessage: String?
+    @State private var resolvedRestart: MaintenanceRequest?
 
-    private var target: MaintenanceTarget { request.target }
+    private var target: MaintenanceTarget { resolvedRestart?.target ?? request.target }
     private var action: MaintenanceAction { request.action }
+    private var restartsPodWorkload: Bool { action == .restart && request.target.resource.kind == .pods }
+    private var title: String { restartsPodWorkload ? studioText("重启所属工作负载") : action.title }
     private var forwardTarget: MaintenanceTarget {
         selectedForwardPod.map { MaintenanceTarget(connection: target.connection, resource: $0) } ?? target
     }
@@ -64,10 +67,15 @@ struct DesktopMaintenanceSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(action.title, systemImage: action.preset.icon).font(.headline)
+            Label(title, systemImage: action.preset.icon).font(.headline)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
-            LabeledContent(studioText("资源"), value: target.argument)
+            if restartsPodWorkload {
+                LabeledContent(studioText("Pod"), value: request.target.resource.name)
+                if resolvedRestart != nil { LabeledContent(studioText("所属工作负载"), value: target.argument) }
+            } else {
+                LabeledContent(studioText("资源"), value: target.argument)
+            }
             if current, let authentication = workbench.awsAuthentication(for: target.connection.context) {
                 LabeledContent(authentication.pinnedProfile == nil ? "AWS Profile" : studioText("kubeconfig 固定的 AWS Profile"),
                                value: authentication.label)
@@ -110,7 +118,9 @@ struct DesktopMaintenanceSheet: View {
                 }
                 .disabled(submitting && startingForward == nil)
                 .keyboardShortcut(.cancelAction)
-                Button(action == .forward ? studioText("开始转发") : studioText("确认") + action.title, role: action == .forward ? nil : .destructive) {
+                Button(action == .forward ? studioText("开始转发") :
+                       restartsPodWorkload ? studioText("确认重启工作负载") : studioText("确认") + action.title,
+                       role: action == .forward ? nil : .destructive) {
                     submit()
                 }
                 .buttonStyle(.borderedProminent)
@@ -131,7 +141,20 @@ struct DesktopMaintenanceSheet: View {
     @ViewBuilder private func inputs(_ preview: MaintenancePreview) -> some View {
         switch action {
         case .restart:
-            Text(studioText("更新 Pod 模板的重启时间戳，按工作负载的更新策略重新创建 Pod。"))
+            if let replicas = preview.replicas {
+                LabeledContent(studioText("当前期望副本数"), value: String(replicas))
+            }
+            if let strategy = preview.updateStrategy { LabeledContent(studioText("更新策略"), value: strategy) }
+            if preview.updateStrategy == "OnDelete" {
+                Text(studioText("OnDelete 仅更新模板。手动替换现有 Pod 后，新 Pod 才会使用更新后的模板。"))
+                    .foregroundStyle(.orange)
+            } else {
+                Text(studioText("更新 Pod 模板的重启时间戳，按工作负载的更新策略重新创建 Pod。"))
+            }
+            if preview.updateStrategy == "RollingUpdate", let partition = preview.updatePartition, partition > 0 {
+                Text(studioText("更新分区为 \(partition)，只有序号达到分区值的 Pod 才会自动更新。"))
+                    .foregroundStyle(.orange)
+            }
         case .scale:
             LabeledContent(studioText("当前期望副本数"), value: preview.replicas.map(String.init) ?? studioText("未知"))
             TextField(studioText("目标副本数"), text: $replicas).textFieldStyle(.roundedBorder)
@@ -364,10 +387,20 @@ struct DesktopMaintenanceSheet: View {
     private func load() async {
         guard !Task.isCancelled else { return }
         let generation = attempt
-        let lookup = selectedForwardPod == nil ? request : MaintenanceRequest(action: .forward, target: forwardTarget)
+        var lookup = selectedForwardPod == nil ? request : MaintenanceRequest(action: .forward, target: forwardTarget)
         preview = nil
         error = nil
+        resolvedRestart = nil
         do {
+            if restartsPodWorkload {
+                try validatePodWorkloadScope()
+                let workload = try await PodMaintenance.workload(for: request.target)
+                try Task.checkCancellation()
+                try validatePodWorkloadScope()
+                lookup = .init(action: .restart, target: .init(connection: request.target.connection, resource: workload),
+                               workspaceNamespace: request.workspaceNamespace)
+                resolvedRestart = lookup
+            }
             let result = try await WorkloadMaintenance.prepare(lookup)
             guard !Task.isCancelled, generation == attempt else { return }
             if action == .forward, lookup.target.forwardsThroughWorkload {
@@ -398,7 +431,7 @@ struct DesktopMaintenanceSheet: View {
         } catch {
             guard !Task.isCancelled, generation == attempt else { return }
             self.error = error.localizedDescription
-            workspace.maintenance.record(action.title, target: lookup.target, detail: error.localizedDescription, failed: true)
+            workspace.maintenance.record(title, target: lookup.target, detail: error.localizedDescription, failed: true)
         }
     }
 
@@ -409,14 +442,22 @@ struct DesktopMaintenanceSheet: View {
             return
         }
         let desired = action == .scale ? replicas.trimmed : revision.map(String.init) ?? ""
+        let operation = resolvedRestart ?? request
         submitting = true
         error = nil
         Task {
             do {
                 guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
                 guard current else { throw ResourceMutationFailure.changedScope }
-                try await WorkloadMaintenance.execute(request, preview: preview, value: desired)
-                workspace.maintenance.record(action.title, target: target, detail: success(desired), outcome: .submitted)
+                if restartsPodWorkload {
+                    let workload = try await PodMaintenance.workload(for: request.target)
+                    guard workload == operation.target.resource else { throw ResourceMutationFailure.conflict }
+                    try validatePodWorkloadScope()
+                }
+                try await WorkloadMaintenance.execute(operation, preview: preview, value: desired)
+                let detail = action == .restart && preview.updateStrategy == "OnDelete"
+                    ? studioText("已更新 Pod 模板，等待手动替换现有 Pod。") : success(desired)
+                workspace.maintenance.record(title, target: target, detail: detail, outcome: .submitted)
                 workspace.maintenance.workloadChanged.send(target)
                 workspace.showSessions(.activity)
                 submitting = false
@@ -425,9 +466,15 @@ struct DesktopMaintenanceSheet: View {
                 submitting = false
                 self.preview = nil
                 self.error = error.localizedDescription
-                workspace.maintenance.record(action.title, target: target, detail: error.localizedDescription, failed: true)
+                workspace.maintenance.record(title, target: target, detail: error.localizedDescription,
+                                             outcome: error is WorkloadMaintenance.WriteUnverified ? .attention : .failed)
             }
         }
+    }
+
+    private func validatePodWorkloadScope() throws {
+        guard !workbench.isReadOnly(request.target.connection) else { throw ConfigurationFailure.readOnly }
+        guard current else { throw ResourceMutationFailure.changedScope }
     }
 
     private func startForward(_ ports: ForwardPorts, preview: MaintenancePreview) {
@@ -480,6 +527,157 @@ struct DesktopMaintenanceSheet: View {
         case .rollback: studioText("已提交回滚到 Revision \(desired)")
         case .forward: studioText("已提交端口转发")
         }
+    }
+}
+
+struct DesktopPodRebuildSheet: View {
+    let request: PodRebuildRequest
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: PodMaintenance.RebuildPreview?
+    @State private var problem: String?
+    @State private var progress: String?
+    @State private var submitting = false
+    @State private var accepted = false
+    @State private var unverified = false
+    @State private var attempt = 0
+
+    private var title: String { studioText("重建此 Pod") }
+    private var target: MaintenanceTarget { request.target }
+    private var scopeIsCurrent: Bool {
+        workspace.podRebuild?.id == request.id && workspace.namespace == request.workspaceNamespace
+            && workspace.matches(target.connection, workbench: workbench)
+    }
+    private var canConfirm: Bool {
+        preview != nil && !submitting && !accepted && !unverified && (try? validate()) != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: "arrow.clockwise").font(.headline)
+            LabeledContent("Context", value: target.connection.context.name)
+            LabeledContent("Namespace", value: target.resource.namespace)
+            LabeledContent("Pod", value: target.resource.name)
+            if workbench.isReadOnly(target.connection) {
+                Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock").foregroundStyle(.secondary)
+            } else if !scopeIsCurrent {
+                Text(ResourceMutationFailure.changedScope.localizedDescription).foregroundStyle(.orange)
+            }
+            if let preview {
+                LabeledContent(studioText("所属工作负载"), value: preview.workload.kind.rawValue + "/" + preview.workload.name)
+                LabeledContent(studioText("就绪副本"), value: count(preview.replicas.ready, preview.replicas.desired))
+                if !accepted {
+                    Text(studioText("驱逐此 Pod，由控制器补充副本。"))
+                    if preview.replicas.ready <= 1 {
+                        Text(studioText("当前就绪副本不足两个，驱逐可能中断服务。")).foregroundStyle(.orange)
+                    }
+                }
+            } else if problem == nil {
+                ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
+            }
+            if let progress { Text(progress).accessibilityIdentifier("desktopPodRebuildStatus") }
+            if let problem {
+                Text(problem).foregroundStyle(.red).textSelection(.enabled)
+                    .accessibilityIdentifier("desktopPodRebuildError")
+            }
+            HStack {
+                if problem != nil, !accepted, !unverified {
+                    Button(studioText("重新读取并核对")) { attempt += 1 }
+                        .disabled(submitting || (try? validate()) == nil)
+                }
+                Spacer()
+                if submitting { ProgressView().controlSize(.small) }
+                Button(accepted || unverified ? studioText("关闭") : studioText("取消")) { dismiss() }
+                    .keyboardShortcut(.cancelAction).disabled(submitting)
+                if !accepted && !unverified {
+                    Button(studioText("确认重建"), role: .destructive) { submit() }
+                        .buttonStyle(.borderedProminent).disabled(!canConfirm)
+                        .accessibilityIdentifier("desktopPodRebuildConfirm")
+                }
+            }
+        }
+        .padding(20).frame(width: 470)
+        .interactiveDismissDisabled(submitting)
+        .task(id: attempt) { await load() }
+    }
+
+    private func count(_ current: Int, _ desired: Int?) -> String {
+        desired.map { "\(current)/\($0)" } ?? String(current)
+    }
+
+    private func validate() throws {
+        guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
+        guard scopeIsCurrent else { throw ResourceMutationFailure.changedScope }
+    }
+
+    private func load() async {
+        preview = nil
+        problem = nil
+        do {
+            try validate()
+            let result = try await PodMaintenance.prepare(request)
+            try Task.checkCancellation()
+            try validate()
+            preview = result
+        } catch {
+            if !Task.isCancelled { problem = error.localizedDescription }
+        }
+    }
+
+    private func submit() {
+        guard let preview, canConfirm else { return }
+        submitting = true
+        Task {
+            do {
+                try await PodMaintenance.rebuild(request, preview: preview, validate: validate)
+                let detail = studioText("驱逐已接受，等待旧 Pod 终止。")
+                progress = detail
+                accepted = true
+                workspace.maintenance.record(title, target: target, detail: detail, outcome: .submitted)
+                workspace.maintenance.workloadChanged.send(target)
+                if scopeIsCurrent { workspace.showSessions(.activity) }
+            } catch {
+                self.preview = nil
+                problem = error.localizedDescription
+                unverified = error is WorkloadMaintenance.WriteUnverified
+                workspace.maintenance.record(title, target: target, detail: error.localizedDescription,
+                                             outcome: unverified ? .attention : .failed)
+                if unverified { workspace.maintenance.workloadChanged.send(target) }
+            }
+            submitting = false
+            if accepted { await monitor(preview) }
+        }
+    }
+
+    private func monitor(_ preview: PodMaintenance.RebuildPreview) async {
+        let waiting = studioText("旧 Pod 已终止，等待副本就绪。")
+        let detail: String
+        let outcome: MaintenanceRecord.Outcome
+        do {
+            let replicas = try await PodMaintenance.waitForRecovery(request, preview: preview) { progress = waiting }
+            try Task.checkCancellation()
+            if preview.workload.kind == .statefulsets, replicas != nil {
+                detail = studioText("同名替代 Pod 已就绪。")
+                outcome = .succeeded
+            } else if let replicas {
+                let availability = count(replicas.available, replicas.desired)
+                detail = studioText("旧 Pod 已终止，工作负载可用副本为 \(availability)。")
+                outcome = .succeeded
+            } else {
+                detail = progress == waiting ? studioText("旧 Pod 已终止，仍在等待副本就绪。")
+                    : studioText("驱逐已接受，仍在等待旧 Pod 终止。")
+                outcome = .attention
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            detail = studioText("驱逐已接受，暂时无法核实恢复状态。")
+            problem = error.localizedDescription
+            outcome = .attention
+        }
+        progress = detail
+        workspace.maintenance.record(title, target: target, detail: detail, outcome: outcome)
+        workspace.maintenance.workloadChanged.send(target)
     }
 }
 

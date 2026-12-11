@@ -323,6 +323,7 @@ final class CommandLogProcess: @unchecked Sendable {
         var stderr = ""
         var truncated = false
         var status: Int32?
+        var archiveError: String?
     }
 
     private struct Buffer {
@@ -401,12 +402,16 @@ final class CommandLogProcess: @unchecked Sendable {
     private let lock = NSLock()
     private var stdout = Buffer(limit: 512 * 1024)
     private var stdoutReplay: ReplayFilter?
+    private let archiveOutput: (@Sendable (Data) throws -> Void)?
+    private var archiveError: String?
     private var stderr = Buffer(limit: 64 * 1024)
     private var status: Int32?
     private var stopped = false
     private var revision = 0
 
-    init(_ command: Command, recordsHistory: Bool = false, removingReplayOf retainedOutput: String = "") throws {
+    init(_ command: Command, recordsHistory: Bool = false, removingReplayOf retainedOutput: String = "",
+         archiveOutput: (@Sendable (Data) throws -> Void)? = nil) throws {
+        self.archiveOutput = archiveOutput
         let recording = recordsHistory ? CommandHistory.Recording(command.history) : nil
         stdoutReplay = ReplayFilter(retainedOutput)
         process = CommandRunner.makeProcess(command)
@@ -456,13 +461,13 @@ final class CommandLogProcess: @unchecked Sendable {
 
     func snapshot(after previousRevision: Int) -> (Int, Snapshot)? {
         let state = lock.withLock {
-            previousRevision == revision ? nil : (revision, stdout, stderr, status)
+            previousRevision == revision ? nil : (revision, stdout, stderr, status, archiveError)
         }
-        guard let (revision, stdout, stderr, status) = state else { return nil }
+        guard let (revision, stdout, stderr, status, archiveError) = state else { return nil }
         return (revision, Snapshot(stdout: String(decoding: stdout.bytes, as: UTF8.self),
                                    stdoutOffset: stdout.discardedBytes,
                                    stderr: String(decoding: stderr.bytes, as: UTF8.self),
-                                   truncated: stdout.truncated || stderr.truncated, status: status))
+                                   truncated: stdout.truncated || stderr.truncated, status: status, archiveError: archiveError))
     }
 
     func stop() {
@@ -493,14 +498,14 @@ final class CommandLogProcess: @unchecked Sendable {
             lock.withLock {
                 if chunk.isEmpty {
                     if !isError, let remainder = stdoutReplay?.pending, !remainder.isEmpty {
-                        stdout.append(remainder)
+                        appendLogOutput(remainder)
                         revision += 1
                     }
                 } else {
                     if isError { stderr.append(chunk) }
                     else {
                         let filtered = stdoutReplay?.filter(chunk) ?? chunk
-                        stdout.append(filtered)
+                        appendLogOutput(filtered)
                     }
                     revision += 1
                 }
@@ -508,9 +513,22 @@ final class CommandLogProcess: @unchecked Sendable {
             if chunk.isEmpty { return }
         }
     }
+
+    private func appendLogOutput(_ data: Data) {
+        guard !data.isEmpty else { return }
+        stdout.append(data)
+        if archiveError == nil {
+            do { try archiveOutput?(data) }
+            catch { archiveError = error.localizedDescription }
+        }
+    }
 }
 
 enum Shell {
+    static func pipeJSON(_ data: Data, to command: String) -> String {
+        "printf '%s\\n' " + quote(String(decoding: data, as: UTF8.self)) + " | " + command
+    }
+
     static func quote(_ value: String) -> String {
         if !value.isEmpty && value.utf8.allSatisfy({
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)

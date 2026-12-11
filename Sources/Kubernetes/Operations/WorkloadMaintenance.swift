@@ -103,6 +103,8 @@ struct MaintenancePreview: Sendable {
     let templateMetadata: Data?
     let deploymentAnnotations: [String: String]
     let forwardPorts: [ForwardPortOption]
+    let updateStrategy: String?
+    let updatePartition: Int?
 
     var availableForwardPorts: [ForwardPortOption] { forwardPorts.filter { !$0.hasConflictingTarget } }
     var namedPorts: [String] { Set(availableForwardPorts.compactMap(\.name)).sorted() }
@@ -141,6 +143,9 @@ enum WorkloadMaintenance {
         guard let uid = metadata["uid"] as? String, !uid.isEmpty,
               let version = metadata["resourceVersion"] as? String, !version.isEmpty else {
             throw DesktopReadError(studioText("资源缺少 UID 或版本，无法确认操作目标。"))
+        }
+        if request.action == .restart, metadata["deletionTimestamp"] != nil {
+            throw DesktopReadError(studioText("工作负载正在删除。"))
         }
         if target.resource.kind == .deployments, request.action == .restart || request.action == .rollback,
            spec["paused"] as? Bool == true {
@@ -186,11 +191,17 @@ enum WorkloadMaintenance {
             let state = fields(object["status"])
             currentRevision = revisions.first { $0.title == state["updateRevision"] as? String }?.id
         }
+        let strategy = fields(spec[target.resource.kind == .deployments ? "strategy" : "updateStrategy"])
+        if request.action == .restart, target.resource.kind == .daemonsets {
+            replicas = fields(object["status"])["desiredNumberScheduled"] as? Int
+        }
         return MaintenancePreview(requestID: request.id, uid: uid, version: version, replicas: replicas,
                                   currentRevision: currentRevision, revisions: revisions,
                                   templateMetadata: try templateMetadata.map { try JSONSerialization.data(withJSONObject: $0) },
                                   deploymentAnnotations: annotations,
-                                  forwardPorts: request.action == .forward ? forwardPorts(for: target.resource.kind, spec: spec) : [])
+                                  forwardPorts: request.action == .forward ? forwardPorts(for: target.resource.kind, spec: spec) : [],
+                                  updateStrategy: strategy["type"] as? String,
+                                  updatePartition: target.resource.kind == .statefulsets ? fields(strategy["rollingUpdate"])["partition"] as? Int : nil)
     }
 
     private static func forwardPorts(for kind: DesktopResourceKind, spec: [String: Any]) -> [ForwardPortOption] {
@@ -298,7 +309,7 @@ enum WorkloadMaintenance {
         }
     }
 
-    private static func readObject(_ target: MaintenanceTarget) async throws -> [String: Any] {
+    static func readObject(_ target: MaintenanceTarget) async throws -> [String: Any] {
         let data = try await DesktopResourceReader.read(target.command(["get", target.argument, "-o", "json"]))
         let object = fields(try JSONSerialization.jsonObject(with: data))
         let metadata = fields(object["metadata"])
@@ -405,7 +416,8 @@ enum WorkloadMaintenance {
             ["op": "test", "path": "/metadata/uid", "value": preview.uid],
             ["op": "test", "path": "/metadata/resourceVersion", "value": preview.version]
         ]
-        let data = try JSONSerialization.data(withJSONObject: preconditions + changes)
+        // kubectl parses a JSON Patch array through its YAML decoder, which rejects escaped slashes.
+        let data = try JSONSerialization.data(withJSONObject: preconditions + changes, options: .withoutEscapingSlashes)
         try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]), input: data)
     }
 

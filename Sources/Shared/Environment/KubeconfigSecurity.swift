@@ -13,14 +13,26 @@ struct KubeconfigTrustRequest: Equatable, Identifiable, Sendable {
 }
 
 struct KubeconfigScan: Sendable {
+    struct SourceDefinitions: Sendable {
+        var contexts: Set<Data> = []
+        var clusters: Set<Data> = []
+        var users: Set<Data> = []
+    }
+
     struct Candidate: Sendable {
         let contents: Data
         let policyTarget: String
         let trust: KubeconfigTrustRequest?
+        let preferenceScope: DesktopContextKey
+        let sources: Set<String>
+        let clusterSource: String
+        let userSource: String?
     }
 
     let config: KubernetesConfig
     let candidates: [String: Candidate]
+    let sources: [String]
+    let definitionsBySource: [String: SourceDefinitions]
 
     private enum Failure: Error { case unreadable, invalid, tooLarge }
 
@@ -29,12 +41,10 @@ struct KubeconfigScan: Sendable {
         let defaultPath = tools.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 }
             .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(".kube/config").path }
             ?? EnvironmentFiles.defaultKubeconfig
-        let paths = (tools.kubeconfig ?? defaultPath).split(separator: ":")
-        var seen = Set<String>()
+        let paths = sourcePaths(tools.kubeconfig ?? defaultPath)
         for path in paths {
             try Task.checkCancellation()
-            let source = URL(fileURLWithPath: String(path)).standardizedFileURL
-            guard seen.insert(source.path).inserted else { continue }
+            let source = URL(fileURLWithPath: path)
             var environment = tools.environment
             environment["KUBECONFIG"] = source.path
             // config view resolves the kubeconfig data model without authenticating to a cluster.
@@ -51,7 +61,14 @@ struct KubeconfigScan: Sendable {
             try entries.append(document, source: source)
         }
         try Task.checkCancellation()
-        return try entries.scan()
+        return try entries.scan(sources: paths)
+    }
+
+    static func sourcePaths(_ kubeconfig: String) -> [String] {
+        var seen = Set<String>()
+        return kubeconfig.split(separator: ":")
+            .map { URL(fileURLWithPath: String($0)).standardizedFileURL.path }
+            .filter { seen.insert($0).inserted }
     }
 
     private typealias JSON = [String: Any]
@@ -69,22 +86,26 @@ struct KubeconfigScan: Sendable {
         private var contexts: [Data: Entry] = [:]
         private var clusters: [Data: Entry] = [:]
         private var users: [Data: Entry] = [:]
+        private var definitionsBySource: [String: SourceDefinitions] = [:]
 
         mutating func append(_ document: JSON, source: URL) throws {
             if currentContext == nil, let current = document["current-context"] as? String, !current.isEmpty {
                 currentContext = current
             }
-            try Self.merge(document["contexts"], key: "context", source: source, into: &contexts)
-            try Self.merge(document["clusters"], key: "cluster", source: source, into: &clusters)
-            try Self.merge(document["users"], key: "user", source: source, into: &users)
+            let contextNames = try Self.merge(document["contexts"], key: "context", source: source, into: &contexts)
+            let clusterNames = try Self.merge(document["clusters"], key: "cluster", source: source, into: &clusters)
+            let userNames = try Self.merge(document["users"], key: "user", source: source, into: &users)
+            definitionsBySource[source.path] = .init(contexts: contextNames, clusters: clusterNames, users: userNames)
         }
 
-        private static func merge(_ value: Any?, key: String, source: URL, into entries: inout [Data: Entry]) throws {
-            guard let value, !(value is NSNull) else { return }
+        private static func merge(_ value: Any?, key: String, source: URL, into entries: inout [Data: Entry]) throws -> Set<Data> {
+            guard let value, !(value is NSNull) else { return [] }
             guard let rows = value as? [JSON] else { throw Failure.invalid }
+            var names: Set<Data> = []
             for row in rows {
                 guard let name = row["name"] as? String, var fields = row[key] as? JSON else { throw Failure.invalid }
                 let lookup = Data(name.utf8)
+                names.insert(lookup)
                 // Kubernetes uses the first file defining a named object, including when fields are missing.
                 guard entries[lookup] == nil else { continue }
                 if key == "context", fields["user"] == nil {
@@ -102,15 +123,16 @@ struct KubeconfigScan: Sendable {
                 }
                 entries[lookup] = Entry(name: name, fields: fields, source: source.path)
             }
+            return names
         }
 
-        func scan() throws -> KubeconfigScan {
+        func scan(sources: [String]) throws -> KubeconfigScan {
             // Swift string equality canonicalizes Unicode; client-go compares the original bytes.
             // Ambiguous context labels cannot safely be offered as a single selection in the UI.
             guard [contexts, clusters, users].allSatisfy({
                 Set($0.values.map(\.name)).count == $0.count
             }) else { throw Failure.invalid }
-            let config = try JSONDecoder().decode(KubernetesConfig.self, from: data(Self.document(
+            var config = try JSONDecoder().decode(KubernetesConfig.self, from: data(Self.document(
                 contexts: contexts.values.sorted { $0.name < $1.name },
                 clusters: Array(clusters.values), users: Array(users.values), currentContext: currentContext
             )))
@@ -128,10 +150,18 @@ struct KubeconfigScan: Sendable {
                     "context": context.name, "cluster": clusterName, "user": userName,
                     "transport": cluster.fields.filter { $0.key != "extensions" },
                 ]
+                let definitionSources: JSON = ["cluster": cluster.source, "user": user?.source ?? ""]
+                let preferenceScope = DesktopContextKey(kubeconfig: context.source, context: context.name,
+                    cluster: clusterName, user: userName, definitionSources: try digest(definitionSources),
+                    preferenceTarget: try digest(["server": server]))
                 candidates[context.name] = Candidate(contents: try data(config), policyTarget: try digest(policyFields),
-                    trust: try Self.trust(context: context, cluster: cluster, user: user))
+                    trust: try Self.trust(context: context, cluster: cluster, user: user),
+                    preferenceScope: preferenceScope,
+                    sources: Set([context.source, cluster.source, user?.source].compactMap { $0 }),
+                    clusterSource: cluster.source, userSource: user?.source)
             }
-            return KubeconfigScan(config: config, candidates: candidates)
+            config.preferenceScopes = candidates.mapValues(\.preferenceScope)
+            return KubeconfigScan(config: config, candidates: candidates, sources: sources, definitionsBySource: definitionsBySource)
         }
 
         private static func document(contexts: [Entry], clusters: [Entry], users: [Entry], currentContext: String?) -> JSON {

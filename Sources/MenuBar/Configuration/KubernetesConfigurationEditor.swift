@@ -22,6 +22,7 @@ struct KubernetesConfigurationEditor: View {
     @State private var revealed: Set<UUID> = []
     @State private var loading = true
     @State private var saving = false
+    @State private var needsReload = false
     @State private var failure: String?
     @State private var mode = Mode.form
     @State private var yaml = ""
@@ -167,6 +168,11 @@ struct KubernetesConfigurationEditor: View {
                         .disabled(saving)
                 }
                 Spacer()
+                if let command = deletion.terminalCommand() {
+                    Button(studioText("复制删除命令")) { model.copy(command) }
+                        .disabled(saving || failure != nil || !canWrite || scope != model.kubernetesLookupScope)
+                        .accessibilityIdentifier("configurationCopyDeletionCommand")
+                }
                 primaryAction(studioText("确认删除"), destructive: true) { Task { await delete(deletion) } }
                     .disabled(saving || failure != nil || !canWrite)
             }
@@ -204,7 +210,7 @@ struct KubernetesConfigurationEditor: View {
             Spacer()
             if parsingYAML { ProgressView().controlSize(.small) }
             primaryAction(studioText("预览改动")) { Task { await prepareReview(document) } }
-                .disabled(locked || parsingYAML)
+                .disabled(locked || parsingYAML || needsReload)
         }
 
         if mode == .form {
@@ -212,11 +218,13 @@ struct KubernetesConfigurationEditor: View {
         } else {
             yamlFields(document, locked: locked)
         }
-        if failure != nil {
-            Button(studioText("放弃草稿并重新读取")) { Task { await load() } }
-                .buttonStyle(.borderless)
-                .disabled(parsingYAML)
-        }
+        if failure != nil || needsReload { reloadDraftButton }
+    }
+
+    private var reloadDraftButton: some View {
+        Button(studioText("放弃草稿并重新读取")) { Task { await load() } }
+            .buttonStyle(.borderless)
+            .disabled(saving || parsingYAML || loading)
     }
 
     @ViewBuilder
@@ -335,8 +343,16 @@ struct KubernetesConfigurationEditor: View {
             HStack {
                 Button(studioText("继续编辑"), action: navigateBack)
                     .disabled(saving)
+                if needsReload { reloadDraftButton }
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
+                if let command = review.terminalCommand(in: scope) {
+                    Button(studioText(isSecret ? "复制命令模板" : "复制修改命令")) { model.copy(command) }
+                        .disabled(saving || failure != nil || !canWrite || scope.connection != model.connection(for: scope.context))
+                        .help(studioText(isSecret && review.changes.contains(where: { $0.operation != .remove })
+                                         ? "替换模板中的文件路径。运行模板需要 Python 3。" : "复制命令"))
+                        .accessibilityIdentifier("configurationCopyPatchCommand")
+                }
                 primaryAction(operation == .create ? studioText("确认新建") : studioText("确认保存")) { Task { await save(review) } }
                     .disabled(saving || failure != nil || !canWrite)
             }
@@ -416,7 +432,7 @@ struct KubernetesConfigurationEditor: View {
     }
 
     @MainActor private func prepareReview(_ document: KubernetesConfiguration) async {
-        guard !parsingYAML, canWrite else { return }
+        guard !parsingYAML, !needsReload, canWrite else { return }
         let source = yaml
         parsingYAML = mode == .yaml
         yamlIssue = nil
@@ -438,6 +454,7 @@ struct KubernetesConfigurationEditor: View {
 
     @MainActor private func load() async {
         loading = true
+        needsReload = false
         failure = nil
         document = nil
         deletion = nil
@@ -474,7 +491,7 @@ struct KubernetesConfigurationEditor: View {
     }
 
     @MainActor private func save(_ review: ConfigurationReview) async {
-        guard !saving, failure == nil, canWrite else { return }
+        guard !saving, !needsReload, failure == nil, canWrite else { return }
         saving = true
         defer { saving = false }
         do {
@@ -482,7 +499,9 @@ struct KubernetesConfigurationEditor: View {
             hideValues()
             onCompleted()
         } catch {
-            failure = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.uncertainWrite.errorDescription
+            let reason = (error as? ConfigurationFailure) ?? .uncertainWrite
+            needsReload = operation == .edit && (reason == .conflict || reason == .uncertainWrite)
+            failure = reason.errorDescription
             hideValues()
         }
     }

@@ -2,7 +2,7 @@ import Foundation
 
 struct DesktopForwardPreset: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
-    let scope: DesktopContextKey
+    var scope: DesktopContextKey
     let kind: String
     let resource: String
     let namespace: String
@@ -13,7 +13,7 @@ struct DesktopForwardPreset: Codable, Identifiable, Equatable, Sendable {
 
     init(id: UUID = UUID(), target: MaintenanceTarget, title: String, ports: ForwardPorts) {
         self.id = id
-        scope = DesktopContextKey(target.connection)
+        scope = target.connection.environmentScope
         kind = target.resource.kind.rawValue
         resource = target.resource.name
         namespace = target.resource.namespace
@@ -24,7 +24,7 @@ struct DesktopForwardPreset: Codable, Identifiable, Equatable, Sendable {
     }
 
     func matches(_ target: MaintenanceTarget) -> Bool {
-        scope == DesktopContextKey(target.connection) && namespace == target.resource.namespace
+        scope == target.connection.environmentScope && namespace == target.resource.namespace
             && kind == target.resource.kind.rawValue && resource == target.resource.name
     }
 }

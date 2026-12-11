@@ -869,9 +869,13 @@ enum WorkspaceP2Regression {
                   "consumers join the exact initial Watch LIST and inherit its subsequent updates")
 
         try await fixture.changeConnection(to: "shared-inventory", user: "other-inventory-user", in: workspace)
+        try check(workspace.connection == nil, "a changed user requires explicit Context selection")
+        try fixture.selectContext(in: workspace)
         let newConnection = try require(workspace.connection, "new inventory identity")
         try check(workspace.cachedResources(.pods, in: newConnection, namespace: namespace) == nil
                   && workspace.cachedPodMetrics(in: newConnection, namespace: namespace) == nil, "changing identity drops all shared snapshots")
+        try await fixture.changeConnection(to: "shared-inventory", in: workspace)
+        try fixture.selectContext(in: workspace)
         print("PASS shared inventories, inspector projections, manual refresh, scope, and sensitive-field exclusion")
     }
 
@@ -939,6 +943,8 @@ enum WorkspaceP2Regression {
         await filteredLoad.value
 
         try await fixture.changeConnection(to: "list-cache", user: "another-identity", in: workspace)
+        try check(workspace.connection == nil, "a replacement identity does not reconnect the open workspace")
+        try fixture.selectContext(in: workspace)
         let identityRequest = try require(workspace.request, "different identity list request")
         try check(identityRequest.connection != filteredRequest.connection, "the same server uses a different connection for a different identity")
         try fixture.delayNextList()
@@ -1234,7 +1240,7 @@ enum WorkspaceP2Regression {
     private static func verifyConnectionChange(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
         try await fixture.changeConnection(to: "old", in: workspace)
         let oldConnection = try require(workspace.connection, "initial workspace connection")
-        let contextScope = DesktopContextKey(oldConnection)
+        let contextScope = oldConnection.environmentScope
         try check(workspace.setNamespace(.named("qa")), "select fixture namespace")
         let owner = DesktopResourceReference(kind: .statefulsets, name: "worker", namespace: "qa", uid: "old-owner")
         try fixture.writePods([pod("web", uid: "old-web", version: "1", phase: "Running", owner: "old-owner")])
@@ -1255,8 +1261,9 @@ enum WorkspaceP2Regression {
         try await fixture.waitForDelayedList()
         try await fixture.changeConnection(to: "new", in: workspace)
         let newConnection = try require(workspace.connection, "replacement workspace connection")
-        try check(newConnection != oldConnection && DesktopContextKey(newConnection) == contextScope,
-                  "endpoint replacement keeps the same workspace context key")
+        try check(newConnection != oldConnection && newConnection.environmentScope != contextScope
+                  && newConnection.environmentScope.usesSameDefinitions(as: contextScope),
+                  "an endpoint replacement preserves definition sources but has a distinct persistence scope")
         try check(workspace.relatedOwner == nil && workspace.request?.owner == nil && workspace.rows.isEmpty
                   && workspace.foundInspection == nil && workspace.terminalAction == nil && workspace.revision != staleRevision,
                   "an endpoint replacement clears old connection-derived state")
@@ -1283,7 +1290,7 @@ enum WorkspaceP2Regression {
     private static func verifyScopeAppearance(_ workspace: DesktopWorkspace, fixture: Fixture) throws {
         let model = fixture.model
         let context = try require(model.activeContext, "active context for appearance settings")
-        let scope = DesktopContextKey(try require(workspace.connection, "connected appearance scope"))
+        let scope = try require(workspace.connection, "connected appearance scope").environmentScope
         let otherKubeconfig = DesktopContextKey(context, kubeconfig: "/other/kubeconfig")
         let files = EnvironmentFiles(directory: fixture.directory.appendingPathComponent("settings"))
         let oldPreferences = try files.load()
@@ -1340,11 +1347,11 @@ enum WorkspaceP2Regression {
                   && model.preferences.namespaceAlias(for: "payments", in: scope) == "Payments"
                   && model.preferences.contextAlias(for: scope) != "Unsaved",
                   "an invalid default namespace cannot partially save the environment draft")
-        let workbenchDefault = model.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig)
-        let preview = model.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig,
+        let workbenchDefault = model.preferences.workspaceNamespace(for: context, scope: scope)
+        let preview = model.preferences.workspaceNamespace(for: context, scope: scope,
                                                           defaultUpdate: .set("payments"))
         try check(preview.name == "payments" && preview.source == .environment
-                  && model.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig).name == workbenchDefault.name,
+                  && model.preferences.workspaceNamespace(for: context, scope: scope).name == workbenchDefault.name,
                   "preview resolves a staged default without changing live preferences")
         try check(model.saveContextSettings(displayName: "Production", readOnly: nil, appearance: contextAppearance,
                                             defaultNamespace: .set("payments"), namespaceChanges: [
@@ -1353,7 +1360,7 @@ enum WorkspaceP2Regression {
                                             ], for: scope), "save the combined environment draft")
         let combined = try files.load()
         try check(combined.contextAlias(for: scope) == "Production"
-                  && combined.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig).name == "payments"
+                  && combined.workspaceNamespace(for: context, scope: scope).name == "payments"
                   && combined.namespaceAlias(for: "payments", in: scope) == "Payments Core"
                   && combined.namespaceAppearance(for: "payments", in: scope) == .init(color: .green, icon: .code)
                   && combined.contextSettings?[scope]?.configuredNamespaces == ["manual"],
@@ -1532,6 +1539,9 @@ enum WorkspaceP2Regression {
             let review = try draft.review(entries, operation: .create, secretType: type)
             let result = try await model.saveConfiguration(kind == .secrets ? review.hidingSecretValues() : review,
                                                            resource: resource, in: scope, validate: { workspace.configurationIsCurrent(edit) })
+            let retrieved = try await model.loadConfiguration(resource, in: scope, validate: { workspace.configurationIsCurrent(edit) })
+            try check(retrieved.metadata.uid == result.metadata.uid && retrieved.data == result.data && retrieved.binaryData == result.binaryData,
+                      "Configuration read preserves the API response, including large escaped values")
             let target = DesktopResourceReference(kind: kind, name: name, namespace: namespace, uid: result.metadata.uid)
             let revision = workspace.revision
             workspace.completeConfiguration(edit, reference: target, key: entries.first?.configurationKey,
@@ -1554,9 +1564,13 @@ enum WorkspaceP2Regression {
         ])
         try check(workspace.rows.contains { $0.name == "config" && $0.namespace == "qa" && $0.configurationKeyCount == 0 },
                   "the same name in another namespace retains its own zero count")
+        try await create(.configmaps, name: "escaped-config", namespace: "ops", entries: [
+            .init(section: .data, format: .text, key: "document.html", value: String(repeating: "<", count: 400 * 1024))
+        ])
         try await create(.secrets, name: "credentials", namespace: "qa", entries: [
             .init(section: .data, format: .text, key: "token", value: "synthetic-test-value")
         ])
+        try await verifyOpaqueSecretSaving(workspace, model: model, context: context, directory: directory)
         let certificateURL = directory.appendingPathComponent("ingress.crt")
         let keyURL = directory.appendingPathComponent("ingress.key")
         let generated = try await CommandRunner.runInMemory(.init(executable: "/usr/bin/openssl", arguments: [
@@ -1572,6 +1586,79 @@ enum WorkspaceP2Regression {
             .init(section: .data, format: .base64, key: "tls.key", value: key.base64EncodedString())
         ])
         print("PASS desktop ConfigMap, Opaque Secret, and TLS Secret create, refresh, select by UID and count keys")
+    }
+
+    private static func verifyOpaqueSecretSaving(_ workspace: DesktopWorkspace, model: WorkbenchModel,
+                                                 context: KubernetesContext, directory: URL) async throws {
+        let row = try require(workspace.selectedRow, "Opaque Secret row after creation")
+        workspace.presentConfiguration(row, action: .addKey)
+        let edit = try require(workspace.configurationEdit, "Opaque Secret edit scope")
+        let scope = try require(model.lookupScope(for: context, namespace: row.namespace), "Opaque Secret namespace")
+        let resource = KubernetesResource(kind: .secret, name: row.name)
+        let isCurrent = { workspace.configurationIsCurrent(edit) }
+        let control = directory.appendingPathComponent("p3-control.json")
+        defer {
+            workspace.configurationEdit = nil
+            try? FileManager.default.removeItem(at: control)
+        }
+
+        func save(_ review: ConfigurationReview) async throws -> KubernetesConfiguration {
+            try await model.saveConfiguration(review.hidingSecretValues(), resource: resource, in: scope, validate: isCurrent)
+        }
+
+        func expectFailure(_ review: ConfigurationReview, _ expected: ConfigurationFailure) async throws {
+            do {
+                _ = try await save(review)
+                throw Failure(message: "Expected Secret save to fail with \(expected.localizedDescription)")
+            } catch let actual as ConfigurationFailure {
+                try check(actual.localizedDescription == expected.localizedDescription, "Secret save reports the specific failure category")
+            }
+        }
+
+        try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
+        for (rejection, expected) in [("connection", ConfigurationFailure.permissionCheckFailed),
+                                      ("authentication", .authentication), ("permission", .permission)] {
+            try JSONEncoder().encode(["configuration_can_i_rejection": rejection]).write(to: control)
+            do {
+                try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
+                throw Failure(message: "Expected Secret permission check to fail")
+            } catch let actual as ConfigurationFailure {
+                try check(actual.localizedDescription == expected.localizedDescription,
+                          "Secret permission checks distinguish CLI and authorization failures")
+            }
+        }
+        try FileManager.default.removeItem(at: control)
+        let first = try await model.loadConfiguration(resource, in: scope, validate: isCurrent)
+        let extra = ConfigurationEntry(section: .data, format: .text, key: "extra", value: "synthetic-extra")
+        let added = try await save(first.reviewEntry(extra, replacing: nil))
+        try check(added.data?[extra.key] == Data(extra.value.utf8).base64EncodedString() && added.data?["token"] == first.data?["token"],
+                  "Secret add round-trips the new value and retains the other key")
+
+        var draft = added.entries
+        let tokenIndex = try require(draft.firstIndex { $0.key == "token" }, "existing token key")
+        draft[tokenIndex].value = "synthetic-replacement"
+        let modified = try await save(added.review(draft))
+        let stale = try added.reviewRemoving(extra.configurationKey)
+        try await expectFailure(stale, .conflict)
+        let afterConflict = try await model.loadConfiguration(resource, in: scope, validate: isCurrent)
+        try check(afterConflict.data == modified.data && afterConflict.metadata.resourceVersion == modified.metadata.resourceVersion,
+                  "An ambiguous stale rejection leaves Secret data and version intact")
+
+        let removal = try modified.reviewRemoving(extra.configurationKey)
+        for (rejection, expected) in [("ambiguous", ConfigurationFailure.write), ("authentication", .authentication),
+                                      ("admission", .admissionDenied), ("immutable", .immutable)] {
+            try JSONEncoder().encode(["configuration_patch_rejection": rejection]).write(to: control)
+            try await expectFailure(removal, expected)
+        }
+        try FileManager.default.removeItem(at: control)
+        let removed = try await save(removal)
+        try check(removed.data == ["token": Data("synthetic-replacement".utf8).base64EncodedString()],
+                  "A fresh Secret removal deletes only the reviewed key")
+
+        let log = try String(contentsOf: directory.appendingPathComponent("p3-audit.jsonl"), encoding: .utf8)
+        let metadataRequests = log.split(separator: "\n").filter { $0.contains("configuration-metadata") }
+        try check(metadataRequests.count == 2, "Only generic patch rejections trigger identity-only reads")
+        print("PASS Opaque Secret key saves and stale, admission, authentication, and immutable rejection handling")
     }
 
     private static func verifyBatchWorkloads(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
@@ -2589,11 +2676,16 @@ enum WorkspaceP2Regression {
                        "clusters": [["name": "fixture", "cluster": ["server": "https://\(endpoint).example.invalid"]]]],
                       to: "kubeconfig.json")
             await model.refresh()
-            if contextName != "fixture", let context = model.contexts.first(where: { $0.name == contextName }) {
-                workspace.setContext(context, workbench: model)
+            if contextName != "fixture" {
+                try selectContext(in: workspace, named: contextName)
             } else {
                 workspace.synchronize(with: model)
             }
+        }
+
+        func selectContext(in workspace: DesktopWorkspace, named name: String = "fixture") throws {
+            let context = try require(model.contexts.first { $0.name == name }, "Context \(name)")
+            workspace.setContext(context, workbench: model)
         }
 
         func writePulseNodes(_ nodes: [[String: Any]]) throws { try write(["items": nodes], to: "nodes.json") }

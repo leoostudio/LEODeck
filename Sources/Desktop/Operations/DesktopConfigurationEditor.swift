@@ -48,7 +48,7 @@ struct DesktopConfigurationValueSheet: View {
 
     private var appearance: DesktopConfigurationAppearance {
         .init(palette: .init(scheme: scheme),
-              namespace: model.preferences.namespaceAppearance(for: edit.reference?.namespace, in: DesktopContextKey(edit.connection)),
+              namespace: model.preferences.namespaceAppearance(for: edit.reference?.namespace, in: edit.connection.environmentScope),
               isSecret: false)
     }
 
@@ -154,11 +154,15 @@ struct DesktopConfigurationEditor: View {
         let name = edit.reference?.namespace ?? namespace.trimmed
         return .init(palette: palette,
                      namespace: model.preferences.namespaceAppearance(for: name.isEmpty ? nil : name,
-                                                                       in: DesktopContextKey(edit.connection)),
+                                                                       in: edit.connection.environmentScope),
                      isSecret: isSecret)
     }
     private var existingKey: ConfigurationKey? {
         if case .changeKey(let key) = edit.action { return key }
+        return nil
+    }
+    private var removedKey: ConfigurationKey? {
+        if case .removeKey(let key) = edit.action { return key }
         return nil
     }
     private var canWrite: Bool { isCurrent() && !model.isReadOnly(edit.connection) }
@@ -183,7 +187,13 @@ struct DesktopConfigurationEditor: View {
                             .font(.callout).foregroundStyle(palette.warning)
                             .accessibilityIdentifier("desktopConfigurationQuickError")
                     }
-                    if staged != nil, isSecret, let existingKey {
+                    if let staged, let removedKey {
+                        Label(studioText("将删除此键。"), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(palette.warning)
+                            .accessibilityIdentifier("desktopConfigurationRemoveKeyReview")
+                        LabeledContent(studioText("键名"), value: removedKey.section.rawValue + " / " + removedKey.name)
+                        LabeledContent(studioText("资源版本"), value: staged.document.metadata.resourceVersion)
+                    } else if staged != nil, isSecret, let existingKey {
                         secretReplacementReview(existingKey)
                     } else if let staged {
                         ConfigurationDiffView(document: staged.document, review: staged.review,
@@ -227,6 +237,7 @@ struct DesktopConfigurationEditor: View {
                 (staged == nil ? studioText("新建 ") : studioText("确认新建 "))
                     + (creatingTLS ? "TLS Secret" : kind.title)
             }
+            else if removedKey != nil { studioText("删除键") }
             else if staged != nil { studioText("确认改动") }
             else if existingKey == nil { studioText("添加配置项") }
             else { studioText(isSecret ? "替换 Secret 值" : "修改配置项") }
@@ -428,9 +439,9 @@ struct DesktopConfigurationEditor: View {
 
     private var footer: some View {
         HStack {
-            Button(studioText(staged == nil ? "取消" : "返回编辑")) {
+            Button(studioText(staged == nil || removedKey != nil ? "取消" : "返回编辑")) {
                 showValue = false
-                if staged == nil { onCancel() }
+                if staged == nil || removedKey != nil { onCancel() }
                 else {
                     staged = nil
                     if failedWrite && !creating { document = nil }
@@ -442,14 +453,25 @@ struct DesktopConfigurationEditor: View {
             Spacer()
             if busy { ProgressView().controlSize(.small) }
             if let staged {
-                if failedWrite && !creating {
+                if failedWrite && removedKey != nil {
+                    Button(studioText("重新读取并核对")) { Task { await load() } }
+                        .disabled(busy || !canWrite)
+                } else if failedWrite && !creating {
                     Button(studioText("重新读取并保留输入")) { Task { await load(keepingInput: true) } }
                         .disabled(busy || !canWrite)
                 }
-                Button(studioText(creating ? "确认新建" : "确认保存")) { Task { await save(staged) } }
+                if let command = staged.review.terminalCommand(in: staged.scope) {
+                    Button(studioText(isSecret ? "复制命令模板" : "复制修改命令")) { model.copy(command) }
+                        .disabled(busy || !canWrite || failedWrite)
+                        .help(studioText(isSecret && staged.review.changes.contains(where: { $0.operation != .remove })
+                                         ? "替换模板中的文件路径。运行模板需要 Python 3。" : "复制命令"))
+                        .accessibilityIdentifier("desktopConfigurationCopyPatchCommand")
+                }
+                Button(studioText(removedKey != nil ? "确认删除" : creating ? "确认新建" : "确认保存"),
+                       role: removedKey == nil ? nil : .destructive) { Task { await save(staged) } }
                     .buttonStyle(.borderedProminent).disabled(busy || !canWrite || failedWrite)
                     .accessibilityIdentifier("desktopConfigurationQuickSave")
-            } else {
+            } else if removedKey == nil {
                 Button(studioText(creating ? "预览创建" : "预览改动")) { Task { await prepareReview() } }
                     .buttonStyle(.borderedProminent).disabled(!canReview)
                     .accessibilityIdentifier("desktopConfigurationQuickPreview")
@@ -468,6 +490,7 @@ struct DesktopConfigurationEditor: View {
         guard let ref = edit.reference, let kind = ref.kind.configurationKind, !busy else { return }
         busy = true
         failure = nil
+        if removedKey != nil { staged = nil }
         defer { busy = false }
         do {
             let scope = try scope(for: ref.namespace)
@@ -475,6 +498,12 @@ struct DesktopConfigurationEditor: View {
             try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
             let fresh = try await model.loadConfiguration(resource, in: scope, validate: isCurrent)
             guard fresh.metadata.uid == ref.uid else { throw ConfigurationFailure.conflict }
+            if let removedKey {
+                let review = try fresh.reviewRemoving(removedKey)
+                staged = .init(document: fresh, scope: scope, resource: resource, review: review, key: nil)
+                failedWrite = false
+                return
+            }
             if let existingKey {
                 let old = existingKey.section == .data ? fresh.data?[existingKey.name] : fresh.binaryData?[existingKey.name]
                 guard let old else { throw ConfigurationFailure.conflict }

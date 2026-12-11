@@ -299,7 +299,68 @@ struct DesktopXRayRequest: Identifiable, Equatable {
     let root: DesktopResourceReference
 }
 
-enum DesktopAuxiliaryPage { case snapshots, helm }
+enum DesktopCustomResourceCatalogScope: Hashable {
+    case custom, all
+}
+
+struct DesktopCustomResourceBrowserRequest: Identifiable, Equatable {
+    let id = UUID()
+    let scope: DesktopCustomResourceCatalogScope
+}
+
+enum DesktopCustomResourceInspectorTarget {
+    case definition(DesktopCustomResourceCatalog.Entry, DesktopCustomResourceCatalog.Version?)
+    case instance(DesktopCustomResourceCatalog.Entry, DesktopResourceRow)
+
+    enum Identity: Equatable {
+        case definition(String, version: String?)
+        case instance(String, DesktopResourceReference)
+    }
+
+    var identity: Identity {
+        switch self {
+        case .definition(let entry, _): .definition(entry.id, version: definitionVersion?.name)
+        case .instance(let entry, let row): .instance(entry.id, row.reference)
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .definition(let entry, _): entry.definition?.name ?? entry.plural
+        case .instance(_, let row): row.name
+        }
+    }
+
+    var entry: DesktopCustomResourceCatalog.Entry {
+        switch self {
+        case .definition(let entry, _), .instance(let entry, _): entry
+        }
+    }
+
+    var row: DesktopResourceRow? {
+        if case .instance(_, let row) = self { return row }
+        return nil
+    }
+
+    var definitionVersion: DesktopCustomResourceCatalog.Version? {
+        if case .definition(let entry, let version) = self { return version ?? entry.preferredVersion }
+        return nil
+    }
+}
+
+struct DesktopCatalogInspection: Identifiable {
+    let id = UUID()
+    let connection: DesktopConnection
+    let namespace: DesktopNamespace
+    var target: DesktopCustomResourceInspectorTarget
+    var specializedRow: DesktopResourceRow?
+    var allowEditing: Bool
+}
+
+enum DesktopAuxiliaryPage: Equatable {
+    case snapshots, helm
+    case customResources(DesktopCustomResourceBrowserRequest)
+}
 
 enum DesktopSessionLaunch {
     case logs(container: String? = nil, previous: Bool = false)

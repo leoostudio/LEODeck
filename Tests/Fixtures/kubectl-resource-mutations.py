@@ -97,6 +97,8 @@ def object_for(kind, ns=namespace):
             "spec": spec, "status": {"phase": "Running"}}
     if kind == "Pod":
         result["metadata"]["ownerReferences"] = [{"kind": "ReplicaSet", "name": "worker-75f", "controller": True}]
+    if kind == "Widget":
+        result["metadata"].update(state.get(key(kind, ns) + "/metadata", {}))
     return result
 
 
@@ -150,6 +152,12 @@ elif command == "patch":
     if payload[1]["value"] != obj["metadata"]["resourceVersion"]:
         fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     assert all(item["path"] != "/status" for item in payload)
+    if "--dry-run=server" in args:
+        assert kind == "Widget" and argument("-o") == "name"
+        if state.get("reject_widget_dry_run"):
+            fail("Error from server (Invalid): fixture admission denied the change")
+        print("widget.example.test/worker")
+        raise SystemExit()
     for change in payload[2:]:
         if change["path"] == "/spec" and kind == "Deployment":
             state[key(kind) + "/replicas"] = change["value"]["replicas"]
@@ -161,6 +169,22 @@ elif command == "patch":
             else:
                 obj["spec"][field] = change["value"]
             state[key(kind) + "/spec"] = obj["spec"]
+        if kind == "Widget" and change["path"].startswith("/metadata/"):
+            segments = change["path"].split("/")[2:]
+            assert segments[0] in ("labels", "annotations") and len(segments) in (1, 2)
+            field = segments[0]
+            if len(segments) == 1:
+                obj["metadata"][field] = change["value"]
+            else:
+                field_key = segments[1].replace("~1", "/").replace("~0", "~")
+                values = obj["metadata"].setdefault(field, {})
+                if change["op"] == "remove":
+                    del values[field_key]
+                else:
+                    values[field_key] = change["value"]
+            state[key(kind) + "/metadata"] = {
+                field: obj["metadata"][field] for field in ("labels", "annotations") if field in obj["metadata"]
+            }
     state[key(kind) + "/version"] = int(obj["metadata"]["resourceVersion"]) + 1
     save_state()
     emit(object_for(kind))

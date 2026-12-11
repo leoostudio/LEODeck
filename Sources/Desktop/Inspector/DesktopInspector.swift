@@ -35,6 +35,7 @@ struct DesktopInspector: View {
     @State private var podContainerExpansion: [String: Bool] = [:]
     @State private var showsPodTroubleshooting = false
     @State private var pendingDeploymentAnchor: DeploymentAnchor?
+    @State private var batchArchiveRun: UUID?
     @State private var workloadLogTarget: DesktopResourceReference?
     @State private var workloadLogError: String?
     @State private var ingressQuery = ""
@@ -238,7 +239,7 @@ struct DesktopInspector: View {
     private var isSecret: Bool { row.reference.kind == .secrets }
     private var configurationAppearance: DesktopConfigurationAppearance {
         .init(palette: palette,
-              namespace: workbench.preferences.namespaceAppearance(for: row.namespace, in: DesktopContextKey(connection)),
+              namespace: workbench.preferences.namespaceAppearance(for: row.namespace, in: connection.environmentScope),
               isSecret: isSecret)
     }
     private var canEditConfiguration: Bool {
@@ -272,7 +273,12 @@ struct DesktopInspector: View {
             case .overview, .rollout:
                 if let pod = row.pod { podOverview(pod) }
                 else if isDeployment { deploymentOverview }
-                else if isBatchWorkload { batchOverview }
+                else if isBatchWorkload {
+                    if let id = batchArchiveRun {
+                        DesktopBatchArchiveDetail(archive: workbench.batchLogArchive, runID: id,
+                                                  back: { batchArchiveRun = nil }).id(id)
+                    } else { batchOverview }
+                }
                 else if row.reference.kind == .ingresses { ingressOverview }
                 else if row.reference.kind == .services { serviceOverview }
                 else if row.reference.kind == .persistentvolumeclaims {
@@ -289,12 +295,14 @@ struct DesktopInspector: View {
             case .data: configurationData
             case .metadata: configurationMetadata
             case .ingressSettings: ingressSettingsPage
+            case .versions, .schema: EmptyView()
             }
         }
         .frame(width: width, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(palette.ink)
         .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: row.reference) { batchArchiveRun = nil }
         .task(id: request) { [request = request] in
             if !Task.isCancelled, self.request == request, activeContent == nil,
                let preview = cachedContent(for: request) { loaded = preview }
@@ -1674,7 +1682,7 @@ struct DesktopInspector: View {
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 if workspace.compactResourceLayout || !isListSelection {
                     DesktopBatchTimeZonePicker(workbench: workbench, connection: connection)
-                        .id(DesktopContextKey(connection))
+                        .id(connection.environmentScope)
                 }
                 cronTimeSummary(timing)
             } else if let job = row.jobRun {
@@ -1737,6 +1745,7 @@ struct DesktopInspector: View {
                             }
                         }
                         workloadSection(.parameters, title: "调度设置", symbol: "calendar") { cronSettings(timing) }
+                        DesktopCronLogTracking(archive: workbench.batchLogArchive, cron: row.reference, connection: connection)
                         if case .cronJob(let schedule) = row.workloadDetails { cronRetention(schedule) }
                         workloadSection(.history, title: "执行记录", symbol: "clock.arrow.circlepath") { cronRuns }
                             .id(BatchAnchor.relations)
@@ -1864,6 +1873,8 @@ struct DesktopInspector: View {
         } else {
             ProgressView(studioText("正在读取…")).controlSize(.small)
         }
+        DesktopCronArchivedRuns(archive: workbench.batchLogArchive, cron: row.reference, connection: connection,
+                                liveUIDs: Set(cronHistory?.runs.compactMap(\.reference.uid) ?? [])) { batchArchiveRun = $0 }
     }
 
     private func openCronRun(_ run: DesktopResourceRow, events: Bool = false) {
@@ -1962,6 +1973,9 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private var batchPodLinks: some View {
+        DesktopBatchJobArchiveLink(archive: workbench.batchLogArchive, job: row.reference, connection: connection) {
+            batchArchiveRun = $0
+        }
         if let content = activeContent, content.request.jobPods {
             if let issue = content.jobPodsError { errorLabel(issue) }
             else if content.jobPods.isEmpty { emptyInventory("暂无关联 Pod", preview: content.isPreview) }
@@ -3600,6 +3614,7 @@ struct DesktopInspector: View {
                         .disabled(inlineConfiguration != nil)
                 }
             }
+            configurationKeyRemovalButton(item.id)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopConfigurationKeyRow")
@@ -3663,6 +3678,7 @@ struct DesktopInspector: View {
                     configurationDocumentButton(entry)
                 }
             }
+            if draft == nil { configurationKeyRemovalButton(item.id, iconOnly: true) }
         }
         .controlSize(.small)
         .fixedSize(horizontal: true, vertical: false)
@@ -3691,8 +3707,12 @@ struct DesktopInspector: View {
                     .accessibilityIdentifier("desktopConfigurationInlineError")
             }
             if draft.needsReload {
-                Button(studioText("重新读取并保留输入")) { Task { await submitInlineConfiguration(reloading: true) } }
+                Button(studioText("重新读取并保留输入")) { Task { await submitInlineConfiguration(.reload) } }
                     .controlSize(.small).disabled(draft.busy || !canEditConfiguration)
+            } else if draft.changed {
+                Button(studioText("复制修改命令")) { Task { await submitInlineConfiguration(.copy) } }
+                    .controlSize(.small).disabled(draft.busy || !canEditConfiguration)
+                    .accessibilityIdentifier("desktopConfigurationInlineCopyCommand")
             }
             if draft.busy { ProgressView().controlSize(.small) }
         }
@@ -3786,9 +3806,11 @@ struct DesktopInspector: View {
         inlineConfiguration = .init(edit: configurationEditRequest(for: key), key: key, original: entry.value, value: entry.value)
     }
 
-    private func submitInlineConfiguration(reloading: Bool = false) async {
+    private enum InlineConfigurationAction { case save, reload, copy }
+
+    private func submitInlineConfiguration(_ action: InlineConfigurationAction = .save) async {
         guard let draft = inlineConfiguration, !draft.busy, canEditConfiguration,
-              reloading ? draft.needsReload : draft.changed && !draft.needsReload,
+              action == .reload ? draft.needsReload : draft.changed && !draft.needsReload,
               let reference = draft.edit.reference, reference.kind == .configmaps,
               let scope = workbench.lookupScope(for: draft.edit.connection.context, namespace: reference.namespace),
               scope.connection == draft.edit.connection else { return }
@@ -3807,7 +3829,7 @@ struct DesktopInspector: View {
                 throw ConfigurationFailure.conflict
             }
             guard current.immutable != true else { throw ConfigurationFailure.immutable }
-            if reloading {
+            if action == .reload {
                 inlineConfiguration?.original = previous
                 inlineConfiguration?.needsReload = false
                 return
@@ -3815,6 +3837,10 @@ struct DesktopInspector: View {
             guard previous.utf8.elementsEqual(draft.original.utf8) else { throw ConfigurationFailure.conflict }
             let entry = ConfigurationEntry(section: .data, format: .text, key: draft.key.name, value: draft.value)
             let review = try current.reviewEntry(entry, replacing: draft.key)
+            if action == .copy {
+                if isCurrent(), let command = review.terminalCommand(in: scope) { workbench.copy(command) }
+                return
+            }
             _ = try await workbench.saveConfiguration(review, resource: resource, in: scope, validate: isCurrent)
             guard isCurrent() else { return }
             inlineConfiguration = nil
@@ -3845,6 +3871,7 @@ struct DesktopInspector: View {
                     secretRevealButton(item.id)
                     configurationKeyEditButton(item.id)
                 }
+                configurationKeyRemovalButton(item.id)
             }
             .controlSize(.small)
             if let entry = item.entry {
@@ -3939,6 +3966,24 @@ struct DesktopInspector: View {
             }
             .disabled(!canEditConfiguration)
             .accessibilityIdentifier("desktopConfigurationEditKey")
+        }
+    }
+
+    @ViewBuilder private func configurationKeyRemovalButton(_ key: ConfigurationKey, iconOnly: Bool = false) -> some View {
+        if isListSelection {
+            Button(role: .destructive) {
+                guard canEditConfiguration, inlineConfiguration == nil else { return }
+                hideSecretValue()
+                savedConfigurationKey = nil
+                workspace.presentConfiguration(row, action: .removeKey(key))
+            } label: {
+                if iconOnly { Image(systemName: "trash") }
+                else { Text(studioText("删除键…")) }
+            }
+            .disabled(!canEditConfiguration || inlineConfiguration != nil)
+            .help(studioText("删除键…"))
+            .accessibilityLabel(studioText("删除键…"))
+            .accessibilityIdentifier("desktopConfigurationRemoveKey")
         }
     }
 
@@ -4281,7 +4326,7 @@ struct DesktopInspector: View {
                 } else if resource.kind == .configmaps {
                     let data = try await DesktopResourceReader.read(request.connection.command(
                         ["get", argument, "-o", "json"], namespace: namespace
-                    ))
+                    ), outputLimit: KubernetesConfiguration.responseLimit)
                     let document = try JSONDecoder().decode(KubernetesConfiguration.self, from: data)
                     guard document.kind == KubernetesResourceKind.configMap.title,
                           document.metadata.name == resource.name, document.metadata.namespace == resource.namespace,
@@ -4291,7 +4336,7 @@ struct DesktopInspector: View {
                     value.configurationRows = document.entries.map(ConfigurationDataRow.init(entry:))
                     value.configurationImmutable = document.immutable == true
                 }
-            case .metadata, .rollout, .ingressSettings:
+            case .metadata, .rollout, .ingressSettings, .versions, .schema:
                 break
             case .describe:
                 if resource.kind == .secrets {

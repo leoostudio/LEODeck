@@ -11,7 +11,11 @@ struct MaintenanceSmoke {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         if CommandLine.arguments.contains("--kind-e2e") {
             do {
-                try await KindE2E.run(in: root)
+                if ProcessInfo.processInfo.environment["LEODECK_ARCHIVE_KIND_CONFIG"] != nil {
+                    try await BatchLogArchiveRegression.runOnKind(in: root)
+                } else {
+                    try await KindE2E.run(in: root)
+                }
             } catch {
                 FileHandle.standardError.write(Data("FAIL kind E2E: \(error.localizedDescription)\n".utf8))
                 exit(EXIT_FAILURE)
@@ -21,10 +25,13 @@ struct MaintenanceSmoke {
         try await CommandRunnerRegression.run(in: root)
         try await CommandHistoryRegression.run(in: root)
         verifyBatchSelectionRegression()
+        try await BatchLogArchiveRegression.run(in: root)
         verifyLatestCronJob()
         try verifyPreferences(in: root)
         try verifyDefaultNamespace()
         try await verifyKubeconfigSecurity(in: root)
+        try await verifyNamespaceConfigurationSharing(in: root)
+        try await verifyContextStorageMigration(in: root)
         try await verifyAWSIsolation(in: root)
         try await verifyTerminalOutputDelivery()
         try await verifyLocalTerminal(in: root)
@@ -49,6 +56,8 @@ struct MaintenanceSmoke {
         try await verifyYAMLEditing()
         try await verifyFocusedConfiguration(in: root)
         try await verifyResourceMutations(in: root)
+        try await verifyCustomResourceMutationPreflight(in: root)
+        try await CustomResourceWorkspaceRegression.run(in: root)
         try await verifyP2(in: root)
         try await verifyOperationsP2Regression(in: root)
         try await verifyP3(in: root)
@@ -607,8 +616,121 @@ struct MaintenanceSmoke {
         let masked = try secret.reviewEntry(token, replacing: token.configurationKey)
         check(masked.changes.count == 1 && masked.changes[0].operation == .update
               && masked.changes[0].old == "" && masked.changes[0].new == "", "Secret replacement review carries masked markers only")
+        let maxSize = 1024 * 1024
+        let textAtLimit = String(repeating: "é", count: maxSize / 2)
+        let fullConfig = KubernetesConfiguration(kind: "ConfigMap", metadata: metadata, type: nil,
+                                                 data: ["full": textAtLimit], binaryData: nil, immutable: nil)
+        _ = try fullConfig.review(fullConfig.entries, operation: .create)
+        do {
+            _ = try fullConfig.reviewEntry(add, replacing: nil)
+            check(false, "Adding binary data to a ConfigMap at the byte limit must fail before submission")
+        } catch ConfigurationFailure.dataTooLarge {}
+        let fullSecret = ConfigurationEntry(section: .data, format: .base64, key: "data",
+                                            value: Data(repeating: 0, count: maxSize).base64EncodedString())
+        _ = try secret.review([fullSecret], operation: .create)
+        do {
+            _ = try secret.review([fullSecret, token], operation: .create)
+            check(false, "Secret creation counts decoded bytes and rejects data exceeding the limit")
+        } catch ConfigurationFailure.dataTooLarge {}
         print("PASS focused configuration changes and Secret redaction")
+        try await verifyConfigurationCommands(config: config, secret: secret, in: root)
         try await verifyTLSMaterial(in: root)
+    }
+
+    private static func verifyConfigurationCommands(config: KubernetesConfiguration, secret: KubernetesConfiguration, in root: URL) async throws {
+        let payload = root.appendingPathComponent("configuration-command-input.json")
+        let invocation = root.appendingPathComponent("configuration-command-target.txt")
+        let fixture = root.appendingPathComponent("configuration command fixture")
+        try Data("""
+        #!/bin/sh
+        printf '%s\\n' "$KUBECONFIG" "$@" > \(Shell.quote(invocation.path))
+        /bin/cat > \(Shell.quote(payload.path))
+        """.utf8).write(to: fixture)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let context = KubernetesContext(name: "fixture's context", context: .init(cluster: "fixture", user: "fixture", namespace: nil))
+        let snapshot = root.appendingPathComponent("selected kubeconfig")
+        let connection = KubernetesConnection(context: context, executable: fixture.path, environment: ["PATH": fixturePath],
+                                              kubeconfigSnapshot: snapshot)
+        let scope = KubernetesLookupScope(connection: connection, namespace: "qa")
+
+        func run(_ command: String?) async throws -> Any {
+            guard let command else { fatalError("Expected a configuration command") }
+            let result = try await CommandRunner.runInMemory(.init(executable: "/bin/zsh", arguments: ["-c", command],
+                                                                    environment: ["PATH": fixturePath]))
+            check(result.succeeded, "Copied command should run against the local fixture: \(result.errorText)")
+            let args = try String(contentsOf: invocation, encoding: .utf8).split(separator: "\n").map(String.init)
+            check(Array(args.prefix(5)) == [snapshot.path, "--context", context.name, "--namespace", "qa"],
+                  "Copied command uses the captured kubeconfig, context, and namespace")
+            return try JSONSerialization.jsonObject(with: Data(contentsOf: payload))
+        }
+
+        func checkPreconditions(_ patch: [[String: Any]]) {
+            check(patch.first?["op"] as? String == "test" && patch.first?["path"] as? String == "/metadata/uid" &&
+                  patch.first?["value"] as? String == "fixture" && patch.dropFirst().first?["op"] as? String == "test" &&
+                  patch.dropFirst().first?["path"] as? String == "/metadata/resourceVersion" &&
+                  patch.dropFirst().first?["value"] as? String == "4", "Copied patch checks the preview's UID and version")
+        }
+
+        let value = "new 'value' $(false)\nsecond line"
+        let level = ConfigurationKey(section: .data, name: "level")
+        let edit = ConfigurationEntry(section: .data, format: .text, key: level.name, value: value)
+        let update = try config.reviewEntry(edit, replacing: level)
+        let updatePatch = try await run(update.terminalCommand(in: scope)) as! [[String: Any]]
+        checkPreconditions(updatePatch)
+        check(updatePatch.count == 3 && updatePatch.last?["value"] as? String == value,
+              "ConfigMap command preserves shell metacharacters and multiline values")
+
+        let token = ConfigurationEntry(section: .data, format: .text, key: "token", value: "secret-draft-marker")
+        let added = ConfigurationEntry(section: .data, format: .text, key: "extra", value: "secret-add-marker")
+        let template = try secret.review([token, added]).hidingSecretValues().terminalCommand(in: scope) ?? ""
+        let forbidden = [token.value, added.value, Data(token.value.utf8).base64EncodedString(),
+                         Data(added.value.utf8).base64EncodedString(), "b2xk", "a2VlcA=="]
+        check(forbidden.allSatisfy { !template.contains($0) }, "Secret command never copies old or new data, even encoded")
+        let file = root.appendingPathComponent("token's file")
+        let bytes = Data([0, 0xff, 0x0a])
+        try bytes.write(to: file)
+        let secretCommand = template.replacingOccurrences(of: "/path/to/token", with: file.path)
+            .replacingOccurrences(of: "/path/to/extra", with: file.path)
+        let secretPatch = try await run(secretCommand) as! [[String: Any]]
+        checkPreconditions(secretPatch)
+        check(secretPatch.count == 5 && secretPatch.contains { $0["op"] as? String == "remove" && $0["path"] as? String == "/data/keep" } &&
+              secretPatch.filter { $0["value"] as? String == bytes.base64EncodedString() }.count == 2,
+              "Secret template reads exact file bytes, updates changed keys, and supports removals")
+
+        let emptySecret = KubernetesConfiguration(kind: "Secret", metadata: secret.metadata, type: "Opaque",
+                                                   data: nil, binaryData: nil, immutable: nil)
+        let firstSecretKey = try emptySecret.reviewEntry(token, replacing: nil).terminalCommand(in: scope)?
+            .replacingOccurrences(of: "/path/to/token", with: file.path)
+        let firstPatch = try await run(firstSecretKey) as! [[String: Any]]
+        check(firstPatch.last?["path"] as? String == "/data" &&
+              (firstPatch.last?["value"] as? [String: String]) == ["token": bytes.base64EncodedString()],
+              "Secret templates can create the first data key")
+
+        let remove = try secret.reviewRemoving(token.configurationKey)
+        let removalPatch = try await run(remove.terminalCommand(in: scope)) as! [[String: Any]]
+        checkPreconditions(removalPatch)
+        check(removalPatch.count == 3 && removalPatch.last?["op"] as? String == "remove" &&
+              removalPatch.last?["path"] as? String == "/data/token" && removalPatch.last?["value"] == nil &&
+              remove.changes.first?.old == "", "Removing a Secret key sends only its path and masks the old value")
+        let immutable = KubernetesConfiguration(kind: "ConfigMap", metadata: config.metadata, type: nil,
+                                                 data: config.data, binaryData: nil, immutable: true)
+        do {
+            _ = try immutable.reviewRemoving(level)
+            check(false, "An immutable ConfigMap cannot remove a key")
+        } catch ConfigurationFailure.immutable {}
+
+        let reference = DesktopResourceReference(kind: .secrets, name: "test", namespace: "qa", uid: "fixture")
+        let deletion = ResourceMutationRequest(action: .delete, target: MaintenanceTarget(connection: connection, resource: reference),
+                                               workspaceNamespace: .all)
+        let preview = ResourceMutationPreview(requestID: deletion.id,
+            identity: .init(apiVersion: "v1", kind: "Secret", uid: "fixture", version: "4"),
+            yaml: nil, original: nil, job: nil, jobName: nil)
+        let command = ResourceMutations.configurationDeletionTerminalCommand(deletion, preview: preview)
+        let options = try await run(command) as! [String: Any]
+        check(command?.contains("/api/v1/namespaces/qa/secrets/test") == true &&
+              (options["preconditions"] as? [String: String]) == ["uid": "fixture", "resourceVersion": "4"],
+              "Removing a whole Secret passes the reviewed UID and version in DeleteOptions")
+        print("PASS copied ConfigMap and Secret patches, Secret file templates, and guarded resource deletion")
     }
 
     private static func verifyTLSMaterial(in root: URL) async throws {
@@ -845,32 +967,33 @@ struct MaintenanceSmoke {
         let scope = DesktopContextKey(context, kubeconfig: kubeconfig)
         var preferences = Preferences()
         preferences.namespaces[context.name] = "debug"
-        check(preferences.workspaceNamespace(for: context, kubeconfig: kubeconfig).source == .menuBar, "legacy menu choice is inherited")
+        check(preferences.workspaceNamespace(for: context, scope: scope).source == .menuBar, "legacy menu choice is inherited")
         preferences.contextSettings = [scope: .init(defaultNamespace: "observability")]
         preferences = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(preferences))
-        check(preferences.workspaceNamespace(for: context, kubeconfig: kubeconfig).name == "observability",
+        check(preferences.workspaceNamespace(for: context, scope: scope).name == "observability",
               "new workbench uses the saved environment default ahead of the menu choice")
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "debug", "explicit menu choice wins for quick actions")
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).source == .menuBar,
+        check(preferences.menuBarNamespace(for: context, scope: scope).name == "debug", "explicit menu choice wins for quick actions")
+        check(preferences.menuBarNamespace(for: context, scope: scope).source == .menuBar,
               "saved menu choice without session provenance is previous selection")
         preferences.namespaces[context.name] = nil
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "observability", "menu reset uses the environment default")
+        check(preferences.menuBarNamespace(for: context, scope: scope).name == "observability", "menu reset uses the environment default")
         let manual = MenuBarNamespaceSelection(scope: scope, namespace: "observability", source: .manual)
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: manual).source == .environment,
+        check(preferences.menuBarNamespace(for: context, scope: scope, selection: manual).source == .environment,
               "cleared override keeps its default provenance even when the namespace string matches")
         preferences.namespaces[context.name] = "observability"
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig, selection: manual).source == .manual,
+        check(preferences.menuBarNamespace(for: context, scope: scope, selection: manual).source == .manual,
               "explicitly choosing an identical value changes the reported source")
-        check(preferences.menuBarNamespace(for: context, kubeconfig: "/fixture/other", selection: manual).source == .menuBar,
+        let otherScope = DesktopContextKey(context, kubeconfig: "/fixture/other")
+        check(preferences.menuBarNamespace(for: context, scope: otherScope, selection: manual).source == .menuBar,
               "session provenance is bound to the kubeconfig and context")
         preferences.namespaces[context.name] = nil
-        check(preferences.workspaceNamespace(for: context, kubeconfig: "/fixture/other").source == .kubeconfig,
+        check(preferences.workspaceNamespace(for: context, scope: otherScope).source == .kubeconfig,
               "a same-named context from another kubeconfig does not inherit the environment default")
         preferences.contextSettings?[scope]?.defaultNamespace = nil
-        check(preferences.menuBarNamespace(for: context, kubeconfig: kubeconfig).name == "platform-system", "clearing the override restores kubeconfig")
+        check(preferences.menuBarNamespace(for: context, scope: scope).name == "platform-system", "clearing the override restores kubeconfig")
         var unconfigured = context
         unconfigured.context.namespace = nil
-        check(preferences.workspaceNamespace(for: unconfigured, kubeconfig: kubeconfig).source == .fallback, "unset kubeconfig uses the built-in fallback")
+        check(preferences.workspaceNamespace(for: unconfigured, scope: scope).source == .fallback, "unset kubeconfig uses the built-in fallback")
         print("PASS default namespace precedence, persistence and kubeconfig isolation")
     }
 
@@ -882,6 +1005,10 @@ struct MaintenanceSmoke {
         check(StudioLanguage.english.resolved(preferredLanguages: ["zh-CN"]) == .english, "explicit language overrides system")
         check(StudioTranslations.lookup("滚动重启", language: .english) == "Rolling Restart", "bundled English translation")
         check(StudioTranslations.lookup("滚动重启", language: .simplifiedChinese) == "滚动重启", "Chinese translation")
+        check(studioText("协议", language: .english) == "Protocol"
+              && studioText("环境颜色：\("Green")", language: .english) == "Environment color: Green"
+              && studioText("Context：\("test") · \("Green")，Namespace：\("qa") · \("Blue")", language: .english)
+                  == "Context: test · Green, Namespace: qa · Blue", "English Service protocol and scope accessibility labels")
         check(studioText("本机端口 \(8800) 已被 \(DeckBrand.name) 的端口转发占用。") == "本机端口 8800 已被 LEO Deck 的端口转发占用。",
               "localized interpolation retains parameters")
 
@@ -1117,7 +1244,7 @@ struct MaintenanceSmoke {
         await disabled.refresh()
         check(!disabled.preferences.awsSettings.isEnabled && disabled.awsAuthentication(for: wrapper) == nil,
               "the AWS switch persists across launches")
-        let wrapperKey = AWSPreferences.ContextKey(wrapper, kubeconfig: model.tools.kubeconfig)
+        let wrapperKey = model.contextScope(for: wrapper)
         check(model.setAWSIntegrationEnabled(true)
               && model.awsAuthentication(for: pinned)?.pinnedProfile == "pinned"
               && model.awsAuthentication(for: wrapper)?.profile == "wrapper profile"
@@ -2122,7 +2249,7 @@ struct MaintenanceSmoke {
         try await expectError("权限不足") { _ = try await WorkloadMaintenance.prepare(.init(action: .forward, target: prodPod)) }
         let settings = EnvironmentFiles(directory: root.appendingPathComponent("p4-config"))
         let model = WorkbenchModel(files: settings)
-        check(model.saveForwardPreset(preset) && model.saveDesktopColumns(.init(scope: DesktopContextKey(dev),
+        check(model.saveForwardPreset(preset) && model.saveDesktopColumns(.init(scope: dev.environmentScope,
             resource: DesktopColumnLayout.resourceKey(.cronjobs), columns: [.init(kind: .field, name: "Schedule", path: "spec.schedule")])),
             "preset and column layout persist")
         let reloaded = WorkbenchModel(files: settings)
@@ -2132,7 +2259,7 @@ struct MaintenanceSmoke {
         let store = DesktopSnapshotStore(directory: root)
         let yaml = try await DesktopSnapshotCapture.yaml(cron(dev).resource, in: dev)
         let record = try await store.save(yaml, connection: dev, resource: cron(dev).resource)
-        let contents = try await store.yaml(for: record, scope: DesktopContextKey(dev))
+        let contents = try await store.yaml(for: record, scope: dev.environmentScope)
         check(contents.contains("*/5 * * * *") && !contents.contains("20 * * * *"), "snapshot retains dev YAML")
         let previous = DesktopResourceSnapshot(id: UUID(), scope: record.scope, kind: record.kind, name: record.name,
             namespace: record.namespace, uid: record.uid, date: record.date.addingTimeInterval(-10))
@@ -2146,7 +2273,7 @@ struct MaintenanceSmoke {
               && changes.first?.before == "true" && changes.first?.after == "\"true\""
               && changes.last?.before == "null" && changes.last?.after == nil,
               "snapshot comparison preserves scalar types, structural paths and removals")
-        let other = try await store.list(scope: DesktopContextKey(prod), namespace: qa)
+        let other = try await store.list(scope: prod.environmentScope, namespace: qa)
         check(other.isEmpty, "snapshot history is context isolated")
         let secret = DesktopResourceReference(kind: .secrets, name: "tls", namespace: "qa", uid: "dev-fixture-qa-Secret-tls")
         let redacted = try await DesktopSnapshotCapture.yaml(secret, in: dev)

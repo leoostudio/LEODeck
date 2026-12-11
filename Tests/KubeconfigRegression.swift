@@ -170,6 +170,258 @@ extension MaintenanceSmoke {
         print("PASS kubeconfig target binding, source precedence, read-only migration and credential trust")
     }
 
+    static func verifyNamespaceConfigurationSharing(in root: URL) async throws {
+        let directory = root.appendingPathComponent("namespace-configuration")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let kubectl = directory.appendingPathComponent("kubectl")
+        try Data("""
+        #!/bin/sh
+        [ "$1 $2" = 'config view' ] || exit 99
+        exec /bin/cat "$KUBECONFIG"
+
+        """.utf8).write(to: kubectl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: kubectl.path)
+
+        func writeConfig(_ file: String, name: String, cluster: String, server: String) throws -> String {
+            let url = directory.appendingPathComponent(file)
+            let config: [String: Any] = [
+                "current-context": name,
+                "contexts": [["name": name, "context": ["cluster": cluster, "user": "fixture"]]],
+                "clusters": [["name": cluster, "cluster": ["server": server]]],
+            ]
+            try JSONSerialization.data(withJSONObject: config).write(to: url)
+            return url.path
+        }
+        let primary = try writeConfig("primary", name: "prod", cluster: "production", server: "https://prod.example.invalid")
+        let extra = try writeConfig("extra", name: "dev", cluster: "development", server: "https://dev.example.invalid")
+        let shadow = try writeConfig("shadow", name: "prod", cluster: "production", server: "https://other.example.invalid")
+        let files = EnvironmentFiles(directory: directory.appendingPathComponent("preferences"))
+        let prod = KubernetesContext(name: "prod", context: .init(cluster: "production", user: "fixture"))
+        let legacy = DesktopContextKey(prod, kubeconfig: primary)
+        var preferences = Preferences()
+        preferences.kubeconfig = primary
+        preferences.kubectlExecutable = kubectl.path
+        preferences.contextName = prod.name
+        preferences.namespaces[prod.name] = "last-used"
+        preferences.contextSettings = [legacy: .init(displayName: "Production", defaultNamespace: "shared",
+            namespaceAppearances: ["shared": .init(color: .blue, icon: .flask)], configuredNamespaces: ["shared", "monitoring"])]
+        preferences.namespaceAliases = [.init(scope: legacy, namespace: "shared", displayName: "Team")]
+        try files.save(preferences)
+
+        let model = WorkbenchModel(files: files)
+        defer { model.removeKubeconfigSnapshots() }
+        // Save a new file list before discovery has had an opportunity to migrate the legacy records.
+        check(model.saveToolPaths(kubectl: kubectl.path, kubeconfig: primary + ":" + extra), "append a kubeconfig")
+        try await wait { model.contexts.count == 2 && !model.refreshing }
+        let prodScope = model.contextScope(for: prod)
+        check(model.activeContext == prod && model.activeNamespace == "last-used"
+              && model.contextAlias(for: prod) == "Production", "new files preserve the active Context and migrate its preferences")
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init())
+        defer { workspace.close() }
+        workspace.synchronize(with: model)
+        check(workspace.connection?.environmentScope == prodScope, "the open desktop workspace starts on the original Context")
+        let source = model.namespaceConfiguration(in: prodScope)
+        let payload = try JSONEncoder().encode(source)
+        let imported = try JSONDecoder().decode(DesktopNamespaceConfiguration.self, from: payload)
+        check(imported == source && imported.isValid && imported.workspaceNames == ["monitoring", "shared"]
+              && !String(decoding: payload, as: UTF8.self).contains("production"),
+              "Namespace sharing round trips its preferences without including Context identity")
+        let dev = try requireKubeconfig(model.contexts.first { $0.name == "dev" })
+        let devScope = model.contextScope(for: dev)
+        check(model.saveContextSettings(displayName: nil, readOnly: nil, defaultNamespace: .set("local"),
+              namespaceChanges: ["shared": .init(displayName: "Local name", appearance: .init(color: .green),
+                                                   includeInSettings: true)], for: devScope),
+              "save conflicting preferences for the local target")
+        let baseline = model.namespaceConfiguration(in: devScope)
+        let preview = baseline.merging(imported, replacingConflicts: false)
+        check(preview.defaultNamespace == "local" && preview.workspaceNames == ["local", "monitoring", "shared"]
+              && model.namespaceConfiguration(in: devScope) == baseline, "preview shows the merged workspace without writing")
+        check(model.importNamespaceConfiguration(imported, into: devScope, replacingConflicts: false, reviewed: baseline)
+              && model.namespaceConfiguration(in: devScope) == preview
+              && model.preferences.namespaceAlias(for: "shared", in: devScope) == "Local name"
+              && model.preferences.namespaceAppearanceOverride(for: "shared", in: devScope) == .init(color: .green, icon: .flask)
+              && model.namespaceConfiguration(in: prodScope) == source, "import keeps local fields and fills missing fields in the chosen target")
+        check(!model.importNamespaceConfiguration(imported, into: devScope, replacingConflicts: true, reviewed: baseline),
+              "a stale preview cannot overwrite newer settings")
+        check(model.importNamespaceConfiguration(imported, into: devScope, replacingConflicts: true, reviewed: preview)
+              && model.preferences.namespaceAlias(for: "shared", in: devScope) == "Team",
+              "explicitly replacing conflicts uses the imported fields")
+        var invalid = imported
+        invalid.namespaces.append(imported.namespaces[0])
+        check(!invalid.isValid, "duplicate Namespace names are rejected before merging")
+
+        check(model.saveToolPaths(kubectl: kubectl.path, kubeconfig: extra + ":" + primary), "reorder independent kubeconfigs")
+        try await wait { model.contexts.count == 2 && !model.refreshing }
+        check(model.contextScope(for: prod) == prodScope && model.activeContext == prod
+              && model.activeNamespace == "last-used", "reordering independent kubeconfigs preserves the selected Context and Namespace")
+        workspace.synchronize(with: model)
+        check(workspace.connection?.environmentScope == prodScope, "reordering independent files preserves the open desktop connection")
+        let reloaded = WorkbenchModel(files: files)
+        await reloaded.refresh()
+        defer { reloaded.removeKubeconfigSnapshots() }
+        check(reloaded.activeNamespace == "last-used" && reloaded.namespaceConfiguration(in: reloaded.contextScope(for: dev))
+              == preview.merging(imported, replacingConflicts: true), "imported settings and remembered choices survive restart")
+        check(model.saveToolPaths(kubectl: kubectl.path, kubeconfig: shadow + ":" + primary + ":" + extra),
+              "load a kubeconfig that shadows a Context with the same name")
+        try await wait { model.contexts.count == 2 && !model.refreshing }
+        let shadowScope = model.contextScope(for: prod)
+        check(shadowScope != prodScope && model.activeContext == nil && model.namespaceConfiguration(in: shadowScope).isEmpty
+              && !model.importNamespaceConfiguration(imported, into: prodScope, replacingConflicts: false, reviewed: source),
+              "a shadowing Context does not inherit preferences and a stale target cannot receive an import")
+        workspace.synchronize(with: model)
+        check(workspace.connection == nil && workspace.selectedContext(in: model) == nil,
+              "a new definition with the same name is not selected or connected automatically in an open desktop window")
+        let shadowed = try requireKubeconfig(model.contexts.first { $0.name == prod.name })
+        workspace.setContext(shadowed, workbench: model)
+        check(workspace.connection?.environmentScope == shadowScope, "the new definition connects after explicit selection")
+        print("PASS Namespace configuration preservation, migration, sharing and conflict handling")
+    }
+
+    static func verifyContextStorageMigration(in root: URL) async throws {
+        let directory = root.appendingPathComponent("context-storage")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let kubectl = directory.appendingPathComponent("kubectl")
+        try Data("#!/bin/sh\n[ \"$1 $2\" = 'config view' ] || exit 99\nexec /bin/cat \"$KUBECONFIG\"\n".utf8).write(to: kubectl)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: kubectl.path)
+        let namespace = DesktopNamespace.named("qa")
+        let prod = KubernetesContext(name: "prod", context: .init(cluster: "prod-api", user: "prod-user", namespace: "qa"))
+        let dev = KubernetesContext(name: "dev", context: .init(cluster: "dev-api", user: "dev-user", namespace: "qa"))
+        let primary = directory.appendingPathComponent("primary").path
+        let added = directory.appendingPathComponent("added").path
+        let shadow = directory.appendingPathComponent("shadow").path
+
+        func write(_ context: KubernetesContext, server: String, to path: String) throws {
+            let document: [String: Any] = [
+                "current-context": context.name,
+                "contexts": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(context))],
+                "clusters": [["name": context.context.cluster, "cluster": ["server": server]]],
+                "users": [["name": context.context.user, "user": [:]]],
+            ]
+            try JSONSerialization.data(withJSONObject: document).write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+
+        let originalServer = "https://prod.example.invalid"
+        try write(prod, server: originalServer, to: primary)
+        try write(prod, server: "https://shadow.example.invalid", to: shadow)
+        try write(dev, server: "https://dev.example.invalid", to: added)
+        let files = EnvironmentFiles(directory: directory.appendingPathComponent("settings"))
+        var prefs = Preferences()
+        prefs.kubectlExecutable = kubectl.path
+        prefs.kubeconfig = primary
+        prefs.contextName = prod.name
+        let original = try await KubeconfigScan.load(using: Toolchain(preferences: prefs, files: files), executable: kubectl.path)
+        let confirmed = try requireKubeconfig(original.config.preferenceScopes[prod.name])
+        prefs.selectedContextScope = confirmed
+
+        let legacy = DesktopContextKey(prod, kubeconfig: primary)
+        let reversedLegacy = DesktopContextKey(prod, kubeconfig: added + ":" + primary)
+        let unproven = DesktopContextKey(dev, kubeconfig: added)
+        let shadowedLegacy = DesktopContextKey(prod, kubeconfig: shadow + ":" + primary + ":" + added)
+        func awsKey(_ scope: DesktopContextKey, _ context: KubernetesContext) -> AWSPreferences.LegacyContextKey {
+            .init(kubeconfig: scope.kubeconfig, name: context.name, cluster: context.context.cluster, user: context.context.user)
+        }
+        prefs.awsSettings = .init(legacyContexts: [
+            awsKey(legacy, prod): .init(explicitlyEnabled: true, profile: .named("recorded-profile")),
+            awsKey(unproven, dev): .init(explicitlyEnabled: true, profile: .named("unproven-profile")),
+        ])
+        let pod = DesktopResourceReference(kind: .pods, name: "fixture", namespace: "qa", uid: "fixture-uid")
+        func oldConnection(_ context: KubernetesContext, _ scope: DesktopContextKey) -> DesktopConnection {
+            .init(context: context, executable: kubectl.path, environment: ["KUBECONFIG": scope.kubeconfig])
+        }
+        let ports = try requireKubeconfig(ForwardPorts(local: "", remote: "8080", namedPorts: [], browserScheme: .http))
+        let legacyPreset = DesktopForwardPreset(target: .init(connection: oldConnection(prod, legacy), resource: pod),
+                                                title: "fixture-forward", ports: ports)
+        let shadowPreset = DesktopForwardPreset(target: .init(connection: oldConnection(prod, shadowedLegacy), resource: pod),
+                                                title: "unresolved-forward", ports: ports)
+        prefs.forwardPresets = [legacyPreset, shadowPreset]
+        let layout = DesktopColumnLayout(scope: reversedLegacy, resource: DesktopColumnLayout.resourceKey(.pods),
+                                         columns: [.init(kind: .created, visible: false)])
+        let unknownLayout = DesktopColumnLayout(scope: unproven, resource: layout.resource, columns: [.init(kind: .restarts)])
+        prefs.resourceColumns = [layout, unknownLayout]
+        try files.save(prefs)
+
+        let suite = "ContextStorageFixture-" + UUID().uuidString
+        let defaults = try requireKubeconfig(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = WorkbenchModel(files: files, searchHistoryDefaults: defaults)
+        defer { model.removeKubeconfigSnapshots() }
+        func history() -> DesktopResourceSearchHistory {
+            .init(data: defaults.data(forKey: DesktopResourceSearchHistory.storageKey) ?? Data())
+        }
+        let query = DesktopResourceSearchHistory.Query(kind: .pods, scope: .init(namespace), name: "stored-query", labels: [])
+        model.recordResourceSearch(query, in: reversedLegacy)
+        model.recordResourceSearch(query, in: unproven)
+        let yaml = "kind: Pod\nmetadata:\n  name: fixture\n"
+        let legacySnapshot = try await model.snapshotStore.save(yaml, connection: oldConnection(prod, reversedLegacy), resource: pod)
+        let unknownSnapshot = try await model.snapshotStore.save(yaml, connection: oldConnection(dev, unproven), resource: pod)
+
+        func use(_ paths: [String]) async throws {
+            check(model.saveToolPaths(kubectl: kubectl.path, kubeconfig: paths.joined(separator: ":")), "save fixture kubeconfig sources")
+            try await wait { model.contexts.count == 2 && !model.refreshing }
+        }
+
+        func checkIsolated(_ context: KubernetesContext, in model: WorkbenchModel) async throws {
+            let connection = try requireKubeconfig(model.connection(for: context))
+            let scope = connection.environmentScope
+            let snapshots = try await model.snapshotStore.list(scope: scope, namespace: namespace)
+            check(model.awsAuthentication(for: context) == nil
+                  && model.preferences.forwardPresets?.contains(where: { $0.matches(.init(connection: connection, resource: pod)) }) == false
+                  && model.preferences.resourceColumns?.contains(where: { $0.scope == scope }) == false
+                  && history().entries(in: scope).isEmpty && snapshots.isEmpty,
+                  "a replacement or unproven Context cannot inherit any of the five scoped data types")
+        }
+
+        func checkMigrated(in model: WorkbenchModel) async throws {
+            let connection = try requireKubeconfig(model.connection(for: prod))
+            let scope = connection.environmentScope
+            let snapshots = try await model.snapshotStore.list(scope: scope, namespace: namespace)
+            let snapshot = try requireKubeconfig(snapshots.first)
+            let savedYAML = try await model.snapshotStore.yaml(for: snapshot, scope: scope)
+            let presets = try requireKubeconfig(model.preferences.forwardPresets)
+            check(scope == confirmed && model.awsAuthentication(for: prod)?.selectedProfile == "recorded-profile"
+                  && connection.environmentOverrides.variables["AWS_PROFILE"] == "recorded-profile"
+                  && presets.filter { $0.matches(.init(connection: connection, resource: pod)) }.map(\.id) == [legacyPreset.id]
+                  && model.preferences.resourceColumns?.first(where: { $0.scope == scope })?.columns == layout.columns
+                  && history().entries(in: scope).map(\.query) == [query]
+                  && snapshots.map(\.id) == [legacySnapshot.id] && snapshot.date == legacySnapshot.date && savedYAML == yaml,
+                  "all five legacy data types retain their contents under the confirmed Context scope")
+        }
+
+        try write(prod, server: "https://replacement.example.invalid", to: primary)
+        try await use([primary, added])
+        try await checkIsolated(prod, in: model)
+        check(model.preferences.awsSettings.legacyContexts[awsKey(legacy, prod)] != nil,
+              "a replacement at the same path cannot promote an AWS profile without the recorded endpoint")
+        try await use([shadow, primary, added])
+        try await checkIsolated(prod, in: model)
+        let shadowScope = model.contextScope(for: prod)
+        let scan = try await KubeconfigScan.load(using: model.tools, executable: kubectl.path)
+        let ambiguous = LegacyContextMigration(scan: scan, recordedScopes: [confirmed, shadowScope])
+        check(ambiguous.destination(for: shadowedLegacy) == nil,
+              "legacy files with multiple recorded owners stay unresolved even when current precedence chooses one")
+        try write(prod, server: originalServer, to: primary)
+        try await use([primary, added, shadow])
+        try await checkMigrated(in: model)
+        try await use([added, primary, shadow])
+        try await checkMigrated(in: model)
+        try await use([shadow, added, primary])
+        try await checkIsolated(prod, in: model)
+        try await use([added, primary])
+        model.selectContext(dev)
+        let reloaded = WorkbenchModel(files: files, searchHistoryDefaults: defaults)
+        defer { reloaded.removeKubeconfigSnapshots() }
+        await reloaded.refresh()
+        try await checkMigrated(in: reloaded)
+        try await checkIsolated(dev, in: reloaded)
+        let saved = try files.load()
+        let untouched = try await reloaded.snapshotStore.list(scope: unproven, namespace: namespace)
+        check(Set(saved.awsSettings.legacyContexts.keys) == [awsKey(unproven, dev)]
+              && saved.forwardPresets?.contains(shadowPreset) == true && saved.resourceColumns?.contains(unknownLayout) == true
+              && history().entries(in: unproven).map(\.query) == [query] && untouched.map(\.id) == [unknownSnapshot.id],
+              "ambiguous records stay in their original stores, including after selection and restart")
+        print("PASS Context storage migration, added and reordered kubeconfigs, endpoint and shadow isolation, and restart")
+    }
+
     private static func requireKubeconfig<Value>(_ value: Value?) throws -> Value {
         guard let value else { throw CocoaError(.fileReadUnknown) }
         return value

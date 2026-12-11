@@ -5,6 +5,7 @@ xcuserdata/
 *.xcuserstate
 *.xcresult/
 *.dmg
+/visual-drafts/
 
 # Local environments and cluster configuration
 .env

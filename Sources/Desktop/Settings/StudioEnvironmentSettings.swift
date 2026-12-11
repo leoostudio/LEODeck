@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct StudioEnvironmentSettings: View {
     @ObservedObject var model: WorkbenchModel
@@ -239,6 +240,11 @@ private struct StudioEnvironmentDetail: View {
     @State private var pane = Pane.identity
     @State private var width: CGFloat = 0
     @State private var savedFeedback = false
+    @State private var choosingNamespaceFile = false
+    @State private var exportingNamespaceFile = false
+    @State private var namespaceExport: NamespaceConfigurationFile?
+    @State private var namespaceImport: NamespaceConfigurationFile?
+    @State private var namespaceFileIssue: String?
     @FocusState private var defaultNamespaceFocused: Bool
 
     init(model: WorkbenchModel, navigation: StudioSettingsNavigation, context: KubernetesContext, scope: DesktopContextKey) {
@@ -265,7 +271,7 @@ private struct StudioEnvironmentDetail: View {
             || proposedDefaultNamespace != savedDefaultNamespace || !namespaceChanges.isEmpty
     }
     private var namespaceDefault: NamespaceDefault {
-        model.preferences.workspaceNamespace(for: context, kubeconfig: scope.kubeconfig,
+        model.preferences.workspaceNamespace(for: context, scope: scope,
                                               defaultUpdate: .set(validDefaultNamespace ? proposedDefaultNamespace : savedDefaultNamespace),
                                               configuredNamespaces: namespaceChoices)
     }
@@ -346,6 +352,24 @@ private struct StudioEnvironmentDetail: View {
         .sheet(item: $namespaceEditor) { target in
             StudioNamespaceAliasEditor(workbench: model, scope: scope, namespace: target.namespace,
                                        staging: namespaceStaging) { namespaceEditor = nil }
+        }
+        .sheet(item: $namespaceImport) { file in
+            NamespaceConfigurationImport(model: model, incoming: file.configuration)
+        }
+        .fileImporter(isPresented: $choosingNamespaceFile, allowedContentTypes: [.json]) { result in
+            do { namespaceImport = try NamespaceConfigurationFile(url: result.get()) }
+            catch { namespaceFileIssue = error.localizedDescription }
+        }
+        .fileExporter(isPresented: $exportingNamespaceFile, document: namespaceExport, contentType: .json,
+                      defaultFilename: "namespace-configuration.json") { result in
+            if case .failure(let error) = result { namespaceFileIssue = error.localizedDescription }
+        }
+        .alert(studioText("无法共享 Namespace 配置"), isPresented: Binding(get: {
+            namespaceFileIssue != nil
+        }, set: { if !$0 { namespaceFileIssue = nil } })) {
+            Button(studioText("好")) { namespaceFileIssue = nil }
+        } message: {
+            Text(namespaceFileIssue ?? "")
         }
         .alert(studioText("保存环境修改？"), isPresented: Binding(get: {
             navigation.pendingDeparture != nil
@@ -537,7 +561,8 @@ private struct StudioEnvironmentDetail: View {
     }
 
     private var namespaceActions: some View {
-        HStack(spacing: 5) {
+        let savedConfiguration = model.namespaceConfiguration(in: scope)
+        return HStack(spacing: 5) {
             if loadingNamespaces {
                 ProgressView().controlSize(.small).accessibilityLabel(studioText("正在读取 Namespace"))
             }
@@ -551,6 +576,20 @@ private struct StudioEnvironmentDetail: View {
                 Label(studioText("配置 Namespace…"), systemImage: "plus")
             }
             .accessibilityIdentifier("settingsEnvironmentAddNamespace")
+            Menu {
+                Button(studioText("导出配置…")) {
+                    namespaceExport = NamespaceConfigurationFile(configuration: savedConfiguration)
+                    exportingNamespaceFile = true
+                }
+                .disabled(savedConfiguration.isEmpty)
+                Button(studioText("导入配置…")) { choosingNamespaceFile = true }
+                    .disabled(hasChanges)
+            } label: {
+                Label(studioText("共享 Namespace 配置"), systemImage: "square.and.arrow.up")
+                    .labelStyle(.iconOnly)
+            }
+            .help(hasChanges ? studioText("先保存环境修改，再导入配置。") : studioText("共享 Namespace 配置"))
+            .accessibilityIdentifier("settingsEnvironmentShareNamespaces")
         }
         .controlSize(.small)
     }
@@ -747,6 +786,148 @@ private struct StudioEnvironmentDetail: View {
         } catch {
             guard !Task.isCancelled, refreshRequest == request, self.connection == connection else { return }
             namespaceIssue = error.localizedDescription
+        }
+    }
+}
+
+private struct NamespaceConfigurationFile: FileDocument, Identifiable {
+    let id = UUID()
+    let configuration: DesktopNamespaceConfiguration
+
+    static var readableContentTypes: [UTType] { [.json] }
+
+    init(configuration: DesktopNamespaceConfiguration) {
+        self.configuration = configuration
+    }
+
+    init(url: URL) throws {
+        let accessible = url.startAccessingSecurityScopedResource()
+        defer { if accessible { url.stopAccessingSecurityScopedResource() } }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        configuration = try Self.decode(file.read(upToCount: DesktopNamespaceConfiguration.maximumFileSize + 1))
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        self.configuration = try Self.decode(configuration.file.regularFileContents)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        guard self.configuration.isValid else { throw InvalidConfiguration() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(self.configuration)
+        guard data.count <= DesktopNamespaceConfiguration.maximumFileSize else { throw InvalidConfiguration() }
+        return FileWrapper(regularFileWithContents: data)
+    }
+
+    private static func decode(_ data: Data?) throws -> DesktopNamespaceConfiguration {
+        guard let data, data.count <= DesktopNamespaceConfiguration.maximumFileSize,
+              let configuration = try? JSONDecoder().decode(DesktopNamespaceConfiguration.self, from: data),
+              configuration.isValid, !configuration.isEmpty else { throw InvalidConfiguration() }
+        return configuration
+    }
+
+    private struct InvalidConfiguration: LocalizedError {
+        var errorDescription: String? { studioText("文件过大，或不是有效的 Namespace 配置。") }
+    }
+}
+
+private struct NamespaceConfigurationImport: View {
+    @ObservedObject var model: WorkbenchModel
+    let incoming: DesktopNamespaceConfiguration
+    @Environment(\.dismiss) private var dismiss
+    @State private var target: DesktopContextKey?
+    @State private var replaceConflicts = false
+    @State private var saveFailed = false
+
+    var body: some View {
+        let context = model.contexts.first { model.contextScope(for: $0) == target }
+        let baseline = context.map { model.namespaceConfiguration(in: model.contextScope(for: $0)) }
+        let merged = baseline.map { $0.merging(incoming, replacingConflicts: replaceConflicts) }
+        VStack(alignment: .leading, spacing: 12) {
+            Text(studioText("导入 Namespace 配置")).font(.headline)
+            Picker(studioText("目标 Context"), selection: $target) {
+                Text(studioText("请选择 Context")).tag(nil as DesktopContextKey?)
+                ForEach(model.contexts) { context in
+                    let label = model.contextAlias(for: context)
+                    Text(verbatim: label.map { "\($0) (\(context.name))" } ?? context.name)
+                        .tag(Optional(model.contextScope(for: context)))
+                }
+            }
+            .accessibilityIdentifier("settingsNamespaceImportTarget")
+            if let context, let target, let baseline, let merged {
+                Toggle(studioText("用导入值覆盖冲突的本地设置"), isOn: $replaceConflicts)
+                preview(merged, baseline: baseline, context: context, scope: target)
+            }
+            if saveFailed {
+                Text(model.storageIssue ?? studioText("配置已变化，请核对预览后重试。"))
+                    .foregroundStyle(.red).font(.callout)
+            }
+            HStack {
+                Spacer()
+                Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(studioText("导入配置")) {
+                    guard let target, let baseline else { return }
+                    if model.importNamespaceConfiguration(incoming, into: target, replacingConflicts: replaceConflicts,
+                                                          reviewed: baseline) { dismiss() }
+                    else { saveFailed = true }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(merged == nil || baseline == merged)
+                .accessibilityIdentifier("settingsNamespaceImportApply")
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 490)
+        .onChange(of: target) { _, _ in
+            replaceConflicts = false
+            saveFailed = false
+        }
+        .onChange(of: replaceConflicts) { _, _ in saveFailed = false }
+    }
+
+    private func preview(_ merged: DesktopNamespaceConfiguration, baseline: DesktopNamespaceConfiguration,
+                         context: KubernetesContext, scope: DesktopContextKey) -> some View {
+        let names = merged.workspaceNames
+        let workspaceNames = Set(names)
+        let preferred = model.preferences.workspaceNamespace(for: context, scope: scope,
+            defaultUpdate: .set(merged.defaultNamespace), configuredNamespaces: names).name
+        let entries = Dictionary(uniqueKeysWithValues: merged.namespaces.map { ($0.name, $0) })
+        let changes = merged.changes(from: baseline)
+        return VStack(alignment: .leading, spacing: 6) {
+            LabeledContent(studioText("导入后的默认 Namespace"), value: preferred)
+            if merged == baseline {
+                Text(studioText("没有需要导入的变更。")).font(.callout).foregroundStyle(.secondary)
+            } else {
+                List {
+                    if !names.isEmpty {
+                        Section(studioText("导入后工作台可选的 Namespace")) {
+                            ForEach(names, id: \.self) { name in
+                                namespaceRow(name, entry: entries[name], changed: changes[name] != nil)
+                            }
+                        }
+                    }
+                    let appearanceOnly = merged.namespaces.filter { !workspaceNames.contains($0.name) && changes[$0.name] != nil }
+                    if !appearanceOnly.isEmpty {
+                        Section(studioText("其他别名和样式")) {
+                            ForEach(appearanceOnly) { entry in namespaceRow(entry.name, entry: entry, changed: true) }
+                        }
+                    }
+                }
+                .frame(height: 220)
+                .accessibilityIdentifier("settingsNamespaceImportPreview")
+            }
+        }
+    }
+
+    private func namespaceRow(_ name: String, entry: DesktopNamespaceConfiguration.Entry?, changed: Bool) -> some View {
+        let details = [entry?.alias, entry?.appearance?.color?.title, entry?.appearance?.icon?.title].compactMap { $0 }
+        return HStack {
+            Text(verbatim: name).font(.body.monospaced())
+            if !details.isEmpty { Text(details.joined(separator: " · ")).foregroundStyle(.secondary) }
+            Spacer()
+            if changed { Text(studioText("有变更")).font(.caption).foregroundStyle(.secondary) }
         }
     }
 }

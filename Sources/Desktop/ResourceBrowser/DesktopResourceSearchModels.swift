@@ -113,7 +113,7 @@ struct DesktopResourceSearchHistory: Codable, Equatable {
 
     struct Entry: Codable, Equatable, Identifiable {
         var id = UUID()
-        let context: DesktopContextKey
+        var context: DesktopContextKey
         let query: Query
     }
 
@@ -131,6 +131,20 @@ struct DesktopResourceSearchHistory: Codable, Equatable {
         updated.record(query, in: context)
         guard updated != previous else { return nil }
         return try? JSONEncoder().encode(updated)
+    }
+
+    static func dataByMigrating(_ data: Data, using migration: LegacyContextMigration) -> Data? {
+        guard var history = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        let previous = history.entries
+        history.entries = []
+        for var entry in previous {
+            if let scope = migration.destination(for: entry.context) { entry.context = scope }
+            if entry.context.preferenceTarget != nil,
+               history.entries.contains(where: { $0.context == entry.context && $0.query.matches(entry.query) }) { continue }
+            history.entries.append(entry)
+        }
+        guard history.entries != previous else { return nil }
+        return try? JSONEncoder().encode(history)
     }
 
     func entries(in context: DesktopContextKey) -> [Entry] {

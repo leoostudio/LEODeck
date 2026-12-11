@@ -5,22 +5,52 @@ struct AWSPreferences: Codable, Equatable, Sendable {
     var enabled: Bool?
     var executable = ""
     var defaultProfile: String?
-    var contexts: [ContextKey: ContextSettings] = [:]
+    var legacyContexts: [LegacyContextKey: ContextSettings] = [:]
+    var scopedContexts: [DesktopContextKey: ContextSettings]?
 
     var isEnabled: Bool { enabled ?? true }
 
-    struct ContextKey: Codable, Hashable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case enabled, executable, defaultProfile, scopedContexts
+        case legacyContexts = "contexts"
+    }
+
+    struct LegacyContextKey: Codable, Hashable, Sendable {
         let kubeconfig: String
         let name: String
         let cluster: String
         let user: String
 
-        init(_ context: KubernetesContext, kubeconfig: String?) {
-            self.kubeconfig = kubeconfig ?? EnvironmentFiles.defaultKubeconfig
-            name = context.name
-            cluster = context.context.cluster
-            user = context.context.user
+        var scope: DesktopContextKey {
+            .init(kubeconfig: kubeconfig, context: name, cluster: cluster, user: user,
+                  definitionSources: nil, preferenceTarget: nil)
         }
+    }
+
+    func settings(in scope: DesktopContextKey) -> ContextSettings {
+        scopedContexts?[scope] ?? .init()
+    }
+
+    mutating func configure(_ settings: ContextSettings, in scope: DesktopContextKey) {
+        var contexts = scopedContexts ?? [:]
+        // Keep an explicit default so a later migration cannot replace a user's reset.
+        contexts[scope] = settings
+        scopedContexts = contexts
+    }
+
+    mutating func migrateContexts(using migration: LegacyContextMigration) -> Bool {
+        let candidates = legacyContexts.keys.compactMap { key in
+            migration.destination(for: key.scope).map { (scope: $0, legacy: key) }
+        }
+        var changed = false
+        for (scope, keys) in Dictionary(grouping: candidates, by: { $0.scope }) {
+            if scopedContexts?[scope] == nil, keys.count == 1,
+               let value = legacyContexts.removeValue(forKey: keys[0].legacy) {
+                configure(value, in: scope)
+                changed = true
+            }
+        }
+        return changed
     }
 
     struct ContextSettings: Codable, Equatable, Sendable {
@@ -77,11 +107,11 @@ struct AWSIntegration {
         return zip(arguments, arguments.dropFirst()).contains { $0.0 == "eks" && $0.1 == "get-token" }
     }
 
-    static func authentication(for context: KubernetesContext, config: KubernetesConfig, kubeconfig: String?,
+    static func authentication(for context: KubernetesContext, config: KubernetesConfig,
                                preferences: AWSPreferences, inherited: [String: String]) -> AWSContextAuthentication? {
         guard preferences.isEnabled else { return nil }
         let plugin = config.credentialPlugin(for: context)
-        let settings = preferences.contexts[.init(context, kubeconfig: kubeconfig)] ?? .init()
+        let settings = config.preferenceScopes[context.name].map(preferences.settings(in:)) ?? .init()
         guard automaticallyDetected(plugin) || settings.explicitlyEnabled else { return nil }
         let pinned = plugin.flatMap(pinnedProfile)
         var selected = pinned

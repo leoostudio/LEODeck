@@ -82,11 +82,12 @@ enum BatchResourceOperations {
     }
 
     @MainActor
-    static func execute(_ item: BatchPreparedItem, validate: () throws -> Void) async throws -> String {
+    static func execute(_ item: BatchPreparedItem, onCreatedJob: (DesktopResourceRow, MaintenanceTarget) -> Void = { _, _ in },
+                        validate: () throws -> Void) async throws -> String {
         try validate()
         switch item {
         case .resource(let request, let preview):
-            return try await ResourceMutations.execute(request, preview: preview, review: nil, validate: validate)
+            return try await ResourceMutations.execute(request, preview: preview, review: nil, onCreatedJob: onCreatedJob, validate: validate)
         case .restart(let request, let preview):
             try await WorkloadMaintenance.execute(request, preview: preview, value: "")
             return studioText("已提交滚动重启")

@@ -55,7 +55,7 @@ struct DesktopSnapshotSheet: View {
         Task {
             defer { saving = false }
             do {
-                let store = DesktopSnapshotStore(directory: workbench.files.directory)
+                let store = workbench.snapshotStore
                 _ = try await store.save(yaml, connection: request.connection, resource: request.resource)
                 workspace.maintenance.record(studioText("保存资源快照"),
                     target: .init(connection: request.connection, resource: request.resource),
@@ -153,7 +153,7 @@ struct DesktopSnapshotHistory: View {
         .task(id: workspace.revision) {
             guard let connection = workspace.connection else { return }
             do {
-                let rows = try await store.list(scope: DesktopContextKey(connection), namespace: workspace.namespace)
+                let rows = try await store.list(scope: connection.environmentScope, namespace: workspace.namespace)
                 try Task.checkCancellation()
                 loaded = .success(rows)
                 if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
@@ -166,7 +166,7 @@ struct DesktopSnapshotHistory: View {
             issue = nil
             guard let item, let connection = workspace.connection else { return }
             do {
-                let content = try await store.yaml(for: item, scope: DesktopContextKey(connection))
+                let content = try await store.yaml(for: item, scope: connection.environmentScope)
                 if !Task.isCancelled, selection == item.id { document = (item.id, content) }
             } catch {
                 if !Task.isCancelled, selection == item.id { issue = error.localizedDescription }
@@ -177,7 +177,7 @@ struct DesktopSnapshotHistory: View {
             comparison = nil
             guard request.mode == .differences, let item, let baseline, let connection = workspace.connection else { return }
             do {
-                let scope = DesktopContextKey(connection)
+                let scope = connection.environmentScope
                 async let previous = store.yaml(for: baseline, scope: scope)
                 async let current = store.yaml(for: item, scope: scope)
                 let changes = try await DesktopSnapshotChange.compare(previous: previous, current: current)

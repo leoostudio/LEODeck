@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 enum DesktopBetaFeature: String, CaseIterable, Identifiable {
-    case cluster, rbac, moreResources, tools, aiAssistant
+    case cluster, rbac, tools, aiAssistant
 
     var id: Self { self }
     var defaultsKey: String { "desktop.betaFeatures." + rawValue }
@@ -11,7 +11,6 @@ enum DesktopBetaFeature: String, CaseIterable, Identifiable {
         switch self {
         case .cluster: studioText("集群")
         case .rbac: "RBAC"
-        case .moreResources: studioText("更多资源")
         case .tools: studioText("工具")
         case .aiAssistant: studioText("AI 助手")
         }
@@ -48,8 +47,7 @@ enum DesktopResourceGroup: String, CaseIterable {
         switch self {
         case .cluster: .cluster
         case .access: .rbac
-        case .discovered: .moreResources
-        case .workloads, .network, .storage, .configuration: nil
+        case .workloads, .network, .storage, .configuration, .discovered: nil
         }
     }
 }
@@ -112,6 +110,11 @@ enum DesktopResourceKind: Hashable, Identifiable, Sendable {
     var resourcePlural: String {
         if case .discovered(let api) = self { return api.name }
         return rawValue
+    }
+
+    var apiVersion: String {
+        if case .discovered(let api) = self { return api.version }
+        return self == .horizontalpodautoscalers ? "v2" : "v1"
     }
 
     var supportsSharedSnapshot: Bool {

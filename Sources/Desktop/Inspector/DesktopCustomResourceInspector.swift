@@ -1,0 +1,500 @@
+import SwiftUI
+
+struct DesktopCustomResourceInspector: View {
+    let target: DesktopCustomResourceInspectorTarget
+    let connection: DesktopConnection
+    let eventNamespace: DesktopNamespace
+    @ObservedObject var workbench: WorkbenchModel
+    let allowEditing: Bool
+    @Binding var selectedTab: DesktopInspectorTab
+    let onEdit: (DesktopResourceRow, CustomResourceEditMode) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var detail: Loaded<InstanceRequest, DesktopCustomResourceDetail>?
+    @State private var events: Loaded<EventRequest, [DesktopResourceRow]>?
+    @State private var definitionYAML: Loaded<DefinitionRequest, String>?
+    @State private var permission: Loaded<PermissionRequest, Bool>?
+    @State private var detailReload = 0
+    @State private var eventReload = 0
+    @State private var yamlReload = 0
+    @State private var permissionReload = 0
+
+    private struct InstanceRequest: Hashable {
+        let connection: DesktopConnection
+        let reference: DesktopResourceReference
+        let version: String?
+        let columns: [DesktopCustomResourceCatalog.PrinterColumn]
+        let reload: Int
+    }
+
+    private struct EventRequest: Hashable {
+        let connection: DesktopConnection
+        let reference: DesktopResourceReference
+        let namespace: DesktopNamespace
+        let reload: Int
+    }
+
+    private struct DefinitionRequest: Hashable {
+        let connection: DesktopConnection
+        let name: String
+        let resourceVersion: String?
+        let reload: Int
+    }
+
+    private struct PermissionRequest: Hashable {
+        let connection: DesktopConnection
+        let reference: DesktopResourceReference
+        let reload: Int
+    }
+
+    private struct Loaded<Request: Equatable, Value> {
+        let request: Request
+        let result: Result<Value, Error>
+
+        func result(for current: Request?) -> Result<Value, Error>? {
+            request == current ? result : nil
+        }
+    }
+
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+    private var tabs: [DesktopInspectorTab] {
+        if target.row != nil { return [.overview, .metadata, .events, .yaml] }
+        if target.entry.definition != nil { return [.overview, .versions, .schema, .yaml] }
+        return [.overview, .versions]
+    }
+
+    private var tab: DesktopInspectorTab { tabs.contains(selectedTab) ? selectedTab : .overview }
+
+    private var instanceVersion: DesktopCustomResourceCatalog.Version? {
+        guard let row = target.row else { return nil }
+        return target.entry.versions.first { $0.name == row.reference.kind.apiVersion }
+    }
+
+    private var instanceRequest: InstanceRequest? {
+        target.row.map { .init(connection: connection, reference: $0.reference,
+                               version: $0.resourceVersion, columns: instanceVersion?.columns ?? [], reload: detailReload) }
+    }
+
+    private var eventRequest: EventRequest? {
+        guard tab == .events, let row = target.row else { return nil }
+        return .init(connection: connection, reference: row.reference, namespace: eventNamespace, reload: eventReload)
+    }
+
+    private var definitionRequest: DefinitionRequest? {
+        guard tab == .yaml, target.row == nil, let definition = target.entry.definition else { return nil }
+        return .init(connection: connection, name: definition.name,
+                     resourceVersion: definition.resourceVersion, reload: yamlReload)
+    }
+
+    private var permissionRequest: PermissionRequest? {
+        guard allowEditing, target.entry.source == .customDefinition, !workbench.isReadOnly(connection),
+              let row = target.row, row.reference.uid?.isEmpty == false else { return nil }
+        return .init(connection: connection, reference: row.reference, reload: permissionReload)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            if tab == .yaml { yamlPane }
+            else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch tab {
+                        case .overview: overview
+                        case .metadata: instancePane { metadata($0) }
+                        case .events: eventPane
+                        case .versions: versions
+                        case .schema: schema
+                        case .yaml, .data, .describe, .rollout, .relations, .ingressSettings: EmptyView()
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(palette.surface)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("desktopCustomResourceInspector")
+        .task(id: instanceRequest) { [request = instanceRequest] in
+            guard let request else { return }
+            let result = await attempt {
+                try await DesktopCustomResourceCatalog.detail(for: request.reference, in: request.connection, columns: request.columns)
+            }
+            if !Task.isCancelled { detail = .init(request: request, result: result) }
+        }
+        .task(id: eventRequest) { [request = eventRequest] in
+            guard let request else { return }
+            let result = await attempt {
+                try await DesktopResourceReader.eventOutput(for: request.reference, in: request.connection,
+                                                             crossNamespaceScope: request.namespace).rows
+            }
+            if !Task.isCancelled { events = .init(request: request, result: result) }
+        }
+        .task(id: definitionRequest) { [request = definitionRequest, definition = target.entry.definition] in
+            guard let request, let definition else { return }
+            let result = await attempt { try await DesktopCustomResourceCatalog.definitionYAML(definition) }
+            if !Task.isCancelled { definitionYAML = .init(request: request, result: result) }
+        }
+        .task(id: permissionRequest) { [request = permissionRequest] in
+            guard let request else { return }
+            let result = await attempt {
+                try await ResourceMutations.canEditCustomResource(.init(connection: request.connection, resource: request.reference))
+            }
+            if !Task.isCancelled { permission = .init(request: request, result: result) }
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(contextLine)
+                    .font(.caption)
+                    .foregroundStyle(palette.muted)
+                Text(target.name)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(2)
+                    .help(target.name)
+                    .textSelection(.enabled)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Picker(studioText("资源详情"), selection: Binding(get: { tab }, set: { selectedTab = $0 })) {
+                ForEach(tabs) { tab in Text(tab.title()).tag(tab) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .accessibilityIdentifier("desktopCustomResourceInspectorTabs")
+            if target.row != nil, target.entry.source == .customDefinition { editAction }
+        }
+        .padding(12)
+    }
+
+    private var contextLine: String {
+        if let row = target.row {
+            return target.entry.kind + " / " + (row.namespace.isEmpty ? studioText("集群级") : row.namespace)
+        }
+        if target.entry.definition != nil { return studioText("资源定义") + " · " + studioText("只读") }
+        return studioText("API 资源类型")
+    }
+
+    @ViewBuilder private var editAction: some View {
+        if workbench.isReadOnly(connection) || !allowEditing {
+            Label(studioText("只读模式"), systemImage: "lock").font(.caption).foregroundStyle(.secondary)
+        } else if let permissionRequest {
+            switch permission?.result(for: permissionRequest) {
+            case .success(true):
+                if let row = target.row,
+                   case .success? = detail?.result(for: instanceRequest) {
+                    let mode: CustomResourceEditMode = tab == .metadata ? .metadata : .yaml
+                    Button { onEdit(row, mode) } label: {
+                        Label(mode == .metadata ? studioText("编辑标签与注解") : studioText("编辑 YAML"),
+                              systemImage: mode == .metadata ? "tag" : "pencil")
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("desktopEditCustomResource")
+                }
+            case .success(false):
+                Label(studioText("没有修改权限"), systemImage: "lock").font(.caption).foregroundStyle(.secondary)
+            case .failure(let error):
+                Button { permissionReload += 1 } label: {
+                    Label(studioText("重试权限检查"), systemImage: "exclamationmark.circle")
+                }
+                .controlSize(.small)
+                .help(error.localizedDescription)
+            case nil:
+                Label(studioText("正在检查修改权限…"), systemImage: "lock")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var overview: some View {
+        if target.row != nil {
+            instancePane { details in
+                let row = details.row
+                section(studioText("实例摘要")) {
+                    LabeledContent {
+                        StudioStatusLabel(details.health.presentation, icon: details.health.symbol)
+                    } label: {
+                        Text(studioText("状态")).foregroundStyle(palette.muted)
+                    }
+                    .font(.caption)
+                    fact(studioText("API 版本"), instanceVersion?.api.groupVersion ?? target.entry.group)
+                    fact(studioText("命名空间"), row.namespace.isEmpty ? studioText("集群级") : row.namespace)
+                    fact(studioText("创建时间"), row.created)
+                }
+                Divider()
+                section(studioText("条件")) { conditions(details.conditions, health: details.health) }
+                if let version = instanceVersion, !version.columns.isEmpty {
+                    Divider()
+                    section(studioText("关键字段")) {
+                        ForEach(version.columns) { column in
+                            fact(column.name, details.columnValues[column.id] ?? "")
+                                .help(column.description)
+                        }
+                    }
+                }
+                if !details.owners.isEmpty {
+                    Divider()
+                    section(studioText("上级对象")) {
+                        ForEach(details.owners) { owner in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label(owner.kind + " / " + owner.name, systemImage: owner.controller ? "link.circle" : "link")
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                                if !owner.apiVersion.isEmpty {
+                                    Text(owner.apiVersion).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let entry = target.entry
+            section(studioText("资源详情")) {
+                fact("Kind", entry.kind)
+                fact("API Group", entry.group.isEmpty ? "core" : entry.group)
+                fact(studioText("资源复数名"), entry.plural)
+                fact(studioText("范围"), entry.namespaced ? studioText("命名空间级") : studioText("集群级"))
+                if !entry.shortNames.isEmpty { fact(studioText("短名称"), entry.shortNames.joined(separator: ", ")) }
+                if let definition = entry.definition {
+                    fact(studioText("创建时间"), definition.created)
+                }
+            }
+            if let definition = entry.definition {
+                section(studioText("条件")) { conditions(definition.conditions) }
+            }
+        }
+    }
+
+    private func metadata(_ details: DesktopCustomResourceDetail) -> some View {
+        let row = details.row
+        return Group {
+            section(studioText("标识")) {
+                fact("UID", row.reference.uid ?? "")
+                fact("resourceVersion", row.resourceVersion ?? "")
+            }
+            section(studioText("标签")) { pairs(row.labels) }
+            section(studioText("注解")) { pairs(row.annotations) }
+        }
+    }
+
+    @ViewBuilder private var eventPane: some View {
+        switch events?.result(for: eventRequest) {
+        case .success(let rows):
+            if rows.isEmpty {
+                Text(studioText("没有相关事件")).foregroundStyle(.secondary)
+            }
+            ForEach(rows) { row in
+                let event = row.eventDetail
+                VStack(alignment: .leading, spacing: 4) {
+                    StudioStatusLabel(row.presentationStatus, prominent: true).font(.caption)
+                    Text(event?.reason?.isEmpty == false ? event?.reason ?? row.name : row.name)
+                        .font(.callout.bold()).textSelection(.enabled)
+                    let time = event?.lastObserved?.formatted(date: .abbreviated, time: .shortened) ?? row.created
+                    let metadata = [event?.source ?? "", time].filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !metadata.isEmpty { Text(metadata).font(.caption).foregroundStyle(.secondary) }
+                    if let message = event?.message, !message.isEmpty { Text(message).textSelection(.enabled) }
+                    if let count = event?.count, count > 1 { Text(studioText("发生 \(count.formatted()) 次")).font(.caption) }
+                }
+                Divider()
+            }
+        case .failure(let error):
+            failure(error, retry: { eventReload += 1 })
+        case nil:
+            loading(studioText("正在读取事件…"))
+        }
+    }
+
+    @ViewBuilder private var versions: some View {
+        if target.entry.versions.isEmpty {
+            Text(studioText("没有发现可用版本")).foregroundStyle(.secondary)
+        } else {
+            ForEach(target.entry.versions, id: \.name) { version in
+                HStack(alignment: .firstTextBaseline) {
+                    Text(version.name).font(.callout.monospaced().bold()).textSelection(.enabled)
+                    Spacer(minLength: 3)
+                    if version.storage { badge("Storage", symbol: "internaldrive") }
+                    badge(version.served ? "Served" : studioText("未提供服务"),
+                          symbol: version.served ? "checkmark.circle" : "minus.circle")
+                }
+                Divider()
+            }
+        }
+    }
+
+    @ViewBuilder private var schema: some View {
+        if let version = target.definitionVersion, !version.schema.isEmpty {
+            Label(version.api.groupVersion, systemImage: "list.bullet.rectangle")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(version.schema) { field in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(field.path).font(.callout.monospaced().bold()).textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        if !field.type.isEmpty { Text(field.type).font(.caption.monospaced()) }
+                        if field.required { badge(studioText("必填"), symbol: "asterisk") }
+                    }
+                    if let value = field.defaultValue { fact(studioText("默认值"), value) }
+                    if !field.description.isEmpty {
+                        Text(field.description).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+                Divider()
+            }
+        } else {
+            Text(studioText("此版本没有可显示的 Schema")).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var yamlPane: some View {
+        Group {
+            if target.row != nil {
+                instancePane { details in yamlDocument(details.yaml) }
+            } else {
+                switch definitionYAML?.result(for: definitionRequest) {
+                case .success(let text): yamlDocument(text)
+                case .failure(let error): failure(error, retry: { yamlReload += 1 })
+                case nil: loading(studioText("正在读取 YAML…"))
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func yamlDocument(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button { workbench.copy(text) } label: {
+                Label(studioText("复制 YAML"), systemImage: "document.on.document")
+            }
+            .controlSize(.small)
+            .disabled(text.isEmpty)
+            YAMLDocumentView(text: text)
+                .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
+                .clipShape(.rect(cornerRadius: 6))
+                .accessibilityIdentifier("desktopCustomResourceYAML")
+        }
+    }
+
+    @ViewBuilder private func instancePane<Content: View>(
+        @ViewBuilder content: (DesktopCustomResourceDetail) -> Content
+    ) -> some View {
+        switch detail?.result(for: instanceRequest) {
+        case .success(let details): content(details)
+        case .failure(let error): failure(error, retry: { detailReload += 1 })
+        case nil: loading(studioText("正在读取资源详情…"))
+        }
+    }
+
+    @ViewBuilder private func conditions(_ conditions: [DesktopCustomResourceCondition], health: DesktopCustomResourceHealth? = nil) -> some View {
+        if conditions.isEmpty {
+            Text(studioText("没有可用的状态条件")).foregroundStyle(.secondary)
+        }
+        ForEach(conditions) { condition in
+            VStack(alignment: .leading, spacing: 4) {
+                if let parent = condition.parent {
+                    Label(parent, systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.caption).foregroundStyle(palette.muted)
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(condition.type).font(.callout.bold())
+                    Text(condition.status).font(.caption.monospaced())
+                        .foregroundStyle(conditionColor(condition, health: health))
+                }
+                if !condition.reason.isEmpty {
+                    Text(condition.reason).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                if !condition.message.isEmpty { Text(condition.message).textSelection(.enabled) }
+                if !condition.lastTransitionTime.isEmpty {
+                    fact(studioText("上次状态转换"), condition.lastTransitionTime)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.well, in: .rect(cornerRadius: 6))
+        }
+    }
+
+    private func conditionColor(_ condition: DesktopCustomResourceCondition, health: DesktopCustomResourceHealth?) -> Color {
+        let readiness = ["ready", "available", "accepted", "programmed", "resolvedrefs", "established", "namesaccepted"]
+        switch (condition.type.lowercased(), condition.status.lowercased()) {
+        case (let type, "true") where readiness.contains(type):
+            return palette.positive
+        case (let type, "false") where readiness.contains(type):
+            return health.map { palette.color(for: $0.presentation.severity) } ?? palette.warning
+        case ("progressing", "true"), ("reconciling", "true"), ("terminating", "true"):
+            return palette.warning
+        case ("degraded", "true"), ("failed", "true"), ("stalled", "true"):
+            return palette.critical
+        default:
+            return palette.muted
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func fact(_ title: String, _ value: String) -> some View {
+        LabeledContent {
+            Text(value.isEmpty ? "—" : value)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.trailing)
+        } label: {
+            Text(title).foregroundStyle(.secondary)
+        }
+        .font(.caption)
+    }
+
+    private func pairs(_ entries: [String: String]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if entries.isEmpty { Text("—").foregroundStyle(.secondary) }
+            ForEach(entries.keys.sorted(), id: \.self) { key in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(key).font(.caption.monospaced().weight(.semibold))
+                    Text(entries[key, default: ""]).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func badge(_ label: String, symbol: String) -> some View {
+        Label(label, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(palette.reference)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(palette.well, in: .rect(cornerRadius: 5))
+    }
+
+    private func loading(_ message: String) -> some View {
+        ProgressView(message).controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func failure(_ error: Error, retry: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(error.localizedDescription, systemImage: "exclamationmark.circle")
+                .foregroundStyle(palette.warning)
+                .textSelection(.enabled)
+            Button(studioText("重试"), action: retry).controlSize(.small)
+        }
+    }
+
+    private func attempt<Value>(_ operation: () async throws -> Value) async -> Result<Value, Error> {
+        do { return .success(try await operation()) }
+        catch { return .failure(error) }
+    }
+}

@@ -8,6 +8,7 @@ Bug reports, translations, documentation, and code changes are welcome. Please f
 2. Use the Xcode build command in the [README](README.md#build-and-launch) and run `./scripts/test-maintenance.command`.
 3. Follow the conventions of the files you edit. For user-facing strings, use the existing localization helpers and update `Sources/Resources/StudioEnglish.json` as needed.
 4. For Kubernetes changes, keep the selected context and namespace explicit, preserve read-only mode, and test against synthetic fixtures or a disposable cluster. Use synthetic identifiers in any examples and test data.
+5. For changes to Finder, keyboard navigation, accessibility, or first-run setup, use the [offline desktop walkthrough](Tests/Manual/DesktopGUI.md).
 
 ## Source map
 
@@ -22,13 +23,14 @@ The app builds as one Xcode target. The folders group code by responsibility and
 | [Desktop/Operations](Sources/Desktop/Operations) | Resource changes, workload maintenance, batch and node actions, and forward presets |
 | [Desktop/Sessions](Sources/Desktop/Sessions) | Logs and local or in-container terminals |
 | [Desktop/Tools](Sources/Desktop/Tools) | Cluster health, Helm, and resource snapshots |
-| [Desktop/Settings](Sources/Desktop/Settings) | Settings windows, context preferences, and quick-action editing |
+| [Desktop/Settings](Sources/Desktop/Settings) | Settings windows, environment controls, and quick-action editing |
+| [Desktop/Assistant](Sources/Desktop/Assistant) | Assistant views, providers, and local CLI clients |
 | [MenuBar/Workbench](Sources/MenuBar/Workbench) | Menu panel, its status presentation, and the quick-action grid |
 | [MenuBar/Configuration](Sources/MenuBar/Configuration) · [MenuBar/Diagnostics](Sources/MenuBar/Diagnostics) | ConfigMap and Secret editors, command forms and results, logs, and Pod details |
 | [Kubernetes](Sources/Kubernetes) | Scoped command construction, [configuration](Sources/Kubernetes/Configuration) reads and writes, [operations](Sources/Kubernetes/Operations), and [diagnostic models](Sources/Kubernetes/Diagnostics) |
 | [Shared](Sources/Shared) | [Workbench state](Sources/Shared/Workbench), [CLI execution](Sources/Shared/Commands), [toolchain and preferences](Sources/Shared/Environment), [localization and presentation](Sources/Shared/Presentation), and [text views](Sources/Shared/Text) |
 | [Resources](Sources/Resources) | Bundle metadata, assets, and English translation strings |
-| [Tests](Tests) and [scripts](scripts) | Smoke tests, synthetic CLI fixtures, and build and packaging scripts |
+| [Tests](Tests) and [scripts](scripts) | Smoke and end-to-end tests, [fixtures](Tests/Fixtures), [manual checks](Tests/Manual), and packaging scripts |
 
 ## Key code paths
 

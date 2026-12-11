@@ -20,7 +20,10 @@ def flag(key, default=""):
 
 
 def emit(value):
-    print(json.dumps(value), flush=True)
+    encoded = json.dumps(value)
+    if value.get("kind") in ("ConfigMap", "Secret"):
+        encoded = encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    print(encoded, flush=True)
 
 
 def fail(message):
@@ -209,13 +212,22 @@ def raw_get(path):
         time.sleep(1)
 
 
-op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "top", "logs", "create", "exec", "attach"}), "")
+op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "top", "logs", "create", "patch", "exec", "attach"}), "")
 operand = args[args.index(op) + 1] if op and args.index(op) + 1 < len(args) else ""
 if op == "api-resources":
     emit({"kind": "APIResourceList", "resources": []})
 elif op == "auth":
     namespace = flag("--namespace")
     record("auth", args=args)
+    if operand == "can-i" and "patch" in args and any(arg.startswith("secret/") for arg in args):
+        rejection = control().get("configuration_can_i_rejection")
+        if rejection == "connection":
+            fail("The connection to the server was refused")
+        if rejection == "authentication":
+            fail("error: You must be logged in to the server (Unauthorized)")
+        if rejection == "permission":
+            print("no")
+            raise SystemExit(1)
     print("yes" if dev else "no")
     raise SystemExit(0 if dev else 1)
 elif op == "top":
@@ -228,16 +240,20 @@ elif op == "get":
     else:
         plural, _, name = operand.partition("/")
         resource = plural.split(".")[0]
-        if resource == "pod":
-            resource = "pods"
+        resource = {"pod": "pods", "configmap": "configmaps", "secret": "secrets"}.get(resource, resource)
         rows = resources(resource, namespace)
         if name:
             row = next((row for row in rows if row["metadata"]["name"] == name), None)
             if row is None:
+                if "--ignore-not-found=true" in args:
+                    raise SystemExit()
                 fail("Error from server (NotFound): resource not found")
             if resource == "pods" and dev and control().get("replace_pod"):
                 row["metadata"]["uid"] = "replacement-dev-web"
-            if "jsonpath=" in flag("-o"):
+            if ".metadata.resourceVersion" in flag("-o") and resource in ("configmaps", "secrets"):
+                record("configuration-metadata", resource=resource, name=name)
+                print("\n".join(row["metadata"][key] for key in ("name", "namespace", "uid", "resourceVersion")), end="")
+            elif "jsonpath=" in flag("-o"):
                 print(row["metadata"]["uid"])
             else:
                 emit(row)
@@ -253,6 +269,41 @@ elif op == "get":
                                  meta["resourceVersion"], f"#keys={len(row.get('data', {}))}")))
         else:
             emit(inventory(rows))
+elif op == "patch":
+    kind, _, name = operand.partition("/")
+    assert kind == "secret" and namespace and "--type=json" in args and "--patch-file=/dev/stdin" in args
+    record("configuration-patch", name=name)
+    rows = created_configurations("secrets", namespace)
+    row = next((row for row in rows if row["metadata"]["name"] == name), None)
+    if row is None:
+        fail("Error from server (NotFound): resource not found")
+    patch = json.load(sys.stdin)
+    ambiguous = "The request is invalid: the server rejected our request due to an error in our request"
+    rejection = control().get("configuration_patch_rejection")
+    if rejection == "ambiguous":
+        fail(ambiguous)
+    if rejection == "authentication":
+        fail("error: You must be logged in to the server (the server has asked for the client to provide credentials)")
+    if rejection == "admission":
+        fail('Error from server (Forbidden): admission webhook "fixture.invalid" denied the request')
+    if rejection == "immutable":
+        fail('The Secret "credentials" is invalid: data: Forbidden: field is immutable when `immutable` is set')
+    for step in patch:
+        parent, _, key = step["path"].rpartition("/")
+        owner = row[parent[1:]] if parent else row
+        operation = step["op"]
+        if operation == "test":
+            if owner.get(key) != step["value"]:
+                fail(ambiguous)
+        elif operation in ("add", "replace"):
+            owner[key] = step["value"]
+        elif operation == "remove":
+            del owner[key]
+        else:
+            fail("unsupported fixture patch operation")
+    row["metadata"]["resourceVersion"] = str(int(row["metadata"]["resourceVersion"]) + 1)
+    configuration_file("secrets", namespace).write_text(json.dumps(rows))
+    emit(row)
 elif op == "create":
     payload = json.load(sys.stdin)
     path = flag("--raw")
