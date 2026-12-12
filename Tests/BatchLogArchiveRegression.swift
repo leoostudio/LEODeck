@@ -62,6 +62,7 @@ enum BatchLogArchiveRegression {
               offline.runs(scope: connection.environmentScope, namespace: .named("other")).isEmpty else {
             throw DesktopReadError("The local browser did not return the original streams in their own scope")
         }
+        try verifyReadPermissions(offline, run: run.id, stream: first.id)
 
         archive.setTracking(true, cron: cron, connection: connection)
         try Date().addingTimeInterval(2).formatted(.iso8601).write(to: stampURL, atomically: true, encoding: .utf8)
@@ -80,6 +81,29 @@ enum BatchLogArchiveRegression {
             throw DesktopReadError("Stopping tracking must preserve captured runs")
         }
         print("PASS batch archive: manual trigger, retry Pod, node loss, Job reap, offline reload, CronJob opt-in and previous instance")
+    }
+
+    private static func verifyReadPermissions(_ archive: BatchLogArchive, run: UUID, stream: UUID) throws {
+        guard getuid() != 0 else { return }
+        let store = archive.file(run: run, stream: stream).deletingLastPathComponent().deletingLastPathComponent()
+        let files = FileManager.default
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: store.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: store.path) }
+        let blocked = BatchLogArchive(directory: store.deletingLastPathComponent())
+        guard !blocked.canArchive, blocked.issueIsPermissionDenied else {
+            throw DesktopReadError("An unreadable archive index must be reported as a permission error")
+        }
+        do {
+            _ = try archive.text(run: run, stream: stream)
+        } catch {
+            let bridged = error as NSError
+            let permissionCodes = [CocoaError.fileReadNoPermission.rawValue, CocoaError.fileWriteNoPermission.rawValue]
+            guard bridged.domain == NSCocoaErrorDomain, permissionCodes.contains(bridged.code) else {
+                throw error
+            }
+            return
+        }
+        throw DesktopReadError("An unreadable saved stream must report a permission error")
     }
 
     static func runOnKind(in root: URL) async throws {

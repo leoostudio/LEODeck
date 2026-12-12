@@ -123,6 +123,7 @@ final class BatchLogArchive: ObservableObject {
 
     @Published private(set) var revision = 0
     @Published private(set) var issue: String?
+    private(set) var issueIsPermissionDenied = false
     private var watchIssues: [BatchArchiveLocation: [DesktopResourceKind: String]] = [:]
     private var index = Index()
     private let directory: URL
@@ -148,8 +149,10 @@ final class BatchLogArchive: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
-            if FileManager.default.fileExists(atPath: indexURL.path) {
+            do {
                 index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
+            } catch where Self.isMissingFile(error) {
+                // The first launch starts without an index.
             }
             for run in index.runs.indices {
                 for stream in index.runs[run].streams.indices {
@@ -162,7 +165,7 @@ final class BatchLogArchive: ObservableObject {
             available = true
             disk.configure(used: bytes, limit: byteLimit)
             prune()
-        } catch { issue = error.localizedDescription }
+        } catch { recordIssue(error) }
     }
 
     private var indexURL: URL { directory.appendingPathComponent("index.json") }
@@ -175,12 +178,30 @@ final class BatchLogArchive: ObservableObject {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
+    private static func fileErrorCode(_ error: Error?) -> CocoaError.Code? {
+        guard let error else { return nil }
+        let bridged = error as NSError
+        guard bridged.domain == NSCocoaErrorDomain else { return nil }
+        return CocoaError.Code(rawValue: bridged.code)
+    }
+
+    private static func isMissingFile(_ error: Error) -> Bool {
+        let code = fileErrorCode(error)
+        return code == .fileNoSuchFile || code == .fileReadNoSuchFile
+    }
+
     private func persist() {
         do {
             try JSONEncoder().encode(index).write(to: indexURL, options: .atomic)
-            issue = nil
-        } catch { issue = error.localizedDescription }
+            recordIssue(nil)
+        } catch { recordIssue(error) }
         revision += 1
+    }
+
+    private func recordIssue(_ error: Error?) {
+        let code = Self.fileErrorCode(error)
+        issueIsPermissionDenied = code == .fileReadNoPermission || code == .fileWriteNoPermission
+        issue = error?.localizedDescription
     }
 
     func runs(scope: DesktopContextKey, namespace: DesktopNamespace) -> [BatchLogRun] {
@@ -252,8 +273,7 @@ final class BatchLogArchive: ObservableObject {
         index.days = days
         index.capacityMiB = capacityMiB
         disk.configure(limit: byteLimit)
-        prune()
-        persist()
+        remove(cleanupCandidates(days: days, limit: byteLimit))
     }
 
     func cleanupCount(days: Int, capacityMiB: Int) -> Int {
@@ -267,20 +287,25 @@ final class BatchLogArchive: ObservableObject {
     }
 
     func remove(_ ids: [UUID]) {
+        guard available else { return }
+        var removalError: Error?
         for id in ids where captureOwners.values.contains(id) == false {
             guard let i = index.runs.firstIndex(where: { $0.id == id && $0.ended != nil }) else { continue }
             do { try removeFiles(index.runs[i]) }
-            catch { issue = error.localizedDescription; return }
+            catch { removalError = error; break }
             index.runs.remove(at: i)
             finishAfter[id] = nil
         }
         persist()
+        if let removalError { recordIssue(removalError) }
     }
 
     func text(run: UUID, stream: UUID) throws -> String {
-        let url = logURL(run, stream)
-        guard FileManager.default.fileExists(atPath: url.path) else { return "" }
-        return String(decoding: try Self.tail(url, limit: 1024 * 1024), as: UTF8.self)
+        do {
+            return String(decoding: try Self.tail(logURL(run, stream), limit: 1024 * 1024), as: UTF8.self)
+        } catch where Self.isMissingFile(error) {
+            return ""
+        }
     }
 
     func file(run: UUID, stream: UUID) -> URL { logURL(run, stream) }
@@ -633,9 +658,10 @@ final class BatchLogArchive: ObservableObject {
 
     private func removeFiles(_ run: BatchLogRun) throws {
         let folder = runURL(run.id)
-        guard FileManager.default.fileExists(atPath: folder.path) else { return }
         let bytes = run.streams.reduce(UInt64(0)) { $0 + Self.size(logURL(run.id, $1.id)) }
-        try FileManager.default.removeItem(at: folder)
-        disk.release(bytes)
+        do {
+            try FileManager.default.removeItem(at: folder)
+            disk.release(bytes)
+        } catch where Self.isMissingFile(error) {}
     }
 }

@@ -8,7 +8,11 @@ import UniformTypeIdentifiers
 enum LEOStudioApp {
     static func main() {
         let application = NSApplication.shared
+        #if DESKTOP_GUI_REGRESSION
+        let delegate = DesktopGUIRegression.makeDelegate()
+        #else
         let delegate = LEOStudioDelegate()
+        #endif
         application.delegate = delegate
         application.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) {
@@ -133,7 +137,11 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if showQuickStartOnLaunch { _ = createDesktop(showQuickStart: true) }
         else { openDesktop() }
         updates.applicationDidBecomeActive()
+        #if DESKTOP_GUI_REGRESSION
+        Task { await DesktopGUIRegression.run(preferredDesktop, model: model) }
+        #else
         Task { await model.refresh() }
+        #endif
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

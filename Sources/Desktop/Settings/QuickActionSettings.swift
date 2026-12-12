@@ -183,6 +183,10 @@ struct QuickActionSettings: View {
             if let group = draft.groups.firstIndex(where: { $0.id == selectedGroup }),
                let item = draft.groups[group].items.firstIndex(where: { $0.id == selectedItem }) {
                 itemOptions($draft.groups[group].items[item])
+            } else {
+                Text(studioText("从操作库添加快捷入口，或点选当前布局中的操作来编辑。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Button {
                 let group = QuickActionGroup()

@@ -1,7 +1,7 @@
 import CoreFoundation
 import Foundation
 
-struct DesktopCustomResourceCondition: Identifiable, Sendable {
+struct DesktopCustomResourceCondition: Identifiable, Equatable, Sendable {
     let type: String
     let status: String
     let reason: String
@@ -190,7 +190,7 @@ struct DesktopCustomResourceCatalog: Sendable {
         }
     }
 
-    struct Definition: Sendable {
+    struct Definition: Equatable, Sendable {
         let name: String
         let created: String
         let resourceVersion: String
@@ -200,7 +200,7 @@ struct DesktopCustomResourceCatalog: Sendable {
         fileprivate let json: Data
     }
 
-    struct Entry: Identifiable, Sendable {
+    struct Entry: Identifiable, Equatable, Sendable {
         let plural: String
         let kind: String
         let group: String
@@ -231,13 +231,16 @@ struct DesktopCustomResourceCatalog: Sendable {
     let entries: [Entry]
     let crdIssue: String?
     let discoveryIssue: String?
+    let crdAccessDenial: DesktopAccessDenial?
+    let discoveryAccessDenial: DesktopAccessDenial?
 
     static func load(in connection: DesktopConnection) async throws -> Self {
         async let definitions = readDefinitions(in: connection)
         async let discovery = readDiscovery(in: connection)
         let (knownDefinitions, discovered) = try await (definitions, discovery)
-        return .init(entries: merge(definitions: knownDefinitions.entries, discovered: discovered.resources),
-                     crdIssue: knownDefinitions.issue, discoveryIssue: discovered.warning)
+        return .init(entries: merge(definitions: knownDefinitions.entries, discovered: discovered.catalog.resources),
+                     crdIssue: knownDefinitions.issue, discoveryIssue: discovered.catalog.warning,
+                     crdAccessDenial: knownDefinitions.accessDenial, discoveryAccessDenial: discovered.accessDenial)
     }
 
     static func list(_ version: Version, in connection: DesktopConnection,
@@ -358,26 +361,28 @@ struct DesktopCustomResourceCatalog: Sendable {
         return Dictionary(values, uniquingKeysWith: { first, _ in first })
     }
 
-    private static func readDefinitions(in connection: DesktopConnection) async throws -> (entries: [Entry], issue: String?) {
+    private static func readDefinitions(in connection: DesktopConnection) async throws
+        -> (entries: [Entry], issue: String?, accessDenial: DesktopAccessDenial?) {
         do {
             let command = connection.command(["get", "--raw", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions"],
                                              requestTimeout: "30s", historyScope: .cluster,
                                              historyResource: "customresourcedefinitions")
             let data = try await DesktopResourceReader.read(command, timeout: 35,
                                                             outputLimit: 64 * 1024 * 1024)
-            return (try decodeDefinitions(data), nil)
+            return (try decodeDefinitions(data), nil, nil)
         } catch {
             try Task.checkCancellation()
-            return ([], error.localizedDescription)
+            return ([], error.localizedDescription, (error as? DesktopReadError)?.accessDenial)
         }
     }
 
-    private static func readDiscovery(in connection: DesktopConnection) async throws -> DesktopAPIResource.Catalog {
+    private static func readDiscovery(in connection: DesktopConnection) async throws
+        -> (catalog: DesktopAPIResource.Catalog, accessDenial: DesktopAccessDenial?) {
         do {
-            return try await DesktopAPIResource.discover(in: connection, includingBuiltIn: true)
+            return (try await DesktopAPIResource.discover(in: connection, includingBuiltIn: true), nil)
         } catch {
             try Task.checkCancellation()
-            return .init(resources: [], warning: error.localizedDescription)
+            return (.init(resources: [], warning: error.localizedDescription), (error as? DesktopReadError)?.accessDenial)
         }
     }
 

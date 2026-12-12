@@ -59,20 +59,21 @@ struct DesktopRBACDetails: Sendable {
         var id: Self { self }
     }
 
-    static func grants(in connection: DesktopConnection, namespace: DesktopNamespace) async throws -> (grants: [Grant], issues: [String]) {
-        async let all = readBindings(.rolebindings, in: connection, scope: namespace.configuredNames == nil ? .all : namespace)
+    static func grants(in connection: DesktopConnection, namespace: DesktopNamespace) async throws
+        -> (grants: [Grant], issues: [String], permissionIssues: [String]) {
+        async let all = roleBindings(in: connection, scope: namespace.configuredNames == nil ? .all : namespace)
         async let cluster = readBindings(.clusterrolebindings, in: connection, scope: .all)
-        let (allBindings, clusterBindings) = await (all, cluster)
-        let local: Bindings
-        if allBindings.issue != nil, case .named = namespace {
-            local = await readBindings(.rolebindings, in: connection, scope: namespace)
-        } else { local = .init() }
+        let (allBindings, clusterBindings) = try await (all, cluster)
+        var results = allBindings + [clusterBindings]
+        if allBindings.contains(where: { $0.issue != nil }), case .named = namespace {
+            results.append(await readBindings(.rolebindings, in: connection, scope: namespace))
+        }
         try Task.checkCancellation()
-        let results = [allBindings, local, clusterBindings]
         let grants = results.flatMap(\.rows).flatMap { row in
             (row.access?.subjects ?? []).map { Grant(subject: $0, binding: row.reference, role: row.access?.role) }
         }
-        return (Array(Set(grants)), results.compactMap(\.issue))
+        return (Array(Set(grants)), results.compactMap(\.issue),
+                results.filter { $0.denial == .forbidden }.compactMap(\.issue))
     }
 
     enum Verdict {
@@ -127,16 +128,16 @@ struct DesktopRBACDetails: Sendable {
             try Task.checkCancellation()
             return matching([bindings], source: source)
         case .clusterroles, .serviceaccounts:
-            async let namespaced = readBindings(.rolebindings, in: connection, scope: crossNamespaceScope)
+            async let namespaced = roleBindings(in: connection, scope: crossNamespaceScope)
             async let cluster = readBindings(.clusterrolebindings, in: connection, scope: .all)
-            let (all, clusterResult) = await (namespaced, cluster)
+            let (all, clusterResult) = try await (namespaced, cluster)
             try Task.checkCancellation()
-            if all.issue != nil, source.kind == .serviceaccounts, crossNamespaceScope.contains(source.namespace) {
+            if case .all = crossNamespaceScope, let issue = all.first?.issue, source.kind == .serviceaccounts {
                 let local = await readBindings(.rolebindings, in: connection, scope: .named(source.namespace))
                 try Task.checkCancellation()
-                return matching([local, clusterResult], source: source, warning: all.issue)
+                return matching([local, clusterResult], source: source, warning: issue)
             }
-            return matching([all, clusterResult], source: source)
+            return matching(all + [clusterResult], source: source)
         default: return .init()
         }
     }
@@ -144,12 +145,29 @@ struct DesktopRBACDetails: Sendable {
     private struct Bindings: Sendable {
         var rows: [DesktopResourceRow] = []
         var issue: String?
+        var denial: DesktopAccessDenial?
+    }
+
+    private static func roleBindings(in connection: DesktopConnection, scope: DesktopNamespace) async throws -> [Bindings] {
+        guard let names = scope.configuredNames else {
+            return [await readBindings(.rolebindings, in: connection, scope: scope)]
+        }
+        var results: [Bindings] = []
+        for name in names {
+            try Task.checkCancellation()
+            results.append(await readBindings(.rolebindings, in: connection, scope: .named(name)))
+        }
+        return results
     }
 
     private static func readBindings(_ kind: DesktopResourceKind, in connection: DesktopConnection,
                                      scope: DesktopNamespace) async -> Bindings {
         do { return .init(rows: try await DesktopResourceReader.list(kind, in: connection, namespace: scope)) }
-        catch { return .init(issue: kind.title + " · " + error.localizedDescription) }
+        catch {
+            let prefix = [kind.title, scope.name].compactMap { $0 }.joined(separator: " · ")
+            return .init(issue: prefix + " · " + error.localizedDescription,
+                         denial: (error as? DesktopReadError)?.accessDenial)
+        }
     }
 
     private static func matching(_ results: [Bindings], source: DesktopResourceReference,

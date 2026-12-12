@@ -9,6 +9,7 @@ struct DesktopInspector: View {
     let width: CGFloat
     var isListSelection = true
     var inspectionRevision: Int? = nil
+    var showsHeader = true
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.locale) private var locale
@@ -249,21 +250,23 @@ struct DesktopInspector: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                if let pod = row.pod { podHeader(pod) }
-                else if isDeployment { deploymentHeader }
-                else if isBatchWorkload { batchHeader }
-                else if row.reference.kind == .ingresses { ingressHeader; tabBar }
-                else if row.reference.kind == .services { serviceHeader; tabBar }
-                else if row.reference.kind == .persistentvolumeclaims { pvcHeader; tabBar }
-                else if row.reference.kind.configurationKind != nil { configurationHeader; tabBar }
-                else { header; tabBar }
+            if showsHeader {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let pod = row.pod { podHeader(pod) }
+                    else if isDeployment { deploymentHeader }
+                    else if isBatchWorkload { batchHeader }
+                    else if row.reference.kind == .ingresses { ingressHeader; tabBar }
+                    else if row.reference.kind == .services { serviceHeader; tabBar }
+                    else if row.reference.kind == .persistentvolumeclaims { pvcHeader; tabBar }
+                    else if row.reference.kind.configurationKind != nil { configurationHeader; tabBar }
+                    else { header; tabBar }
+                }
+                .padding(12)
+                .background {
+                    if row.reference.kind.configurationKind != nil { configurationAppearance.headerFill }
+                }
+                Divider()
             }
-            .padding(12)
-            .background {
-                if row.reference.kind.configurationKind != nil { configurationAppearance.headerFill }
-            }
-            Divider()
             if activeContent?.isPreview == true && activeContent?.error != nil {
                 Text(studioText("显示上次结果"))
                     .font(.caption).foregroundStyle(.secondary)

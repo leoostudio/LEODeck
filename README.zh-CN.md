@@ -20,7 +20,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.13 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.13/LEO-Deck-0.2.13-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.13) · [从源码构建](#构建和运行)
+LEO Deck 0.2.14 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.14/LEO-Deck-0.2.14-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.14) · [从源码构建](#构建和运行)
 
 **首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
 
@@ -98,6 +98,10 @@ Xcode 项目默认使用 LEO Deck 的公开 GitHub OAuth Client ID。若使用�
 运行 `LEODECK_TEST_CODEX_HTTPS=1 ./scripts/test-maintenance.command` 可额外验证 Codex 模型请求沙箱内的 DNS 和 HTTPS。测试夹具向 `https://chatgpt.com/robots.txt` 发送匿名 HEAD 请求，需要网络和 macOS 的 `sandbox-exec`。常规冒烟测试在本机检查 DNS socket 的权限范围。
 
 如需在没有 AWS CLI 的环境中验证真实集群，用已就绪的临时 kind 集群运行 `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`。测试会检查 context 发现、资源列表、日志、端口转发和内置终端。
+
+### 原生桌面测试
+
+在已登录的 macOS 桌面会话中运行 `./scripts/test-desktop-ui.command`。脚本构建独立测试应用，并使用离线夹具在简体中文和英文下操作窄窗口工作台与编辑对话框。[桌面测试覆盖范围与手动检查](Tests/Manual/DesktopGUI.md)
 
 ### Kubernetes 端到端测试
 

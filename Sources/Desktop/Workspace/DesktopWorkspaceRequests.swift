@@ -308,6 +308,15 @@ struct DesktopCustomResourceBrowserRequest: Identifiable, Equatable {
     let scope: DesktopCustomResourceCatalogScope
 }
 
+enum DesktopCatalogGuideState: Equatable {
+    case catalog(DesktopCustomResourceCatalogScope, ListState)
+    case instances(DesktopCustomResourceCatalog.Entry, DesktopCustomResourceCatalog.Version?, ListState)
+
+    enum ListState: Equatable {
+        case loading, ready, empty, filtered, unavailable(String), permissionDenied(String)
+    }
+}
+
 enum DesktopCustomResourceInspectorTarget {
     case definition(DesktopCustomResourceCatalog.Entry, DesktopCustomResourceCatalog.Version?)
     case instance(DesktopCustomResourceCatalog.Entry, DesktopResourceRow)
@@ -358,8 +367,14 @@ struct DesktopCatalogInspection: Identifiable {
 }
 
 enum DesktopAuxiliaryPage: Equatable {
-    case snapshots, helm
+    case snapshots(selecting: UUID? = nil)
+    case helm
     case customResources(DesktopCustomResourceBrowserRequest)
+
+    var isSnapshotHistory: Bool {
+        if case .snapshots = self { return true }
+        return false
+    }
 }
 
 enum DesktopSessionLaunch {

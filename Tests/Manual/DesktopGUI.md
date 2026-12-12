@@ -1,5 +1,21 @@
 # Offline desktop interaction checks
 
+## Automated narrow-window inspector regression
+
+Run this from a logged-in macOS desktop session:
+
+```sh
+./scripts/test-desktop-ui.command
+```
+
+The script builds a separate test app and uses a fresh offline Kubernetes fixture for each language. At 690 × 520 points it checks the empty and filtered list guides, clicks to expand the HTTP 503 diagnostic, verifies both recovery buttons remain visible, and clicks Retry. The fixture audit must show a new successful CRD read.
+
+The same window opens the node label, namespace quota, and HPA policy forms through the workbench's edit requests. The test enters values in the native fields, verifies the server dry-run differences and footer bounds, and checks that Continue Editing preserves the draft. It cancels the label and quota previews, checks the below-usage quota warning and invalid HPA replica range, and confirms one HPA update in the offline fixture before reading it back.
+
+The test also switches between namespaces with the Helm browser open and verifies that saving a resource snapshot opens its YAML.
+
+## Manual walkthrough
+
 Prepare a fresh directory for each run from the repository root.
 
 ```sh

@@ -89,6 +89,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             workspace.$sessionsVisible.map { _ in () }.eraseToAnyPublisher(),
             workspace.$sessionPaneExpanded.map { _ in () }.eraseToAnyPublisher(),
             workspace.$batchMode.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$batchArchiveVisible.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$batchArchiveSelection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$kind.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingPulse.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingCommandHistory.map { _ in () }.eraseToAnyPublisher(),
@@ -329,6 +331,10 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             handlePodListClick(event, hit: hit, request: request, previousRow: previousRow)
             return
         }
+        if workspace.kind.hasClusterWorkbench && !workspace.batchMode {
+            handleClusterListClick(hit, request: request)
+            return
+        }
         if workspace.isBatchPage || workspace.kind.hasReplicaWorkbench {
             if workspace.batchMode { window?.makeFirstResponder(hit.table) }
             return
@@ -361,7 +367,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         // A native List row can be a workload header. Read the identity from the
         // actual cell, so collapse, sorting and filtering cannot shift the target.
         guard let nativeRow = hit.table.rowView(atRow: hit.index, makeIfNecessary: false),
-              let id = DesktopPodRowIdentity.podID(in: nativeRow) else { return }
+              let id = DesktopResourceRowIdentity.rowID(in: nativeRow) else { return }
         lastResourceClick = (request, id)
         let opensLog = event.clickCount == 2 && previousRow == id
         inspectorClick = Task { @MainActor [weak self] in
@@ -376,6 +382,19 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
                   workspace.visibleRows.contains(where: { $0.id == id }) else { return }
             if opensLog { workspace.openPodRowLog(selected) }
             else { workspace.inspectSelection(tab: .overview) }
+        }
+    }
+
+    private func handleClusterListClick(_ hit: (index: Int, table: NSTableView), request: DesktopListRequest) {
+        // Cluster filters and event ordering can differ from the workspace inventory.
+        guard let nativeRow = hit.table.rowView(atRow: hit.index, makeIfNecessary: false),
+              let id = DesktopResourceRowIdentity.rowID(in: nativeRow) else { return }
+        inspectorClick = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self, window?.isKeyWindow == true, window?.attachedSheet == nil,
+                  workspace.request == request, workspace.kind.hasClusterWorkbench, !workspace.batchMode,
+                  workspace.hasResourceBrowser, workspace.resourceFinder == nil,
+                  workspace.selectedRow?.id == id else { return }
+            workspace.inspectSelection(tab: .overview)
         }
     }
 
@@ -789,7 +808,6 @@ private final class DesktopSplitLayout {
             ?? workspace.xraySelection?.kind ?? workspace.kind
         let mode: DesktopInspectorSplitView.WidthMode
         if isCatalog { mode = .catalog }
-        else if workspace.hasResourceBrowser && workspace.kind.hasClusterWorkbench && !workspace.batchMode { mode = .cluster }
         else { mode = kind.configurationKind == nil ? .standard : .configuration }
         let changedMode = resourceSplit.widthMode != mode
         resourceSplit.widthMode = mode
@@ -837,7 +855,7 @@ private final class DesktopInspectorSplitController: NSSplitViewController {
 
 private final class DesktopInspectorSplitView: NSSplitView {
     enum WidthMode {
-        case standard, configuration, catalog, cluster
+        case standard, configuration, catalog
 
         var minimumWidth: CGFloat {
             self == .catalog ? DesktopCatalogInspectorLayout.minimumWidth : DesktopInspectorSplitView.minimumInspectorWidth
@@ -848,7 +866,6 @@ private final class DesktopInspectorSplitView: NSSplitView {
             case .standard: floor(available * 0.618034)
             case .configuration: floor(available * 0.70)
             case .catalog: min(DesktopCatalogInspectorLayout.dockMaximum, available - DesktopCatalogInspectorLayout.browserMinimum)
-            case .cluster: floor(available * 0.52)
             }
         }
 
@@ -857,7 +874,6 @@ private final class DesktopInspectorSplitView: NSSplitView {
             case .standard: maximumWidth(available: available)
             case .configuration: floor(available / 2)
             case .catalog: DesktopCatalogInspectorLayout.defaultDockWidth(in: available)
-            case .cluster: max(minimumWidth, floor(available * 0.36))
             }
         }
     }

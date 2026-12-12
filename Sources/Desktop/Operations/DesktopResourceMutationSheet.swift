@@ -140,6 +140,9 @@ struct DesktopResourceMutationSheet: View {
                 .foregroundStyle(.red)
                 .textSelection(.enabled)
                 .accessibilityIdentifier("resourceMutationError")
+                #if DESKTOP_GUI_REGRESSION
+                .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationError, message: problem) } }
+                #endif
         }
         if let preview {
             input(preview)
@@ -160,11 +163,17 @@ struct DesktopResourceMutationSheet: View {
             } else if review != nil {
                 Button(studioText("继续编辑")) { review = nil; problem = nil }
                     .disabled(working)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationBack) } }
+                    #endif
             }
             Spacer()
             if working { ProgressView().controlSize(.small) }
             Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                 .disabled(working)
+                #if DESKTOP_GUI_REGRESSION
+                .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationCancel) } }
+                #endif
             if let preview, let command = ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) {
                 Button(studioText("复制删除命令")) { workbench.copy(command) }
                     .disabled(working || requiresReload || !current || readOnly || problem != nil)
@@ -180,12 +189,18 @@ struct DesktopResourceMutationSheet: View {
                     .disabled(preview == nil || working || requiresReload || !current || readOnly ||
                               (action == .editIngress && (ingressDraft?.changed != true || ingressForm.input != nil)))
                     .accessibilityIdentifier("resourceMutationReview")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationReview) } }
+                    #endif
             } else {
                 Button(confirmLabel, role: action == .delete ? .destructive : nil) { confirm() }
                     .buttonStyle(.borderedProminent)
                     .disabled(preview == nil || working || requiresReload || !current || readOnly ||
                               (action == .configureCronSchedule && scheduleChange == nil))
                     .accessibilityIdentifier("resourceMutationConfirm")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationConfirm) } }
+                    #endif
             }
         }
     }
@@ -349,6 +364,9 @@ struct DesktopResourceMutationSheet: View {
                     .frame(height: 108)
                     .accessibilityLabel(studioText("标签 · 每行一个 key=value"))
                     .accessibilityIdentifier("desktopClusterLabelInput")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.mutationField("labels")) }
+                    #endif
                     .clipShape(.rect(cornerRadius: 5))
                     .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(palette.border).allowsHitTesting(false) }
                 if !value.reservedLabels.isEmpty {
@@ -381,6 +399,9 @@ struct DesktopResourceMutationSheet: View {
                                           prompt: Text(usesDefault ? studioText("控制器默认") : ""))
                                     .font(.callout.monospacedDigit())
                                     .accessibilityIdentifier("desktopClusterEdit-" + field.id)
+                                    #if DESKTOP_GUI_REGRESSION
+                                    .background { DesktopGUIRegression.probe(.mutationField(field.id)) }
+                                    #endif
                                 if !field.unit.isEmpty {
                                     Text(field.unit).font(.caption).foregroundStyle(.secondary)
                                 }
@@ -398,6 +419,9 @@ struct DesktopResourceMutationSheet: View {
             if review.serverPreflightPassed {
                 Label(studioText("服务端校验通过"), systemImage: "checkmark.circle")
                     .font(.callout.weight(.semibold)).foregroundStyle(palette.positive)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.mutationDifferences, differences: review.clusterDifferences) }
+                    #endif
             }
             if review.clusterDifferences.contains(where: { diff in
                 guard let usage = preview.clusterQuotaUsage[diff.id].flatMap(DesktopCompute.quantity),
@@ -406,6 +430,9 @@ struct DesktopResourceMutationSheet: View {
             }) {
                 Label(studioText("新配额低于部分资源的当前用量。"), systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(palette.warning)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.quotaWarning) }
+                    #endif
             }
             VStack(spacing: 0) {
                 clusterDiffRow(

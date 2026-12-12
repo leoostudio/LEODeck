@@ -187,6 +187,7 @@ final class DesktopWorkspace: ObservableObject {
     }
     @Published private(set) var batchArchiveVisible = false
     @Published private(set) var batchArchiveSelection: UUID?
+    @Published var batchArchiveSearch = ""
     @Published private(set) var batchStatusFilters: Set<DesktopBatchStatus> = []
     @Published private var workloadStatusesByKind: [DesktopResourceKind: Set<DesktopWorkloadStatus>] = [:]
     @Published private(set) var replicaOwnershipFilter: DesktopReplicaOwnership?
@@ -200,6 +201,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var listError: String?
     @Published private(set) var updatedAt: Date?
     @Published private var clusterSupplement: DesktopClusterSupplement?
+    @Published private(set) var clusterListHasMatches: Bool?
     @Published private(set) var watching = false
     @Published private(set) var watchIssue: String?
     @Published private(set) var watchFailureSince: ContinuousClock.Instant?
@@ -246,8 +248,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var foundInspection: DesktopResourceInspection?
     @Published private(set) var relationInspection: DesktopResourceInspection?
     @Published private(set) var catalogInspection: DesktopCatalogInspection?
-    @Published var catalogTypeSummary: DesktopCustomResourceInspectorTarget?
-    @Published var catalogInstanceListIsEmpty = false
+    @Published var catalogGuide: DesktopCatalogGuideState?
     @Published private(set) var catalogInspectorVisibilityOverride: Bool?
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
@@ -539,6 +540,10 @@ final class DesktopWorkspace: ObservableObject {
     var shouldShowListLoadingPlaceholder: Bool {
         loading && (updatedAt == nil || showingListSnapshot || (isBatchPage && loadedBatchKinds.count < 2))
     }
+    var resourceListAccessDenied: Bool {
+        guard let request else { return false }
+        return listDependencies(for: request).contains { !inventoryAccess.allows($0) }
+    }
     var canClampListScrollOffset: Bool { !isBatchPage || loadedBatchKinds.count == 2 }
     private var hasVisibleInventory: Bool { request != nil && displayedRequest == request }
 
@@ -569,6 +574,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func openBatchArchive() {
         guard isBatchPage, batchArchiveScope != nil else { return }
+        batchArchiveSearch = ""
         batchArchiveVisible = true
         setBatchMode(false)
     }
@@ -576,12 +582,14 @@ final class DesktopWorkspace: ObservableObject {
     func closeBatchArchive() {
         batchArchiveVisible = false
         batchArchiveSelection = nil
+        batchArchiveSearch = ""
     }
 
-    func selectBatchArchive(_ id: UUID) {
-        guard isShowingBatchArchive else { return }
-        batchArchiveSelection = id
-        showResourceInspector()
+    func selectBatchArchive(_ id: UUID?) {
+        guard isShowingBatchArchive, id != nil || batchArchiveSelection != nil else { return }
+        if id != batchArchiveSelection { batchArchiveSelection = id }
+        if id != nil { showResourceInspector() }
+        else { compactInspectorOpen = false }
     }
 
     var isBatchPage: Bool { kind == .cronjobs }
@@ -590,7 +598,7 @@ final class DesktopWorkspace: ObservableObject {
 
     var usesWorkloadFilters: Bool { kind == .pods || kind.hasReplicaWorkbench || isBatchPage }
 
-    var resourceTitle: String { isBatchPage ? studioText("批处理", language: .english) : kind.title }
+    var resourceTitle: String { isBatchPage ? studioText("批处理") : kind.title }
 
     var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
 
@@ -956,7 +964,14 @@ final class DesktopWorkspace: ObservableObject {
         return rows.filter { matchesResourceFilters($0, search: search) }
     }
 
-    private func matchesResourceFilters(_ row: DesktopResourceRow, search: DesktopResourceSearch) -> Bool {
+    var clusterStatusCandidates: [DesktopResourceRow] {
+        guard kind == .events, warningsOnly else { return visibleRows }
+        let search = resourceSearch
+        return rows.filter { matchesResourceFilters($0, search: search, includesWarningsFilter: false) }
+    }
+
+    private func matchesResourceFilters(_ row: DesktopResourceRow, search: DesktopResourceSearch,
+                                        includesWarningsFilter: Bool = true) -> Bool {
         if kind == .services {
             if let type = serviceTypeFilter, row.service?.kind != type { return false }
             if warningsOnly {
@@ -965,7 +980,7 @@ final class DesktopWorkspace: ObservableObject {
             }
             return search.matches([row.name] + (row.service?.searchableAddresses ?? []))
         }
-        if warningsOnly {
+        if warningsOnly && includesWarningsFilter {
             let abnormal = row.reference.kind.hasReplicaWorkbench
                 ? row.workloadStatus.severity.rawValue >= StudioStatusSeverity.attention.rawValue
                 : row.presentationStatus.needsAttention || row.warning || row.restarts > 0 || row.namespaceTerminating
@@ -1000,8 +1015,9 @@ final class DesktopWorkspace: ObservableObject {
         return value.readiness
     }
 
-    func reconcileServiceSelection() {
+    func reconcileServiceSelection(selectFirst: Bool = true) {
         guard kind == .services, !batchMode, pendingSelection == nil, relationInspection == nil, foundInspection == nil else { return }
+        guard selectFirst || selection != nil else { return }
         let matches = visibleRows
         if !matches.contains(where: { $0.id == selection }) { selection = matches.first?.id }
     }
@@ -1064,8 +1080,9 @@ final class DesktopWorkspace: ObservableObject {
         reconcilePVCSelection()
     }
 
-    func reconcilePVCSelection() {
+    func reconcilePVCSelection(selectFirst: Bool = true) {
         guard usesPVCWorkbench, pendingSelection == nil, relationInspection == nil, foundInspection == nil else { return }
+        guard selectFirst || selection != nil else { return }
         let matches = visibleRows
         if !matches.contains(where: { $0.id == selection }) { selection = matches.first?.id }
     }
@@ -1148,18 +1165,19 @@ final class DesktopWorkspace: ObservableObject {
             statuses.removeAll()
         }
         workloadStatusesByKind[kind] = statuses
-        reconcileWorkloadSelection(replacingInspection: true)
+        reconcileWorkloadSelection(replacingInspection: true, selectFirst: true)
     }
 
     func filterReplicaOwnership(_ ownership: DesktopReplicaOwnership?) {
         guard kind == .replicasets else { return }
         replicaOwnershipFilter = ownership
-        reconcileWorkloadSelection(replacingInspection: true)
+        reconcileWorkloadSelection(replacingInspection: true, selectFirst: true)
     }
 
-    private func reconcileWorkloadSelection(replacingInspection: Bool = false) {
+    private func reconcileWorkloadSelection(replacingInspection: Bool = false, selectFirst: Bool = false) {
         guard kind.hasReplicaWorkbench, !batchMode, pendingSelection == nil,
               replacingInspection || (relationInspection == nil && foundInspection == nil) else { return }
+        guard selectFirst || selection != nil else { return }
         let matches = visibleRows
         if !matches.contains(where: { $0.id == selection }) {
             dismissFoundResource()
@@ -1445,7 +1463,7 @@ final class DesktopWorkspace: ObservableObject {
     private func replaceConnection(with updated: DesktopConnection?) {
         // A connection can change without changing the Context's identity or chosen namespace.
         clearCatalogInspection()
-        catalogTypeSummary = nil
+        catalogGuide = nil
         resetSavedCatalogOrigin()
         aiAssistant.expire()
         connectionGeneration = UUID()
@@ -1565,10 +1583,11 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func reconcileClusterSelection(_ visible: [DesktopResourceRow.ID]) {
-        guard hasResourceBrowser, kind.hasClusterWorkbench, !batchMode, hasVisibleInventory,
-              pendingSelection == nil, relationInspection == nil, foundInspection == nil else { return }
+        guard hasResourceBrowser, kind.hasClusterWorkbench, !batchMode else { return }
+        if clusterListHasMatches != !visible.isEmpty { clusterListHasMatches = !visible.isEmpty }
+        guard hasVisibleInventory, pendingSelection == nil, relationInspection == nil, foundInspection == nil else { return }
         if let selection, visible.contains(selection) { return }
-        if selection != nil || (!compactResourceLayout && showingInspector) { selection = visible.first }
+        if selection != nil { selection = visible.first }
     }
 
     func loadClusterSupplement(_ request: DesktopListRequest, scope: DesktopNamespace, revision: Int) async {
@@ -2791,7 +2810,7 @@ final class DesktopWorkspace: ObservableObject {
     func closeAuxiliary() {
         if isShowingCustomResources {
             clearCatalogInspection()
-            catalogTypeSummary = nil
+            catalogGuide = nil
             if let inspectorTabBeforeCatalog {
                 inspectorTab = inspectorTabBeforeCatalog
                 self.inspectorTabBeforeCatalog = nil
@@ -2815,7 +2834,7 @@ final class DesktopWorkspace: ObservableObject {
         dismissCustomResourceMutation()
         if isShowingCustomResources {
             clearCatalogInspection()
-            catalogTypeSummary = nil
+            catalogGuide = nil
         }
         commandHistoryFilter = filter
         showingCommandHistory = true
@@ -2951,13 +2970,14 @@ final class DesktopWorkspace: ObservableObject {
                     batchValidatedAt[kind] = inventoryNow()
                     let combined = rows.filter { $0.reference.kind != kind } + updated
                     let issue = kinds.compactMap { issues[$0] }.joined(separator: "\n")
+                    let resolvingNavigation = pendingSelection != nil
                     apply(combined, request: request, issue: issue.isEmpty ? nil : issue, confirmedBatchKinds: confirmed)
                     if firstLoad, batchExpandedPlans.isEmpty,
                        let plan = batchOutline.plans.first(where: { !$0.runs.isEmpty }) {
                         batchExpandedPlans.insert(plan.id)
                     }
                     if !batchMode, pendingSelection == nil, pendingBatchPosition == nil,
-                       selection == nil || selectedRow.map(filterHidesBatchRow) == true {
+                       (resolvingNavigation && selection == nil) || selectedRow.map(filterHidesBatchRow) == true {
                         selectBatchRow(firstBatchMatch?.id)
                     }
                 case .failure(let error) where !(error is CancellationError):
@@ -3156,7 +3176,7 @@ final class DesktopWorkspace: ObservableObject {
         inventoryAccess.reject(scope, denial: denial, issue: issue)
         if denial == .unauthorized {
             clearCatalogInspection()
-            catalogTypeSummary = nil
+            catalogGuide = nil
             resetSavedCatalogOrigin()
             listReads.cancelAll()
             metricReads.cancelAll()
@@ -3327,7 +3347,7 @@ final class DesktopWorkspace: ObservableObject {
         let inventory = await DesktopPVCInventory.read(claims: claims, pods: pods, in: request.connection)
         guard current(request, revision: revision, scope: scope), displayedRequest == request, usesPVCWorkbench else { return }
         pvcInventory = .init(inventory: inventory, podReads: podReads)
-        reconcilePVCSelection()
+        reconcilePVCSelection(selectFirst: false)
     }
 
     func readPVCInspection(for row: DesktopResourceRow, in connection: DesktopConnection, revision: Int)
@@ -3393,7 +3413,7 @@ final class DesktopWorkspace: ObservableObject {
         }
         guard current(request, revision: revision, scope: generation) else { return }
         serviceEndpointReadiness = counts
-        if warningsOnly { reconcileServiceSelection() }
+        if warningsOnly { reconcileServiceSelection(selectFirst: false) }
     }
 
     func loadPodReplicaSets(_ request: DesktopListRequest, revision: Int) async {
@@ -3727,12 +3747,12 @@ final class DesktopWorkspace: ObservableObject {
                 selectPending(reportMissing: true, refreshedBatch: request.includesBatchResources)
             }
         } else if usesPVCWorkbench {
-            reconcilePVCSelection()
+            reconcilePVCSelection(selectFirst: hadSelection)
         } else if kind == .services {
-            reconcileServiceSelection()
+            reconcileServiceSelection(selectFirst: hadSelection)
         } else if kind.hasReplicaWorkbench, firstLoad || hadSelection || !workloadStatusFilters.isEmpty
             || (kind == .replicasets && replicaOwnershipFilter != nil) {
-            reconcileWorkloadSelection()
+            reconcileWorkloadSelection(selectFirst: hadSelection)
         }
     }
 
@@ -3889,6 +3909,7 @@ final class DesktopWorkspace: ObservableObject {
         batchJobHistoryIssue = nil
         filledRequest = nil
         listError = nil
+        clusterListHasMatches = nil
         updatedAt = nil
         watchIssue = nil
         watchFailureSince = nil

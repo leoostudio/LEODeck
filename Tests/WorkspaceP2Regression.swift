@@ -203,7 +203,9 @@ enum WorkspaceP2Regression {
         workspace.setKind(.persistentvolumeclaims)
         let request = try require(workspace.request, "PVC request")
         await workspace.load(request, revision: workspace.revision)
+        try check(workspace.selection == nil, "opening the PVC list leaves selection empty")
         await workspace.loadPVCInventory(request, revision: workspace.revision)
+        try check(workspace.selection == nil, "loading PVC usage leaves selection empty")
         let shared = try require(workspace.rows.first { $0.name == "shared" }, "shared PVC")
         let entry = workspace.pvcEntry(for: shared)
         try check(entry.metric?.used == UInt64(92 * gib) && entry.metric?.available == UInt64(7 * gib),

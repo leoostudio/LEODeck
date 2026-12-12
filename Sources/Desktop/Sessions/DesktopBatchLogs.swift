@@ -91,13 +91,22 @@ struct DesktopBatchArchiveBrowser: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var archive: BatchLogArchive
     let scope: DesktopContextKey
-    @State private var search = ""
     @State private var managing = false
 
+    private var allRuns: [BatchLogRun] {
+        archive.runs(scope: scope, namespace: workspace.namespace)
+    }
+
     private var runs: [BatchLogRun] {
-        archive.runs(scope: scope, namespace: workspace.namespace).filter {
-            search.trimmed.isEmpty || $0.name.localizedStandardContains(search.trimmed)
-        }
+        allRuns.matchingArchiveSearch(workspace.batchArchiveSearch)
+    }
+
+    private var hasDockedInspector: Bool {
+        workspace.isWorkspaceInspectorVisible && !workspace.compactResourceLayout
+    }
+
+    private var guidanceState: DesktopInspectorGuidanceState {
+        archive.guidanceState(hasRuns: !allRuns.isEmpty, hasMatches: !runs.isEmpty)
     }
 
     var body: some View {
@@ -109,22 +118,36 @@ struct DesktopBatchArchiveBrowser: View {
                     Button(studioText("返回集群列表"), action: workspace.closeBatchArchive)
                 }
                 HStack {
-                    TextField(studioText("筛选名称", language: .english), text: $search)
+                    TextField(studioText("筛选名称"), text: $workspace.batchArchiveSearch)
                         .textFieldStyle(.roundedBorder)
                     Button(studioText("管理归档")) { managing = true }
                 }
                 .controlSize(.small)
                 Text(studioText("本地归档") + " · " + scope.context + " / " + workspace.namespace.title)
                     .font(.caption).foregroundStyle(.secondary)
-                if let issue = archive.issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+                if !allRuns.isEmpty, let issue = archive.issue {
+                    Text(issue).font(.caption).foregroundStyle(.secondary)
+                }
             }
             .padding(12)
             Divider()
             if runs.isEmpty {
-                ContentUnavailableView(studioText("暂无本地运行记录"), systemImage: "archivebox")
+                if hasDockedInspector {
+                    Text(studioText(allRuns.isEmpty ? "暂无本地运行记录" : "没有匹配的运行记录"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    DesktopInspectorGuidanceView(guide: .batchArchive, state: guidanceState,
+                        stateDetail: guidanceState.batchArchiveRecovery)
+                        .padding(12)
+                }
             } else {
+                if !hasDockedInspector && workspace.batchArchiveSelection == nil {
+                    DesktopInspectorGuidanceView(guide: .batchArchive, state: .ready, compact: true)
+                        .padding(12)
+                }
                 Table(runs, selection: Binding(get: { workspace.batchArchiveSelection },
-                    set: { if let id = $0 { workspace.selectBatchArchive(id) } })) {
+                    set: { workspace.selectBatchArchive($0) })) {
                     TableColumn(studioText("名称")) { run in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(run.name).lineLimit(1).truncationMode(.middle)
@@ -141,9 +164,76 @@ struct DesktopBatchArchiveBrowser: View {
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .accessibilityIdentifier("desktopBatchArchiveList")
+                .contextMenu(forSelectionType: UUID.self) { ids in
+                    if let id = ids.first, ids.count == 1 {
+                        Button(studioText("查看详情")) { workspace.selectBatchArchive(id) }
+                    }
+                } primaryAction: { ids in
+                    if let id = ids.first, ids.count == 1 { workspace.selectBatchArchive(id) }
+                }
+                .onKeyPress(.return) {
+                    guard let id = workspace.batchArchiveSelection, runs.contains(where: { $0.id == id }) else {
+                        return .ignored
+                    }
+                    workspace.selectBatchArchive(id)
+                    return .handled
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: runs.map(\.id)) { _, ids in
+            if let selected = workspace.batchArchiveSelection, !ids.contains(selected) {
+                workspace.selectBatchArchive(nil)
             }
         }
         .sheet(isPresented: $managing) { DesktopBatchArchiveManagement(archive: archive) }
+    }
+}
+
+struct DesktopBatchArchiveInspector: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var archive: BatchLogArchive
+
+    var body: some View {
+        let runs = workspace.batchArchiveScope.map { archive.runs(scope: $0, namespace: workspace.namespace) } ?? []
+        let matches = runs.matchingArchiveSearch(workspace.batchArchiveSearch)
+        if let id = workspace.batchArchiveSelection, matches.contains(where: { $0.id == id }) {
+            DesktopBatchArchiveDetail(archive: archive, runID: id).id(id)
+        } else {
+            let state = archive.guidanceState(hasRuns: !runs.isEmpty, hasMatches: !matches.isEmpty)
+            DesktopInspectorGuidanceView(guide: .batchArchive, state: state, stateDetail: state.batchArchiveRecovery)
+                .inspectorGuidancePlacement(for: state)
+        }
+    }
+}
+
+private extension Array where Element == BatchLogRun {
+    func matchingArchiveSearch(_ search: String) -> Self {
+        let query = search.trimmed
+        return query.isEmpty ? self : filter { $0.name.localizedStandardContains(query) }
+    }
+}
+
+private extension BatchLogArchive {
+    func guidanceState(hasRuns: Bool, hasMatches: Bool) -> DesktopInspectorGuidanceState {
+        if hasRuns { return hasMatches ? .ready : .filtered }
+        if let issue { return issueIsPermissionDenied ? .permissionDenied(issue) : .unavailable(issue) }
+        return .empty
+    }
+}
+
+private extension DesktopInspectorGuidanceState {
+    var batchArchiveRecovery: String? {
+        self == .empty ? studioText("有本地日志归档的运行会显示在这里。") : localReadRecovery
+    }
+}
+
+extension DesktopInspectorGuidance {
+    static var batchArchive: Self {
+        .init(title: studioText("选择归档运行"), icon: "archivebox",
+              what: studioText("批处理运行归档保留已采集的 Job 日志和运行状态。"),
+              can: studioText("按容器查看归档日志，也可以检查采集状态。"),
+              start: studioText("从本地归档列表选择一次运行。"))
     }
 }
 
@@ -191,8 +281,9 @@ struct DesktopBatchArchiveDetail: View {
                             }
                         }
                         .accessibilityIdentifier("desktopBatchArchiveStream")
-                        if let readError { Text(readError).font(.caption) }
-                        if !output.isEmpty {
+                        if let readError {
+                            Text(readError).font(.caption).textSelection(.enabled)
+                        } else if !output.isEmpty {
                             ScrollView(.horizontal) {
                                 Text(output).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                                     .fixedSize(horizontal: true, vertical: false)
@@ -303,6 +394,7 @@ private struct DesktopBatchArchiveManagement: View {
                 Button(studioText("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(studioText("应用保留策略")) { confirming = true }
                     .keyboardShortcut(.defaultAction)
+                    .disabled(!archive.canArchive)
             }
         }
         .padding(16).frame(width: 390)

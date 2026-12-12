@@ -56,12 +56,12 @@ struct DesktopSnapshotSheet: View {
             defer { saving = false }
             do {
                 let store = workbench.snapshotStore
-                _ = try await store.save(yaml, connection: request.connection, resource: request.resource)
+                let snapshot = try await store.save(yaml, connection: request.connection, resource: request.resource)
                 workspace.maintenance.record(studioText("保存资源快照"),
                     target: .init(connection: request.connection, resource: request.resource),
                     detail: studioText("已保存快照"), failed: false)
                 if current {
-                    workspace.openAuxiliary(.snapshots)
+                    workspace.openAuxiliary(.snapshots(selecting: snapshot.id))
                     dismiss()
                 }
             } catch { fail(error) }
@@ -96,8 +96,21 @@ struct DesktopSnapshotHistory: View {
         let mode: Mode
     }
 
+    init(workspace: DesktopWorkspace, store: DesktopSnapshotStore, selection: UUID?) {
+        self.workspace = workspace
+        self.store = store
+        _selection = State(initialValue: selection)
+    }
+
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     private var records: [DesktopResourceSnapshot] { (try? loaded?.get()) ?? [] }
+
+    private var guide: DesktopInspectorGuidance {
+        .init(title: studioText("选择资源快照"), icon: "archivebox",
+              what: studioText("资源快照是在指定时间保存的本地 YAML 副本。"),
+              can: studioText("查看和导出 YAML，或与上一份快照比较字段差异。"),
+              start: studioText("从列表选择快照。也可以在资源的操作菜单中保存快照。"))
+    }
 
     private var item: DesktopResourceSnapshot? {
         return records.first { $0.id == selection }
@@ -127,11 +140,13 @@ struct DesktopSnapshotHistory: View {
                     .font(.caption.monospaced()).foregroundStyle(palette.reference)
                 if let issue { StudioStatusLabel(.init(title: issue, severity: .failure)).textSelection(.enabled) }
                 switch loaded {
-                case .none: ProgressView().controlSize(.small)
+                case .none: DesktopInspectorGuidanceView(guide: guide, state: .loading)
                 case .failure(let error):
-                    StudioStatusLabel(.init(title: error.localizedDescription, severity: .failure)).textSelection(.enabled)
+                    let state = DesktopInspectorGuidanceState.toolReadFailure(error)
+                    DesktopInspectorGuidanceView(guide: guide, state: state, stateDetail: state.localReadRecovery)
                 case .success(let records) where records.isEmpty:
-                    ContentUnavailableView(studioText("此环境没有快照"), systemImage: "archivebox")
+                    DesktopInspectorGuidanceView(guide: guide, state: .empty,
+                        stateDetail: studioText("在资源的操作菜单中保存快照后，即可在这里查看。"))
                 case .success(let records):
                     HSplitView {
                         List(records, selection: $selection) { record in
@@ -155,13 +170,13 @@ struct DesktopSnapshotHistory: View {
             do {
                 let rows = try await store.list(scope: connection.environmentScope, namespace: workspace.namespace)
                 try Task.checkCancellation()
+                if let selection, !rows.contains(where: { $0.id == selection }) { self.selection = nil }
                 loaded = .success(rows)
-                if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             } catch {
                 if !Task.isCancelled { loaded = .failure(error) }
             }
         }
-        .task(id: selection) {
+        .task(id: item?.id) {
             document = nil
             issue = nil
             guard let item, let connection = workspace.connection else { return }
@@ -217,11 +232,17 @@ struct DesktopSnapshotHistory: View {
                     }
                     .controlSize(.small)
                     YAMLDocumentView(text: artifact)
+                    #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.snapshotDocument, message: artifact) }
+                    #endif
                 } else if issue == nil {
                     ProgressView(studioText("正在读取…")).controlSize(.small)
                 }
             }
             .padding(.leading, 8)
+        } else {
+            DesktopInspectorGuidanceView(guide: guide, state: .ready)
+                .inspectorGuidancePlacement(for: .ready)
         }
     }
 

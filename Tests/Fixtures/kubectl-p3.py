@@ -151,6 +151,8 @@ def resources(resource, scope=""):
         cluster = resource == "clusterrolebindings"
         if not dev and not cluster and not scope:
             fail("Error from server (Forbidden): rolebindings cannot be listed across namespaces")
+        if not dev and not cluster and scope == "ops":
+            fail("Error from server (Forbidden): rolebindings cannot be listed in namespace ops")
         ns = "" if cluster else "qa"
         return [obj("ClusterRoleBinding" if cluster else "RoleBinding",
                     ("dev" if dev else "prod") + ("-cluster-grant" if cluster else "-local-grant"), rbac + "/v1",

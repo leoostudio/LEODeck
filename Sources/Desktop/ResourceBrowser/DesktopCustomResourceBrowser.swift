@@ -33,16 +33,18 @@ struct DesktopCustomResourceBrowser: View {
 
     private struct CatalogRequest: Equatable {
         let connection: DesktopConnection
+        let inventoryIdentity: UUID
         let refresh: Int
     }
 
     private struct LoadedCatalog {
-        let connection: DesktopConnection
+        let request: CatalogRequest
         let result: Result<Catalog, any Error>
     }
 
     private struct InstanceScope: Equatable {
         let connection: DesktopConnection
+        let inventoryIdentity: UUID
         let namespace: DesktopNamespace
         let workspaceNamespace: DesktopNamespace
         let entry: String
@@ -71,7 +73,8 @@ struct DesktopCustomResourceBrowser: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var effectiveScope: DesktopCustomResourceCatalogScope { scope ?? initialScope }
     private var catalogResult: Result<Catalog, any Error>? {
-        guard let loadedCatalog, loadedCatalog.connection == workspace.connection else { return nil }
+        guard let loadedCatalog, loadedCatalog.request.connection == workspace.connection,
+              loadedCatalog.request.inventoryIdentity == workspace.inventoryAccess.identity else { return nil }
         return loadedCatalog.result
     }
     private var catalog: Catalog? { try? catalogResult?.get() }
@@ -124,7 +127,9 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     private var catalogRequest: CatalogRequest? {
-        workspace.connection.map { .init(connection: $0, refresh: catalogRefresh) }
+        workspace.connection.map {
+            .init(connection: $0, inventoryIdentity: workspace.inventoryAccess.identity, refresh: catalogRefresh)
+        }
     }
 
     private var instanceRequest: InstanceRequest? {
@@ -132,7 +137,8 @@ struct DesktopCustomResourceBrowser: View {
         let configuredNamespaces = selectedEntry.group.isEmpty && selectedEntry.plural == "namespaces"
             && workspace.namespace.configuredNames != nil
         let namespace = selectedEntry.namespaced || configuredNamespaces ? workspace.namespace : .all
-        let location = InstanceScope(connection: connection, namespace: namespace, workspaceNamespace: workspace.namespace,
+        let location = InstanceScope(connection: connection, inventoryIdentity: workspace.inventoryAccess.identity,
+                                     namespace: namespace, workspaceNamespace: workspace.namespace,
                                      entry: selectedEntry.id, version: selectedVersion.name)
         return .init(scope: location, generation: catalogGeneration, revision: workspace.revision,
                      refresh: instanceRefresh, pollSeconds: workspace.autoRefresh ? workspace.refreshIntervals[.resourceList] : nil)
@@ -154,6 +160,37 @@ struct DesktopCustomResourceBrowser: View {
     private var filteredInstances: [Catalog.Instance] {
         guard let healthFilter else { return searchedInstances }
         return searchedInstances.filter { $0.health == healthFilter }
+    }
+
+    private var inspectorGuide: DesktopCatalogGuideState? {
+        guard workspace.connection != nil else { return nil }
+        if let entry = selectedEntry {
+            return .instances(entry, selectedVersion ?? defaultDefinitionVersion(entry), instanceListState)
+        }
+        return .catalog(effectiveScope, catalogListState)
+    }
+
+    private var catalogListState: DesktopCatalogGuideState.ListState {
+        if let problem = catalogListProblem {
+            return problem.denied ? .permissionDenied(problem.detail) : .unavailable(problem.detail)
+        }
+        guard catalog != nil else { return .loading }
+        if entries.isEmpty { return .empty }
+        return catalogEntries.isEmpty ? .filtered : .ready
+    }
+
+    private var instanceListState: DesktopCatalogGuideState.ListState {
+        guard selectedVersion != nil else { return .unavailable(studioText("没有可用的 API 版本")) }
+        switch instanceResult {
+        case nil: return .loading
+        case .failure(let error):
+            if (error as? DesktopReadError)?.accessDenial == .forbidden {
+                return .permissionDenied(error.localizedDescription)
+            }
+            return .unavailable(error.localizedDescription)
+        case .success(let rows) where rows.isEmpty: return .empty
+        case .success: return filteredInstances.isEmpty ? .filtered : .ready
+        }
     }
 
     var body: some View {
@@ -191,8 +228,8 @@ struct DesktopCustomResourceBrowser: View {
         }
         .onChange(of: resultSearch) { _, _ in reconcileSelection() }
         .onChange(of: healthFilter) { _, _ in reconcileSelection() }
-        .onChange(of: hasEmptyInstanceList, initial: true) { _, isEmpty in
-            if workspace.catalogInstanceListIsEmpty != isEmpty { workspace.catalogInstanceListIsEmpty = isEmpty }
+        .onChange(of: inspectorGuide, initial: true) { _, guide in
+            if workspace.catalogGuide != guide { workspace.catalogGuide = guide }
         }
         .onChange(of: workspace.findRequest) { resultSearchFocused = showsResultsSearch }
         .onChange(of: workspace.revision) {
@@ -231,12 +268,11 @@ struct DesktopCustomResourceBrowser: View {
         do { result = .success(try await Catalog.load(in: request.connection)) }
         catch { result = .failure(error) }
         guard !Task.isCancelled, catalogRequest == request else { return }
-        loadedCatalog = .init(connection: request.connection, result: result)
+        loadedCatalog = .init(request: request, result: result)
         catalogGeneration &+= 1
         if selectedEntryID != nil, selectedEntry == nil {
             showCatalog()
         } else {
-            updateTypeSummary()
             reconcileSelection()
             updateInspection()
         }
@@ -314,7 +350,6 @@ struct DesktopCustomResourceBrowser: View {
         resultSearch = ""
         healthFilter = nil
         clearSelection()
-        updateTypeSummary()
         compactTypesPresented = false
     }
 
@@ -328,7 +363,6 @@ struct DesktopCustomResourceBrowser: View {
         resultSearch = ""
         healthFilter = nil
         clearSelection()
-        updateTypeSummary()
     }
 
     private func changeVersion(_ version: String) {
@@ -336,7 +370,6 @@ struct DesktopCustomResourceBrowser: View {
         versionName = version
         healthFilter = nil
         clearSelection()
-        updateTypeSummary()
     }
 
     private func selectDefinition(_ selection: Selection) {
@@ -362,10 +395,6 @@ struct DesktopCustomResourceBrowser: View {
 
     private func defaultDefinitionVersion(_ entry: Catalog.Entry) -> Catalog.Version? {
         entry.preferredVersion ?? entry.versions.first(where: \.storage) ?? entry.versions.first
-    }
-
-    private func updateTypeSummary() {
-        workspace.catalogTypeSummary = selectedEntry.map { .definition($0, selectedVersion ?? defaultDefinitionVersion($0)) }
     }
 
     private func inspectSelectedDefinition(_ entry: Catalog.Entry) {
@@ -623,22 +652,24 @@ struct DesktopCustomResourceBrowser: View {
                 resultsControls
             }
             if let guidance = compactGuidance {
-                Text(guidance).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).help(guidance)
+                DesktopInspectorGuidanceView(guide: guidance, state: .ready, compact: true)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
     }
 
-    private var compactGuidance: String? {
+    private var compactGuidance: DesktopInspectorGuidance? {
         guard workspace.catalogInspectorCompactLayout, !workspace.isCatalogInspectorVisible,
-              workspace.connection != nil, workspace.catalogInspection == nil else { return nil }
-        if selectedEntry == nil {
-            return entries.isEmpty ? nil : studioText("点击一行查看资源定义，或点击「查看实例」浏览对象。")
+              workspace.catalogInspection == nil else { return nil }
+        switch inspectorGuide {
+        case .catalog(let scope, .ready):
+            return DesktopCatalogInspectorGuide.catalogGuidance(scope)
+        case .instances(let entry, _, .ready):
+            return DesktopCatalogInspectorGuide.instanceGuidance(entry)
+        default:
+            return nil
         }
-        if let summary = selectedVersion?.schemaDescription, !summary.isEmpty { return summary }
-        return filteredInstances.isEmpty ? nil : studioText("选择一条实例可查看其状态、元数据和 YAML。")
     }
 
     private var resultsControls: some View {
@@ -678,30 +709,48 @@ struct DesktopCustomResourceBrowser: View {
         }
     }
 
-    @ViewBuilder private var catalogContent: some View {
+    private var catalogListProblem: (title: String, detail: String, offersAllAPIs: Bool, denied: Bool)? {
         switch catalogResult {
-        case nil:
-            loading(studioText("正在读取资源目录…"))
         case .failure(let error):
-            let issue = error.localizedDescription
-            errorContent(studioText("无法读取资源目录"), issue: issue, retry: refresh)
+            return (studioText("无法读取资源目录"), error.localizedDescription, false,
+                    (error as? DesktopReadError)?.accessDenial == .forbidden)
         case .success(let catalog):
-            catalogListing(catalog)
+            if effectiveScope == .custom, let issue = catalog.crdIssue {
+                return (studioText("当前无法读取 CRD 定义"), issue, true, catalog.crdAccessDenial == .forbidden)
+            }
+            if effectiveScope == .all, entries.isEmpty, let issue = catalog.discoveryIssue ?? catalog.crdIssue {
+                let denial = catalog.discoveryIssue != nil ? catalog.discoveryAccessDenial : catalog.crdAccessDenial
+                return (studioText("无法读取资源目录"), issue, false, denial == .forbidden)
+            }
+            return nil
+        case nil:
+            return nil
         }
     }
 
-    @ViewBuilder private func catalogListing(_ catalog: Catalog) -> some View {
-        if effectiveScope == .custom, let issue = catalog.crdIssue {
-            emptyState(studioText("当前无法读取 CRD 定义"), icon: "exclamationmark.triangle",
-                       description: issue, warning: true) {
-                HStack(spacing: 8) {
-                    Button(studioText("重试"), action: refresh)
-                    Button(studioText("打开全部 API")) { changeScope(.all) }
+    private var catalogEmptyTitle: String {
+        studioText(effectiveScope == .custom ? "当前 Context 没有自定义资源定义" : "没有可用的 API 资源")
+    }
+
+    @ViewBuilder private var catalogContent: some View {
+        if let problem = catalogListProblem {
+            if problem.offersAllAPIs {
+                emptyState(problem.title, icon: "exclamationmark.triangle", description: problem.detail, warning: true) {
+                    HStack(spacing: 8) {
+                        Button(studioText("重试"), action: refresh)
+                            #if DESKTOP_GUI_REGRESSION
+                            .background { DesktopGUIRegression.probe(.retry) }
+                            #endif
+                        Button(studioText("打开全部 API")) { changeScope(.all) }
+                            #if DESKTOP_GUI_REGRESSION
+                            .background { DesktopGUIRegression.probe(.allAPIs) }
+                            #endif
+                    }
                 }
+            } else {
+                errorContent(problem.title, issue: problem.detail, retry: refresh)
             }
-        } else if effectiveScope == .all, entries.isEmpty, let issue = catalog.discoveryIssue ?? catalog.crdIssue {
-            errorContent(studioText("无法读取资源目录"), issue: issue, retry: refresh)
-        } else {
+        } else if let catalog {
             VStack(alignment: .leading, spacing: 0) {
                 if effectiveScope == .all {
                     if let issue = catalog.crdIssue {
@@ -713,17 +762,19 @@ struct DesktopCustomResourceBrowser: View {
                 }
                 catalogResults
             }
+        } else {
+            loading(studioText("正在读取资源目录…"))
         }
     }
 
     @ViewBuilder private var catalogResults: some View {
         if entries.isEmpty, effectiveScope == .custom {
-            emptyState(studioText("当前 Context 没有自定义资源定义"), icon: "list.bullet.rectangle",
+            emptyState(catalogEmptyTitle, icon: "list.bullet.rectangle",
                        description: studioText("可以在全部 API 中浏览集群提供的其他资源类型。")) {
                 Button(studioText("打开全部 API")) { changeScope(.all) }
             }
         } else if entries.isEmpty {
-            emptyState(studioText("没有可用的 API 资源"), icon: "list.bullet.rectangle",
+            emptyState(catalogEmptyTitle, icon: "list.bullet.rectangle",
                        description: studioText("当前 Context 的 API 目录为空。")) {
                 Button(studioText("刷新当前列表"), action: refresh)
             }
@@ -754,9 +805,7 @@ struct DesktopCustomResourceBrowser: View {
             case nil:
                 loading(studioText("正在读取实例…"))
             case .failure(let error):
-                let denied = (error as? DesktopReadError)?.accessDenial == .forbidden
-                errorContent(studioText(denied ? "当前范围无权列出实例" : "无法读取资源实例"),
-                             issue: error.localizedDescription, retry: refresh)
+                errorContent(instanceReadFailureTitle(error), issue: error.localizedDescription, retry: refresh)
             case .success where hasEmptyInstanceList:
                 emptyInstances(entry)
             case .success:
@@ -777,6 +826,11 @@ struct DesktopCustomResourceBrowser: View {
                 }
             }
         }
+    }
+
+    private func instanceReadFailureTitle(_ error: any Error) -> String {
+        let denied = (error as? DesktopReadError)?.accessDenial == .forbidden
+        return studioText(denied ? "当前范围无权列出实例" : "无法读取资源实例")
     }
 
     private func emptyInstances(_ entry: Catalog.Entry) -> some View {
@@ -889,8 +943,9 @@ struct DesktopCustomResourceBrowser: View {
                 } icon: {
                     Image(systemName: icon).foregroundStyle(warning ? palette.warning : palette.muted)
                 }
+                if warning { actions().controlSize(.small) }
                 Text(description).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                actions().controlSize(.small)
+                if !warning { actions().controlSize(.small) }
             }
             .frame(maxWidth: 520, alignment: .leading)
             .padding(14)

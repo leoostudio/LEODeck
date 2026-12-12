@@ -231,6 +231,9 @@ struct DesktopPulse: View {
                       systemImage: "server.rack")
                     .font(.callout.monospaced()).foregroundStyle(palette.reference)
                     .lineLimit(2).textSelection(.enabled).accessibilityIdentifier("desktopPulseScope")
+                Text(studioText("点击下方状态卡查看相关资源，或切换命名空间查看该范围内的工作负载。"))
+                    .font(.caption).foregroundStyle(palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

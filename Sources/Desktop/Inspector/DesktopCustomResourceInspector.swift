@@ -4,70 +4,150 @@ struct DesktopCatalogInspectorGuide: View {
     @ObservedObject var workspace: DesktopWorkspace
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                if let summary = workspace.catalogTypeSummary {
-                    typeSummary(summary)
-                } else {
-                    Text(studioText("关于自定义资源"))
-                        .font(.title3.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    description(studioText("CRD 定义一种 Kubernetes 资源类型，实例是该类型下的对象。"))
-                    if workspace.connection != nil {
-                        description(studioText("点击目录中的一行查看定义，或点击「查看实例」浏览该类型的对象。"))
-                    } else {
-                        description(studioText("请在顶部环境栏选择 Context。"))
+        Group {
+            if workspace.connection == nil {
+                panel(Self.catalogGuidance(initialScope), state: .noContext)
+            } else {
+                switch workspace.catalogGuide ?? .catalog(initialScope, .loading) {
+                case .catalog(let scope, let state):
+                    panel(Self.catalogGuidance(scope), state: guidanceState(state),
+                          detail: catalogRecovery(scope, state: state))
+                case .instances(let entry, let version, let state):
+                    let guidance = guidanceState(state)
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            typeSummary(entry, version: version)
+                            DesktopInspectorGuidanceView(guide: Self.instanceGuidance(entry), state: guidance,
+                                                         stateDetail: instanceRecovery(entry, version: version, state: state))
+                        }
+                        .inspectorGuidancePlacement(for: guidance)
+                        if entry.definition != nil {
+                            Divider()
+                            schemaButton(entry, version: version)
+                                .padding(12)
+                        }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopCatalogInspectorGuide")
     }
 
-    private func typeSummary(_ summary: DesktopCustomResourceInspectorTarget) -> some View {
-        let entry = summary.entry
-        let version = summary.definitionVersion
-        return Group {
-            Text(entry.kind)
-                .font(.title3.weight(.semibold))
-                .textSelection(.enabled)
-                .accessibilityAddTraits(.isHeader)
-            if let explanation = version?.schemaDescription, !explanation.isEmpty {
-                description(explanation)
-            }
-            VStack(spacing: 6) {
-                fact("API Group", entry.group.isEmpty ? "core" : entry.group)
-                if let version {
-                    fact(studioText("API 版本"), version.served ? version.name : version.name + " · " + studioText("未提供服务"))
-                }
-                fact(studioText("范围"), studioText(entry.namespaced ? "命名空间级" : "集群级"))
-            }
-            description(studioText("此处会显示选中实例的状态、元数据和 YAML。"))
-            if entry.definition != nil, !workspace.catalogInstanceListIsEmpty {
-                Button(studioText("定义与 Schema")) {
-                    guard let connection = workspace.connection else { return }
-                    workspace.inspectCatalogResource(summary, in: connection, namespace: workspace.namespace, allowEditing: false)
-                    workspace.inspectorTab = .schema
-                }
-                .controlSize(.small)
-            }
+    private func panel(_ guide: DesktopInspectorGuidance, state: DesktopInspectorGuidanceState,
+                       detail: String? = nil) -> some View {
+        DesktopInspectorGuidanceView(guide: guide, state: state, stateDetail: detail)
+            .inspectorGuidancePlacement(for: state)
+    }
+
+    private var initialScope: DesktopCustomResourceCatalogScope {
+        guard case .customResources(let request) = workspace.auxiliaryPage else { return .custom }
+        return request.scope
+    }
+
+    static func catalogGuidance(_ scope: DesktopCustomResourceCatalogScope) -> DesktopInspectorGuidance {
+        let custom = scope == .custom
+        return .init(
+            title: studioText("选择资源类型"), icon: "list.bullet.rectangle",
+            what: studioText(custom
+                             ? "自定义资源定义（CRD）为集群增加资源类型，并声明字段和验证规则。"
+                             : "API 资源目录汇总当前集群公开的内置资源与扩展资源类型。"),
+            can: studioText(custom
+                            ? "查看资源定义、API 版本和字段 Schema，也可以浏览该类型的实例。"
+                            : "查看 API Group、支持的版本和资源范围，并浏览该类型的实例。"),
+            start: studioText(custom
+                              ? "点击资源名称查看定义，或点击「查看实例」浏览对象。"
+                              : "点击资源名称查看类型详情，或点击「查看实例」浏览对象。")
+        )
+    }
+
+    static func instanceGuidance(_ entry: DesktopCustomResourceCatalog.Entry) -> DesktopInspectorGuidance {
+        .init(title: studioText("选择一个实例"), icon: "cube",
+              what: studioText("实例是此资源类型在集群中创建的具体对象。"),
+              can: studioText(entry.source == .builtIn
+                              ? "查看对象详情、状态和可用的相关资源。"
+                              : "查看实例状态、元数据、关联事件和 YAML。"),
+              start: studioText("选择一条实例，或聚焦列表行后按 Return。"))
+    }
+
+    private func guidanceState(_ state: DesktopCatalogGuideState.ListState) -> DesktopInspectorGuidanceState {
+        switch state {
+        case .ready: .ready
+        case .loading: .loading
+        case .empty: .empty
+        case .filtered: .filtered
+        case .unavailable(let detail): .unavailable(detail)
+        case .permissionDenied(let detail): .permissionDenied(detail)
         }
     }
 
-    private func description(_ text: String) -> some View {
-        Text(text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+    private func catalogRecovery(_ scope: DesktopCustomResourceCatalogScope,
+                                 state: DesktopCatalogGuideState.ListState) -> String? {
+        switch state {
+        case .empty where scope == .custom:
+            studioText("当前 Context 没有自定义资源定义。可打开「全部 API」浏览其他资源类型。")
+        case .empty:
+            studioText("当前 Context 的 API 目录为空。") + " " + studioText("可以刷新列表，确认集群中的最新结果。")
+        case .filtered:
+            studioText("请调整 Kind、API Group 或资源名称的搜索条件。")
+        case .permissionDenied where scope == .custom:
+            studioText("可打开「全部 API」浏览当前可见的类型，或请管理员检查 CRD 读取权限。")
+        default: nil
+        }
     }
 
-    private func fact(_ title: String, _ value: String) -> some View {
-        LabeledContent {
-            Text(value).textSelection(.enabled).multilineTextAlignment(.trailing)
+    private func instanceRecovery(_ entry: DesktopCustomResourceCatalog.Entry, version: DesktopCustomResourceCatalog.Version?,
+                                  state: DesktopCatalogGuideState.ListState) -> String? {
+        switch state {
+        case .empty:
+            if entry.namespaced || (entry.plural == "namespaces" && workspace.namespace.configuredNames != nil) {
+                return studioText("可以在顶部环境栏切换命名空间，或刷新列表。")
+            }
+            return studioText("可以刷新列表，确认集群中的最新结果。")
+        case .filtered:
+            return studioText("当前范围内有实例。请调整搜索条件或状态筛选。")
+        case .unavailable where version?.served != true:
+            return studioText("此资源类型没有提供查询服务的 API 版本。请查看定义中的版本配置。")
+        case .permissionDenied:
+            return studioText("请确认当前身份是否有此类型的实例列表读取权限。")
+        default: return nil
+        }
+    }
+
+    private func typeSummary(_ entry: DesktopCustomResourceCatalog.Entry,
+                             version: DesktopCustomResourceCatalog.Version?) -> some View {
+        let group = entry.group.isEmpty ? studioText("核心 API") : entry.group
+        let apiVersion = version.map { $0.served ? $0.name : studioText("\($0.name)（未提供服务）") }
+        let scope = studioText(entry.namespaced ? "命名空间级" : "集群级")
+        let metadata = [group, apiVersion, scope].compactMap { $0 }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(entry.kind).font(.callout.weight(.semibold))
+            Text(metadata).font(.caption).foregroundStyle(.secondary)
+            if let summary = version?.schemaDescription, !summary.isEmpty {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .help(summary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+
+    private func schemaButton(_ entry: DesktopCustomResourceCatalog.Entry,
+                              version: DesktopCustomResourceCatalog.Version?) -> some View {
+        Button {
+            guard let connection = workspace.connection else { return }
+            let target = DesktopCustomResourceInspectorTarget.definition(entry, version)
+            workspace.inspectCatalogResource(target, in: connection, namespace: workspace.namespace, allowEditing: false)
+            if workspace.catalogInspection?.target.identity == target.identity {
+                workspace.inspectorTab = .schema
+            }
         } label: {
-            Text(title).foregroundStyle(.secondary)
+            Label(studioText("定义与 Schema"), systemImage: "doc.text")
         }
-        .font(.caption)
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopCatalogGuideInspectDefinition")
     }
 }
 

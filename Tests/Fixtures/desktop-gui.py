@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare isolated preferences and act as an offline kubectl for desktop UI checks."""
+"""Prepare isolated preferences and act as offline Kubernetes tools for desktop UI checks."""
 
 import argparse
 import json
@@ -37,6 +37,7 @@ def prepare():
     parser.add_argument("--prepare", required=True, type=Path, metavar="EMPTY_DIRECTORY")
     parser.add_argument("--no-kubeconfig", action="store_true", help="Start disconnected with a missing fixture-local path")
     parser.add_argument("--custom-resources", action="store_true", help="Include an isolated CRD and a restricted Context")
+    parser.add_argument("--cluster-edits", action="store_true", help="Include editable test nodes, quotas, and autoscalers")
     options = parser.parse_args()
     root = options.prepare
     if not root.is_dir() or root.is_symlink() or any(root.iterdir()):
@@ -46,6 +47,7 @@ def prepare():
     with kubectl.open("xb") as stream, Path(__file__).open("rb") as source:
         shutil.copyfileobj(source, stream)
     kubectl.chmod(0o700)
+    os.link(kubectl, root / "helm")
     config = root / CONFIG
     document = {
         "apiVersion": "v1",
@@ -61,6 +63,8 @@ def prepare():
             "cluster": CONTEXT, "namespace": "qa", "user": "fixture",
         }})
         document["users"] = [{"name": "fixture", "user": {"token": "desktop-fixture-only"}}]
+    if options.cluster_edits:
+        (root / "cluster-edits").touch()
     write_json(config, document)
     write_json(root / "environment.json", {
         "awsExecutable": "",
@@ -203,6 +207,12 @@ def additional_definition(group, example):
 def custom_get(root, context, group, version, namespace, resource, name="", output=""):
     examples = additional_custom_resources()
     if group == CRD_GROUP and resource == "customresourcedefinitions":
+        if not name and (root / "crd-list-unavailable").is_file():
+            record(root, "crd-list-unavailable", resource=resource, version=version)
+            detail = "Error from server (ServiceUnavailable): HTTP 503 while reading CRD definitions."
+            for attempt in range(12):
+                detail += f"\nDiscovery attempt {attempt + 1} could not reach the fixture storage endpoint."
+            fail(detail)
         if context == RESTRICTED_CONTEXT:
             fail("Error from server (Forbidden): fixture CRD definitions are restricted")
         definitions = [certificate_definition(), *(additional_definition(group, example) for group, example in examples.items())]
@@ -247,17 +257,8 @@ def custom_get(root, context, group, version, namespace, resource, name="", outp
     return True
 
 
-def fixture_patch(root, context, args, namespace, operand):
-    qualified = {f"certificates.{version}.{CERT_GROUP}/checkout-tls": version for version in ("v1", "v1beta1")}
-    if context != CONTEXT or namespace != "qa" or operand not in qualified:
-        fail("Error from server (Forbidden): fixture patch target is restricted")
-    version = qualified[operand]
-    dry_run = "--dry-run=server" in args
-    record(root, "certificate-dry-run" if dry_run else "certificate-patch", namespace, version=version)
-    item = certificates(root, version, namespace)[0]
-    if dry_run and (root / "deny-certificate-dry-run").is_file():
-        fail("Error from server (Invalid): fixture admission denied the edit")
-    for operation in json.load(sys.stdin):
+def apply_patch(item, operations):
+    for operation in operations:
         parts = [part.replace("~1", "/").replace("~0", "~") for part in operation["path"].split("/")[1:]]
         leaf = item
         for part in parts[:-1]:
@@ -273,10 +274,76 @@ def fixture_patch(root, context, args, namespace, operand):
             leaf.pop(key)
         else:
             fail("unsupported fixture patch")
+
+
+def fixture_patch(root, context, args, namespace, operand):
+    qualified = {f"certificates.{version}.{CERT_GROUP}/checkout-tls": version for version in ("v1", "v1beta1")}
+    if context != CONTEXT or namespace != "qa" or operand not in qualified:
+        fail("Error from server (Forbidden): fixture patch target is restricted")
+    version = qualified[operand]
+    dry_run = "--dry-run=server" in args
+    record(root, "certificate-dry-run" if dry_run else "certificate-patch", namespace, version=version)
+    item = certificates(root, version, namespace)[0]
+    if dry_run and (root / "deny-certificate-dry-run").is_file():
+        fail("Error from server (Invalid): fixture admission denied the edit")
+    apply_patch(item, json.load(sys.stdin))
     if not dry_run:
         item["metadata"]["resourceVersion"] = str(int(item["metadata"]["resourceVersion"]) + 1)
         (root / "certificate-edit.json").write_text(json.dumps(item))
     print(f"certificate.{CERT_GROUP}/checkout-tls")
+
+
+def cluster_edit_rows(root, resource, namespace):
+    if not (root / "cluster-edits").is_file():
+        return []
+
+    def item(kind, name, api_version="v1", **values):
+        return {"apiVersion": api_version, "kind": kind, "metadata": metadata(kind, name, namespace), **values}
+
+    if resource == "namespaces":
+        return [item("Namespace", name, status={"phase": "Active"}) for name in NAMESPACES]
+    if resource == "nodes" and not namespace:
+        node = item("Node", "worker-ui-01", status={"conditions": [{"type": "Ready", "status": "True"}]})
+        node["metadata"]["labels"] = {"nodepool": "general", "team": "platform", "kubernetes.io/hostname": "worker-ui-01"}
+        return [node]
+    if resource == "resourcequotas" and namespace in ("", "qa"):
+        quota = item("ResourceQuota", "team-budget", spec={"hard": {"pods": "40", "requests.cpu": "16"}},
+                     status={"used": {"pods": "31", "requests.cpu": "8"}})
+        quota["metadata"] = metadata("ResourceQuota", "team-budget", "qa")
+        return [quota]
+    if resource == "horizontalpodautoscalers" and namespace == "qa":
+        saved = root / "checkout-hpa.json"
+        if saved.is_file():
+            return [json.loads(saved.read_text())]
+        return [item("HorizontalPodAutoscaler", "checkout-api", "autoscaling/v2",
+                     spec={"minReplicas": 2, "maxReplicas": 8,
+                           "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"},
+                           "metrics": [{"type": "Resource", "resource": {"name": "cpu",
+                               "target": {"type": "Utilization", "averageUtilization": 65}}}]},
+                     status={"currentReplicas": 4, "desiredReplicas": 5})]
+    return []
+
+
+def cluster_fixture_patch(root, context, args, namespace, operand):
+    targets = {
+        ("", "nodes.v1./worker-ui-01"): "nodes",
+        ("qa", "resourcequotas.v1./team-budget"): "resourcequotas",
+        ("qa", "horizontalpodautoscalers.v2.autoscaling/checkout-api"): "horizontalpodautoscalers",
+    }
+    resource = targets.get((namespace, operand))
+    if context != CONTEXT or resource is None or not (root / "cluster-edits").is_file():
+        return False
+    dry_run = "--dry-run=server" in args
+    if not dry_run and resource != "horizontalpodautoscalers":
+        fail("Error from server (Forbidden): this fixture only saves the HPA policy")
+    item = cluster_edit_rows(root, resource, namespace)[0]
+    apply_patch(item, json.load(sys.stdin))
+    if not dry_run:
+        item["metadata"]["resourceVersion"] = str(int(item["metadata"]["resourceVersion"]) + 1)
+        (root / "checkout-hpa.json").write_text(json.dumps(item))
+    record(root, "cluster-dry-run" if dry_run else "cluster-patch", namespace, resource=resource)
+    print(f"{resource}/{item['metadata']['name']}")
+    return True
 
 
 def rows(resource, namespace):
@@ -322,7 +389,7 @@ def kubectl(args):
         emit({"kind": "APIResourceList", "resources": fixture_api_resources() if custom else []})
     elif op == "auth" and operand == "can-i":
         print("no" if custom and context == RESTRICTED_CONTEXT and "patch" in args else "yes")
-    elif op == "get" and operand == "namespaces":
+    elif op == "get" and operand == "namespaces" and flag("-o") != "json":
         print("\n".join(NAMESPACES))
     elif op == "get" and operand == "--raw":
         path = urlsplit(flag("--raw"))
@@ -346,7 +413,7 @@ def kubectl(args):
             if custom_get(root, context, group, version, scope, *rest):
                 return
         record(root, "list", scope, resource=resource)
-        emit(inventory([] if "metrics.k8s.io" in parts else rows(resource, scope)))
+        emit(inventory([] if "metrics.k8s.io" in parts else rows(resource, scope) + cluster_edit_rows(root, resource, scope)))
     elif op == "get":
         resource, _, name = operand.partition("/")
         if custom and resource == "events" and flag("--field-selector").startswith("involvedObject.uid=desktop-"):
@@ -368,7 +435,7 @@ def kubectl(args):
                 ):
                     return
         resource = "pods" if resource == "pod" else resource.split(".")[0]
-        matches = rows(resource, namespace)
+        matches = rows(resource, namespace) + cluster_edit_rows(root, resource, namespace)
         if not name:
             record(root, "list", namespace, resource=resource)
             if resource != "secrets":
@@ -378,7 +445,11 @@ def kubectl(args):
         if row is None:
             fail("Error from server (NotFound): fixture resource not found")
         record(root, "detail", namespace, resource=resource, name=name, uid=row["metadata"]["uid"])
-        if "jsonpath=" in flag("-o"):
+        if flag("-o").startswith("jsonpath={.apiVersion}"):
+            identity = row["metadata"]
+            print("\n".join([row["apiVersion"], row["kind"], identity["name"], identity.get("namespace", ""),
+                             identity["uid"], identity["resourceVersion"]]))
+        elif "jsonpath=" in flag("-o"):
             print(row["metadata"]["uid"])
         else:
             emit(row)
@@ -389,6 +460,8 @@ def kubectl(args):
         print("fixture-node 50m 200Mi")
     elif op == "describe":
         print("Name: " + operand.split("/")[-1] + "\nNamespace: " + namespace + "\nStatus: Running")
+    elif op == "patch" and cluster_fixture_patch(root, context, args, namespace, operand):
+        return
     elif op == "patch" and custom:
         fixture_patch(root, context, args, namespace, operand)
     else:
@@ -396,8 +469,21 @@ def kubectl(args):
         fail("unsupported fixture command; all writes are disabled")
 
 
+def helm(args):
+    if args[:1] != ["list"] or "--kube-context" not in args or "--namespace" not in args:
+        fail("unsupported fixture Helm command")
+    context = args[args.index("--kube-context") + 1]
+    namespace = args[args.index("--namespace") + 1]
+    if context != CONTEXT or namespace not in NAMESPACES:
+        fail("fixture Helm scope mismatch")
+    emit([{"name": "checkout", "namespace": "qa", "chart": "checkout-1.0", "status": "deployed"}]
+         if namespace == "qa" else [])
+
+
 if __name__ == "__main__":
     if "--prepare" in sys.argv[1:]:
         prepare()
+    elif Path(__file__).name == "helm":
+        helm(sys.argv[1:])
     else:
         kubectl(sys.argv[1:])

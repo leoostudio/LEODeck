@@ -15,9 +15,55 @@ extension DesktopResourceKind {
         switch self {
         case .nodes: palette.network
         case .namespaces: palette.reference
-        case .events: palette.warning
+        case .events: palette.reference
         case .horizontalpodautoscalers: palette.configuration
         default: palette.muted
+        }
+    }
+}
+
+private enum DesktopClusterFilter: String, CaseIterable, Identifiable {
+    case all, ready, notReady, cordoned, active, terminating, quota, warning, normal, repeated, healthy, limited, missing
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .all: studioText("全部")
+        case .ready: studioText("就绪")
+        case .notReady: studioText("未就绪")
+        case .cordoned: studioText("禁止调度")
+        case .active: studioText("活跃")
+        case .terminating: studioText("终止中")
+        case .quota: studioText("配额临界")
+        case .warning: "Warning"
+        case .normal: "Normal"
+        case .repeated: studioText("重复告警")
+        case .healthy: studioText("正常")
+        case .limited: studioText("副本受限")
+        case .missing: studioText("指标缺失")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: "list.bullet"
+        case .ready, .active, .healthy: DesktopPodState.ready.symbol
+        case .notReady, .missing: DesktopPodState.failure.symbol
+        case .cordoned: "pause.circle"
+        case .terminating: DesktopPodState.terminating.symbol
+        case .quota: "gauge.with.dots.needle.67percent"
+        case .warning, .limited: DesktopPodState.unready.symbol
+        case .normal: "info.circle"
+        case .repeated: "repeat.circle"
+        }
+    }
+
+    func color(_ palette: WorkbenchPalette) -> Color {
+        switch self {
+        case .all, .normal: palette.reference
+        case .ready, .active, .healthy: palette.positive
+        case .notReady, .missing: palette.critical
+        case .terminating: palette.muted
+        case .cordoned, .quota, .warning, .repeated, .limited: palette.warning
         }
     }
 }
@@ -27,7 +73,8 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     let workbench: WorkbenchModel
     let connection: DesktopConnection
     let searchFocus: FocusState<Bool>.Binding
-    let filterMenu: () -> FilterMenu
+    let listFocus: FocusState<Bool>.Binding
+    let filterMenu: (AnyView, Bool) -> FilterMenu
     @Environment(\.colorScheme) private var scheme
     @State private var filter = Filter.all
     @State private var window = 60
@@ -36,26 +83,7 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     @State private var creation = false
     @AppStorage("desktop.clusterEventTimeline") private var timeline = true
 
-    private enum Filter: String, CaseIterable, Identifiable {
-        case all, ready, notReady, cordoned, active, terminating, quota, warning, normal, healthy, limited, missing
-        var id: Self { self }
-        var title: String {
-            switch self {
-            case .all: studioText("所有状态")
-            case .ready: studioText("就绪")
-            case .notReady: studioText("未就绪")
-            case .cordoned: studioText("禁止节点调度")
-            case .active: "Active"
-            case .terminating: "Terminating"
-            case .quota: studioText("Pod 配额 ≥ 75%")
-            case .warning: "Warning"
-            case .normal: "Normal"
-            case .healthy: studioText("正常")
-            case .limited: studioText("副本受限")
-            case .missing: studioText("指标缺失")
-            }
-        }
-    }
+    private typealias Filter = DesktopClusterFilter
 
     private var kind: DesktopResourceKind { workspace.kind }
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
@@ -65,20 +93,22 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     var body: some View {
         GeometryReader { geometry in
             TimelineView(.periodic(from: .now, by: 15)) { clock in
-                let width = max(0, geometry.size.width - 24)
-                let rows = matches(now: clock.date)
-                VStack(alignment: .leading, spacing: 8) {
-                    VStack(spacing: 3) {
-                        titleBar(width: width)
-                        summary(now: clock.date)
+                let width = geometry.size.width
+                let candidates = scopedRows(now: clock.date)
+                let selected = statusFilter.wrappedValue
+                let rows = candidates.filter { matches($0, filter: selected) }
+                VStack(spacing: 0) {
+                    header(rows, candidates: candidates, width: width)
+                    Divider()
+                    if workspace.compactResourceLayout, workspace.selectedRow == nil || rows.isEmpty {
+                        compactInventoryGuidance(hasMatches: !rows.isEmpty)
                     }
                     inventory(rows, width: width, now: clock.date)
-                    footer
                 }
-                .padding(12)
+                .onChange(of: workspace.request) { workspace.reconcileClusterSelection(rows.map(\.id)) }
             }
         }
-        .background(palette.background)
+        .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopClusterWorkbench-" + kind.rawValue)
         .onChange(of: connection) { resetFilters(); creation = false }
@@ -100,210 +130,153 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         studioText(workspace.returnsToPulse ? "返回集群概览" : "返回上一个资源")
     }
 
-    private var inspectorTitle: String {
-        studioText(workspace.isInspectorVisible ? "隐藏详情" : "显示详情")
-    }
+    private func header(_ rows: [DesktopResourceRow], candidates: [DesktopResourceRow], width: CGFloat) -> some View {
+        let inlineCreation = width >= 420
+        let inlineEventMode = width >= 460
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if workspace.canNavigateBack {
+                    Button(action: workspace.navigateBack) { Image(systemName: "chevron.left") }
+                        .accessibilityLabel(backTitle).help(backTitle)
+                        .accessibilityIdentifier("desktopRelationBack")
+                }
 
-    private func toggleInspector() {
-        if workspace.compactResourceLayout { workspace.inspectSelection() }
-        else { workspace.toggleInspector() }
-    }
+                Text(kind.clusterTitle)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1).truncationMode(.middle).help(kind.clusterTitle)
+                    .layoutPriority(1)
+                    .accessibilityAddTraits(.isHeader)
+                if workspace.updatedAt != nil {
+                    let count = rows.count.formatted()
+                    let total = workspace.rows.count.formatted()
+                    let title = count == total ? studioText("\(total) 个资源") : studioText("显示 \(count) / \(total) 个资源")
+                    Text(title).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .lineLimit(1).help(title)
+                        .accessibilityLabel(studioText("资源数量：\(count)"))
+                }
 
-    private func titleBar(width: CGFloat) -> some View {
-        ViewThatFits(in: .horizontal) {
-            if width >= 400 { titleRow(useMenu: false) }
-            titleRow(useMenu: true)
-            titleRow(useMenu: true, createIconOnly: true)
-        }
-        .controlSize(.small)
-        .padding(.bottom, 3)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("desktopClusterTitleBar")
-    }
-
-    private func titleRow(useMenu: Bool, createIconOnly: Bool = false) -> some View {
-        HStack(spacing: 7) {
-            if workspace.canNavigateBack {
-                Button(action: workspace.navigateBack) { Image(systemName: "chevron.left") }
-                    .accessibilityLabel(backTitle).help(backTitle)
-                    .accessibilityIdentifier("desktopRelationBack")
+                Spacer(minLength: 5)
+                if workspace.readOnly {
+                    Image(systemName: "lock").font(.caption).foregroundStyle(.secondary)
+                        .help(studioText("只读模式")).accessibilityLabel(studioText("只读模式"))
+                        .accessibilityIdentifier("desktopReadOnlyStatus")
+                }
+                if inlineCreation && workspace.canCreateClusterNamespace {
+                    createNamespaceButton
+                }
+                inspectorButton
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("desktopClusterTitleBar")
 
-            Text(kind.clusterTitle)
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(palette.ink)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityAddTraits(.isHeader)
-
-            if workspace.readOnly {
-                Image(systemName: "lock").font(.caption).foregroundStyle(palette.muted)
-                    .help(studioText("只读模式")).accessibilityLabel(studioText("只读模式"))
-                    .accessibilityIdentifier("desktopReadOnlyStatus")
+            if !inlineCreation && workspace.canCreateClusterNamespace {
+                createNamespaceButton.frame(maxWidth: .infinity, alignment: .trailing)
             }
-
-            Spacer(minLength: 5)
-
-            if workspace.canCreateClusterNamespace {
-                createNamespaceButton(iconOnly: createIconOnly)
-            }
-
-            if useMenu {
-                Menu {
-                    Button(studioText("刷新"), systemImage: "arrow.clockwise", action: workspace.refresh)
-                        .accessibilityIdentifier("desktopClusterRefresh")
-                    if workspace.canShowInspector {
-                        Button(inspectorTitle, systemImage: "sidebar.right", action: toggleInspector)
-                            .accessibilityIdentifier(inspectorIdentifier)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    DesktopResourceSearchField(prompt: studioText("筛选 \(kind.clusterTitle)"),
+                                               search: $workspace.search, focus: searchFocus, minimumWidth: 85) {
+                        if let first = rows.first { select(first, show: true) }
                     }
-                } label: {
-                    Label(studioText("更多操作"), systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                    filterMenu(AnyView(scopeOptions), !namespace.isEmpty || !pool.isEmpty)
+                    if kind == .events && inlineEventMode { eventMode }
                 }
-                .menuIndicator(.hidden)
-                .help(studioText("更多操作"))
-                .accessibilityIdentifier("desktopClusterTitleActions")
-            } else {
-                Button(action: workspace.refresh) {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .accessibilityLabel(studioText("刷新")).help(studioText("刷新"))
-                .accessibilityIdentifier("desktopClusterRefresh")
-
-                if workspace.canShowInspector {
-                    Button(action: toggleInspector) {
-                        Image(systemName: "sidebar.right")
+                if kind == .events {
+                    HStack(spacing: 6) {
+                        eventWindow
+                        if !inlineEventMode { eventMode }
                     }
-                    .accessibilityLabel(inspectorTitle).help(inspectorTitle)
-                    .accessibilityIdentifier(inspectorIdentifier)
                 }
+                statusFilters(candidates)
+            }
+            .controlSize(.small)
+
+            if workspace.resourceSearch.isInvalid {
+                Label(studioText("无效的正则表达式"), systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(palette.warning)
+                    .accessibilityIdentifier("desktopFilterError")
+            } else if let issue = workspace.navigationIssue {
+                Label(issue, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(palette.warning)
+                    .lineLimit(2).help(issue)
             }
         }
+        .padding(.horizontal, 14).padding(.vertical, 11)
     }
 
-    private var inspectorIdentifier: String {
-        workspace.compactResourceLayout ? "desktopOpenCompactInspector" : "desktopInspectorToggle"
+    @ViewBuilder private var inspectorButton: some View {
+        if workspace.compactResourceLayout, workspace.selectedRow != nil {
+            Button(studioText("查看详情")) { workspace.inspectSelection() }
+                .controlSize(.small)
+                .accessibilityIdentifier("desktopOpenCompactInspector")
+        } else if !workspace.compactResourceLayout, workspace.canShowInspector {
+            let title = studioText(workspace.isInspectorVisible ? "隐藏详情" : "显示详情")
+            Button(action: workspace.toggleInspector) {
+                Label(title, systemImage: "sidebar.right").labelStyle(.iconOnly)
+            }
+            .controlSize(.small)
+            .help(title).accessibilityLabel(title)
+            .accessibilityIdentifier("desktopInspectorToggle")
+        }
     }
 
-    private func createNamespaceButton(iconOnly: Bool) -> some View {
+    private var createNamespaceButton: some View {
         let title = studioText("新建命名空间")
         return Button {
             creation = true
         } label: {
-            if iconOnly {
-                Label(title, systemImage: "plus").labelStyle(.iconOnly)
-            } else {
-                Label(title, systemImage: "plus").fixedSize()
-            }
+            Label(title, systemImage: "plus").fixedSize()
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.borderedProminent).controlSize(.small)
         .help(title)
         .accessibilityIdentifier("desktopClusterCreateNamespace")
     }
 
-    private struct Stat: Identifiable {
-        let title: String
-        let value: String
-        var shortTitle: String? = nil
-        var color: Color? = nil
-        var id: String { title }
-    }
-
-    private func stats(now: Date) -> [Stat] {
-        let rows = workspace.rows
-        switch kind {
-        case .nodes:
-            let ready = rows.filter { $0.nodeStatus?.readiness == .ready }
-            let samples = ready.compactMap { data?.metrics[$0.reference.name]?.fraction(\.cpu, of: $0, now: now) }
-            let cpu = samples.isEmpty ? "—" : clusterPercent(samples.reduce(0, +) / Double(samples.count))
-            let disabled = rows.count { $0.nodeStatus?.schedulingDisabled == true }
-            return [
-                .init(title: studioText("就绪"), value: "\(ready.count) / \(rows.count)", color: palette.positive),
-                .init(title: studioText("禁止调度"), value: disabled.formatted(), color: alertColor(disabled, palette.warning)),
-                .init(title: studioText("CPU 平均用量"), value: cpu, shortTitle: studioText("平均 CPU"))
-            ]
-        case .namespaces:
-            let near = rows.count { nearQuota($0) }
-            let terminating = rows.count(where: \.namespaceTerminating)
-            return [
-                .init(title: studioText("总计"), value: rows.count.formatted()),
-                .init(title: studioText("配额接近上限"), value: data?.quotasByNamespace == nil ? "—" : near.formatted(),
-                      shortTitle: studioText("配额临界"), color: alertColor(near, palette.warning)),
-                .init(title: studioText("终止中"), value: terminating.formatted(), color: alertColor(terminating, palette.critical))
-            ]
-        case .events:
-            let recent = rows.filter { eventInRange($0, now: now) }
-            let warnings = recent.filter(\.warning)
-            let repeated = warnings.count { ($0.eventDetail?.count ?? 1) > 1 }
-            return [
-                .init(title: studioText("事件"), value: recent.count.formatted()),
-                .init(title: "Warning", value: warnings.count.formatted(), color: alertColor(warnings.count, palette.warning)),
-                .init(title: studioText("重复告警"), value: repeated.formatted(), color: alertColor(repeated, palette.critical))
-            ]
-        default:
-            let limited = rows.count { $0.autoscaler?.limited == true }
-            let missing = rows.count { $0.autoscaler?.metricsUnavailable == true }
-            return [
-                .init(title: studioText("伸缩策略"), value: rows.count.formatted(), shortTitle: studioText("策略")),
-                .init(title: studioText("副本受限"), value: limited.formatted(), shortTitle: studioText("受限"),
-                      color: alertColor(limited, palette.warning)),
-                .init(title: studioText("指标缺失"), value: missing.formatted(), color: alertColor(missing, palette.critical))
-            ]
+    private var eventMode: some View {
+        Picker(studioText("事件视图"), selection: $timeline) {
+            Text(studioText("时间线")).tag(true)
+            Text(studioText("表格")).tag(false)
         }
+        .labelsHidden().pickerStyle(.segmented).fixedSize()
+        .accessibilityIdentifier("desktopClusterEventView")
     }
 
-    private func alertColor(_ count: Int, _ color: Color) -> Color? {
-        count > 0 ? color : nil
-    }
-
-    private func summary(now: Date) -> some View {
-        let stats = stats(now: now)
-        return ViewThatFits(in: .horizontal) {
-            summaryRow(stats).fixedSize(horizontal: true, vertical: false)
-            summaryRow(stats, compact: true)
+    private var eventWindow: some View {
+        Picker(studioText("事件时间"), selection: $window) {
+            Text(studioText("最近 15 分钟")).tag(15)
+            Text(studioText("最近 1 小时")).tag(60)
+            Text(studioText("全部时间")).tag(0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background(palette.surface)
-        .overlay(alignment: .top) { Rectangle().fill(palette.border).frame(height: 1) }
-        .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(studioText("资源摘要"))
-        .accessibilityIdentifier("desktopClusterSummary")
+        .labelsHidden().pickerStyle(.menu).fixedSize()
+        .accessibilityIdentifier("desktopClusterEventWindow")
     }
 
-    private func summaryRow(_ stats: [Stat], compact: Bool = false) -> some View {
-        HStack(spacing: compact ? 6 : 9) {
-            ForEach(stats) { stat in
-                if stat.id != stats.first?.id {
-                    Rectangle().fill(palette.border).frame(width: 1, height: 10).accessibilityHidden(true)
+    private func statusFilters(_ rows: [DesktopResourceRow]) -> some View {
+        let selection = statusFilter
+        return WorkloadFilterLayout {
+            ForEach(filterChoices) { choice in
+                DesktopStatusFilterButton(title: choice.title, symbol: choice.symbol,
+                                          tint: choice.color(palette),
+                                          count: choice == .quota && data?.quotasByNamespace == nil
+                                            ? nil : rows.count { matches($0, filter: choice) },
+                                          selected: selection.wrappedValue == choice,
+                                          identifier: "desktopClusterStatusFilter-" + choice.rawValue) {
+                    selection.wrappedValue = selection.wrappedValue == choice ? .all : choice
                 }
-                HStack(spacing: 4) {
-                    Text(compact ? stat.shortTitle ?? stat.title : stat.title)
-                        .foregroundStyle(palette.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(workspace.updatedAt == nil ? "—" : stat.value)
-                        .fontWeight(.semibold)
-                        .monospacedDigit()
-                        .foregroundStyle(stat.color ?? palette.ink)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .font(.caption)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(stat.title)
-                .accessibilityValue(workspace.updatedAt == nil ? "—" : stat.value)
-                .help(stat.title)
+                .help(choice == .quota ? studioText("Pod 配额 ≥ 75%") : choice.title)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(studioText("按状态筛选"))
+        .accessibilityIdentifier("desktopClusterStatusFilter")
     }
 
     private var filterChoices: [Filter] {
         switch kind {
-        case .nodes: [.all,.ready,.notReady,.cordoned]
-        case .namespaces: [.all,.active,.terminating,.quota]
-        case .events: [.all,.warning,.normal]
-        default: [.all,.healthy,.limited,.missing]
+        case .nodes: [.all, .ready, .notReady, .cordoned]
+        case .namespaces: [.all, .active, .terminating, .quota]
+        case .events: [.all, .warning, .normal, .repeated]
+        default: [.all, .healthy, .limited, .missing]
         }
     }
 
@@ -325,26 +298,12 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         data?.quotasByNamespace?[row.reference.name]?.contains { ($0.utilization("pods") ?? 0) >= 0.75 } == true
     }
 
-    private func matches(now: Date) -> [DesktopResourceRow] {
-        let rows = workspace.visibleRows.filter { row in
-            if kind == .events && !eventInRange(row, now: now) { return false }
-            if kind == .horizontalpodautoscalers && !namespace.isEmpty && namespace != row.namespace { return false }
-            if kind == .nodes && !pool.isEmpty && pool != nodePool(row) { return false }
-            return switch filter {
-            case .all: true
-            case .ready: row.nodeStatus?.readiness == .ready
-            case .notReady: row.nodeStatus?.readiness == .notReady
-            case .cordoned: row.nodeStatus?.schedulingDisabled == true
-            case .active: row.status == "Active"
-            case .terminating: row.namespaceTerminating
-            case .quota: nearQuota(row)
-            case .warning: row.warning
-            case .normal: row.status == "Normal"
-            case .healthy: row.autoscaler?.metricsUnavailable == false && row.autoscaler?.limited == false
-                && row.autoscaler?.conditions.contains { $0.type == "ScalingActive" && $0.status == "True" } == true
-            case .limited: row.autoscaler?.limited == true
-            case .missing: row.autoscaler?.metricsUnavailable == true
-            }
+    private func scopedRows(now: Date) -> [DesktopResourceRow] {
+        let rows = workspace.clusterStatusCandidates.filter { row in
+            if kind == .events { return eventInRange(row, now: now) }
+            if kind == .horizontalpodautoscalers && !namespace.isEmpty { return namespace == row.namespace }
+            if kind == .nodes && !pool.isEmpty { return pool == nodePool(row) }
+            return true
         }
         if kind == .events {
             return rows.sorted {
@@ -355,6 +314,31 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         return rows
     }
 
+    private func matches(_ row: DesktopResourceRow, filter: Filter) -> Bool {
+        switch filter {
+        case .all: true
+        case .ready: row.nodeStatus?.readiness == .ready
+        case .notReady: row.nodeStatus?.readiness == .notReady
+        case .cordoned: row.nodeStatus?.schedulingDisabled == true
+        case .active: row.status == "Active"
+        case .terminating: row.namespaceTerminating
+        case .quota: nearQuota(row)
+        case .warning: row.warning
+        case .normal: row.status == "Normal"
+        case .repeated: row.warning && (row.eventDetail?.count ?? 1) > 1
+        case .healthy: row.autoscaler?.metricsUnavailable == false && row.autoscaler?.limited == false
+            && row.autoscaler?.conditions.contains { $0.type == "ScalingActive" && $0.status == "True" } == true
+        case .limited: row.autoscaler?.limited == true
+        case .missing: row.autoscaler?.metricsUnavailable == true
+        }
+    }
+
+    private var isClusterFiltered: Bool {
+        statusFilter.wrappedValue != .all || !namespace.isEmpty || !pool.isEmpty
+            || kind == .events && window != 0 && !workspace.rows.isEmpty
+            || !workspace.search.trimmed.isEmpty || !workspace.labelSelector.isEmpty || workspace.warningsOnly
+    }
+
     private func select(_ row: DesktopResourceRow, show: Bool) {
         workspace.dismissFoundResource()
         if workspace.selection != row.id { workspace.selection = row.id }
@@ -363,159 +347,117 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     }
 
     private func inventory(_ rows: [DesktopResourceRow], width: CGFloat, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            inventoryToolbar(rows, width: width)
-            if let issue = workspace.navigationIssue ?? workspace.listError {
-                Label(issue, systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(palette.warning).lineLimit(2)
-                    .help(issue).padding(.horizontal, 8).padding(.bottom, 6)
-            }
-            if workspace.resourceSearch.isInvalid {
-                Label(studioText("无效的正则表达式"), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(palette.warning).padding(8)
-                    .accessibilityIdentifier("desktopFilterError")
-            }
-            Divider()
-            if rows.isEmpty {
-                if workspace.loading && workspace.updatedAt == nil {
-                    ProgressView(studioText("正在读取资源…")).controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ContentUnavailableView(studioText("没有匹配的资源"), systemImage: kind.symbol)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        let eventTimeline = kind == .events && timeline
+        let visibleColumns = columns(width: width)
+        return ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                if !eventTimeline {
+                    columnHeader(visibleColumns, width: width, now: now)
+                    Divider()
                 }
-            } else {
-                let eventTimeline = kind == .events && timeline
-                if !eventTimeline { columnHeader(width: width) }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(rows) { row in
-                                Button { select(row, show: true) } label: {
-                                    resourceRow(row, width: width, now: now, timeline: eventTimeline)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(workspace.selection == row.id ? .isSelected : [])
-                                .accessibilityIdentifier("desktopClusterRow-" + row.reference.name)
-                                .contextMenu { rowActions(row) }
-                                .id(row.id)
-                                Divider()
-                            }
-                        }
+                List(selection: inventorySelection(rows)) {
+                    ForEach(rows) { row in
+                        resourceRow(row, columns: visibleColumns, width: width, now: now, timeline: eventTimeline)
+                            .background { DesktopResourceRowIdentity(id: row.id) }
+                            .accessibilityAction(named: Text(studioText("检查资源"))) { select(row, show: true) }
+                            .accessibilityIdentifier("desktopClusterRow-" + row.reference.name)
+                            .listRowInsets(.init(top: 0, leading: 12, bottom: 0, trailing: 12))
+                            .tag(row.id).id(row.id)
                     }
-                    .accessibilityIdentifier("desktopResourceTable")
-                    .onChange(of: workspace.selection) { _, selection in
-                        if let selection, rows.contains(where: { $0.id == selection }) {
-                            proxy.scrollTo(selection)
-                        }
-                    }
-                    .onKeyPress(.upArrow) { move(-1, rows: rows) }
-                    .onKeyPress(.downArrow) { move(1, rows: rows) }
+                }
+                .listStyle(.plain)
+                .id(workspace.request)
+                .focused(listFocus)
+                .accessibilityIdentifier("desktopResourceTable")
+                .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in
+                    if let row = rows.first(where: { ids.contains($0.id) }) { rowActions(row) }
+                }
+                .onKeyPress(.return) {
+                    guard let selection = workspace.selection,
+                          let row = rows.first(where: { $0.id == selection }) else { return .ignored }
+                    select(row, show: true)
+                    return .handled
+                }
+                .overlay {
+                    if rows.isEmpty && !workspace.compactResourceLayout { inventoryPlaceholder }
+                }
+            }
+            .onChange(of: workspace.selection, initial: true) { _, selection in
+                if let selection, rows.contains(where: { $0.id == selection }) {
+                    proxy.scrollTo(selection)
                 }
             }
         }
         .onChange(of: rows.map(\.id), initial: true) { _, ids in workspace.reconcileClusterSelection(ids) }
         .frame(maxHeight: .infinity)
-        .background(palette.surface, in: .rect(cornerRadius: 8))
-        .clipShape(.rect(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border).allowsHitTesting(false))
     }
 
-    private func move(_ step: Int, rows: [DesktopResourceRow]) -> KeyPress.Result {
-        guard !rows.isEmpty else { return .ignored }
-        let current = rows.firstIndex { $0.id == workspace.selection } ?? (step > 0 ? -1 : rows.count)
-        let index = min(max(0, current + step), rows.count - 1)
-        select(rows[index], show: false)
-        return .handled
+    private func inventorySelection(_ rows: [DesktopResourceRow]) -> Binding<DesktopResourceRow.ID?> {
+        let request = workspace.request
+        return Binding(get: { workspace.selection }, set: { selection in
+            guard workspace.request == request, workspace.selection != selection,
+                  let selection, let row = rows.first(where: { $0.id == selection }) else { return }
+            select(row, show: false)
+        })
     }
 
-    private func inventoryToolbar(_ rows: [DesktopResourceRow], width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text(kind == .events ? studioText("事件记录") : studioText("资源清单")).font(.callout.weight(.semibold))
-                Text(rows.count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
-                    .padding(.horizontal, 5).padding(.vertical, 2).background(palette.well, in: .rect(cornerRadius: 4))
-                    .accessibilityLabel(studioText("资源数量：\(rows.count.formatted())"))
-                Spacer(minLength: 4)
-                if kind == .events {
-                    Picker(studioText("事件视图"), selection: $timeline) {
-                        Text(studioText("时间线")).tag(true)
-                        Text(studioText("表格")).tag(false)
-                    }
-                    .labelsHidden().pickerStyle(.segmented).fixedSize()
-                    .accessibilityIdentifier("desktopClusterEventView")
-                }
+    @ViewBuilder private var inventoryPlaceholder: some View {
+        if let error = workspace.inventoryAccess.authenticationIssue ?? workspace.listError {
+            let parts = error.split(separator: "\n", maxSplits: 1)
+            ContentUnavailableView {
+                Label(parts.first.map(String.init) ?? studioText("读取失败"), systemImage: "exclamationmark.triangle")
+            } description: {
+                if let detail = parts.dropFirst().first { Text(String(detail)) }
+            } actions: {
+                Button(studioText("重试"), action: workspace.refresh)
             }
-            if width >= 560 {
-                HStack(spacing: 6) {
-                    search(rows).frame(minWidth: 95)
-                    pickers
-                    filterMenu()
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) { search(rows); filterMenu() }
-                    pickers
-                }
+        } else if workspace.shouldShowListLoadingPlaceholder {
+            ProgressView(studioText("正在读取资源…"))
+        } else if workspace.updatedAt != nil {
+            ContentUnavailableView(isClusterFiltered ? studioText("没有符合筛选的资源") : studioText("暂无资源"),
+                                   systemImage: "line.3.horizontal.decrease.circle")
+        }
+    }
+
+    private func compactInventoryGuidance(hasMatches: Bool) -> some View {
+        let state = workspace.resourceGuidanceState(hasMatches: hasMatches)
+        return VStack(alignment: .leading, spacing: 4) {
+            DesktopInspectorGuidanceView(guide: kind.inspectorGuidance, state: state, compact: true,
+                                          stateDetail: kind.inspectorGuidanceDetail(for: state))
+            switch state {
+            case .permissionDenied, .unavailable:
+                Button(studioText("重试"), action: workspace.refresh).controlSize(.small)
+                    .padding(.leading, 12)
+            default: EmptyView()
             }
         }
-        .controlSize(.small).padding(8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
-    private func search(_ rows: [DesktopResourceRow]) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(palette.muted)
-            TextField(studioText("筛选 \(kind.title)"), text: $workspace.search)
-                .textFieldStyle(.plain).focused(searchFocus)
-                .accessibilityIdentifier("desktopResourceSearch")
-                .onSubmit {
-                    if let first = rows.first { select(first, show: true) }
+    @ViewBuilder private var scopeOptions: some View {
+        if (kind == .events || kind == .horizontalpodautoscalers) && workspace.namespace.isAggregate {
+            let names = Set(workspace.rows.map(\.namespace)).union([namespace]).subtracting(["", "@cluster"]).sorted()
+            if !namespace.isEmpty || names.count > 1 || kind == .events && !names.isEmpty {
+                Picker(studioText("命名空间"), selection: $namespace) {
+                    Text(studioText("全部命名空间")).tag("")
+                    if kind == .events { Text(studioText("仅集群级")).tag("@cluster") }
+                    ForEach(names, id: \.self) { Text($0).tag($0) }
                 }
-            if !workspace.search.isEmpty {
-                Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).accessibilityLabel(studioText("清除名称筛选"))
+                .accessibilityIdentifier("desktopClusterNamespaceFilter")
+                Divider()
             }
         }
-        .padding(5).background(palette.well, in: .rect(cornerRadius: 5))
-    }
-
-    private var pickers: some View {
-        HStack(spacing: 5) {
-            Picker(studioText("按状态筛选"), selection: statusFilter) {
-                ForEach(filterChoices) { Text($0.title).tag($0) }
-            }
-            .accessibilityIdentifier("desktopClusterStatusFilter")
-            if kind == .events {
-                Picker(studioText("事件时间"), selection: $window) {
-                    Text(studioText("最近 15 分钟")).tag(15)
-                    Text(studioText("最近 1 小时")).tag(60)
-                    Text(studioText("全部时间")).tag(0)
+        if kind == .nodes {
+            let pools = Set(workspace.rows.map(nodePool)).union([pool]).subtracting([""]).sorted()
+            if !pools.isEmpty {
+                Picker(studioText("节点池"), selection: $pool) {
+                    Text(studioText("所有节点池")).tag("")
+                    ForEach(pools, id: \.self) { Text($0).tag($0) }
                 }
-                .accessibilityIdentifier("desktopClusterEventWindow")
-            }
-            if (kind == .events || kind == .horizontalpodautoscalers) && workspace.namespace.isAggregate {
-                let names = Set(workspace.rows.map(\.namespace)).filter { !$0.isEmpty }.sorted()
-                if names.count > 1 || kind == .events && !names.isEmpty {
-                    Picker(studioText("命名空间"), selection: $namespace) {
-                        Text(studioText("全部命名空间")).tag("")
-                        if kind == .events { Text(studioText("仅集群级")).tag("@cluster") }
-                        ForEach(names, id: \.self) { Text($0).tag($0) }
-                    }
-                    .accessibilityIdentifier("desktopClusterNamespaceFilter")
-                }
-            }
-            if kind == .nodes {
-                let pools = Set(workspace.rows.map(nodePool)).filter { !$0.isEmpty }.sorted()
-                if !pools.isEmpty {
-                    Picker(studioText("节点池"), selection: $pool) {
-                        Text(studioText("所有节点池")).tag("")
-                        ForEach(pools, id: \.self) { Text($0).tag($0) }
-                    }
-                }
+                Divider()
             }
         }
-        .labelsHidden()
-        .pickerStyle(.menu)
     }
 
     private var statusFilter: Binding<Filter> {
@@ -527,172 +469,216 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         })
     }
 
-    private func columns(width: CGFloat) -> [(String, Double)] {
-        let compact = width < 480
-        switch kind {
-        case .nodes:
-            if compact { return [(studioText("名称"),0.40),(studioText("状态"),0.24),("CPU",0.17),(studioText("内存"),0.19)] }
-            return [(studioText("名称"),0.34),(studioText("状态"),0.23),("CPU",0.15),(studioText("内存"),0.15),("Pod",0.13)]
-        case .namespaces:
-            return [(studioText("命名空间"),0.39),(studioText("状态"),0.24),(studioText("Pod 配额"),0.22),(studioText("存续"),0.15)]
-        case .events:
-            return [(studioText("原因"),0.42),(studioText("级别"),0.23),(studioText("末次"),0.21),(studioText("次数"),0.14)]
-        default:
-            return [(studioText("名称"),0.38),(studioText("当前 / 目标"),0.23),(studioText("副本"),0.18),(studioText("状态"),0.21)]
+    private enum Column: Hashable {
+        case status, cpu, memory, pods, quota, age, lastSeen, count, replicas, metric
+
+        var title: String {
+            switch self {
+            case .status: studioText("状态")
+            case .cpu: "CPU"
+            case .memory: studioText("内存")
+            case .pods: "Pods"
+            case .quota: studioText("Pod 配额")
+            case .age: studioText("存续")
+            case .lastSeen: studioText("末次")
+            case .count: studioText("次数")
+            case .replicas: studioText("副本")
+            case .metric: studioText("当前 / 目标")
+            }
+        }
+
+        var width: CGFloat {
+            switch self {
+            case .status: 108
+            case .cpu, .memory, .quota: 84
+            case .pods, .age, .lastSeen, .replicas: 68
+            case .count: 48
+            case .metric: 105
+            }
         }
     }
 
-    private func columnHeader(width: CGFloat) -> some View {
-        let columns = columns(width: width)
-        return HStack(spacing: 0) {
-            ForEach(columns.indices, id: \.self) { index in
-                Text(columns[index].0).font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
-                    .lineLimit(1).frame(width: max(0, width - 19) * columns[index].1, alignment: .leading)
+    private func columns(width: CGFloat) -> [Column] {
+        switch kind {
+        case .nodes:
+            if width >= 560 { return [.status, .cpu, .memory, .pods] }
+            if width >= 480 { return [.status, .cpu, .memory] }
+            return [.status, .cpu]
+        case .namespaces: return width >= 460 ? [.status, .quota, .age] : [.status, .quota]
+        case .events: return width >= 440 ? [.status, .lastSeen, .count] : [.status, .lastSeen]
+        default: return width >= 490 ? [.status, .replicas, .metric] : [.status, .replicas]
+        }
+    }
+
+    private func columnHeader(_ columns: [Column], width: CGFloat, now: Date) -> some View {
+        let averageCPU = kind == .nodes ? averageReadyCPU(now: now) : nil
+        return rowColumns(columns, compact: width < 390) {
+            Text(kind == .events ? studioText("原因") : studioText("名称"))
+        } cell: { column in
+            if column == .cpu, let averageCPU {
+                Text(column.title).help(studioText("平均 CPU") + " · " + clusterPercent(averageCPU))
+            } else {
+                Text(kind == .events && column == .status ? studioText("级别") : column.title)
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 20).padding(.vertical, 6)
         .background(palette.well)
     }
 
-    private func resourceRow(_ row: DesktopResourceRow, width: CGFloat, now: Date, timeline: Bool) -> some View {
-        let columns = columns(width: width)
-        let chosen = workspace.selection == row.id
+    private func averageReadyCPU(now: Date) -> Double? {
+        guard let metrics = data?.metrics else { return nil }
+        let samples = workspace.rows.compactMap { row in
+            row.nodeStatus?.readiness == .ready ? metrics[row.reference.name]?.fraction(\.cpu, of: row, now: now) : nil
+        }
+        return samples.isEmpty ? nil : samples.reduce(0, +) / Double(samples.count)
+    }
+
+    private func resourceRow(_ row: DesktopResourceRow, columns: [Column], width: CGFloat, now: Date, timeline: Bool) -> some View {
+        let compact = width < 390
         return Group {
             if timeline {
-                timelineRow(row)
+                eventTimelineRow(row, compact: compact)
             } else {
-                HStack(spacing: 0) {
-                    ForEach(columns.indices, id: \.self) { index in
-                        cell(row, index: index, now: now, compact: width < 480)
-                            .frame(width: max(0, width - 19) * columns[index].1, alignment: .leading)
-                    }
+                rowColumns(columns, compact: compact) {
+                    rowIdentity(row, compact: compact, showsEventCount: !columns.contains(.count))
+                } cell: { column in
+                    cell(row, column: column, now: now, compact: compact)
                 }
-                .padding(.horizontal, 8).padding(.vertical, 6)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(chosen ? tint.opacity(0.11) : .clear)
-        .overlay(alignment: .leading) {
-            if chosen { Rectangle().fill(tint).frame(width: 2) }
-        }
+        .padding(.vertical, 5).frame(minHeight: 35)
         .contentShape(Rectangle())
     }
 
-    @ViewBuilder private func cell(_ row: DesktopResourceRow, index: Int, now: Date, compact: Bool) -> some View {
-        switch kind {
-        case .nodes:
-            switch index {
-            case 0:
-                let meta = [nodePool(row), row.labels["topology.kubernetes.io/zone"] ?? "",
-                            compact ? nodePods(row) : ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                rowName(row.name, subtitle: meta)
-            case 1:
-                VStack(alignment: .leading, spacing: 2) {
-                    DesktopClusterStatus(row: row)
-                    if row.nodeStatus?.schedulingDisabled == true {
-                        Text("Cordon").font(.caption2).foregroundStyle(palette.warning)
-                    }
-                }
-            case 2: fractionCell(data?.metrics[row.reference.name]?.fraction(\.cpu, of: row, now: now), color: tint)
-            case 3: fractionCell(data?.metrics[row.reference.name]?.fraction(\.memory, of: row, now: now), color: palette.reference)
-            default: numeric(nodePods(row))
-            }
-        case .namespaces:
-            switch index {
-            case 0: rowName(row.name, subtitle: row.labels["team"] ?? "")
-            case 1: DesktopClusterStatus(row: row)
-            case 2: namespaceQuotaCell(row)
-            default: numeric(clusterAge(row.created))
-            }
-        case .events:
-            switch index {
-            case 0: rowName(row.name, subtitle: row.eventDetail?.targetName ?? "")
-            case 1: DesktopClusterStatus(row: row)
-            case 2: numeric(clusterTime(row.eventDetail?.lastObserved))
-            default: numeric(eventCount(row))
-            }
-        default:
-            let hpa = row.autoscaler
-            switch index {
-            case 0: rowName(row.name, subtitle: row.namespace)
-            case 1:
-                if let metric = hpa?.metrics.first {
-                    rowName(metric.currentDisplay + " / " + metric.goalDisplay,
-                            subtitle: metric.name + ((hpa?.metrics.count ?? 0) > 1 ? " +\((hpa?.metrics.count ?? 1) - 1)" : ""))
-                } else { numeric("—") }
-            case 2:
-                rowName(clusterInt(hpa?.current) + " → " + clusterInt(hpa?.desired),
-                        subtitle: clusterInt(hpa?.minimum ?? 1) + "–" + clusterInt(hpa?.maximum))
-            default: DesktopClusterStatus(row: row)
-            }
-        }
-    }
-
-    private func timelineRow(_ row: DesktopResourceRow) -> some View {
+    private func eventTimelineRow(_ row: DesktopResourceRow, compact: Bool) -> some View {
         let event = row.eventDetail
-        let color = row.warning ? palette.warning : palette.reference
-        return HStack(alignment: .top, spacing: 7) {
-            Text(clusterTime(event?.lastObserved)).font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
-                .frame(width: 56, alignment: .leading)
-            Circle().fill(color).frame(width: 6, height: 6).padding(.top, 5).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(row.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    DesktopClusterStatus(row: row)
-                    if let count = event?.count, count > 1 { numeric("×" + count.formatted()) }
-                }
-                Text([row.namespace, event?.targetName ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption2).foregroundStyle(color).lineLimit(1).truncationMode(.middle)
-                if let message = event?.message, !message.isEmpty {
-                    Text(message).font(.caption).foregroundStyle(palette.muted).lineLimit(2)
-                }
+        let time = clusterTime(event?.lastObserved)
+        let fullDate = event?.lastObserved?.formatted(.dateTime.year().month().day().hour().minute().second()
+            .locale(StudioLanguage.preference.locale)) ?? time
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
+                DesktopClusterStatus(row: row, showsLabel: !compact)
+                Text(row.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(row.name)
+                Spacer(minLength: 0)
+                numeric(time).fixedSize().help(fullDate).accessibilityLabel(fullDate)
             }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 8).padding(.vertical, workspace.compactResourceLayout ? 4 : 6)
-    }
-
-    private func rowName(_ name: String, subtitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle).help(name)
+            let subtitle = rowSubtitle(row, showsEventCount: true)
             if !subtitle.isEmpty {
-                Text(subtitle).font(.caption2).foregroundStyle(palette.muted)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(subtitle)
             }
-        }
-        .padding(.trailing, 5)
-    }
-
-    private func numeric(_ value: String) -> some View {
-        Text(value).font(.caption.monospacedDigit()).lineLimit(1).foregroundStyle(palette.muted)
-    }
-
-    private func nodePods(_ row: DesktopResourceRow) -> String {
-        guard let assigned = data?.podsByNode else { return "—" }
-        return (assigned[row.reference.name]?.count ?? 0).formatted() + " / " + (row.nodeStatus?.podCapacity ?? "—")
-    }
-
-    private func eventCount(_ row: DesktopResourceRow) -> String { row.eventDetail?.count?.formatted() ?? "—" }
-
-    @ViewBuilder private func fractionCell(_ fraction: Double?, color: Color, label: String? = nil) -> some View {
-        if let fraction {
-            HStack(spacing: 4) {
-                DesktopClusterMeter(fraction: fraction, color: fraction >= 0.8 ? palette.warning : color)
-                    .frame(maxWidth: 27)
-                numeric(label ?? clusterPercent(fraction))
+            if let message = event?.message, !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
-            .padding(.trailing, 3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func rowColumns<Name: View, Cell: View>(_ columns: [Column], compact: Bool, @ViewBuilder name: () -> Name,
+                                                   @ViewBuilder cell: @escaping (Column) -> Cell) -> some View {
+        HStack(spacing: 6) {
+            name().frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).layoutPriority(1)
+            ForEach(columns, id: \.self) { column in
+                cell(column).lineLimit(1)
+                    .frame(width: column == .status && compact ? 42 : column.width, alignment: column == .status ? .leading : .center)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func rowIdentity(_ row: DesktopResourceRow, compact: Bool, showsEventCount: Bool) -> some View {
+        let event = row.eventDetail
+        let name = event?.reason.flatMap { $0.isEmpty ? nil : $0 } ?? row.name
+        let subtitle = rowSubtitle(row, showsEventCount: showsEventCount)
+        return HStack(spacing: 7) {
+            DesktopResourceIdentityIcon(symbol: kind.symbol, tint: tint, compact: compact)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(name)
+                if !subtitle.isEmpty {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(subtitle)
+                }
+            }
+        }
+    }
+
+    private func rowSubtitle(_ row: DesktopResourceRow, showsEventCount: Bool) -> String {
+        let details: [String?] = switch kind {
+        case .nodes: [nodePool(row), row.labels["topology.kubernetes.io/zone"]]
+        case .namespaces: [row.labels["team"]]
+        case .events: [row.eventDetail?.targetName, workspace.namespace.isAggregate ? row.namespace : nil,
+                       showsEventCount ? row.eventDetail?.count.flatMap { $0 > 1 ? "×" + $0.formatted() : nil } : nil]
+        default: [row.autoscaler?.targetDisplay, workspace.namespace.isAggregate ? row.namespace : nil]
+        }
+        return details.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func cell(_ row: DesktopResourceRow, column: Column, now: Date, compact: Bool) -> some View {
+        let sample = data?.metrics[row.reference.name]
+        let hpa = row.autoscaler
+        switch column {
+        case .status: DesktopClusterStatus(row: row, showsLabel: !compact)
+        case .cpu: fractionCell(sample?.fraction(\.cpu, of: row, now: now), color: palette.network)
+        case .memory: fractionCell(sample?.fraction(\.memory, of: row, now: now), color: palette.reference)
+        case .pods: nodePodCell(row)
+        case .quota: namespaceQuotaCell(row)
+        case .age: numeric(clusterAge(row.created))
+        case .lastSeen: numeric(clusterTime(row.eventDetail?.lastObserved))
+        case .count: numeric(clusterInt(row.eventDetail?.count))
+        case .replicas:
+            VStack(spacing: 3) {
+                numeric(clusterInt(hpa?.current) + " → " + clusterInt(hpa?.desired))
+                if let maximum = hpa?.maximum {
+                    numeric(clusterInt(hpa?.minimum ?? 1) + "–" + clusterInt(maximum))
+                }
+            }
+        case .metric:
+            if let metric = hpa?.metrics.first {
+                let extra = (hpa?.metrics.count ?? 1) - 1
+                VStack(spacing: 3) {
+                    numeric(metric.currentDisplay + " / " + metric.goalDisplay)
+                    numeric(metric.name + (extra > 0 ? " +\(extra.formatted())" : ""))
+                }
+            } else { numeric("—") }
+        }
+    }
+
+    private func numeric(_ value: String, color: Color? = nil) -> some View {
+        Text(value).font(.caption.monospacedDigit()).lineLimit(1).foregroundStyle(color ?? palette.muted)
+    }
+
+    private func nodePodCell(_ row: DesktopResourceRow) -> some View {
+        let count = data?.podsByNode.map { ($0[row.reference.name]?.count ?? 0).formatted() } ?? "—"
+        let value = count + " / " + (row.nodeStatus?.podCapacity ?? "—")
+        let help = if let issue = data?.inventoryIssue { issue }
+            else if workspace.clusterNamespaceScope.configuredNames != nil { studioText("Pod 仅含已配置的命名空间") }
+            else { value }
+        return numeric(value).help(help).accessibilityHint(help)
+    }
+
+    @ViewBuilder private func fractionCell(_ fraction: Double?, color: Color, label: String? = nil,
+                                          warningThreshold: Double = 0.8) -> some View {
+        if let fraction {
+            let warns = fraction >= warningThreshold
+            HStack(spacing: 4) {
+                DesktopClusterMeter(fraction: fraction, color: warns ? palette.warning : color)
+                    .frame(maxWidth: 27)
+                numeric(label ?? clusterPercent(fraction), color: warns ? palette.warning : nil)
+            }
         } else { numeric(label ?? "—") }
     }
 
     private func namespaceQuotaCell(_ row: DesktopResourceRow) -> some View {
-        let quotas = data?.quotasByNamespace?[row.reference.name] ?? []
-        let relevant = quotas.filter { $0.hardLimits["pods"] != nil }
+        let relevant = data?.quotasByNamespace?[row.reference.name]?.filter { $0.hardLimits["pods"] != nil } ?? []
         let measured = relevant.max { ($0.utilization("pods") ?? -1) < ($1.utilization("pods") ?? -1) }
-        return fractionCell(measured?.utilization("pods"), color: tint,
-                            label: measured.map { ($0.status?.used?["pods"] ?? "—") + "/" + ($0.hardLimits["pods"] ?? "—") })
-            .help(measured.map { $0.metadata.name + ($0.scopeDescription.isEmpty ? "" : " · " + $0.scopeDescription) } ?? studioText("未读取到 Pod 配额"))
+        let wasRead = data?.quotasByNamespace != nil && workspace.clusterNamespaceScope.contains(row.reference.name)
+        let help = measured.map { [$0.metadata.name, $0.scopeDescription].filter { !$0.isEmpty }.joined(separator: " · ") }
+            ?? data?.inventoryIssue ?? (wasRead ? studioText("此命名空间没有 Pod 配额。") : studioText("未读取到 Pod 配额"))
+        return fractionCell(measured?.utilization("pods"), color: palette.reference, label: measured.map {
+            ($0.status?.used?["pods"] ?? "—") + "/" + ($0.status?.hard?["pods"] ?? $0.hardLimits["pods"] ?? "—")
+        }, warningThreshold: 0.75)
+        .help(help).accessibilityHint(help)
     }
 
     @ViewBuilder private func rowActions(_ row: DesktopResourceRow) -> some View {
@@ -709,60 +695,70 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         }
         Button(studioText("复制名称")) { workbench.copy(row.reference.name) }
     }
-
-    private var footer: some View {
-        HStack(spacing: 5) {
-            Label(kind.clusterScoped ? studioText("集群级") : workspace.namespace.title, systemImage: "square.stack.3d.up")
-            if kind == .nodes && workspace.clusterNamespaceScope.configuredNames != nil {
-                Text(studioText("Pod 仅含已配置的命名空间"))
-            }
-            if kind == .namespaces && workspace.clusterNamespaceScope.configuredNames != nil {
-                Text(studioText("配额仅含已配置的命名空间"))
-            }
-            Spacer(minLength: 0)
-            if let issue = data?.metricsIssue ?? data?.inventoryIssue {
-                Label(studioText("部分指标不可用"), systemImage: "exclamationmark.circle").foregroundStyle(palette.warning).help(issue)
-            }
-        }
-        .font(.caption2).foregroundStyle(palette.muted).lineLimit(1)
-    }
 }
 
 private struct DesktopClusterStatus: View {
     let row: DesktopResourceRow
+    var showsLabel = true
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let palette = WorkbenchPalette(scheme: scheme)
-        let (label, color) = appearance(palette)
-        HStack(spacing: 3) {
-            Circle().fill(color).frame(width: 5, height: 5).accessibilityHidden(true)
-            Text(label).lineLimit(1).minimumScaleFactor(0.78)
+        VStack(alignment: .leading, spacing: 2) {
+            if let primaryState {
+                mark(primaryState, palette: palette)
+            } else {
+                let reported = row.reference.kind == .namespaces || row.reference.kind == .events ? row.status : ""
+                mark(reported.isEmpty ? studioText("未知") : reported,
+                     symbol: DesktopPodState.unknown.symbol, color: palette.muted)
+            }
+            if row.reference.kind == .nodes && row.nodeStatus?.schedulingDisabled == true {
+                mark(.cordoned, palette: palette)
+            }
+            if row.reference.kind == .horizontalpodautoscalers,
+               row.autoscaler?.metricsUnavailable == true, row.autoscaler?.limited == true {
+                mark(.limited, palette: palette)
+            }
         }
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(color)
-        .padding(.horizontal, 4).padding(.vertical, 2)
-        .background(color.opacity(0.12), in: .rect(cornerRadius: 4))
-        .help(label)
     }
 
-    private func appearance(_ palette: WorkbenchPalette) -> (String, Color) {
+    private func mark(_ state: DesktopClusterFilter, palette: WorkbenchPalette) -> some View {
+        mark(state.title, symbol: state.symbol, color: state.color(palette))
+    }
+
+    private func mark(_ label: String, symbol: String, color: Color) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            if showsLabel { Text(label).lineLimit(1).truncationMode(.middle) }
+        }
+        .font(.callout.weight(.semibold))
+        .foregroundStyle(color)
+        .help(label)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+    }
+
+    private var primaryState: DesktopClusterFilter? {
         switch row.reference.kind {
         case .nodes:
             switch row.nodeStatus?.readiness {
-            case .ready: (studioText("就绪"), palette.positive)
-            case .notReady: (studioText("未就绪"), palette.critical)
-            default: (studioText("未知"), palette.muted)
+            case .ready: .ready
+            case .notReady: .notReady
+            default: nil
             }
-        case .namespaces: (row.status.isEmpty ? "—" : row.status, row.namespaceTerminating ? palette.warning : palette.positive)
-        case .events: (row.status.isEmpty ? "—" : row.status, row.warning ? palette.warning : palette.reference)
-        case .horizontalpodautoscalers:
-            if row.autoscaler?.metricsUnavailable == true { (studioText("指标缺失"), palette.critical) }
-            else if row.autoscaler?.limited == true { (studioText("副本受限"), palette.warning) }
-            else if row.autoscaler?.conditions.contains(where: { $0.type == "ScalingActive" && $0.status == "True" }) == true {
-                (studioText("正常"), palette.positive)
-            } else { (studioText("未知"), palette.muted) }
-        default: (row.status, palette.muted)
+        case .namespaces:
+            switch row.status {
+            case "Active": .active
+            case "Terminating": .terminating
+            default: nil
+            }
+        case .events:
+            row.warning ? .warning : row.status == "Normal" ? .normal : nil
+        default:
+            if row.autoscaler?.metricsUnavailable == true { .missing }
+            else if row.autoscaler?.limited == true { .limited }
+            else if row.autoscaler?.conditions.contains(where: { $0.type == "ScalingActive" && $0.status == "True" }) == true { .healthy }
+            else { nil }
         }
     }
 }
@@ -797,6 +793,7 @@ struct DesktopClusterInspector: View {
     let workbench: WorkbenchModel
     let row: DesktopResourceRow
     let connection: DesktopConnection
+    let width: CGFloat
     @Environment(\.colorScheme) private var scheme
     @State private var tab = Tab.overview
     @State private var copied = false
@@ -806,7 +803,7 @@ struct DesktopClusterInspector: View {
     @State private var issue: String?
 
     private enum Tab: String, Identifiable {
-        case overview, pods, labels, quota, fields, conditions, history
+        case overview, pods, labels, quota, fields, conditions, history, events, raw
         var id: Self { self }
     }
 
@@ -821,7 +818,14 @@ struct DesktopClusterInspector: View {
 
     private var kind: DesktopResourceKind { row.reference.kind }
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var tint: Color { kind.clusterTint(palette) }
+    private var activeTab: Tab {
+        switch workspace.inspectorTab {
+        case .yaml, .describe: .raw
+        case .events: .events
+        default: tab
+        }
+    }
+
     private var tabs: [Tab] {
         switch kind {
         case .nodes: [.overview,.pods,.labels]
@@ -830,6 +834,13 @@ struct DesktopClusterInspector: View {
         default: [.overview,.conditions,.history]
         }
     }
+
+    private var extraTabs: [Tab] { kind == .events ? [.raw] : [.events, .raw] }
+
+    private var namespaceLabelsProtected: Bool {
+        kind == .namespaces && (row.namespaceTerminating || row.reference.name.hasPrefix("kube-"))
+    }
+
     private var quotaInventory: [DesktopResourceQuota]? {
         if let quotas = workspace.clusterData?.quotasByNamespace, workspace.clusterNamespaceScope.contains(row.reference.name) {
             return quotas[row.reference.name] ?? []
@@ -841,35 +852,114 @@ struct DesktopClusterInspector: View {
         workspace.namespace.contains(row.namespace) && workspace.canSelectNamespace(row.namespace) && row.reference.uid != nil
     }
     private var detailLoad: DetailLoad {
-        .init(row: row.reference, connection: connection, revision: workspace.revision, tab: tab,
+        .init(row: row.reference, connection: connection, revision: workspace.revision, tab: activeTab,
               needsScopedQuota: workspace.clusterData?.quotasByNamespace == nil || !workspace.clusterNamespaceScope.contains(row.reference.name),
               namespace: workspace.namespace)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
-            Picker(studioText("检查器视图"), selection: $tab) {
-                ForEach(tabs) { item in Text(tabTitle(item)).tag(item) }
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                tabBar
             }
-            .labelsHidden().pickerStyle(.segmented).controlSize(.small)
-            .padding(.horizontal, 12).padding(.bottom, 8)
-            .accessibilityIdentifier("desktopClusterInspectorTabs")
+            .padding(12)
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    details
+            if activeTab == .raw || activeTab == .events {
+                DesktopInspector(workspace: workspace, workbench: workbench, row: row,
+                                 connection: connection, width: width, showsHeader: false)
+                    .id(activeTab)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        details
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(palette.background)
         }
-        .background(palette.surface)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
         .foregroundStyle(palette.ink)
-        .tint(tint)
         .accessibilityIdentifier("desktopClusterInspector")
         .task(id: detailLoad) { [load = detailLoad] in await loadSupplement(load) }
+    }
+
+    private var tabBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                ForEach(tabs, content: tabButton)
+                tabMenu(extraTabs)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 4) {
+                ForEach(tabs.prefix(1), content: tabButton)
+                tabMenu(Array(tabs.dropFirst()) + extraTabs)
+            }
+        }
+        .controlSize(.small)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(studioText("资源详情"))
+        .accessibilityIdentifier("desktopClusterInspectorTabs")
+    }
+
+    private func tabButton(_ item: Tab) -> some View {
+        let selected = activeTab == item
+        return Button { selectTab(item) } label: {
+            Text(tabTitle(item))
+                .font(.callout.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .foregroundStyle(selected ? palette.reference : palette.ink)
+                .background(selected ? palette.reference.opacity(0.14) : .clear, in: .rect(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        #if DESKTOP_GUI_REGRESSION
+        .background {
+            if item == .quota {
+                DesktopGUIRegression.probe(.clusterQuotaTab, message: selected ? "selected" : nil,
+                                           action: { selectTab(item) })
+            }
+        }
+        #endif
+    }
+
+    private func tabMenu(_ items: [Tab]) -> some View {
+        let selected = items.first { $0 == activeTab }
+        let title = selected.map(tabTitle) ?? studioText("更多详情页签")
+        return Menu {
+            ForEach(items) { item in
+                Button { selectTab(item) } label: {
+                    if activeTab == item { Label(tabTitle(item), systemImage: "checkmark") }
+                    else { Text(tabTitle(item)) }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if let selected { Text(tabTitle(selected)).lineLimit(1) }
+                Image(systemName: "ellipsis.circle")
+            }
+            .font(.callout.weight(selected == nil ? .regular : .semibold))
+            .foregroundStyle(selected == nil ? palette.ink : palette.reference)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
+    private func selectTab(_ item: Tab) {
+        switch item {
+        case .raw:
+            if activeTab != .raw { workspace.inspectSelection(tab: .yaml) }
+        case .events:
+            workspace.inspectSelection(tab: .events)
+        default:
+            tab = item
+            if workspace.inspectorTab != .overview { workspace.inspectSelection(tab: .overview) }
+        }
     }
 
     private func tabTitle(_ item: Tab) -> String {
@@ -880,72 +970,70 @@ struct DesktopClusterInspector: View {
             case .horizontalpodautoscalers: studioText("指标")
             default: studioText("概览")
             }
-        case .pods: "Pod"
+        case .pods: "Pods"
         case .labels: studioText("标签")
         case .quota: studioText("配额")
         case .fields: studioText("原始字段")
         case .conditions: studioText("条件")
         case .history: studioText("伸缩历史")
+        case .events: studioText("事件")
+        case .raw: studioText("原始输出")
         }
     }
 
     private var header: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                identity.fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
-                actionBar
-            }
-            VStack(alignment: .leading, spacing: 7) {
-                identity.frame(maxWidth: .infinity, alignment: .leading)
-                actionBar
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-    }
-
-    private var identity: some View {
-        HStack(spacing: 8) {
+        let tint = kind.clusterTint(palette)
+        return HStack(alignment: .top, spacing: 10) {
             Image(systemName: kind.symbol)
-                .font(.callout.weight(.medium))
+                .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 27, height: 27)
-                .background(tint.opacity(0.12), in: .rect(cornerRadius: 6))
+                .frame(width: 40, height: 40)
+                .background(tint.opacity(0.12), in: .rect(cornerRadius: 10))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.name).font(.headline.monospaced()).lineLimit(1).truncationMode(.middle).help(row.name)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(row.name).font(.headline).lineLimit(2).truncationMode(.middle).help(row.name)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("desktopInspectedResource")
                     .accessibilityAddTraits(.isHeader)
-                Text(metadata).font(.caption2.monospaced()).foregroundStyle(palette.muted)
+                Text(metadata).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(metadata)
+                HStack(spacing: 8) {
+                    DesktopClusterStatus(row: row)
+                    if namespaceLabelsProtected {
+                        Label(studioText("只读"), systemImage: "lock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            actionMenu
         }
+        .controlSize(.small)
     }
 
-    private var actionBar: some View {
-        HStack(spacing: 6) {
-            DesktopClusterStatus(row: row)
+    private var actionMenu: some View {
+        let title = studioText("资源操作")
+        return Menu {
             inspectorActions
             Button(studioText("查看 YAML"), systemImage: "doc.text") {
                 workspace.inspectSelection(tab: .yaml)
             }
-            .labelStyle(.iconOnly)
-            .foregroundStyle(palette.muted)
-            .help(studioText("查看 YAML"))
             .accessibilityIdentifier("desktopClusterViewYAML")
+        } label: {
+            Label(title, systemImage: "ellipsis.circle").labelStyle(.iconOnly)
         }
-        .controlSize(.small)
-        .fixedSize(horizontal: true, vertical: false)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("desktopInspectorActions")
     }
 
     private var metadata: String {
-        switch kind {
-        case .nodes:
-            return [row.labels["topology.kubernetes.io/zone"], row.summary.isEmpty ? nil : row.summary].compactMap { $0 }.joined(separator: " · ")
-        case .namespaces: return "Namespace"
-        case .events: return row.namespace
-        default: return row.namespace + " · autoscaling"
-        }
+        let resource = kind == .horizontalpodautoscalers ? "HPA" : kind.objectKind
+        let scope = kind.clusterScoped ? studioText("集群级") : row.namespace
+        return [resource, scope, connection.context.name].filter { !$0.isEmpty }.joined(separator: " / ")
     }
 
     @ViewBuilder private var inspectorActions: some View {
@@ -958,19 +1046,12 @@ struct DesktopClusterInspector: View {
                             || (action == .uncordon && row.nodeStatus?.schedulingDisabled != true))
                         .accessibilityIdentifier("nodeMaintenance." + action.rawValue)
                 }
-            } label: {
-                inspectorActionLabel(studioText("调度维护"), symbol: "wrench.and.screwdriver")
-            }
-            .menuStyle(.borderlessButton)
-            .foregroundStyle(tint)
-            .fixedSize()
+            } label: { Label(studioText("调度维护"), systemImage: "wrench.and.screwdriver") }
             .disabled(workspace.readOnly || row.reference.uid?.isEmpty != false)
             .accessibilityIdentifier("desktopClusterNodeMaintenance")
             editButton(.labels, symbol: "tag")
         case .namespaces:
-            if row.namespaceTerminating || row.reference.name.hasPrefix("kube-") {
-                Label(studioText("只读"), systemImage: "lock").font(.caption).foregroundStyle(palette.muted)
-            } else {
+            if !namespaceLabelsProtected {
                 editButton(.labels, symbol: "tag")
             }
         case .events:
@@ -979,10 +1060,7 @@ struct DesktopClusterInspector: View {
                 workbench.copy([row.name, row.status, row.namespace, event.targetName,
                                clusterTime(event.lastObserved), event.message].filter { !$0.isEmpty }.joined(separator: "\n"))
                 copied = true
-            } label: {
-                inspectorActionLabel(studioText(copied ? "已复制" : "复制事件"), symbol: copied ? "checkmark" : "doc.on.doc")
-            }
-            .buttonStyle(.plain)
+            } label: { Label(studioText(copied ? "已复制" : "复制事件"), systemImage: copied ? "checkmark" : "doc.on.doc") }
             .disabled(row.eventDetail == nil)
             .accessibilityIdentifier("desktopClusterCopyEvent")
         default: editButton(.autoscaler, symbol: "slider.horizontal.3")
@@ -990,22 +1068,18 @@ struct DesktopClusterInspector: View {
     }
 
     private func editButton(_ mode: ClusterResourceEditMode, symbol: String, quota: DesktopResourceQuota? = nil) -> some View {
-        Button {
+        Button(mode.title, systemImage: symbol) {
             workspace.presentClusterEdit(mode, row: row, quota: quota)
-        } label: {
-            inspectorActionLabel(mode.title, symbol: symbol)
         }
-        .buttonStyle(.plain)
         .disabled(!workspace.canEditClusterResource(mode, row: row, quota: quota))
         .accessibilityIdentifier("desktopClusterEdit-" + symbol)
-    }
-
-    private func inspectorActionLabel(_ title: String, symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.caption.weight(.medium)).foregroundStyle(tint)
-            .padding(.horizontal, 6).padding(.vertical, 4)
-            .background(tint.opacity(0.13), in: .rect(cornerRadius: 4))
-            .contentShape(.rect(cornerRadius: 4))
+        #if DESKTOP_GUI_REGRESSION
+        .background {
+            if mode == .quota {
+                DesktopGUIRegression.probe(.clusterQuotaEdit, action: { workspace.presentClusterEdit(mode, row: row, quota: quota) })
+            }
+        }
+        #endif
     }
 
     @ViewBuilder private var details: some View {
@@ -1039,27 +1113,35 @@ struct DesktopClusterInspector: View {
         default:
             let sample = workspace.clusterData?.metrics[row.reference.name]
             if let status = row.nodeStatus {
-                if !status.conditions.isEmpty {
-                    Label(status.conditions.joined(separator: " · "), systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(palette.warning)
-                }
                 panel(studioText("资源用量"), icon: "gauge.with.dots.needle.67percent") {
                     meter("CPU", amount: sample?.usage.cpu, limit: status.allocatable.cpu,
-                          fraction: sample?.fraction(\.cpu, of: row, now: date), color: tint)
+                          fraction: sample?.fraction(\.cpu, of: row, now: date), warningAt: 0.8)
                     meter(studioText("内存"), amount: sample?.usage.memory, limit: status.allocatable.memory,
-                          fraction: sample?.fraction(\.memory, of: row, now: date), color: palette.reference)
+                          fraction: sample?.fraction(\.memory, of: row, now: date), warningAt: 0.8)
                     let pods = workspace.clusterData?.podsByNode.map { $0[row.reference.name]?.count ?? 0 }
                     let capacity = status.podCapacity.flatMap(Int.init)
                     let usage = pods.flatMap { count in capacity.flatMap { $0 > 0 ? Double(count) / Double($0) : nil } }
-                    meter("Pod", amount: pods?.formatted(), limit: status.podCapacity, fraction: usage, color: palette.configuration)
+                    meter("Pods", amount: pods?.formatted(), limit: status.podCapacity, fraction: usage, warningAt: 1)
                     if workspace.clusterNamespaceScope.configuredNames != nil {
                         note(studioText("Pod 仅含已配置的命名空间"))
+                    }
+                    if let issue = workspace.clusterData?.metricsIssue {
+                        note(issue)
                     }
                 }
                 panel(studioText("节点属性"), icon: "server.rack") {
                     fact("IP", status.internalIP ?? "—")
                     fact(studioText("可用区"), row.labels["topology.kubernetes.io/zone"] ?? "—")
                     fact(studioText("调度"), studioText(status.schedulingDisabled ? "禁止节点调度" : "允许调度"))
+                }
+                if !status.conditions.isEmpty {
+                    panel(studioText("条件"), icon: "checklist") {
+                        ForEach(status.conditions, id: \.self) { condition in
+                            Label(condition, systemImage: "exclamationmark.triangle")
+                                .font(.callout).foregroundStyle(palette.warning)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
             }
         }
@@ -1080,7 +1162,7 @@ struct DesktopClusterInspector: View {
                     workspace.openNamespaceEvents(row.reference.name)
                 }
                 .buttonStyle(.link)
-                .foregroundStyle(tint)
+                .tint(palette.reference)
                 .disabled(!workspace.canSelectNamespace(row.reference.name) || !workspace.showsResource(.events))
             }
         }
@@ -1104,12 +1186,14 @@ struct DesktopClusterInspector: View {
                         if !quota.scopeDescription.isEmpty { note(quota.scopeDescription) }
                         ForEach(detailed ? quota.hardLimits.keys.sorted() : ["pods"], id: \.self) { key in
                             meter(key, amount: quota.status?.used?[key], limit: quota.hardLimits[key],
-                                  fraction: quota.utilization(key), color: palette.reference)
+                                  fraction: quota.utilization(key), warningAt: 0.75)
                         }
                     }
                 }
-            } else if let issue {
+            } else if let issue = issue ?? workspace.clusterData?.inventoryIssue {
                 note(issue)
+            } else if !workspace.canSelectNamespace(row.reference.name) {
+                note(studioText("权限不足"))
             } else { ProgressView().controlSize(.small) }
         }
     }
@@ -1184,7 +1268,7 @@ struct DesktopClusterInspector: View {
                         let target = metric.goal.flatMap(DesktopCompute.quantity)
                         let fraction = observed.flatMap { current in target.flatMap { $0 > 0 ? current / $0 : nil } }
                         meter(metric.name + " · " + metric.type, amount: metric.current.map { $0 + metric.suffix },
-                              limit: metric.goal.map { $0 + metric.suffix }, fraction: fraction, color: tint)
+                              limit: metric.goal.map { $0 + metric.suffix }, fraction: fraction)
                     }
                 }
                 panel(studioText("副本策略"), icon: "arrow.up.arrow.down") {
@@ -1205,45 +1289,44 @@ struct DesktopClusterInspector: View {
             ForEach(row.labels.keys.sorted(), id: \.self) { key in
                 Text(key + "=" + (row.labels[key] ?? ""))
                     .font(.caption.monospaced()).textSelection(.enabled)
-                    .padding(4).background(palette.well, in: .rect(cornerRadius: 4))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private func panel<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(title, systemImage: icon).font(.caption.weight(.semibold)).foregroundStyle(tint)
+        VStack(alignment: .leading, spacing: 9) {
+            Divider()
+            Label(title, systemImage: icon).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
             content()
         }
-        .padding(7)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surface, in: .rect(cornerRadius: 6))
-        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(palette.border).allowsHitTesting(false) }
     }
 
     private func note(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func objectLink(_ resource: DesktopResourceReference, title: String) -> some View {
         Button(title, systemImage: "arrow.up.right") { workspace.navigate(to: resource, remember: true) }
-            .buttonStyle(.link).foregroundStyle(tint).font(.caption.monospaced()).lineLimit(2).help(title)
+            .buttonStyle(.link).tint(palette.reference).font(.callout).lineLimit(2).help(title)
             .disabled(!workspace.showsResource(resource.kind) || (!resource.namespace.isEmpty && !workspace.canSelectNamespace(resource.namespace)))
     }
 
     private func fact(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(title).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 5)
-            Text(value).monospacedDigit().multilineTextAlignment(.trailing).textSelection(.enabled)
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true).frame(width: 118, alignment: .leading)
+            Text(value).font(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
         }
-        .font(.caption)
     }
 
-    @ViewBuilder private func meter(_ title: String, amount: String?, limit: String?, fraction: Double?, color: Color) -> some View {
+    @ViewBuilder private func meter(_ title: String, amount: String?, limit: String?, fraction: Double?,
+                                    warningAt: Double = .infinity) -> some View {
         fact(title, (amount ?? "—") + " / " + (limit ?? "—"))
         if let fraction, fraction.isFinite {
-            DesktopClusterMeter(fraction: fraction, color: fraction >= 1 ? palette.warning : color)
+            DesktopClusterMeter(fraction: fraction, color: fraction >= warningAt ? palette.warning : palette.reference)
         }
     }
 
@@ -1257,14 +1340,14 @@ struct DesktopClusterInspector: View {
         guard load == detailLoad, workspace.connection == load.connection else { return }
         issue = nil
         do {
-            if kind == .namespaces, load.needsScopedQuota, tab == .overview || tab == .quota,
+            if kind == .namespaces, load.needsScopedQuota, load.tab == .overview || load.tab == .quota,
                workspace.canSelectNamespace(row.reference.name) {
                 localQuotas = nil
                 let result = try await workspace.readClusterQuotas(in: row.reference.name, connection: connection, revision: load.revision)
                 guard !Task.isCancelled, load == detailLoad else { return }
                 localQuotas = result.rows
                 localQuotaAccess = result.access
-            } else if kind == .horizontalpodautoscalers, tab == .history, hpaHistoryIsScoped, let uid = row.reference.uid {
+            } else if kind == .horizontalpodautoscalers, load.tab == .history, hpaHistoryIsScoped, let uid = row.reference.uid {
                 history = nil
                 let scope = DesktopInventoryAccess.Scope.list(.events, namespace: .named(row.namespace))
                 let access = workspace.inventoryAccess.stamp(for: scope)

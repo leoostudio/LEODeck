@@ -21,7 +21,25 @@ if [[ "${1:-}" != --kind-e2e ]]; then
 fi
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
-cp "$project_root/Sources/Resources/StudioEnglish.json" "$test_app/Contents/Resources/"
+translations="$project_root/Sources/Resources/StudioEnglish.json"
+"$python_executable" - "$translations" <<'PY'
+import json
+import sys
+
+
+def unique_keys(pairs):
+    translations = {}
+    for key, value in pairs:
+        if key in translations:
+            sys.exit(f"Duplicate English translation key: {key!r}")
+        translations[key] = value
+    return translations
+
+
+with open(sys.argv[1], encoding="utf-8") as translations:
+    json.load(translations, object_pairs_hook=unique_keys)
+PY
+cp "$translations" "$test_app/Contents/Resources/"
 xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \

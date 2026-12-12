@@ -5,6 +5,7 @@ struct DesktopRBACSubjects: View {
     let request: DesktopRBACSubjectRequest
     @State private var grants: [DesktopRBACDetails.Grant] = []
     @State private var issues: [String] = []
+    @State private var permissionIssues: [String] = []
     @State private var loading = true
     @State private var search = ""
     @State private var subject: DesktopRBACSubject?
@@ -13,10 +14,32 @@ struct DesktopRBACSubjects: View {
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
-    private var subjects: [DesktopRBACSubject] {
+    private var guide: DesktopInspectorGuidance {
+        .init(title: studioText("选择 RBAC 主体"), icon: "person.2",
+              what: studioText("RBAC 主体是接收集群权限的用户、组或服务账户。"),
+              can: studioText("追溯可见的角色绑定，也可以检查指定资源上的权限。"),
+              start: studioText("选一个主体查看授权，或点「检查权限」。"))
+    }
+
+    private var allSubjects: Set<DesktopRBACSubject> {
         var values = Set(grants.map(\.subject))
         if let selected = request.selected { values.insert(selected) }
-        return values.filter { search.isEmpty || $0.title.localizedStandardContains(search) }.sorted { $0.title < $1.title }
+        return values
+    }
+
+    private var subjects: [DesktopRBACSubject] {
+        let query = search.trimmed
+        return allSubjects.filter { query.isEmpty || $0.title.localizedStandardContains(query) }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    private var guidanceState: DesktopInspectorGuidanceState {
+        if loading { return .loading }
+        if !allSubjects.isEmpty { return subjects.isEmpty ? .filtered : .ready }
+        let diagnostic = issues.joined(separator: "\n")
+        if !permissionIssues.isEmpty { return .permissionDenied(diagnostic) }
+        if !issues.isEmpty { return .unavailable(diagnostic) }
+        return .empty
     }
 
     private var subjectGrants: [DesktopRBACDetails.Grant] {
@@ -39,9 +62,10 @@ struct DesktopRBACSubjects: View {
             Label(request.connection.context.name + " / " + request.namespace.title, systemImage: "server.rack")
                 .font(.caption.monospaced()).foregroundStyle(palette.reference)
             Divider()
-            if loading { ProgressView().controlSize(.small) }
-            ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
-                StudioStatusLabel(.init(title: issue, severity: .attention)).lineLimit(2).help(issue)
+            if !allSubjects.isEmpty {
+                ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
+                    StudioStatusLabel(.init(title: issue, severity: .attention)).lineLimit(2).help(issue)
+                }
             }
             HSplitView {
                 VStack(spacing: 6) {
@@ -51,27 +75,7 @@ struct DesktopRBACSubjects: View {
                     }
                 }
                 .frame(minWidth: 130, idealWidth: 210)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if let subject {
-                            Label(subject.title, systemImage: "person.crop.circle")
-                                .font(.headline).foregroundStyle(palette.reference)
-                            Text(studioText("可见的授权来源")).font(.caption).foregroundStyle(.secondary)
-                            if subjectGrants.isEmpty { Text(studioText("没有可见的授权绑定")).foregroundStyle(.secondary) }
-                            ForEach(subjectGrants) { grant in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    grantStep(studioText("授权绑定"), icon: "link", tint: palette.reference, resource: grant.binding)
-                                    grantStep(studioText("绑定的角色"), icon: "key", tint: palette.configuration, resource: grant.role)
-                                }
-                                Divider()
-                            }
-                        } else {
-                            Text(studioText("选择主体以查看授权")).foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
-                }
-                .frame(minWidth: 180)
+                subjectDetail.frame(minWidth: 180)
             }
         }
         .padding(16)
@@ -89,13 +93,40 @@ struct DesktopRBACSubjects: View {
                 guard !Task.isCancelled, workspace.rbacSubjectRequest == request else { return }
                 grants = result.grants
                 issues = result.issues
+                permissionIssues = result.permissionIssues
             } catch {
                 guard !Task.isCancelled, workspace.rbacSubjectRequest == request else { return }
+                grants = []
                 issues = [error.localizedDescription]
+                permissionIssues = (error as? DesktopReadError)?.accessDenial == .forbidden ? issues : []
             }
         }
         .sheet(isPresented: $showCheck) {
             DesktopRBACCheck(workspace: workspace, request: request, subject: subject)
+        }
+    }
+
+    @ViewBuilder private var subjectDetail: some View {
+        if let subject, subjects.contains(subject) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(subject.title, systemImage: "person.crop.circle")
+                        .font(.headline).foregroundStyle(palette.reference)
+                    Text(studioText("可见的授权来源")).font(.caption).foregroundStyle(.secondary)
+                    if subjectGrants.isEmpty { Text(studioText("没有可见的授权绑定")).foregroundStyle(.secondary) }
+                    ForEach(subjectGrants) { grant in
+                        VStack(alignment: .leading, spacing: 4) {
+                            grantStep(studioText("授权绑定"), icon: "link", tint: palette.reference, resource: grant.binding)
+                            grantStep(studioText("绑定的角色"), icon: "key", tint: palette.configuration, resource: grant.role)
+                        }
+                        Divider()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
+            }
+        } else {
+            DesktopInspectorGuidanceView(guide: guide, state: guidanceState)
+                .inspectorGuidancePlacement(for: guidanceState)
         }
     }
 

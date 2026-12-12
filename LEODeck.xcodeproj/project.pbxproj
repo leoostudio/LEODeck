@@ -6,6 +6,7 @@
     objects = {
 
 /* Begin PBXBuildFile section */
+        A928AC007AF44E10BC4900F4 /* DesktopGUIRegression.swift in Sources */ = {isa = PBXBuildFile; fileRef = A928AC007AF44E10BC4900F3; };
         000000000000000000000011 /* LEOStudioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000021; };
         000000000000000000000169 /* StudioAboutWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000168; };
         000000000000000000000171 /* StudioUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000170; };
@@ -49,6 +50,7 @@
         6B28AC007AF44E10BC490005 /* ClusterResourceEdits.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B28AC007AF44E10BC490006; };
         000000000000000000000096 /* DesktopWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A6; };
         000000000000000000000097 /* DesktopLogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A7; };
+        A928AC007AF44E10BC4900F2 /* DesktopInspectorGuidance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A928AC007AF44E10BC4900F1; };
         000000000000000000000344 /* DesktopCustomResourceInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000345; };
         000000000000000000000098 /* DesktopInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000A8; };
         000000000000000000000230 /* DesktopPodTroubleshooting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022F; };
@@ -121,6 +123,7 @@
 /* Begin PBXFileReference section */
         000000000000000000000020 /* LEO Deck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "LEO Deck.app"; sourceTree = BUILT_PRODUCTS_DIR; };
         000000000000000000000021 /* LEOStudioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LEOStudioApp.swift; sourceTree = "<group>"; };
+        A928AC007AF44E10BC4900F3 /* DesktopGUIRegression.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopGUIRegression.swift; sourceTree = "<group>"; };
         000000000000000000000168 /* StudioAboutWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAboutWindow.swift; sourceTree = "<group>"; };
         000000000000000000000170 /* StudioUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioUpdates.swift; sourceTree = "<group>"; };
         000000000000000000000022 /* WorkbenchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchView.swift; sourceTree = "<group>"; };
@@ -163,6 +166,7 @@
         6B28AC007AF44E10BC490006 /* ClusterResourceEdits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClusterResourceEdits.swift; sourceTree = "<group>"; };
         0000000000000000000000A6 /* DesktopWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspace.swift; sourceTree = "<group>"; };
         0000000000000000000000A7 /* DesktopLogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLogs.swift; sourceTree = "<group>"; };
+        A928AC007AF44E10BC4900F1 /* DesktopInspectorGuidance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopInspectorGuidance.swift; sourceTree = "<group>"; };
         000000000000000000000345 /* DesktopCustomResourceInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCustomResourceInspector.swift; sourceTree = "<group>"; };
         0000000000000000000000A8 /* DesktopInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopInspector.swift; sourceTree = "<group>"; };
         00000000000000000000022F /* DesktopPodTroubleshooting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPodTroubleshooting.swift; sourceTree = "<group>"; };
@@ -236,7 +240,18 @@
 /* Begin PBXGroup section */
         000000000000000000000030 = {
             isa = PBXGroup;
-            children = (000000000000000000000031, 000000000000000000000032);
+            children = (
+                000000000000000000000031 /* Sources */,
+                A928AC007AF44E10BC4900F5 /* Native Tests */,
+                000000000000000000000032 /* Products */,
+            );
+            sourceTree = "<group>";
+        };
+        A928AC007AF44E10BC4900F5 /* Native Tests */ = {
+            isa = PBXGroup;
+            children = (A928AC007AF44E10BC4900F3 /* DesktopGUIRegression.swift */);
+            name = "Native Tests";
+            path = Tests/Native;
             sourceTree = "<group>";
         };
         000000000000000000000031 /* Sources */ = {
@@ -328,6 +343,7 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000172 /* DesktopCronSchedule.swift */,
+                A928AC007AF44E10BC4900F1 /* DesktopInspectorGuidance.swift */,
                 000000000000000000000345 /* DesktopCustomResourceInspector.swift */,
                 0000000000000000000000A8 /* DesktopInspector.swift */,
                 00000000000000000000022F /* DesktopPodTroubleshooting.swift */,
@@ -617,6 +633,7 @@
             buildActionMask = 2147483647;
             files = (
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
+                A928AC007AF44E10BC4900F4 /* DesktopGUIRegression.swift in Sources */,
                 000000000000000000000169 /* StudioAboutWindow.swift in Sources */,
                 000000000000000000000171 /* StudioUpdates.swift in Sources */,
                 0000000000000000000002E1 /* StudioGitHubAuthorization.swift in Sources */,
@@ -652,6 +669,7 @@
                 CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */,
                 000000000000000000000096,
                 000000000000000000000097,
+                A928AC007AF44E10BC4900F2 /* DesktopInspectorGuidance.swift in Sources */,
                 000000000000000000000344 /* DesktopCustomResourceInspector.swift in Sources */,
                 000000000000000000000098,
                 000000000000000000000230 /* DesktopPodTroubleshooting.swift in Sources */,
@@ -751,12 +769,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 15;
+                CURRENT_PROJECT_VERSION = 16;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.13;
+                MARKETING_VERSION = 0.2.14;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -768,12 +786,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 15;
+                CURRENT_PROJECT_VERSION = 16;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.13;
+                MARKETING_VERSION = 0.2.14;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

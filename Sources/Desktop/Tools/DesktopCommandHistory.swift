@@ -20,6 +20,7 @@ struct DesktopCommandHistory: View {
     @State private var now = Date.now
     @State private var loading = true
     @State private var storageIssue = false
+    @State private var storageReadIssue: DesktopInspectorGuidanceState?
     @State private var range = CommandHistory.Range.day
     @State private var category: CommandHistory.Category?
     @State private var status: Status?
@@ -32,6 +33,13 @@ struct DesktopCommandHistory: View {
     @State private var order = [KeyPathComparator(\Entry.startedAt, order: .reverse)]
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+    private var guide: DesktopInspectorGuidance {
+        .init(title: studioText("选择命令记录"), icon: "clock.arrow.circlepath",
+              what: studioText("命令记录汇总工作台执行的操作和后台读取。"),
+              can: studioText("按条件查找记录，查看执行目标、耗时、状态和诊断。"),
+              start: studioText("选择一条记录查看执行详情。"))
+    }
 
     init(findRequest: Int, filter: CommandHistory.Filter?, close: @escaping () -> Void) {
         self.findRequest = findRequest
@@ -60,7 +68,7 @@ struct DesktopCommandHistory: View {
                     header
                     filters(width: page.size.width - 2 * horizontalPadding)
                 }
-                if storageIssue {
+                if storageIssue && !entries.isEmpty {
                     Label(studioText("部分命令记录无法读取或保存。"), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(palette.warning)
                 }
@@ -408,13 +416,37 @@ struct DesktopCommandHistory: View {
                 .padding(.vertical, compact ? 5 : 8)
                 .background(palette.well.opacity(0.6))
             Divider().accessibilityHidden(true)
-            ResultsLayout(width: width, selected: selected, records: { records(entries, width: $0) }, inspector: inspector)
+            if entries.isEmpty {
+                DesktopInspectorGuidanceView(guide: guide, state: emptyResultsState,
+                    compact: compact, stateDetail: emptyResultsDetail)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                if selected == nil {
+                    DesktopInspectorGuidanceView(guide: guide, state: .ready, compact: true)
+                }
+                ResultsLayout(width: width, selected: selected, records: { records(entries, width: $0) }, inspector: inspector)
+            }
         }
         .clipShape(border)
         .overlay {
             border.strokeBorder(palette.border, lineWidth: 1)
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
+    }
+
+    private var emptyResultsState: DesktopInspectorGuidanceState {
+        if loading { return .loading }
+        if let storageReadIssue { return storageReadIssue }
+        if storageIssue && entries.isEmpty {
+            return .unavailable(studioText("部分命令记录无法读取或保存。"))
+        }
+        return entries.isEmpty ? .empty : .filtered
+    }
+
+    private var emptyResultsDetail: String? {
+        if let recovery = storageReadIssue?.localReadRecovery { return recovery }
+        guard !loading, storageReadIssue == nil, !storageIssue, entries.isEmpty else { return nil }
+        return studioText("工作台执行命令后，记录会显示在这里。")
     }
 
     private func resultsHeader(count: Int, bucket: CommandHistory.Bucket?) -> some View {
@@ -585,14 +617,6 @@ struct DesktopCommandHistory: View {
         }
         .tableStyle(.inset(alternatesRowBackgrounds: !entries.isEmpty))
         .accessibilityIdentifier("desktopCommandHistoryTable")
-        .overlay {
-            if loading {
-                ProgressView().controlSize(.small).allowsHitTesting(false)
-            } else if entries.isEmpty {
-                Text(studioText("没有符合条件的命令记录"))
-                    .font(Typography.content).foregroundStyle(.secondary).allowsHitTesting(false)
-            }
-        }
     }
 
     private func inspector(_ entry: Entry, compact: Bool) -> some View {
@@ -688,11 +712,25 @@ struct DesktopCommandHistory: View {
                 guard !Task.isCancelled else { return }
                 entries = snapshot
                 storageIssue = await store.writeFailed
+                storageReadIssue = nil
             } catch {
                 storageIssue = true
+                storageReadIssue = .toolReadFailure(error)
             }
             now = .now
             loading = false
         }
+    }
+}
+
+extension DesktopInspectorGuidanceState {
+    static func toolReadFailure(_ error: Error) -> Self {
+        let nativeError = error as NSError
+        let fileError = nativeError.domain == NSCocoaErrorDomain ? CocoaError.Code(rawValue: nativeError.code) : nil
+        if (error as? DesktopReadError)?.accessDenial == .forbidden ||
+            fileError == .fileReadNoPermission || fileError == .fileWriteNoPermission {
+            return .permissionDenied(error.localizedDescription)
+        }
+        return .unavailable(error.localizedDescription)
     }
 }

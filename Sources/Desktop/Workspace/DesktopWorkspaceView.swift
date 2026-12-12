@@ -346,8 +346,8 @@ struct DesktopWorkspaceView: View {
             case .helm where workspace.connection != nil:
                 DesktopHelmBrowser(workspace: workspace, executable: workbench.tools.helm)
                     .id(workspace.auxiliaryRevision)
-            case .snapshots where workspace.connection != nil:
-                DesktopSnapshotHistory(workspace: workspace, store: workbench.snapshotStore)
+            case .snapshots(let selection) where workspace.connection != nil:
+                DesktopSnapshotHistory(workspace: workspace, store: workbench.snapshotStore, selection: selection)
                     .id(workspace.connection?.environmentScope)
                     .id(workspace.namespace)
                     .id(workspace.auxiliaryRevision)
@@ -362,7 +362,8 @@ struct DesktopWorkspaceView: View {
             DesktopRBACSubjects(workspace: workspace, request: request).id(request.id)
         } else if workspace.kind.hasClusterWorkbench, !workspace.batchMode, let connection = workspace.connection {
             DesktopClusterWorkbench(workspace: workspace, workbench: workbench, connection: connection,
-                                    searchFocus: $resourceSearchFocused, filterMenu: { clusterFilterMenu })
+                                    searchFocus: $resourceSearchFocused, listFocus: $resourceTableFocused,
+                                    filterMenu: { clusterFilterMenu(scopeOptions: $0, hasScopeFilter: $1) })
                 .id(workspace.kind)
         } else {
             let visibleRows = workspace.visibleRows
@@ -376,6 +377,10 @@ struct DesktopWorkspaceView: View {
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 8)
                     }
                     Divider()
+                    if workspace.compactResourceLayout, !workspace.batchMode,
+                       workspace.selectedRow == nil || visibleRows.isEmpty {
+                        compactResourceGuidance(hasMatches: !visibleRows.isEmpty)
+                    }
                     resourceList(visibleRows, width: width)
                     if workspace.usesPVCWorkbench, workspace.updatedAt != nil { pvcListFooter(visibleRows.count) }
                 }
@@ -647,32 +652,18 @@ struct DesktopWorkspaceView: View {
     }
 
     private var resourceSearchField: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(resourceSearchPrompt, text: $workspace.search)
-                .textFieldStyle(.plain)
-                .focused($resourceSearchFocused)
-                .onSubmit {
-                    let first = workspace.isBatchPage ? workspace.firstBatchMatch : workspace.visibleRows.first
-                    if let row = first {
-                        if workspace.isBatchPage { workspace.selectBatchRow(row.id) }
-                        else {
-                            workspace.dismissRelationInspection()
-                            workspace.selection = row.id
-                        }
-                        workspace.inspectSelection()
-                    }
+        DesktopResourceSearchField(prompt: resourceSearchPrompt, search: $workspace.search,
+                                   focus: $resourceSearchFocused, minimumWidth: workspace.usesResourceList ? 85 : 110) {
+            let first = workspace.isBatchPage ? workspace.firstBatchMatch : workspace.visibleRows.first
+            if let row = first {
+                if workspace.isBatchPage { workspace.selectBatchRow(row.id) }
+                else {
+                    workspace.dismissRelationInspection()
+                    workspace.selection = row.id
                 }
-                .accessibilityIdentifier("desktopResourceSearch")
-            if !workspace.search.isEmpty {
-                Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).accessibilityLabel(studioText("清除名称筛选"))
+                workspace.inspectSelection()
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
-        .frame(minWidth: workspace.usesResourceList ? 85 : 110)
     }
 
     private var resourceFilterOptions: some View {
@@ -714,8 +705,13 @@ struct DesktopWorkspaceView: View {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var clusterFilterMenu: some View {
-        Menu {
+    private func clusterFilterMenu(scopeOptions: some View, hasScopeFilter: Bool) -> some View {
+        let hasAdvancedFilter = hasScopeFilter || workspace.warningsOnly && workspace.kind != .events
+            || workspace.invertSearch || workspace.searchMode != .contains
+        let icon = !workspace.labelSelector.isEmpty ? "tag.fill"
+            : hasAdvancedFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
+        return Menu {
+            scopeOptions
             Button(studioText("标签…")) {
                 labels = workspace.labelSelector
                 editingLabels = true
@@ -728,10 +724,11 @@ struct DesktopWorkspaceView: View {
             Divider()
             Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh)
         } label: {
-            Label(studioText("高级筛选"), systemImage: workspace.labelSelector.isEmpty ? "line.3.horizontal.decrease.circle" : "tag.fill")
-                .labelStyle(.iconOnly)
+            Label(studioText("筛选"), systemImage: icon)
         }
-        .accessibilityLabel(studioText("高级筛选")).accessibilityIdentifier("desktopAdvancedFilter")
+        .fixedSize()
+        .help(studioText("筛选"))
+        .accessibilityLabel(studioText("筛选")).accessibilityIdentifier("desktopAdvancedFilter")
         .popover(isPresented: $editingLabels, arrowEdge: .bottom) { labelSelectorEditor }
     }
 
@@ -880,7 +877,7 @@ struct DesktopWorkspaceView: View {
         }
         .id(workspace.request)
         .overlay {
-            if rows.isEmpty {
+            if rows.isEmpty && (!workspace.compactResourceLayout || workspace.batchMode) {
                 if workspace.shouldShowListLoadingPlaceholder && workspace.listError == nil && workspace.inventoryAccess.authenticationIssue == nil {
                     ProgressView(studioText("正在读取资源…"))
                 } else if let error = workspace.inventoryAccess.authenticationIssue ?? workspace.listError {
@@ -912,6 +909,26 @@ struct DesktopWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func compactResourceGuidance(hasMatches: Bool) -> some View {
+        let state = workspace.resourceGuidanceState(hasMatches: hasMatches)
+        return VStack(alignment: .leading, spacing: 4) {
+            DesktopInspectorGuidanceView(guide: workspace.kind.inspectorGuidance, state: state, compact: true,
+                                          stateDetail: workspace.kind.inspectorGuidanceDetail(for: state))
+            switch state {
+            case .permissionDenied, .unavailable:
+                Button(studioText("重试"), action: workspace.refresh).controlSize(.small)
+                    .padding(.leading, 12)
+            case .empty:
+                if let title = configurationCreateTitle {
+                    configurationCreateButton(title).padding(.leading, 12)
+                }
+            default: EmptyView()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private var pvcFilters: some View {
@@ -1607,7 +1624,7 @@ struct DesktopWorkspaceView: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) {
                             heading
-                            podNameBadge(ownerKind, tint: kindTint)
+                            resourceMetadataBadge(ownerKind, tint: kindTint)
                             podGroupCount(count)
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -1760,14 +1777,11 @@ struct DesktopWorkspaceView: View {
     }
 
     private func podNameIcon(_ symbol: String, tint: Color, compact: Bool) -> some View {
-        Image(systemName: symbol).font(.system(size: 12, weight: .medium)).foregroundStyle(tint)
-            .frame(width: compact ? 19 : 24, height: compact ? 19 : 24)
-            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
-            .accessibilityHidden(true)
+        DesktopResourceIdentityIcon(symbol: symbol, tint: tint, compact: compact)
     }
 
-    private func podNameBadge(_ title: String, symbol: String? = nil, suffix: String? = nil,
-                              tint: Color, monospaced: Bool = false) -> some View {
+    private func resourceMetadataBadge(_ title: String, symbol: String? = nil, suffix: String? = nil,
+                                       tint: Color, monospaced: Bool = false) -> some View {
         HStack(spacing: 3) {
             if let symbol { Image(systemName: symbol).font(.caption2).accessibilityHidden(true) }
             Text(title).fontDesign(monospaced ? .monospaced : .default).lineLimit(1).truncationMode(.middle)
@@ -1778,9 +1792,9 @@ struct DesktopWorkspaceView: View {
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
     }
 
-    private func podNamespaceBadge(_ namespace: String) -> some View {
+    private func resourceNamespaceBadge(_ namespace: String) -> some View {
         let label = studioText("命名空间") + " · " + namespace
-        return podNameBadge(namespace, symbol: "square.stack", tint: palette.network)
+        return resourceMetadataBadge(namespace, symbol: "square.stack", tint: palette.network)
             .help(label).accessibilityLabel(label)
     }
 
@@ -1794,7 +1808,7 @@ struct DesktopWorkspaceView: View {
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 4) {
                 podVersionsLine(versions, limit: 2)
-                if !namespace.isEmpty { podNamespaceBadge(namespace) }
+                if !namespace.isEmpty { resourceNamespaceBadge(namespace) }
             }
             .fixedSize(horizontal: true, vertical: false)
             podVersionsLine(versions, limit: 2).fixedSize(horizontal: true, vertical: false)
@@ -1803,8 +1817,8 @@ struct DesktopWorkspaceView: View {
             podVersionsLine(versions, limit: 1, showsIcon: false, showsCount: false).fixedSize(horizontal: true, vertical: false)
             if let first = versions.first {
                 let more = versions.count - 1
-                podNameBadge(first.label, suffix: more > 0 ? "+\(more.formatted())" : nil,
-                             tint: first.image == nil ? palette.muted : palette.configuration, monospaced: true)
+                resourceMetadataBadge(first.label, suffix: more > 0 ? "+\(more.formatted())" : nil,
+                                      tint: first.image == nil ? palette.muted : palette.configuration, monospaced: true)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -1819,11 +1833,11 @@ struct DesktopWorkspaceView: View {
         HStack(spacing: 4) {
             ForEach(Array(versions.prefix(limit).enumerated()), id: \.offset) { index, version in
                 let count = versions.count > 1 && showsCount ? "×\(version.count.formatted())" : nil
-                podNameBadge(version.label, symbol: showsIcon && index == 0 ? "tag" : nil, suffix: count,
-                             tint: version.image == nil ? palette.muted : palette.configuration, monospaced: true)
+                resourceMetadataBadge(version.label, symbol: showsIcon && index == 0 ? "tag" : nil, suffix: count,
+                                      tint: version.image == nil ? palette.muted : palette.configuration, monospaced: true)
             }
             if versions.count > limit {
-                podNameBadge("+\((versions.count - limit).formatted())", tint: palette.muted).fixedSize()
+                resourceMetadataBadge("+\((versions.count - limit).formatted())", tint: palette.muted).fixedSize()
             }
         }
     }
@@ -1896,7 +1910,7 @@ struct DesktopWorkspaceView: View {
         }
         .padding(.vertical, 3).frame(minHeight: 31).contentShape(Rectangle())
         .padding(.vertical, podRowVerticalPadding)
-        .background { DesktopPodRowIdentity(id: row.id) }
+        .background { DesktopResourceRowIdentity(id: row.id) }
         .accessibilityHint(studioText("单击检查 Pod，双击查看日志"))
         .accessibilityAction(named: Text(studioText("检查资源"))) { inspectPod(row) }
         .accessibilityAction(named: Text(studioText("查看日志"))) { workspace.openPodRowLog(row) }
@@ -1961,7 +1975,7 @@ struct DesktopWorkspaceView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 HStack(spacing: 4) {
                     podImageTag(image, containers: applicationContainers, context: context, showsHoverHelp: showsHoverHelp)
-                    if let namespace { podNamespaceBadge(namespace).fixedSize() }
+                    if let namespace { resourceNamespaceBadge(namespace).fixedSize() }
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 podImageTag(image, containers: applicationContainers, context: context, showsHoverHelp: showsHoverHelp)
@@ -1976,13 +1990,13 @@ struct DesktopWorkspaceView: View {
     @ViewBuilder private func podItemContext(namespace: String?, revision: String?, replicaLabel: String?, customLabel: String?) -> some View {
         if namespace != nil || revision != nil || customLabel != nil {
             HStack(spacing: 4) {
-                if let namespace { podNamespaceBadge(namespace) }
+                if let namespace { resourceNamespaceBadge(namespace) }
                 if let revision, let replicaLabel {
-                    podNameBadge(revision, symbol: "square.on.square", tint: palette.network, monospaced: true)
+                    resourceMetadataBadge(revision, symbol: "square.on.square", tint: palette.network, monospaced: true)
                         .help(replicaLabel).accessibilityLabel(replicaLabel)
                 }
                 if let customLabel {
-                    podNameBadge(customLabel, tint: palette.muted, monospaced: true).help(customLabel)
+                    resourceMetadataBadge(customLabel, tint: palette.muted, monospaced: true).help(customLabel)
                 }
             }
         }
@@ -2000,8 +2014,8 @@ struct DesktopWorkspaceView: View {
         let title = if compact, let tag = image.tag { tag }
             else if compact, image.digest != nil { image.compactVersion }
             else { image.compactName }
-        return podNameBadge(title, symbol: compact ? nil : "tag", suffix: more > 0 ? "+\(more.formatted())" : nil,
-                            tint: palette.configuration, monospaced: true)
+        return resourceMetadataBadge(title, symbol: compact ? nil : "tag", suffix: more > 0 ? "+\(more.formatted())" : nil,
+                                     tint: palette.configuration, monospaced: true)
             .background {
                 if showsHoverHelp { PodHoverHelp(controller: podHoverHelp, kind: .containers, title: label, details: details) }
             }
@@ -2213,7 +2227,7 @@ struct DesktopWorkspaceView: View {
             }
         }
         .tableColumnHeaders(usesResourceList ? .hidden : .visible)
-        .tableStyle(.inset(alternatesRowBackgrounds: !usesResourceList && !workload))
+        .tableStyle(.inset(alternatesRowBackgrounds: !displayRows.isEmpty && !usesResourceList && !workload))
         .transformEnvironment(\.defaultMinListRowHeight) { height in
             if configuration { height = max(height, 52) }
             if workspace.kind == .services && !workspace.batchMode { height = max(height, 47) }
@@ -2412,25 +2426,8 @@ struct DesktopWorkspaceView: View {
 
     private func statusFilterButton(_ title: String, symbol: String, tint: Color, count: Int, selected: Bool,
                                     identifier: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
-                Text(title).foregroundStyle(selected ? tint : palette.ink)
-                Text(count.formatted()).monospacedDigit().foregroundStyle(palette.muted)
-            }
-            .font(.caption.weight(.medium))
-            .lineLimit(1)
-            .padding(.horizontal, 6).frame(minHeight: 26)
-            .fixedSize(horizontal: true, vertical: false)
-            .background(selected ? tint.opacity(0.14) : palette.surface, in: .rect(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? tint : palette.border, lineWidth: 1))
-            .contentShape(.rect(cornerRadius: 6))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(count.formatted())
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier(identifier)
+        DesktopStatusFilterButton(title: title, symbol: symbol, tint: tint, count: count,
+                                  selected: selected, identifier: identifier, action: action)
     }
 
     private var replicaOwnershipPicker: some View {
@@ -2675,19 +2672,20 @@ struct DesktopWorkspaceView: View {
     private func serviceResourceCell(_ row: DesktopResourceRow) -> some View {
         let type = row.service?.displayType ?? row.status
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(row.name).font(.callout.weight(.semibold).monospaced())
-                    .lineLimit(1).truncationMode(.middle).help(row.name)
+            Text(row.name).font(.callout.weight(.semibold).monospaced())
+                .lineLimit(1).truncationMode(.middle).help(row.name)
+            HStack(spacing: 4) {
+                resourceMetadataBadge(type, tint: palette.muted)
+                    .help(type)
+                    .accessibilityLabel(studioText("Service 类型") + " · " + type)
                     .layoutPriority(1)
-                Spacer(minLength: 0)
-                Text(row.namespace).lineLimit(1).truncationMode(.middle).help(row.namespace)
-                    .foregroundStyle(.secondary)
-            }
-            HStack(spacing: 6) {
-                Text(type).lineLimit(1).help(type)
+                if workspace.namespace.isAggregate, !row.namespace.isEmpty {
+                    resourceNamespaceBadge(row.namespace)
+                }
                 Spacer(minLength: 0)
                 DesktopServiceEndpointStatus(readiness: workspace.serviceReadiness(for: row),
                                              alias: row.service?.kind == .externalName)
+                    .layoutPriority(1)
             }
         }
         .font(.caption)
@@ -2912,23 +2910,23 @@ struct DesktopWorkspaceView: View {
 
 }
 
-struct DesktopPodRowIdentity: NSViewRepresentable {
+struct DesktopResourceRowIdentity: NSViewRepresentable {
     let id: DesktopResourceRow.ID
 
     final class Marker: NSView {
-        var podID: DesktopResourceRow.ID?
+        var rowID: DesktopResourceRow.ID?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
     func makeNSView(context: Context) -> Marker { Marker() }
 
-    func updateNSView(_ view: Marker, context: Context) { view.podID = id }
+    func updateNSView(_ view: Marker, context: Context) { view.rowID = id }
 
-    static func podID(in view: NSView) -> DesktopResourceRow.ID? {
-        if let marker = view as? Marker { return marker.podID }
+    static func rowID(in view: NSView) -> DesktopResourceRow.ID? {
+        if let marker = view as? Marker { return marker.rowID }
         for child in view.subviews {
-            if let id = podID(in: child) { return id }
+            if let id = rowID(in: child) { return id }
         }
         return nil
     }
@@ -3245,7 +3243,69 @@ private struct DesktopCronTimeValue: View {
     }
 }
 
-private struct WorkloadFilterLayout: Layout {
+struct DesktopResourceSearchField: View {
+    let prompt: String
+    @Binding var search: String
+    let focus: FocusState<Bool>.Binding
+    let minimumWidth: CGFloat
+    let onSubmit: () -> Void
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(prompt, text: $search)
+                .textFieldStyle(.plain)
+                .focused(focus)
+                .onSubmit(onSubmit)
+                .accessibilityIdentifier("desktopResourceSearch")
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel(studioText("清除名称筛选"))
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
+        .frame(minWidth: minimumWidth)
+    }
+}
+
+struct DesktopStatusFilterButton: View {
+    let title: String
+    let symbol: String
+    let tint: Color
+    let count: Int?
+    let selected: Bool
+    let identifier: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let value = count?.formatted() ?? "—"
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
+                Text(title).foregroundStyle(selected ? tint : palette.ink)
+                Text(value).monospacedDigit().foregroundStyle(palette.muted)
+            }
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 6).frame(minHeight: 26)
+            .fixedSize(horizontal: true, vertical: false)
+            .background(selected ? tint.opacity(0.14) : palette.surface, in: .rect(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? tint : palette.border, lineWidth: 1))
+            .contentShape(.rect(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+struct WorkloadFilterLayout: Layout {
     private let spacing: CGFloat = 5
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -3376,8 +3436,8 @@ struct DesktopResourceSidebar: View {
                 },
                 NavigationItem(id: "desktopOpenSnapshots", title: studioText("资源快照"), symbol: "archivebox",
                                aliases: ["Resource Snapshots", "资源快照"], betaFeature: .tools,
-                               isSelected: !workspace.showingCommandHistory && workspace.auxiliaryPage == .snapshots) {
-                    workspace.openAuxiliary(.snapshots)
+                               isSelected: !workspace.showingCommandHistory && workspace.auxiliaryPage?.isSnapshotHistory == true) {
+                    workspace.openAuxiliary(.snapshots())
                 },
                 NavigationItem(id: "desktopResourceCatalog", title: studioText("自定义资源"), symbol: "list.bullet.rectangle",
                                aliases: ["Custom Resources", "CRD", "CRDs", "Browse API Resources", "浏览 API 资源", "API 资源目录"],
@@ -4149,9 +4209,10 @@ struct DesktopWindowStatusBar: View {
     }
 
     private func resourceStats(_ updatedAt: Date) -> some View {
-        let visible = workspace.visibleResourceCount
+        let cluster = workspace.kind.hasClusterWorkbench && !workspace.batchMode
         let total = workspace.rows.count
-        let count = studioText("\(visible) / \(total) 个资源")
+        let visible = workspace.visibleResourceCount
+        let count = cluster ? studioText("\(total.formatted()) 个资源") : studioText("\(visible) / \(total) 个资源")
         let time = updatedAt.formatted(.dateTime.hour().minute().second().locale(locale))
         let lastUpdate = Text(studioText("更新于 ") + time)
             .monospacedDigit()
@@ -4180,7 +4241,7 @@ struct DesktopWindowStatusBar: View {
             }
             .fixedSize()
             resourceCount(count).fixedSize()
-            Text("\(visible) / \(total)").monospacedDigit().fixedSize()
+            Text(cluster ? total.formatted() : "\(visible) / \(total)").monospacedDigit().fixedSize()
                 .accessibilityLabel(count)
             Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
         }
@@ -4188,7 +4249,7 @@ struct DesktopWindowStatusBar: View {
 
     private func resourceCount(_ count: String) -> some View {
         HStack(spacing: 6) {
-            Text(workspace.resourceTitle).fontWeight(.medium)
+            Text(workspace.kind.hasClusterWorkbench ? workspace.kind.clusterTitle : workspace.resourceTitle).fontWeight(.medium)
             Text(count).monospacedDigit()
             if workspace.kind == .pods, let issue = workspace.metricsIssue {
                 Image(systemName: "chart.bar.xaxis")
@@ -4196,8 +4257,30 @@ struct DesktopWindowStatusBar: View {
                     .help(studioText("指标不可用") + "\n" + issue)
                     .accessibilityLabel(studioText("指标不可用"))
             }
+            if workspace.kind.hasClusterWorkbench && !workspace.batchMode {
+                clusterStatusDetails
+            }
         }
         .accessibilityIdentifier("desktopStatusResourceCount")
+    }
+
+    @ViewBuilder private var clusterStatusDetails: some View {
+        let kind = workspace.kind
+        let configured = workspace.clusterNamespaceScope.configuredNames != nil
+        if kind.clusterScoped {
+            let scope = studioText("集群级")
+            let note = configured && kind == .nodes ? studioText("Pod 仅含已配置的命名空间")
+                : configured && kind == .namespaces ? studioText("配额仅含已配置的命名空间") : scope
+            Label(scope, systemImage: "square.stack.3d.up").labelStyle(.iconOnly)
+                .help(note).accessibilityLabel(note)
+        }
+        if let issue = workspace.clusterData?.metricsIssue ?? workspace.clusterData?.inventoryIssue {
+            let title = studioText("部分指标不可用")
+            Image(systemName: "exclamationmark.circle")
+                .foregroundStyle(palette.warning)
+                .help(title + "\n" + issue)
+                .accessibilityLabel(title)
+        }
     }
 }
 
@@ -4358,12 +4441,7 @@ struct DesktopInspectorPane: View {
 
     @ViewBuilder private func content(width: CGFloat) -> some View {
         if workspace.isShowingBatchArchive {
-            if let scope = workspace.batchArchiveScope, let id = workspace.batchArchiveSelection,
-               workbench.batchLogArchive.runs(scope: scope, namespace: workspace.namespace).contains(where: { $0.id == id }) {
-                DesktopBatchArchiveDetail(archive: workbench.batchLogArchive, runID: id).id(id)
-            } else {
-                ContentUnavailableView(studioText("选择一次运行查看本地日志"), systemImage: "archivebox")
-            }
+            DesktopBatchArchiveInspector(workspace: workspace, archive: workbench.batchLogArchive)
         } else if let inspection = workspace.relationInspection {
             inspectionContent(inspection, from: .relation, width: width)
         } else if let inspection = workspace.foundInspection {
@@ -4385,9 +4463,12 @@ struct DesktopInspectorPane: View {
             } else {
                 DesktopCatalogInspectorGuide(workspace: workspace)
             }
-        } else if workspace.hasResourceBrowser, let row = workspace.selectedRow, let connection = workspace.connection {
-            if row.reference.kind.hasClusterWorkbench, !workspace.batchMode, workspace.inspectorTab == .overview {
-                DesktopClusterInspector(workspace: workspace, workbench: workbench, row: row, connection: connection)
+        } else if workspace.hasResourceBrowser, workspace.resourceGuideHasMatches,
+                  let row = workspace.selectedRow, let connection = workspace.connection {
+            if row.reference.kind.hasClusterWorkbench, !workspace.batchMode,
+               [.overview, .yaml, .describe, .events].contains(workspace.inspectorTab) {
+                DesktopClusterInspector(workspace: workspace, workbench: workbench, row: row, connection: connection,
+                                        width: width)
                     .id(row.reference)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -4401,10 +4482,20 @@ struct DesktopInspectorPane: View {
                         .id(row.id)
                 }
             }
+        } else if workspace.hasResourceBrowser {
+            let state = workspace.resourceGuidanceState(hasMatches: workspace.resourceGuideHasMatches)
+            guideCard(workspace.kind.inspectorGuidance, state: state,
+                      detail: workspace.kind.inspectorGuidanceDetail(for: state))
         } else {
             ContentUnavailableView(studioText("选择资源"), systemImage: "sidebar.right",
                                    description: Text(studioText("在列表中选中一条资源查看详情。")))
         }
+    }
+
+    private func guideCard(_ guide: DesktopInspectorGuidance, state: DesktopInspectorGuidanceState,
+                           detail: String? = nil) -> some View {
+        DesktopInspectorGuidanceView(guide: guide, state: state, stateDetail: detail)
+            .inspectorGuidancePlacement(for: state)
     }
 
     @ViewBuilder private func catalogContent(_ inspection: DesktopCatalogInspection, width: CGFloat) -> some View {
@@ -4439,6 +4530,28 @@ struct DesktopInspectorPane: View {
             }
         }
         .task(id: key) { await workspace.loadInspection(inspection, from: source, revision: key.revision) }
+    }
+}
+
+extension DesktopWorkspace {
+    fileprivate var resourceGuideHasMatches: Bool {
+        if kind.hasClusterWorkbench, !batchMode, let clusterListHasMatches { return clusterListHasMatches }
+        return !visibleRows.isEmpty
+    }
+
+    func resourceGuidanceState(hasMatches: Bool) -> DesktopInspectorGuidanceState {
+        guard connection != nil else { return .noContext }
+        if let issue = inventoryAccess.authenticationIssue { return .unavailable(issue) }
+        if !hasMatches, resourceListAccessDenied {
+            return .permissionDenied(listError ?? studioText("权限不足"))
+        }
+        if !hasMatches, let issue = listError {
+            if DesktopAccessDenial(diagnostic: issue) == .forbidden { return .permissionDenied(issue) }
+            return .unavailable(issue)
+        }
+        if hasMatches { return .ready }
+        if shouldShowListLoadingPlaceholder || updatedAt == nil { return .loading }
+        return rows.isEmpty && labelSelector.isEmpty ? .empty : .filtered
     }
 }
 
@@ -4702,5 +4815,126 @@ private struct DesktopTerminalSheet: View {
                 verificationIssue = error.localizedDescription
             }
         }
+    }
+}
+
+extension DesktopResourceKind {
+    func inspectorGuidanceDetail(for state: DesktopInspectorGuidanceState) -> String? {
+        guard self == .events, state == .filtered else { return nil }
+        return studioText("扩大时间范围，或调整筛选后再选择事件。")
+    }
+
+    var inspectorGuidance: DesktopInspectorGuidance {
+        switch self {
+        case .pods:
+            guide("选择一个 Pod",
+                  what: "Pod 是 Kubernetes 中运行一个或多个容器的基本单元。",
+                  can: "查看容器状态、重启原因、事件和日志，定位启动或运行问题。",
+                  start: "点选列表中的 Pod。")
+        case .deployments:
+            guide("选择一个 Deployment",
+                  what: "Deployment 管理无状态应用的副本和发布。",
+                  can: "检查就绪副本、发布进度和修订，追踪关联的 ReplicaSet 与 Pod。",
+                  start: "点选应用，先查看概览和发布状态。")
+        case .replicasets:
+            guide("选择一个 ReplicaSet",
+                  what: "ReplicaSet 维持一组 Pod 的目标副本数，通常由 Deployment 管理。",
+                  can: "查看副本状态、控制器归属和关联 Pod。",
+                  start: "点选一条 ReplicaSet，查看它管理的 Pod。")
+        case .statefulsets:
+            guide("选择一个 StatefulSet",
+                  what: "StatefulSet 为有状态应用的 Pod 提供稳定的身份和有序更新。",
+                  can: "查看副本状态、关联 Pod 和事件，定位实例或存储问题。",
+                  start: "点选应用，先核对期望与实际副本数。")
+        case .daemonsets:
+            guide("选择一个 DaemonSet",
+                  what: "DaemonSet 在符合条件的节点上各运行一个 Pod。",
+                  can: "检查调度覆盖、就绪数量和相关事件。",
+                  start: "点选一条 DaemonSet，从覆盖范围和就绪状态开始。")
+        case .jobs, .cronjobs:
+            guide("选择一个计划或 Job",
+                  what: "CronJob 定义定期计划，Job 记录一次或一批任务的运行。",
+                  can: "核对计划、调度时间和 Job 结果，打开关联 Pod 或本地归档排查失败。",
+                  start: "点选 CronJob 查看计划，或展开计划后点选一次运行。")
+        case .services:
+            guide("选择一个 Service",
+                  what: "Service 为一组后端提供稳定的网络访问入口。",
+                  can: "核对端口、选择器和后端就绪情况，定位连接问题。",
+                  start: "点选一个 Service，先核对端口和后端。")
+        case .ingresses:
+            guide("选择一个 Ingress",
+                  what: "Ingress 按域名与路径把 HTTP 和 HTTPS 流量转发到 Service。",
+                  can: "查看路由规则、TLS 引用和后端 Service。",
+                  start: "点选一个 Ingress，从要检查的域名或路径开始。")
+        case .persistentvolumeclaims:
+            guide("选择一个 PVC",
+                  what: "PVC 是应用向集群申请持久存储的请求。",
+                  can: "查看绑定状态、容量、存储类和使用方。",
+                  start: "点选一个 PVC，先确认绑定状态和卷名称。")
+        case .configmaps:
+            guide("选择一个 ConfigMap",
+                  what: "ConfigMap 为应用提供非敏感配置。",
+                  can: "查看配置键、数据和引用该配置的工作负载。",
+                  start: "点选一个 ConfigMap，查看数据或引用。")
+        case .secrets:
+            guide("选择一个 Secret",
+                  what: "Secret 保存应用需要的凭据、证书等敏感配置。",
+                  can: "查看类型、键名和引用关系。",
+                  start: "点选一个 Secret，先核对类型和键名。")
+        case .nodes:
+            guide("选择一个节点",
+                  what: "节点是运行 Kubernetes 工作负载的机器。",
+                  can: "查看就绪和调度状态、资源用量、Pod 和标签。",
+                  start: "点选列表中的节点，先查看资源用量和调度状态。")
+        case .namespaces:
+            guide("选择一个命名空间",
+                  what: "命名空间为一组 Kubernetes 资源划分逻辑范围。",
+                  can: "检查命名空间状态、标签、配额用量与相关事件。",
+                  start: "点选命名空间，进入「配额」查看限额和当前用量。")
+        case .events:
+            guide("选择一条事件",
+                  what: "事件记录控制器、调度器等组件报告的变化和异常。",
+                  can: "查看消息、发生时间、重复次数和关联对象。",
+                  start: "点选时间线或表格中的事件，先看消息和关联对象。")
+        case .horizontalpodautoscalers:
+            guide("选择一个 HPA",
+                  what: "HPA 按指标自动调整目标工作负载的副本数。",
+                  can: "比较当前与目标指标，检查副本范围、控制器条件和伸缩记录。",
+                  start: "点选一个 HPA，先核对指标与目标工作负载。")
+        case .serviceaccounts:
+            guide("选择一个 ServiceAccount",
+                  what: "ServiceAccount 是命名空间中供工作负载使用的身份。",
+                  can: "查看关联绑定和角色，追踪权限来源。",
+                  start: "点选一个 ServiceAccount，查看关联的权限资源。")
+        case .roles:
+            guide("选择一个 Role",
+                  what: "Role 定义命名空间内允许执行的操作。",
+                  can: "查看规则包含的 API 组、资源和操作，追踪关联绑定。",
+                  start: "点选一个 Role，先核对规则及生效范围。")
+        case .rolebindings:
+            guide("选择一个 RoleBinding",
+                  what: "RoleBinding 将 Role 或 ClusterRole 授予某个命名空间内的主体。",
+                  can: "查看绑定的主体和角色引用，核对授权来源。",
+                  start: "点选一个 RoleBinding，核对主体与引用的角色。")
+        case .clusterroles:
+            guide("选择一个 ClusterRole",
+                  what: "ClusterRole 定义可在集群范围使用或由命名空间绑定引用的权限规则。",
+                  can: "查看规则与关联绑定，判断权限可能在哪些范围被授予。",
+                  start: "点选一个 ClusterRole，从规则和关联绑定开始。")
+        case .clusterrolebindings:
+            guide("选择一个 ClusterRoleBinding",
+                  what: "ClusterRoleBinding 将 ClusterRole 的权限授予集群范围内的主体。",
+                  can: "查看绑定的主体和所引用的 ClusterRole。",
+                  start: "点选一个 ClusterRoleBinding，核对授权的主体与角色。")
+        case .discovered:
+            guide("选择一个 API 资源实例",
+                  what: "这里列出此 API 类型在当前范围内的 Kubernetes 资源。",
+                  can: "查看实例的状态、元数据和原始 YAML。",
+                  start: "点选列表中的一个实例。")
+        }
+    }
+
+    private func guide(_ title: StudioMessage, what: StudioMessage, can: StudioMessage, start: StudioMessage) -> DesktopInspectorGuidance {
+        .init(title: studioText(title), icon: symbol, what: studioText(what), can: studioText(can), start: studioText(start))
     }
 }

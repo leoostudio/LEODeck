@@ -3,65 +3,83 @@ import SwiftUI
 struct DesktopHelmBrowser: View {
     @ObservedObject var workspace: DesktopWorkspace
     let executable: String?
-    @State private var loaded: Result<[DesktopHelmRelease], Error>?
+    @State private var loaded: (request: LoadRequest, result: Result<[DesktopHelmRelease], Error>)?
     @State private var selection: DesktopHelmRelease.ID?
     @State private var search = ""
     @Environment(\.colorScheme) private var scheme
 
-    private var reader: DesktopHelmReader? {
+    private struct LoadRequest: Equatable {
+        let reader: DesktopHelmReader
+        let revision: Int
+    }
+
+    private var loadRequest: LoadRequest? {
         guard let executable, let connection = workspace.connection else { return nil }
-        return .init(executable: executable, connection: connection, namespace: workspace.namespace)
+        let reader = DesktopHelmReader(executable: executable, connection: connection, namespace: workspace.namespace)
+        return .init(reader: reader, revision: workspace.revision)
+    }
+
+    private var guide: DesktopInspectorGuidance {
+        .init(title: studioText("选择 Helm 发布"), icon: "sailboat",
+              what: studioText("Helm 发布是 Chart 在一个命名空间中的安装实例。"),
+              can: studioText("查看发布状态、修订历史、Values 和清单。"),
+              start: studioText("从列表选择一个发布。"))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let request = loadRequest
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button { workspace.closeAuxiliary() } label: {
                     Label(studioText("返回资源列表"), systemImage: "chevron.left")
                 }
                 Text("Helm").font(.title2.bold())
             }
-            if let reader {
+            if let request {
+                let reader = request.reader
                 Label(reader.connection.context.name + " / " + reader.namespace.title, systemImage: "server.rack")
                     .font(.caption.monospaced()).foregroundStyle(WorkbenchPalette(scheme: scheme).reference)
-                switch loaded {
-                case nil: ProgressView().controlSize(.small)
+                switch loaded?.request == request ? loaded?.result : nil {
+                case nil: DesktopInspectorGuidanceView(guide: guide, state: .loading)
                 case .failure(let error):
-                    StudioStatusLabel(.init(title: error.localizedDescription, severity: .failure))
-                        .textSelection(.enabled).accessibilityIdentifier("desktopHelmError")
+                    DesktopInspectorGuidanceView(guide: guide, state: .toolReadFailure(error))
+                        .accessibilityIdentifier("desktopHelmError")
                 case .success(let records):
                     if records.isEmpty {
-                        ContentUnavailableView(studioText("此环境没有 Helm 发布"), systemImage: "shippingbox")
+                        DesktopInspectorGuidanceView(guide: guide, state: .empty,
+                            stateDetail: studioText("当前范围没有 Helm 发布。可以切换 Context 或命名空间。"))
                     } else {
                         results(records, reader: reader)
                     }
                 }
             } else if executable == nil {
-                ContentUnavailableView(studioText("未找到 Helm"), systemImage: "shippingbox",
-                    description: Text(studioText("Helm 查看需要 PATH 中有可执行的 helm。")))
+                DesktopInspectorGuidanceView(guide: guide,
+                    state: .unavailable(studioText("Helm 查看需要 PATH 中有可执行的 helm。")))
             }
         }
         .padding(16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: workspace.revision) {
-            guard let reader else { return }
-            loaded = nil; selection = nil
+        .task(id: request) {
+            guard !Task.isCancelled, let request, loadRequest == request else { return }
+            if loaded?.request.reader != request.reader { selection = nil }
             do {
-                let rows = try await reader.releases()
-                guard !Task.isCancelled, self.reader == reader else { return }
-                loaded = .success(rows)
-                selection = rows.first?.id
+                let rows = try await request.reader.releases()
+                guard !Task.isCancelled, loadRequest == request else { return }
+                if let selection, !rows.contains(where: { $0.id == selection }) { self.selection = nil }
+                loaded = (request, .success(rows))
             } catch {
-                guard !Task.isCancelled, self.reader == reader else { return }
-                loaded = .failure(error)
+                guard !Task.isCancelled, loadRequest == request else { return }
+                loaded = (request, .failure(error))
             }
         }
     }
 
     private func results(_ rows: [DesktopHelmRelease], reader: DesktopHelmReader) -> some View {
-        HSplitView {
+        let query = search.trimmed
+        let matches = rows.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+        return HSplitView {
             VStack(spacing: 6) {
                 TextField(studioText("查找 Helm 发布"), text: $search).textFieldStyle(.roundedBorder)
-                List(rows.filter { search.isEmpty || $0.name.localizedStandardContains(search) }, selection: $selection) { release in
+                List(matches, selection: $selection) { release in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(release.name).font(.callout.weight(.medium))
                         Text([release.namespace, release.chart].joined(separator: " · "))
@@ -70,10 +88,13 @@ struct DesktopHelmBrowser: View {
                     }.tag(release.id)
                 }
             }.frame(minWidth: 130, idealWidth: 200)
-            if let release = rows.first(where: { $0.id == selection }) {
+            if let release = matches.first(where: { $0.id == selection }) {
                 HelmReleaseDetail(reader: reader, release: release).id(release.id).frame(minWidth: 220)
             } else {
-                ContentUnavailableView(studioText("选择 Helm 发布"), systemImage: "shippingbox").frame(minWidth: 220)
+                let state: DesktopInspectorGuidanceState = matches.isEmpty ? .filtered : .ready
+                DesktopInspectorGuidanceView(guide: guide, state: state)
+                    .inspectorGuidancePlacement(for: state)
+                    .frame(minWidth: 220)
             }
         }
     }

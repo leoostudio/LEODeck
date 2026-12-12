@@ -194,6 +194,20 @@ struct WorkbenchPalette {
     }
 }
 
+struct DesktopResourceIdentityIcon: View {
+    let symbol: String
+    let tint: Color
+    var compact = false
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(tint)
+            .frame(width: compact ? 19 : 24, height: compact ? 19 : 24)
+            .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
+    }
+}
+
 extension DesktopPodState {
     var symbol: String {
         switch self {

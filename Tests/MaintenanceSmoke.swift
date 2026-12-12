@@ -1990,6 +1990,20 @@ struct MaintenanceSmoke {
         check(prodGrants.issues.count == 1
             && prodGrants.grants.contains { $0.subject == grantSubject && $0.binding.name == "prod-local-grant" },
             "RBAC preserves locally visible grants after all-namespace denial")
+        let configuredScope = DesktopNamespace.configured(["ops", "qa"])
+        let configuredGrants = try await DesktopRBACDetails.grants(in: prod, namespace: configuredScope)
+        check(configuredGrants.issues.count == 1 && configuredGrants.permissionIssues == configuredGrants.issues
+            && configuredGrants.issues[0].contains("ops")
+            && Set(configuredGrants.grants.filter { $0.subject == grantSubject }.map(\.binding.name)) ==
+                ["prod-local-grant", "prod-cluster-grant"],
+            "RBAC retains readable grants after a configured namespace is denied")
+        let account = try await DesktopResourceReader.row(
+            .init(kind: .serviceaccounts, name: "robot", namespace: "qa", uid: nil), in: prod)
+        let configuredRelations = try await DesktopRBACDetails.relations(
+            for: account, in: prod, crossNamespaceScope: configuredScope)
+        check(configuredRelations.issue?.contains("ops") == true
+            && Set(configuredRelations.links.map(\.target.name)) == ["prod-local-grant", "prod-cluster-grant"],
+            "RBAC relations retain readable bindings and identify the denied namespace")
         let allowed = try await DesktopRBACDetails.check(connection: dev, subject: grantSubject, namespace: "qa",
             verb: "get", group: "", resource: "pods", subresource: "logs", name: "web", extraGroups: ["team"])
         guard case .allowed = allowed else { fatalError("dev subject check was not allowed") }

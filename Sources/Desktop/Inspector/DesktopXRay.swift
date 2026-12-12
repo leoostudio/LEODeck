@@ -45,11 +45,36 @@ private struct XRayBranch: View {
     @State var expanded = false
     @State private var loaded: DesktopResourceRelations?
     @State private var loadedRevision: Int?
-    @State private var failure: String?
+    @State private var failure: Error?
     @State private var loading = false
     @Environment(\.colorScheme) private var scheme
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+
+    private var guide: DesktopInspectorGuidance {
+        .init(title: studioText("浏览依赖树"), icon: "point.3.connected.trianglepath.dotted",
+              what: studioText("依赖树从当前资源出发，展示它的上下级和引用关系。"),
+              can: studioText("展开分支，并查看关联资源的详情。"),
+              start: studioText("点箭头展开分支，点资源名称查看详情。"))
+    }
+
+    private var guidanceState: DesktopInspectorGuidanceState {
+        if !expanded { return .ready }
+        if let failure { return .toolReadFailure(failure) }
+        if loading || loaded == nil { return .loading }
+        if let loaded, loaded.links.isEmpty {
+            if case .denied(let error) = loaded.inventoryFailure { return .toolReadFailure(error) }
+            if let issue = loaded.issue {
+                return DesktopAccessDenial(diagnostic: issue) == .forbidden ? .permissionDenied(issue) : .unavailable(issue)
+            }
+            return .empty
+        }
+        return .ready
+    }
+
+    private var guidanceDetail: String? {
+        guidanceState == .empty ? studioText("此分支没有关联资源。可以点根资源查看详情。") : nil
+    }
 
     private struct Load: Equatable {
         let expanded: Bool
@@ -62,6 +87,10 @@ private struct XRayBranch: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            if ancestors.isEmpty {
+                DesktopInspectorGuidanceView(guide: guide, state: guidanceState, compact: true,
+                                             stateDetail: guidanceDetail)
+            }
             HStack(spacing: 6) {
                 if !repeated {
                     Button { expanded.toggle() } label: {
@@ -94,14 +123,14 @@ private struct XRayBranch: View {
             }
             if expanded && !repeated {
                 VStack(alignment: .leading, spacing: 5) {
-                    if let failure {
-                        StudioStatusLabel(.init(title: failure, severity: .failure)).textSelection(.enabled)
-                    } else if let issue = loaded?.issue {
+                    if let failure, !ancestors.isEmpty {
+                        StudioStatusLabel(.init(title: failure.localizedDescription, severity: .failure)).textSelection(.enabled)
+                    } else if let issue = loaded?.issue, !ancestors.isEmpty || loaded?.links.isEmpty == false {
                         StudioStatusLabel(.init(title: issue, severity: .attention)).textSelection(.enabled)
                     }
-                    if loading { ProgressView().controlSize(.small) }
+                    if loading && !ancestors.isEmpty { ProgressView().controlSize(.small) }
                     if let loaded {
-                        if loaded.links.isEmpty && loaded.issue == nil {
+                        if loaded.links.isEmpty && loaded.issue == nil && !ancestors.isEmpty {
                             Text(studioText("没有关联资源")).font(.caption).foregroundStyle(.secondary)
                         }
                         ForEach(loaded.links) { link in
@@ -131,7 +160,9 @@ private struct XRayBranch: View {
                 loadedRevision = revision
             } catch {
                 guard !Task.isCancelled, workspace.xrayRequest == request else { return }
-                failure = error.localizedDescription
+                loaded = nil
+                loadedRevision = nil
+                failure = error
             }
         }
     }
