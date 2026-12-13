@@ -468,10 +468,21 @@ struct DesktopWorkspaceView: View {
                     Text(count).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         .accessibilityLabel(studioText("资源数量：\(count)"))
                 }
+                if workspace.usesWorkloadFilters, workspace.connection != nil, !workspace.readOnly, !workspace.batchMode {
+                    Button { workspace.setBatchMode(true) } label: {
+                        ViewThatFits(in: .horizontal) {
+                            Label(studioText("批量选择"), systemImage: "checklist").fixedSize()
+                            Image(systemName: "checklist")
+                        }
+                    }
+                    .controlSize(.small)
+                    .accessibilityLabel(studioText("批量选择")).help(studioText("批量选择"))
+                    .accessibilityIdentifier("desktopEnterBatchMode")
+                }
                 if width >= 420, let title = configurationCreateTitle {
                     configurationCreateButton(title)
                 }
-                if workspace.compactResourceLayout, workspace.selectedRow != nil {
+                if workspace.compactResourceLayout, workspace.canShowInspector, workspace.selectedRow != nil {
                     Button(studioText("查看详情")) { workspace.inspectSelection() }
                         .controlSize(.small)
                         .accessibilityIdentifier("desktopOpenCompactInspector")
@@ -544,23 +555,46 @@ struct DesktopWorkspaceView: View {
                 Label(studioText("无效的正则表达式"), systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(palette.warning)
                     .accessibilityIdentifier("desktopFilterError")
-            } else if workspace.searchMode != .contains || workspace.invertSearch {
-                let mode = [workspace.searchMode.title, workspace.invertSearch ? studioText("反向筛选") : ""]
-                    .filter { !$0.isEmpty }.joined(separator: " · ")
-                Text(mode).font(.caption).foregroundStyle(.secondary)
             }
-            if !workspace.labelSelector.isEmpty || workspace.relatedOwner != nil {
-                HStack {
+            if workspace.hasActiveListFilters { activeListFilters }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+    }
+
+    private var activeListFilters: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    if workspace.warningsOnly {
+                        filterBadge(studioText("仅异常"), title: studioText("仅异常"), icon: "exclamationmark.triangle") { workspace.warningsOnly = false }
+                        if workspace.warningsHideSearchResults {
+                            Text(studioText("移除“仅异常”可查看匹配的 Pod"))
+                                .font(.caption).foregroundStyle(palette.warning)
+                        }
+                    }
+                    if workspace.searchMode != .contains {
+                        filterBadge(workspace.searchMode.title, title: workspace.searchMode.title, icon: "text.magnifyingglass") { workspace.searchMode = .contains }
+                    }
+                    if workspace.invertSearch {
+                        filterBadge(studioText("反向筛选"), title: studioText("反向筛选"), icon: "arrow.left.arrow.right") { workspace.invertSearch = false }
+                    }
                     if !workspace.labelSelector.isEmpty {
                         filterBadge(workspace.labelSelector, title: studioText("标签"), icon: "tag") { workspace.applyLabels("") }
                     }
                     if let owner = workspace.relatedOwner {
                         filterBadge(owner.name, title: studioText("所属工作负载"), icon: "link") { workspace.clearRelatedOwner() }
                     }
-                }
+                    if workspace.kind == .replicasets, let owner = workspace.replicaOwnershipFilter {
+                        filterBadge(owner.title, title: studioText("归属"), icon: "link") { workspace.filterReplicaOwnership(nil) }
+                    }
+                }.padding(2)
             }
+            .scrollIndicators(.hidden)
+            .frame(height: 22)
+            Button(studioText("清除全部筛选"), action: workspace.resetListFilters)
+                .buttonStyle(.link).font(.caption).fixedSize()
+                .accessibilityIdentifier("desktopResetListFilters")
         }
-        .padding(.horizontal, 14).padding(.vertical, 11)
     }
 
     private var configurationCreateTitle: String? {
@@ -602,7 +636,14 @@ struct DesktopWorkspaceView: View {
             HStack(spacing: 6) {
                 resourceSearchField
                 if workspace.isBatchPage { batchArchiveButton }
-                listFilterMenu(workload: true, showsPodMode: showsPodMode)
+                listFilterMenu(workload: true)
+                Menu {
+                    listDisplayOptions(showsPodMode: showsPodMode)
+                } label: {
+                    Label(studioText("列表选项"), systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
+                }
+                .fixedSize().help(studioText("列表选项")).accessibilityLabel(studioText("列表选项"))
+                .accessibilityIdentifier("desktopListOptions")
                 if showsPodMode { podListMode.pickerStyle(.segmented).labelsHidden().fixedSize() }
             }
             if workspace.connection != nil {
@@ -629,14 +670,22 @@ struct DesktopWorkspaceView: View {
 
     private var podStatusFilters: some View {
         let counts = workspace.podStatusCounts
+        let hidden = DesktopPodState.allCases.filter { counts[$0, default: 0] == 0 && !workspace.podStatusFilters.contains($0) }
         return WorkloadFilterLayout {
-            statusFilterButton(studioText("全部"), symbol: "list.bullet", tint: palette.reference,
+            statusFilterButton(studioText("全部状态"), symbol: "list.bullet", tint: palette.reference,
                                count: counts.values.reduce(0, +), selected: workspace.podStatusFilters.isEmpty,
                                identifier: "desktopClearPodStatusFilters", action: workspace.clearPodStatusFilters)
-            ForEach(DesktopPodState.allCases, id: \.self) { state in
+            ForEach(DesktopPodState.allCases.filter { !hidden.contains($0) }, id: \.self) { state in
                 statusFilterButton(state.title, symbol: state.symbol, tint: state.color(palette),
                                    count: counts[state, default: 0], selected: workspace.podStatusFilters.contains(state),
                                    identifier: "desktopPodStatusFilter-" + state.rawValue) { workspace.togglePodStatusFilter(state) }
+            }
+            if !hidden.isEmpty {
+                Menu(studioText("更多状态")) {
+                    ForEach(hidden, id: \.self) { state in
+                        Button(state.title + " (0)") { workspace.togglePodStatusFilter(state) }
+                    }
+                }.fixedSize()
             }
         }
         .accessibilityElement(children: .contain)
@@ -644,7 +693,7 @@ struct DesktopWorkspaceView: View {
     }
 
     private var resourceSearchPrompt: String {
-        if workspace.isBatchPage { return studioText("筛选名称", language: .english) }
+        if workspace.isBatchPage { return studioText("按名称筛选") }
         if workspace.usesPVCWorkbench { return studioText("搜索名称、存储类或 PV") }
         if workspace.kind == .services { return studioText("搜索名称或地址") }
         if workspace.usesWorkloadFilters || workspace.usesResourceList { return studioText("筛选 \(workspace.kind.title)") }
@@ -658,6 +707,7 @@ struct DesktopWorkspaceView: View {
             if let row = first {
                 if workspace.isBatchPage { workspace.selectBatchRow(row.id) }
                 else {
+                    workspace.dismissFoundResource()
                     workspace.dismissRelationInspection()
                     workspace.selection = row.id
                 }
@@ -734,7 +784,27 @@ struct DesktopWorkspaceView: View {
 
     private var compactResourceFilterOptions: some View { listFilterMenu() }
 
-    private func listFilterMenu(workload: Bool = false, showsPodMode: Bool = false) -> some View {
+    @ViewBuilder private func listDisplayOptions(showsPodMode: Bool) -> some View {
+        if !workspace.isBatchPage && !workspace.kind.hasReplicaWorkbench && !workspace.usesPVCWorkbench
+            && workspace.kind != .services {
+            Picker(studioText("列表副标题"), selection: $subtitleLabel) {
+                Text(studioText("状态摘要")).tag("")
+                ForEach(subtitleLabelKeys, id: \.self) { key in Text(key).tag(key) }
+            }
+        }
+        if workspace.usesPodList && !showsPodMode { podListMode }
+        if workspace.kind.hasReplicaWorkbench || workspace.kind == .pods && workspace.batchMode
+            || workspace.kind == .services && !workspace.usesResourceList {
+            Button(studioText("列布局…")) {
+                if let connection = workspace.connection {
+                    columnEdit = .init(connection: connection, kind: workspace.kind, columns: columns)
+                }
+            }.disabled(workspace.connection == nil)
+        }
+        Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh)
+    }
+
+    private func listFilterMenu(workload: Bool = false) -> some View {
         let title = studioText(workload ? "筛选" : "列表选项")
         return Menu {
             Button(studioText("标签…")) {
@@ -749,25 +819,9 @@ struct DesktopWorkspaceView: View {
             if workload || workspace.kind == .services {
                 Toggle(studioText("仅异常"), isOn: $workspace.warningsOnly)
             }
-            if !workspace.isBatchPage && !workspace.kind.hasReplicaWorkbench && !workspace.usesPVCWorkbench
-                && workspace.kind != .services {
-                Picker(studioText("列表副标题"), selection: $subtitleLabel) {
-                    Text(studioText("状态摘要")).tag("")
-                    ForEach(subtitleLabelKeys, id: \.self) { key in Text(key).tag(key) }
-                }
-            }
-            if workspace.usesPodList && !showsPodMode { podListMode }
             if workspace.kind == .replicasets { replicaOwnershipPicker }
-            if workspace.kind.hasReplicaWorkbench || workspace.kind == .pods && workspace.batchMode
-                || workspace.kind == .services && !workspace.usesResourceList {
-                Button(studioText("列布局…")) {
-                    if let connection = workspace.connection {
-                        columnEdit = .init(connection: connection, kind: workspace.kind, columns: columns)
-                    }
-                }.disabled(workspace.connection == nil)
-            }
-            Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh)
-            if workspace.connection != nil && !workspace.readOnly && !workspace.batchMode {
+            if !workload { listDisplayOptions(showsPodMode: false) }
+            if !workload && workspace.connection != nil && !workspace.readOnly && !workspace.batchMode {
                 Divider()
                 Button(studioText("批量选择")) { workspace.setBatchMode(true) }
             }
@@ -819,18 +873,19 @@ struct DesktopWorkspaceView: View {
 
     private func batchActions(width: CGFloat) -> some View {
         let selection = workspace.batchSelection
+        let actions = BatchAction.allCases.filter { $0.supports(workspace.kind) }
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 if width < 400 {
                     Menu(studioText("批量选项")) {
                         Button(studioText("标记可见资源"), action: workspace.markVisibleBatchRows)
-                            .disabled(workspace.visibleRows.isEmpty)
+                            .disabled(selection.selectableIDs.isEmpty)
                         Button(studioText("清除标记"), action: workspace.clearBatchMarks)
                             .disabled(workspace.batchMarks.isEmpty)
                     }
                 } else {
                     Button(studioText("标记可见资源"), action: workspace.markVisibleBatchRows)
-                        .disabled(workspace.visibleRows.isEmpty)
+                        .disabled(selection.selectableIDs.isEmpty)
                     Button(studioText("清除标记"), action: workspace.clearBatchMarks)
                         .disabled(workspace.batchMarks.isEmpty)
                 }
@@ -839,18 +894,38 @@ struct DesktopWorkspaceView: View {
                     .accessibilityLabel(studioText("空格标记，⇧空格标记区间，⇧⌘A 标记可见项，Esc 清除。"))
                 Spacer(minLength: 0)
                 Menu(studioText("批量操作")) {
-                    ForEach(BatchAction.allCases.filter { $0.supports(workspace.kind) }) { action in
-                        Button(action.title) { workspace.presentBatch(action) }
-                            .disabled(action == .delete && selection.visibleCount == 0)
+                    ForEach(actions) { action in
+                        let targets = selection.targets(for: action, in: workspace.rows)
+                        Button(action.confirmationTitle(for: targets)) { workspace.presentBatch(action) }
+                            .disabled(targets.isEmpty)
+                    }
+                    if selection.hiddenCandidateCount > 0 {
+                        Divider()
+                        Menu(studioText("同时纳入隐藏标记…")) {
+                            ForEach(actions) { action in
+                                let targets = selection.targets(for: action, in: workspace.rows, includingHidden: true)
+                                let hiddenCount = targets.count - selection.targets(for: action, in: workspace.rows).count
+                                if hiddenCount > 0 {
+                                    Button(action.confirmationTitle(for: targets) + " · " + studioText("含 \(hiddenCount.formatted()) 项隐藏资源")) {
+                                        workspace.presentBatch(action, includingHidden: true)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                .disabled(workspace.batchMarks.isEmpty).accessibilityIdentifier("desktopBatchActions")
+                .disabled(selection.visibleCount + selection.hiddenCandidateCount == 0)
+                .accessibilityIdentifier("desktopBatchActions")
             }
             Text(studioText("已标记：\(selection.visibleCount.formatted()) 项可见，\(selection.hiddenCount.formatted()) 项隐藏"))
                 .font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("desktopBatchSelectionCount")
             if selection.hiddenCount > 0 {
-                Text(studioText("批量删除仅针对当前筛选结果中已标记的资源。"))
+                Text(studioText("默认仅操作当前可见且符合筛选的标记。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if selection.excludedParentCount > 0 {
+                Text(studioText("不含 \(selection.excludedParentCount.formatted()) 个仅用于分组的父计划。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -890,12 +965,7 @@ struct DesktopWorkspaceView: View {
                         Button(studioText("重试")) { workspace.refresh() }
                     }
                 } else if workspace.updatedAt != nil {
-                    let unfiltered = workspace.labelSelector.isEmpty && workspace.search.isEmpty && !workspace.warningsOnly
-                        && workspace.batchStatusFilters.isEmpty && workspace.workloadStatusFilters.isEmpty
-                        && (workspace.kind != .services || workspace.serviceTypeFilter == nil)
-                        && (workspace.kind != .pods || workspace.podStatusFilters.isEmpty)
-                        && (workspace.kind != .replicasets || workspace.replicaOwnershipFilter == nil)
-                        && (!workspace.usesPVCWorkbench || workspace.pvcFilter == nil)
+                    let unfiltered = !workspace.hasActiveListFilters
                     if unfiltered, let title = configurationCreateTitle {
                         ContentUnavailableView {
                             Label(studioText("暂无资源"), systemImage: "tray")
@@ -950,9 +1020,6 @@ struct DesktopWorkspaceView: View {
             }
         }
         .controlSize(.small)
-        .onChange(of: workspace.search) { workspace.reconcilePVCSelection() }
-        .onChange(of: workspace.searchMode) { workspace.reconcilePVCSelection() }
-        .onChange(of: workspace.invertSearch) { workspace.reconcilePVCSelection() }
     }
 
     private func serviceFilters(width: CGFloat) -> some View {
@@ -973,11 +1040,6 @@ struct DesktopWorkspaceView: View {
             if !workspace.usesResourceList { batchControls(width: width) }
         }
         .controlSize(.small)
-        .onChange(of: workspace.search) { workspace.reconcileServiceSelection() }
-        .onChange(of: workspace.searchMode) { workspace.reconcileServiceSelection() }
-        .onChange(of: workspace.invertSearch) { workspace.reconcileServiceSelection() }
-        .onChange(of: workspace.warningsOnly) { workspace.reconcileServiceSelection() }
-        .onChange(of: workspace.serviceTypeFilter) { workspace.reconcileServiceSelection() }
     }
 
     private func pvcListFooter(_ count: Int) -> some View {
@@ -1469,6 +1531,7 @@ struct DesktopWorkspaceView: View {
                 .background { resourceScrollTracker }
                 // Grouping reparents rows. Recreate the native list so it doesn't mutate the selection during the move.
                 .id(workspace.groupPodsByWorkload)
+                .id(workspace.podListIdentity)
                 .focused($resourceTableFocused)
                 .accessibilityIdentifier("desktopResourceTable")
                 .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in
@@ -1901,7 +1964,10 @@ struct DesktopWorkspaceView: View {
             }
             .padding(.leading, indent)
         } status: {
-            DesktopPodStatusMark(state: state, detail: row.presentationStatus.title).font(.callout.weight(.semibold))
+            DesktopPodStatusMark(state: state, detail: widths.status >= 120 ? row.presentationStatus.title : nil,
+                                 showsLabel: widths.status >= 75)
+                .font(.caption.weight(.medium)).minimumScaleFactor(0.82)
+                .help(row.presentationStatus.title)
         } readiness: {
             if !row.ready.isEmpty, state != .completed { podReadiness(row.ready) }
             else { emptyPodValue(studioText(state == .completed ? "就绪不适用" : "就绪数据不可用")) }
@@ -2387,13 +2453,13 @@ struct DesktopWorkspaceView: View {
             batchStatusButton(nil, count: counts.values.reduce(0, +))
             Grid(alignment: .topLeading, horizontalSpacing: 6, verticalSpacing: 5) {
                 GridRow {
-                    batchFilterLabel(studioText("调度", language: .english))
+                    batchFilterLabel(studioText("调度"))
                     WorkloadFilterLayout {
                         ForEach(DesktopBatchStatus.schedules) { batchStatusButton($0, count: counts[$0, default: 0]) }
                     }
                 }
                 GridRow {
-                    batchFilterLabel(studioText("执行", language: .english))
+                    batchFilterLabel(studioText("执行"))
                     WorkloadFilterLayout {
                         ForEach(executionStates) { batchStatusButton($0, count: counts[$0, default: 0]) }
                     }
@@ -2401,15 +2467,24 @@ struct DesktopWorkspaceView: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(studioText("按状态筛选", language: .english))
+        .accessibilityLabel(studioText("按状态筛选"))
     }
 
     private var workloadStatusFilters: some View {
         let counts = workspace.workloadStatusCounts
+        let states = DesktopWorkloadStatus.states(for: workspace.kind)
+        let hidden = states.filter { counts[$0, default: 0] == 0 && !workspace.workloadStatusFilters.contains($0) }
         return WorkloadFilterLayout {
             workloadStatusButton(nil, count: counts.values.reduce(0, +))
-            ForEach(DesktopWorkloadStatus.states(for: workspace.kind)) { status in
+            ForEach(states.filter { !hidden.contains($0) }) { status in
                 workloadStatusButton(status, count: counts[status, default: 0])
+            }
+            if !hidden.isEmpty {
+                Menu(studioText("更多状态")) {
+                    ForEach(hidden) { status in
+                        Button(status.title + " (0)") { workspace.filterWorkloadStatus(status) }
+                    }
+                }.fixedSize()
             }
         }
         .accessibilityElement(children: .contain)
@@ -2418,7 +2493,7 @@ struct DesktopWorkspaceView: View {
     }
 
     private func workloadStatusButton(_ status: DesktopWorkloadStatus?, count: Int) -> some View {
-        statusFilterButton(status?.title ?? studioText("全部"), symbol: status?.symbol ?? "list.bullet",
+        statusFilterButton(status?.title ?? studioText("全部状态"), symbol: status?.symbol ?? "list.bullet",
                            tint: status?.color(palette) ?? palette.reference, count: count,
                            selected: status.map(workspace.workloadStatusFilters.contains) ?? workspace.workloadStatusFilters.isEmpty,
                            identifier: "desktopWorkloadStatus-" + (status?.rawValue ?? "all")) { workspace.filterWorkloadStatus(status) }
@@ -2449,9 +2524,9 @@ struct DesktopWorkspaceView: View {
 
     private func batchStatusButton(_ status: DesktopBatchStatus?, count: Int) -> some View {
         let title: String = switch status {
-        case .enabled: studioText("启用", language: .english)
-        case .paused: studioText("暂停", language: .english)
-        default: status?.title ?? studioText("全部", language: .english)
+        case .enabled: studioText("启用")
+        case .paused: studioText("暂停")
+        default: status?.title ?? studioText("全部状态")
         }
         return statusFilterButton(title, symbol: status?.symbol ?? "list.bullet", tint: status?.color(palette) ?? palette.reference,
                                   count: count, selected: status.map(workspace.batchStatusFilters.contains) ?? workspace.batchStatusFilters.isEmpty,
@@ -2460,6 +2535,7 @@ struct DesktopWorkspaceView: View {
 
     private func batchResourceTable(width: CGFloat) -> some View {
         let outline = workspace.batchOutline
+        let selectable = workspace.batchMode ? workspace.batchSelection.selectableIDs : []
         let groups = Dictionary(uniqueKeysWithValues: outline.plans.map { ($0.id, $0) })
         let planReferences = Set(outline.plans.map(\.row.reference))
         let selection = Binding(get: { workspace.selection }, set: { id in
@@ -2471,21 +2547,26 @@ struct DesktopWorkspaceView: View {
         let spacing = DesktopColumnLayout.nativeColumnSpacing
         let marksWidth = workspace.batchMode ? DesktopColumnLayout.batchColumnWidth + spacing : 0
         let inlineTimes = width < (workspace.batchMode ? 390 : 370)
-        let timeWidth: CGFloat = inlineTimes ? 0 : 152
+        let timeWidth: CGFloat = inlineTimes ? 0 : (width >= 500 ? 196 : 152)
         let statusWidth: CGFloat = workspace.batchMode ? 48 : 87
         let nameWidth = max(56, width - DesktopColumnLayout.nativeHorizontalInset - 3 * spacing - marksWidth - timeWidth - statusWidth)
         let table = Table(of: DesktopResourceRow.self, selection: selection) {
             if workspace.batchMode {
-                TableColumn(studioText("标记", language: .english)) { row in
-                    Toggle(studioText("标记", language: .english) + " " + row.name, isOn: Binding(
-                        get: { workspace.batchMarks.contains(row.id) },
-                        set: { workspace.mark(row, enabled: $0) }
-                    ))
-                    .labelsHidden().disabled(row.reference.uid == nil)
+                TableColumn(studioText("标记")) { row in
+                    if selectable.contains(row.id) {
+                        Toggle(studioText("标记") + " " + row.namespace + " / " + row.reference.kind.objectKind + " / " + row.name,
+                               isOn: Binding(get: { workspace.batchMarks.contains(row.id) },
+                                             set: { workspace.mark(row, enabled: $0) }))
+                            .labelsHidden()
+                    } else {
+                        Text("—").foregroundStyle(.secondary)
+                            .accessibilityLabel(studioText("此行不参与批量操作"))
+                            .help(studioText("此行不参与批量操作"))
+                    }
                 }
                 .width(DesktopColumnLayout.batchColumnWidth)
             }
-            TableColumn(studioText("名称", language: .english)) { row in
+            TableColumn(studioText("名称")) { row in
                 batchNameCell(row, group: groups[row.id], indented: row.cronJobOwner.map(planReferences.contains) ?? false,
                               inlineTimes: inlineTimes)
             }
@@ -2514,10 +2595,10 @@ struct DesktopWorkspaceView: View {
                 }
             }
             if !outline.standalone.isEmpty {
-                Section("Standalone Jobs") { ForEach(outline.standalone) { TableRow($0) } }
+                Section(studioText("独立任务")) { ForEach(outline.standalone) { TableRow($0) } }
             }
             if !outline.ungrouped.isEmpty {
-                Section(studioText("未分组 Job", language: .english)) { ForEach(outline.ungrouped) { TableRow($0) } }
+                Section(studioText("未分组 Job")) { ForEach(outline.ungrouped) { TableRow($0) } }
             }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -2548,7 +2629,7 @@ struct DesktopWorkspaceView: View {
                                inlineTimes: Bool) -> some View {
         let plan = row.reference.kind == .cronjobs
         let tint = plan ? palette.configuration : palette.reference
-        let descriptor = plan ? row.batchCadence : indented ? row.jobSource : row.cronJobOwner?.name
+        let descriptor = plan ? row.cronTiming?.cadenceDescription(language: .preference) : indented ? row.jobSource : row.cronJobOwner?.name
         return HStack(spacing: 6) {
             if let group, !group.runs.isEmpty {
                 let expanded = workspace.isBatchPlanExpanded(row.id)
@@ -2558,8 +2639,8 @@ struct DesktopWorkspaceView: View {
                         .frame(width: 17, height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(studioText(expanded ? "折叠执行记录" : "展开执行记录", language: .english))
-                .accessibilityLabel(studioText(expanded ? "折叠执行记录" : "展开执行记录", language: .english) + " · " + row.name)
+                .help(studioText(expanded ? "折叠执行记录" : "展开执行记录"))
+                .accessibilityLabel(studioText(expanded ? "折叠执行记录" : "展开执行记录") + " · " + row.name)
                 .accessibilityIdentifier("desktopBatchDisclosure-" + row.id)
             } else {
                 Color.clear.frame(width: indented ? 27 : 17, height: 1).accessibilityHidden(true)
@@ -2852,22 +2933,33 @@ struct DesktopWorkspaceView: View {
             DesktopConfigurationEditor(model: workbench, edit: edit, namespaceChoices: workspace.namespaceChoices,
                 isCurrent: { workspace.configurationIsCurrent(edit) },
                 onCancel: { workspace.configurationEdit = nil },
-                onSaved: { workspace.completeConfiguration(edit, reference: $0, key: $1, createdTLS: $2) })
+                onSaved: { workspace.completeConfiguration(edit, reference: $0, key: $1, createdTLS: $2) },
+                draftChanged: { active in
+                    guard workspace.configurationEdit?.id == edit.id else { return }
+                    workspace.editorSession.protect(edit.id, active: active)
+                })
                 .frame(width: edit.creationKind == nil ? 490 : 530, height: edit.creationKind == nil ? 410 : 465)
         }
     }
 
     @ViewBuilder private func existingConfigurationEditor(_ edit: DesktopConfigurationEdit, startsInYAML: Bool) -> some View {
         if let reference = edit.reference,
-           let kind = reference.kind.configurationKind,
-           let scope = workbench.lookupScope(for: edit.connection.context, namespace: reference.namespace),
-           scope.connection == edit.connection {
+           let kind = reference.kind.configurationKind {
+            // Build from the captured scope. Replacing this branch on a connection change
+            // would throw away the editor's draft before it could show its locked state.
+            let scope = KubernetesLookupScope(connection: edit.connection, namespace: reference.namespace)
             KubernetesConfigurationEditor(
                 model: workbench, resource: .init(kind: kind, name: reference.name), scope: scope,
                 expectedUID: reference.uid, startsInYAML: startsInYAML,
-                validateScope: { workspace.configurationIsCurrent(edit) },
+                validateScope: {
+                    workspace.configurationIsCurrent(edit) && workbench.connection(for: scope.context) == scope.connection
+                },
                 back: { workspace.configurationEdit = nil },
-                onCompleted: { workspace.completeConfiguration(edit, reference: reference, key: nil) }
+                onCompleted: { workspace.completeConfiguration(edit, reference: reference, key: nil) },
+                activityChanged: { state in
+                    guard workspace.configurationEdit?.id == edit.id else { return }
+                    workspace.editorSession.protect(edit.id, active: state.hasChanges)
+                }
             )
             .frame(minWidth: 560, idealWidth: 680, minHeight: 450, idealHeight: 560)
         } else {
@@ -3220,7 +3312,7 @@ private struct DesktopCronTimeValue: View {
             if compact {
                 HStack(spacing: 4) {
                     Text(title).foregroundStyle(.secondary).fixedSize()
-                    Text(text).foregroundStyle(color).monospacedDigit().lineLimit(1)
+                    Text(text).foregroundStyle(color).monospacedDigit().lineLimit(1).minimumScaleFactor(0.9)
                     if let status { Image(systemName: status.symbol).foregroundStyle(color) }
                     else if detail != nil { Image(systemName: "info.circle").foregroundStyle(color) }
                 }
@@ -3360,6 +3452,7 @@ struct WorkloadFilterLayout: Layout {
 
 struct DesktopResourceSidebar: View {
     static let width: CGFloat = 52
+    static let expandedWidth: CGFloat = 166
     fileprivate static let rowSpacing: CGFloat = 4
     private static let iconHeight: CGFloat = 30
 
@@ -3396,8 +3489,8 @@ struct DesktopResourceSidebar: View {
     }
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var selectedTint: Color { palette.ink }
-    private var selectionBackground: Color { palette.ink.opacity(scheme == .dark ? 0.13 : 0.08) }
+    private var selectedTint: Color { palette.reference }
+    private var selectionBackground: Color { palette.reference.opacity(scheme == .dark ? 0.20 : 0.11) }
 
     private var selectedKind: DesktopResourceKind? {
         workspace.showingCommandHistory || workspace.showingPulse || workspace.rbacSubjectRequest != nil ||
@@ -3486,13 +3579,31 @@ struct DesktopResourceSidebar: View {
         let activeInCatalog = !visible.contains { items[$0]?.isSelected == true }
 
         VStack(spacing: 0) {
+            if workspace.sidebarHasRoom {
+                let label = studioText(workspace.showsSidebarLabels ? "收起侧栏文字" : "显示侧栏文字")
+                Button { workspace.prefersSidebarLabels.toggle() } label: {
+                    HStack {
+                        if workspace.showsSidebarLabels {
+                            Text(studioText("资源导航")).font(.caption.weight(.semibold))
+                            Spacer(minLength: 4)
+                        }
+                        Image(systemName: workspace.showsSidebarLabels ? "sidebar.leading" : "sidebar.left")
+                            .frame(width: 24, height: 24)
+                    }
+                    .foregroundStyle(palette.muted)
+                    .padding(.horizontal, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).padding(.top, 7)
+                .help(label).accessibilityLabel(label).accessibilityIdentifier("desktopToggleSidebarLabels")
+            }
             if !visible.isEmpty {
                 DesktopSidebarOrderList(ids: visible, tint: selectedTint, canMove: layout.canMove(_:onto:),
                                         move: { moveEntry($0, to: $1, in: visible, layout: layout) }) { id, index in
                     if let item = items[id] {
                         sidebarItem(item, at: index, in: visible, layout: layout)
                     } else {
-                        sidebarDivider.frame(width: 36, height: 12).accessibilityHidden(true)
+                        sidebarDivider.frame(height: 9).accessibilityHidden(true)
                     }
                 }
                 .padding(.top, 6)
@@ -3511,7 +3622,7 @@ struct DesktopResourceSidebar: View {
     }
 
     private var sidebarDivider: some View {
-        Divider().frame(width: 24).accessibilityHidden(true)
+        Divider().frame(width: workspace.showsSidebarLabels ? Self.expandedWidth - 32 : 24).accessibilityHidden(true)
     }
 
     private func sidebarItem(_ item: NavigationItem, at index: Int, in ids: [String], layout: DesktopSidebarLayout) -> some View {
@@ -3519,7 +3630,7 @@ struct DesktopResourceSidebar: View {
         let canMoveDown = index + 1 < ids.count && layout.canMove(item.id, onto: ids[index + 1])
         let hideTitle = studioText("在侧栏隐藏")
         return Button(action: item.activate) {
-            railIcon(item.symbol, selected: item.isSelected)
+            railIcon(item.symbol, selected: item.isSelected, title: item.title)
         }
         .buttonStyle(.plain)
         .disabled(!item.isEnabled)
@@ -3555,14 +3666,24 @@ struct DesktopResourceSidebar: View {
         savedHidden = hidden.sorted().joined(separator: ",")
     }
 
-    private func railIcon(_ symbol: String, selected: Bool, highlighted: Bool = false) -> some View {
-        // The house has a wider silhouette than the other symbols at the same point size.
-        Image(systemName: symbol)
-            .font(.system(size: symbol == "house" ? 14 : 15, weight: .regular))
-            .foregroundStyle(selected || highlighted ? selectedTint : palette.muted)
-            .frame(width: 36, height: Self.iconHeight)
-            .background(selected ? selectionBackground : .clear, in: .rect(cornerRadius: 6))
-            .contentShape(.rect(cornerRadius: 6))
+    private func railIcon(_ symbol: String, selected: Bool, highlighted: Bool = false, title: String? = nil) -> some View {
+        let expanded = workspace.showsSidebarLabels && title != nil
+        return HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: symbol == "house" ? 14 : 15, weight: .regular))
+                .foregroundStyle(selected || highlighted ? selectedTint : palette.muted)
+                .frame(width: 32)
+            if expanded, let title {
+                Text(title).font(.callout.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? selectedTint : palette.ink)
+                    .lineLimit(1).truncationMode(.tail)
+                    .padding(.trailing, 5)
+            }
+        }
+        .frame(width: expanded ? Self.expandedWidth - 16 : 36, height: Self.iconHeight,
+               alignment: expanded ? .leading : .center)
+        .background(selected ? selectionBackground : .clear, in: .rect(cornerRadius: 7))
+        .contentShape(.rect(cornerRadius: 7))
     }
 
     private func catalogButton(_ sections: [NavigationSection], items: [String: NavigationItem],
@@ -3572,7 +3693,7 @@ struct DesktopResourceSidebar: View {
             managingSidebar = false
             showingCatalog = true
         } label: {
-            railIcon("ellipsis", selected: selected, highlighted: showingCatalog)
+            railIcon("ellipsis", selected: selected, highlighted: showingCatalog, title: studioText("更多资源"))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(studioText("更多资源与功能"))

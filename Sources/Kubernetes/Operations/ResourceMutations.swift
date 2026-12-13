@@ -113,11 +113,11 @@ struct ResourceMetadataDraft: Equatable, Sendable {
 
 enum ResourceMutationFailure: LocalizedError {
     case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
-    case schedulePermissionDenied, scheduleUnverified, invalidCronExpression, legacyCronTimeZone
+    case schedulePermissionDenied, scheduleUnverified, jobUnverified, invalidCronExpression, legacyCronTimeZone
     case invalidMetadataKeys
 
     var maintenanceOutcome: MaintenanceRecord.Outcome {
-        self == .scheduleUnverified ? .attention : .failed
+        self == .scheduleUnverified || self == .jobUnverified ? .attention : .failed
     }
 
     var errorDescription: String? {
@@ -130,6 +130,7 @@ enum ResourceMutationFailure: LocalizedError {
         case .changedScope: studioText("环境已切换，请重新选择资源。")
         case .schedulePermissionDenied: studioText("权限不足")
         case .scheduleUnverified: studioText("已提交调度变更，暂未能核实状态。请刷新资源。")
+        case .jobUnverified: studioText("无法核实 Job 是否已创建。请先核对原 Job，避免重复触发。")
         case .invalidCronExpression: studioText("请输入有效的五段 Cron 表达式或 Kubernetes 支持的预设。")
         case .legacyCronTimeZone: studioText("请在 YAML 中将表达式里的 TZ 或 CRON_TZ 迁移到 spec.timeZone 后再配置周期。")
         case .invalidMetadataKeys: studioText("标签和注解的键必须填写，且同一组内不能重复。")
@@ -451,13 +452,17 @@ enum ResourceMutations {
             guard current == preview.identity else { throw ResourceMutationFailure.conflict }
             try validate()
             let path = "/apis/batch/v1/namespaces/" + target.resource.namespace + "/jobs"
-            let output = try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]), input: job)
-            let created = try? object(output)
-            let metadata = fields(created?["metadata"])
-            guard metadata["name"] as? String == name, metadata["namespace"] as? String == target.resource.namespace else {
-                throw DesktopReadError(studioText("已提交 Job，暂未能核实结果。请刷新资源。"))
+            let output: Data
+            do {
+                output = try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]),
+                                                                 input: job, verifyOnDisconnect: true)
+            } catch is WorkloadMaintenance.WriteUnverified {
+                throw ResourceMutationFailure.jobUnverified
             }
-            if let created, let row = DesktopResourceRow(kind: .jobs, object: created) { onCreatedJob(row, target) }
+            guard let created = try? object(output), created["kind"] as? String == "Job",
+                  let row = DesktopResourceRow(kind: .jobs, object: created),
+                  matchesManualJob(row, name: name, owner: target.resource) else { throw ResourceMutationFailure.jobUnverified }
+            onCreatedJob(row, target)
             return studioText("已创建 Job \(name)")
         case .configureCronSchedule, .suspendCronJob, .resumeCronJob:
             let field: String
@@ -500,6 +505,12 @@ enum ResourceMutations {
             onVerifiedSchedule(updated)
             return detail
         }
+    }
+
+    static func matchesManualJob(_ row: DesktopResourceRow, name: String, owner: DesktopResourceReference) -> Bool {
+        owner.kind == .cronjobs && owner.uid?.isEmpty == false && row.reference.kind == .jobs
+            && row.reference.uid?.isEmpty == false && row.reference.name == name && row.namespace == owner.namespace
+            && row.isManuallyTriggeredJob && row.cronJobOwner == owner
     }
 
     static func configurationDeletionTerminalCommand(_ request: ResourceMutationRequest, preview: ResourceMutationPreview) -> String? {

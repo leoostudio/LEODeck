@@ -61,6 +61,10 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
 
     var title: String { request.target.title + " / " + container }
 
+    var inputTarget: DesktopTerminalPaste.Target? {
+        running && interactive ? .init(id: id, title: title) : nil
+    }
+
     var presentationStatus: DesktopTerminalStatus {
         let phase: DesktopTerminalStatus.Phase
         if let stopPhase { phase = stopPhase }
@@ -138,5 +142,13 @@ final class DesktopContainerSession: ObservableObject, Identifiable {
 
     private func record(_ message: String, outcome: MaintenanceRecord.Outcome) {
         maintenance.record(request.action.title, target: request.target, detail: container + " · " + message, outcome: outcome)
+    }
+}
+
+extension DesktopWorkspace {
+    var runningTerminalTitles: [String] {
+        var titles = containerSessions.filter(\.running).map(\.title)
+        if let local = localTerminal?.inputTarget { titles.insert(local.title, at: 0) }
+        return titles
     }
 }

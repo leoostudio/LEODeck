@@ -25,15 +25,18 @@ struct DesktopBatchSheet: View {
     @State private var preparing = true
     @State private var running = false
     @State private var finished = false
+    @State private var verifying = Set<DesktopResourceReference>()
 
     private struct Entry: Identifiable {
         let reference: DesktopResourceReference
         var status: Status = .checking
+        var jobName: String?
         var id: DesktopResourceReference { reference }
     }
 
     private enum Status {
-        case checking, ready(BatchPreparedItem), blocked(String), running, success(String), unverified(String), failed(String), skipped(String)
+        case checking, ready(BatchPreparedItem), blocked(String), running, submitted(String), verified(String)
+        case unverified(String), failed(String), skipped(String)
 
         var label: String {
             switch self {
@@ -44,7 +47,11 @@ struct DesktopBatchSheet: View {
             case .ready(.restart(_, let preview)):
                 studioText("待确认") + " · " + studioText("资源版本") + " " + preview.version
             case .running: studioText("正在提交…")
-            case .success(let detail), .unverified(let detail), .failed(let detail), .blocked(let detail), .skipped(let detail): detail
+            case .submitted(let detail): detail + " · " + studioText("等待核实")
+            case .verified(let detail): studioText("已核实") + " · " + detail
+            case .unverified(let detail): studioText("待核实") + " · " + detail
+            case .failed(let detail): studioText("失败") + " · " + detail
+            case .blocked(let detail), .skipped(let detail): studioText("已跳过") + " · " + detail
             }
         }
 
@@ -53,7 +60,8 @@ struct DesktopBatchSheet: View {
             case .checking, .running: "clock"
             case .ready: "circle"
             case .blocked: "nosign"
-            case .success: "checkmark.circle.fill"
+            case .submitted: "paperplane"
+            case .verified: "checkmark.circle.fill"
             case .unverified: "exclamationmark.triangle"
             case .failed: "exclamationmark.circle"
             case .skipped: "forward.end"
@@ -63,76 +71,136 @@ struct DesktopBatchSheet: View {
         var color: Color {
             switch self {
             case .blocked, .unverified, .failed: .orange
-            case .success: .green
+            case .submitted: .blue
+            case .verified: .green
             default: .secondary
             }
         }
 
         var ready: Bool { if case .ready = self { return true }; return false }
-        var succeeded: Bool { if case .success = self { return true }; return false }
+        var submitted: Bool { if case .submitted = self { return true }; return false }
+        var verified: Bool { if case .verified = self { return true }; return false }
         var failed: Bool { if case .failed = self { return true }; return false }
         var unverified: Bool { if case .unverified = self { return true }; return false }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            MaintenanceScopeHeader(title: request.action.title, context: request.connection.context.name,
-                                   scope: request.namespace.title, resource: nil)
-            Text(studioText("逐项核对并提交。单项失败会保留结果，其余获准目标继续处理。"))
-                .font(.caption).foregroundStyle(.secondary)
-            if request.action == .delete {
-                LabeledContent(studioText("候选目标"), value: request.resources.count.formatted())
-                    .accessibilityIdentifier("desktopBatchDeleteTargetCount")
-                Text(studioText("集群将按普通删除流程处理这些资源及其依赖对象。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if request.action == .resume {
-                Text(studioText("恢复后，集群可能立即补跑符合条件的错过任务。"))
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(request.action.title).font(.headline)
+                Spacer()
+                Text(studioText("候选目标") + " " + request.resources.count.formatted())
+                    .monospacedDigit()
+                    .accessibilityIdentifier(request.action == .delete ? "desktopBatchDeleteTargetCount" : "desktopBatchTargetCount")
             }
+            Text([request.connection.context.name, request.namespace.title].joined(separator: " / "))
+                .font(.callout.monospaced()).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                .help(request.connection.context.name + " / " + request.namespace.title)
             if let issue = resultIssue {
                 Label(issue, systemImage: "lock").foregroundStyle(.orange)
             }
             if finished {
-                let succeeded = entries.count(where: { $0.status.succeeded })
-                let failed = entries.count(where: { $0.status.failed })
-                let unverified = entries.count(where: { $0.status.unverified })
-                let skipped = entries.count - succeeded - failed - unverified
-                let summary = unverified == 0
-                    ? studioText("\(succeeded) 项成功，\(failed) 项失败，\(skipped) 项跳过")
-                    : studioText("\(succeeded) 项成功，\(failed) 项失败，\(skipped) 项跳过，\(unverified) 项待确认")
                 Text(summary)
                     .font(.headline).accessibilityIdentifier("desktopBatchResult")
-            }
-            List(entries) { entry in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text([entry.reference.namespace, entry.reference.kind.rawValue + "/" + entry.reference.name]
-                        .filter { !$0.isEmpty }.joined(separator: " / "))
-                        .font(.callout.monospaced()).textSelection(.enabled)
-                    Label(entry.status.label, systemImage: entry.status.icon)
-                        .font(.caption).foregroundStyle(entry.status.color).textSelection(.enabled)
+            } else {
+                if !request.hiddenResources.isEmpty {
+                    Label(studioText("含 \(request.hiddenResources.count.formatted()) 项隐藏资源"), systemImage: "eye.slash")
+                        .foregroundStyle(.orange).accessibilityIdentifier("desktopBatchHiddenTargets")
                 }
-                .padding(.vertical, 3)
+                if request.excludedParentCount > 0 {
+                    Text(studioText("不含 \(request.excludedParentCount.formatted()) 个仅用于分组的父计划。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
-            .frame(minHeight: 220)
+            List {
+                if !finished {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(studioText("逐项核对并提交。单项失败会保留结果，其余获准目标继续处理。"))
+                        if request.action == .delete {
+                            Text(studioText("集群将按普通删除流程处理这些资源及其依赖对象。"))
+                        } else if request.action == .resume {
+                            Text(studioText("恢复后，集群可能立即补跑符合条件的错过任务。"))
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary).padding(.vertical, 4)
+                }
+                ForEach(entries) { entry in entryView(entry) }
+            }
+            .frame(minHeight: 135)
             HStack {
                 Spacer()
                 if preparing || running { ProgressView().controlSize(.small) }
                 Button(finished ? studioText("完成") : studioText("取消")) { dismiss() }
                     .keyboardShortcut(.cancelAction).disabled(running)
                 if !finished {
-                    let readyCount = entries.count(where: { $0.status.ready })
-                    let title = request.action == .delete && readyCount > 0
-                        ? studioText("确认删除 \(readyCount.formatted()) 项") : studioText("确认批量操作")
+                    let ready = entries.filter(\.status.ready).map(\.reference)
+                    let title = running ? studioText("正在提交…") : preparing ? studioText("正在核对…")
+                        : request.action.confirmationTitle(for: ready)
                     Button(title, role: request.action == .delete ? .destructive : nil) { submit() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(preparing || running || readyCount == 0 || resultIssue != nil)
+                        .disabled(preparing || running || ready.isEmpty || resultIssue != nil)
                         .accessibilityIdentifier("desktopBatchConfirm")
                 }
             }
         }
-        .padding(20).frame(minWidth: 590, minHeight: 380)
+        .padding(16).frame(minWidth: 440, idealWidth: 560, minHeight: 340, idealHeight: 430)
         .interactiveDismissDisabled(running)
         .task { await prepare() }
+    }
+
+    private var summary: String {
+        let submitted = entries.count(where: { $0.status.submitted })
+        let verified = entries.count(where: { $0.status.verified })
+        let failed = entries.count(where: { $0.status.failed })
+        let unverified = entries.count(where: { $0.status.unverified })
+        let skipped = entries.count - submitted - verified - failed - unverified
+        return [(studioText("已提交"), submitted), (studioText("已核实"), verified),
+                (studioText("待核实"), unverified), (studioText("失败"), failed), (studioText("已跳过"), skipped)]
+            .filter { $0.1 > 0 }.map { $0.0 + " " + $0.1.formatted() }.joined(separator: " · ")
+    }
+
+    private func entryView(_ entry: Entry) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text([entry.reference.namespace, entry.reference.kind.objectKind + "/" + entry.reference.name]
+                .filter { !$0.isEmpty }.joined(separator: " / "))
+                .font(.callout.monospaced()).textSelection(.enabled)
+            if request.hiddenResources.contains(entry.reference) {
+                Label(studioText("筛选或折叠隐藏的标记"), systemImage: "eye.slash")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Label(entry.status.label, systemImage: entry.status.icon)
+                .font(.caption).foregroundStyle(entry.status.color).textSelection(.enabled)
+            if finished, entry.status.unverified, let name = entry.jobName {
+                Text("Job/" + name).font(.caption.monospaced()).textSelection(.enabled)
+                Button(studioText("核对原 Job")) { verifyJob(name, for: entry.reference) }
+                    .controlSize(.small)
+                    .disabled(verifying.contains(entry.reference) || !sameScope)
+                    .accessibilityIdentifier("desktopBatchVerifyJob")
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func verifyJob(_ name: String, for source: DesktopResourceReference) {
+        guard let index = entries.firstIndex(where: { $0.id == source }),
+              verifying.insert(source).inserted else { return }
+        Task {
+            defer { verifying.remove(source) }
+            do {
+                guard sameScope else { throw ResourceMutationFailure.changedScope }
+                let reference = DesktopResourceReference(kind: .jobs, name: name, namespace: source.namespace, uid: nil)
+                let job = try await DesktopResourceReader.row(reference, in: request.connection)
+                guard sameScope else { throw ResourceMutationFailure.changedScope }
+                guard ResourceMutations.matchesManualJob(job, name: name, owner: source)
+                else { throw ResourceMutationFailure.targetChanged }
+                workbench.batchLogArchive.registerManualJob(job, cron: source, connection: request.connection)
+                let detail = studioText("已创建 Job \(name)")
+                entries[index].status = .verified(detail)
+                record(.init(connection: request.connection, resource: source), detail: detail, outcome: .succeeded)
+            } catch {
+                entries[index].status = .unverified(error.localizedDescription)
+            }
+        }
     }
 
     private var resultIssue: String? {
@@ -140,10 +208,14 @@ struct DesktopBatchSheet: View {
         catch { return error.localizedDescription }
     }
 
+    private var sameScope: Bool {
+        workspace.batchRequest?.id == request.id && workspace.namespace == request.namespace
+            && workspace.matches(request.connection, workbench: workbench)
+    }
+
     private func validate() throws {
         guard !workbench.isReadOnly(request.connection) else { throw ConfigurationFailure.readOnly }
-        guard workspace.batchRequest?.id == request.id, workspace.namespace == request.namespace,
-              workspace.matches(request.connection, workbench: workbench) else { throw ResourceMutationFailure.changedScope }
+        guard sameScope else { throw ResourceMutationFailure.changedScope }
     }
 
     private func prepare() async {
@@ -154,6 +226,7 @@ struct DesktopBatchSheet: View {
                 try validate()
                 let item = try await BatchResourceOperations.prepare(entries[index].reference, request: request)
                 try Task.checkCancellation()
+                if case .resource(_, let preview) = item { entries[index].jobName = preview.jobName }
                 entries[index].status = .ready(item)
             } catch is CancellationError { return }
             catch {
@@ -169,25 +242,24 @@ struct DesktopBatchSheet: View {
             for index in entries.indices {
                 let target = MaintenanceTarget(connection: request.connection, resource: entries[index].reference)
                 if case .ready(let item) = entries[index].status {
-                    if let resultIssue {
-                        entries[index].status = .skipped(resultIssue)
-                        record(target, detail: resultIssue, outcome: .failed)
-                        continue
-                    }
                     entries[index].status = .running
                     do {
                         let detail = try await BatchResourceOperations.execute(item, onCreatedJob: { job, source in
                             workbench.batchLogArchive.registerManualJob(job, cron: source.resource, connection: source.connection)
                         }, validate: validate)
-                        entries[index].status = .success(detail)
-                        let outcome: MaintenanceRecord.Outcome = request.action == .restart || request.action == .delete
-                            ? .submitted : .succeeded
+                        let outcome = request.action.acceptedOutcome
+                        entries[index].status = outcome == .submitted ? .submitted(detail) : .verified(detail)
                         record(target, detail: detail, outcome: outcome)
                     } catch {
-                        let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
+                        let outcome = BatchAction.failureOutcome(error)
                         let detail = error.localizedDescription
-                        entries[index].status = outcome == .attention ? .unverified(detail) : .failed(detail)
-                        record(target, detail: detail, outcome: outcome)
+                        switch outcome {
+                        case .skipped: entries[index].status = .skipped(detail)
+                        case .attention: entries[index].status = .unverified(detail)
+                        default: entries[index].status = .failed(detail)
+                        }
+                        let job = outcome == .skipped ? "" : entries[index].jobName.map { "Job/" + $0 + " · " } ?? ""
+                        record(target, detail: job + detail, outcome: outcome)
                     }
                 }
             }

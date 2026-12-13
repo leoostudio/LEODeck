@@ -423,7 +423,7 @@ enum WorkloadMaintenance {
     }
 
     @discardableResult
-    static func runWrite(_ command: Command, input: Data? = nil) async throws -> Data {
+    static func runWrite(_ command: Command, input: Data? = nil, verifyOnDisconnect: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         let result = try await CommandRunner.runInMemory(command, input: input, timeout: 20)
         guard !result.timedOut, !result.truncated else {
@@ -438,6 +438,14 @@ enum WorkloadMaintenance {
             }
             if ["timed out waiting for the condition", "context deadline exceeded", "i/o timeout", "client.timeout exceeded"]
                 .contains(where: message.contains) {
+                throw WriteUnverified()
+            }
+            // A lost POST response can follow a successful create. A server rejection
+            // can also quote a disconnected webhook, so keep that a definite failure.
+            if verifyOnDisconnect, !message.contains("error from server ("), DesktopAccessDenial(diagnostic: message) == nil,
+               message == "eof" || message.hasSuffix(": eof") ||
+                ["unexpected eof", "connection reset", "connection lost", "broken pipe", "transport is closing",
+                 "stream error:"].contains(where: message.contains) {
                 throw WriteUnverified()
             }
             throw DesktopReadError(result: result)

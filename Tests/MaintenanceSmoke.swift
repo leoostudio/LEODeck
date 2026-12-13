@@ -34,6 +34,7 @@ struct MaintenanceSmoke {
         try await verifyNamespaceConfigurationSharing(in: root)
         try await verifyContextStorageMigration(in: root)
         try await verifyAWSIsolation(in: root)
+        verifyTerminalPasteAndLogSearch()
         try await verifyTerminalOutputDelivery()
         try await verifyLocalTerminal(in: root)
         try await verifyLocalTerminalStartup(in: root)
@@ -1381,6 +1382,56 @@ struct MaintenanceSmoke {
         print("PASS real kind cluster without AWS CLI: contexts, namespaces, Pods, logs, port forwarding and terminal")
     }
 
+    static func verifyTerminalPasteAndLogSearch() {
+        let target = DesktopTerminalPaste.Target(id: UUID(), title: "fixture")
+        let replacement = DesktopTerminalPaste.Target(id: UUID(), title: "fixture")
+        var writes: [String] = []
+        let paste = DesktopTerminalPaste(text: "first\r\nsecond\n\n", target: target)
+        check(paste.needsReview && paste.hasTrailingNewline && paste.lineCount == 3,
+              "terminal paste counts CRLF once and distinguishes trailing returns")
+        paste.deliver(.cancel, to: target) { writes.append($0) }
+        paste.deliver(.original, to: replacement) { writes.append($0) }
+        paste.deliver(.original, to: nil) { writes.append($0) }
+        check(writes.isEmpty, "cancelled, replaced and closed terminals receive no paste")
+        paste.deliver(.stripTrailingNewlines, to: target) { writes.append($0) }
+        check(writes == ["first\r\nsecond"], "stripping returns preserves embedded newlines")
+        let escape = DesktopTerminalPaste(text: "test\u{1b}", target: target)
+        check(escape.needsReview && escape.preview.contains("<U+001B>"), "terminal control characters are visible in review")
+        for size in [65_535, 65_536, 65_537] {
+            let text = String(repeating: "x", count: size - 3) + "文"
+            let entry = DesktopTerminalPaste(text: text, target: target)
+            writes.removeAll()
+            entry.deliver(.original, to: target) { writes.append($0) }
+            check(!entry.needsReview && entry.tooLarge == (size > 65_536)
+                  && writes == (size > 65_536 ? [] : [text]), "UTF-8 paste is complete or rejected at \(size) bytes")
+        }
+
+        let id = UUID()
+        var buffer = PodLogDisplayBuffer()
+        let first = "Connecting\r\n"
+        let line = "🌿 Error Error"
+        let body = line + "\nRetrying"
+        let output = first + body
+        for regex in [false, true] {
+            let term = regex ? "Err.r" : "error"
+            let query = PodLogDisplayBuffer.Query(term: term, regex: regex, inverted: false, matchesOnly: false)
+            let all = buffer.resolve(output, id: id, offset: 0, mode: .original, query: query)
+            check(all.filteredText == nil && all.text == output && all.matchCount == 1 && all.hits.count == 2
+                  && all.hits.map { (output as NSString).substring(with: $0.range) } == ["Error", "Error"],
+                  "log search preserves context and indexes each occurrence in UTF-16")
+            let anchor = all.hits[1].anchor
+            let filtered = buffer.resolve(output, id: id, offset: 0, mode: .original,
+                query: .init(term: term, regex: regex, inverted: false, matchesOnly: true))
+            check(filtered.filteredText == line && filtered.matchingLines == [1] && filtered.index(for: anchor) == 1
+                  && (line as NSString).substring(with: filtered.hits[1].range) == "Error",
+                  "filtering preserves source coordinates while remapping displayed matches")
+            let rolled = buffer.resolve(body + "\nError", id: id, offset: first.utf8.count, mode: .original, query: query)
+            check(rolled.index(for: anchor) == 1 && rolled.hits[1].anchor == anchor && rolled.hits.count == 3,
+                  "appending, trimming and restoring full log context preserve the active hit")
+        }
+        print("PASS guarded terminal paste, contextual log search and rolling match positions")
+    }
+
     static func verifyTerminalOutputDelivery() async throws {
         var displays: [DesktopTerminalScreen.Display] = []
         var completed = false
@@ -1511,7 +1562,10 @@ struct MaintenanceSmoke {
         startSession("dev")
         try await wait { session.display.text.contains("fixture-startup-ready") }
         check(session.scopeTitle == "dev's fixture / dev", "the terminal footer shows the published scope")
+        let originalTarget = session.inputTarget
         session.synchronize(connection: primary, namespace: .all, readOnly: false)
+        check(originalTarget != nil && originalTarget?.id != session.inputTarget?.id,
+              "switching local terminal scope invalidates pending paste previews")
         check(session.scopeTitle == studioText("请选择具体命名空间"), "an aggregate namespace shows the reason synchronization is unavailable")
         session.synchronize(connection: primary, namespace: .named("dev"), readOnly: true)
         check(session.scopeTitle == studioText("只读 · Kubernetes 同步暂停"), "a read-only scope is shown as paused")
@@ -2509,6 +2563,7 @@ struct MaintenanceSmoke {
         let writes = calls.filter { ["patch", "delete", "create"].contains($0["command"] as? String ?? "") }
         check(writes.count == 7 && writes.allSatisfy { $0["context"] as? String == "dev-fixture" && $0["namespace"] as? String == "qa" },
               "no prod writes and no submission after the read-only or stale CronJob guards")
+        try await verifyBatchJobReplies(trigger.target, in: root)
     }
 
     static func verifyP2(in root: URL) async throws {

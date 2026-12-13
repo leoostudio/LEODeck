@@ -242,7 +242,9 @@ struct DesktopResourceSearchInventory: Sendable {
         let kind: DesktopResourceKind
         let rows: [DesktopResourceRow]
 
-        var id: DesktopResourceKind { kind }
+        var exact = false
+
+        var id: String { (exact ? "exact-" : "partial-") + kind.rawValue }
     }
 
     struct KeyboardSelection: Sendable {
@@ -303,6 +305,25 @@ struct DesktopResourceSearchInventory: Sendable {
             }
             return Group(kind: kind, rows: ordered)
         }
+    }
+
+    // Keep the visible order and the keyboard order identical even when another
+    // kind has many prefix matches before the only exact match.
+    static func rankedGroups(in inventories: [Self], name: String, labels: [Label]) -> [Group] {
+        let grouped = groups(in: inventories, name: name, labels: labels)
+        let term = name.trimmed.lowercased()
+        guard !term.isEmpty else { return grouped }
+        var exact: [Group] = []
+        var partial: [Group] = []
+        for group in grouped {
+            let prefix = group.rows.prefix { $0.reference.name == term }
+            if !prefix.isEmpty { exact.append(Group(kind: group.kind, rows: Array(prefix), exact: true)) }
+            if prefix.isEmpty { partial.append(group) }
+            else if prefix.count < group.rows.count {
+                partial.append(Group(kind: group.kind, rows: Array(group.rows.dropFirst(prefix.count))))
+            }
+        }
+        return exact + partial
     }
 
     private static func precedes(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow) -> Bool {

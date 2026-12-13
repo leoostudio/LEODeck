@@ -3,6 +3,29 @@ import Foundation
 import Observation
 import SwiftUI
 
+/// A window owns at most one editing sheet. Keep only its identity here,
+/// never the draft text or any material from a Secret.
+final class StudioEditorSession: ObservableObject {
+    @Published private(set) var pinnedLanguage: StudioLanguage?
+    private(set) var draftID: UUID?
+
+    var hasDraft: Bool { draftID != nil }
+
+    func protect(_ id: UUID, active: Bool) {
+        guard active else {
+            guard draftID == id else { return }
+            draftID = nil
+            pinnedLanguage = nil
+            return
+        }
+        guard draftID != id else { return }
+        draftID = id
+        pinnedLanguage = StudioLanguage.preference.resolved()
+    }
+
+    func protects(_ id: UUID?) -> Bool { id != nil && id == draftID }
+}
+
 struct DesktopConfigurationEdit: Identifiable {
     enum Action {
         case editResource(startsInYAML: Bool)
@@ -217,7 +240,9 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var pvcFilter: DesktopPVCFilter?
     @Published var pvcSort = DesktopPVCSort.attention
     @Published private var serviceEndpointReadiness: [DesktopResourceReference: ServiceEndpointCount] = [:]
-    @Published var serviceTypeFilter: DesktopServiceDetails.Kind?
+    @Published var serviceTypeFilter: DesktopServiceDetails.Kind? {
+        didSet { if oldValue != serviceTypeFilter { reconcileFilteredSelection() } }
+    }
     @Published private(set) var podReplicaSets: [DesktopResourceReference: DesktopPodGroup.ReplicaSetInfo] = [:] {
         didSet { podListPresentation?.sections = nil }
     }
@@ -252,16 +277,36 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var catalogInspectorVisibilityOverride: Bool?
     @Published private(set) var readOnly = false
     @Published var autoRefresh = true
-    @Published var search = ""
-    @Published var searchMode = DesktopSearchMode.contains
-    @Published var invertSearch = false
-    @Published var warningsOnly = false
-    @Published private(set) var podStatusFilters: Set<DesktopPodState> = []
+    @Published var search = "" {
+        didSet { if oldValue != search { reconcileFilteredSelection() } }
+    }
+    @Published var searchMode = DesktopSearchMode.contains {
+        didSet { if oldValue != searchMode { reconcileFilteredSelection() } }
+    }
+    @Published var invertSearch = false {
+        didSet { if oldValue != invertSearch { reconcileFilteredSelection() } }
+    }
+    @Published var warningsOnly = false {
+        didSet {
+            if oldValue != warningsOnly {
+                if kind == .pods, selection != nil { podListIdentity = UUID() }
+                reconcileFilteredSelection()
+            }
+        }
+    }
+    @Published private(set) var podStatusFilters: Set<DesktopPodState> = [] {
+        didSet { if oldValue != podStatusFilters { reconcileFilteredSelection() } }
+    }
+    // SwiftUI's macOS List can re-enter the NSTableView delegate when a selected
+    // Pod is removed in the same pass that clears selection. Rebuild only then.
+    private(set) var podListIdentity = UUID()
     @Published var groupPodsByWorkload = true
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
             if oldValue != selection, foundInspection == nil, xrayRequest == nil {
+                // The batch page selects a fallback row after reporting a replaced Job.
+                if !isBatchPage, selection != nil, navigationIssue != nil { navigationIssue = nil }
                 let resetsTab = [.pods, .persistentvolumeclaims, .services].contains(kind) || kind.hasReplicaWorkbench
                     || kind.hasClusterWorkbench
                     || oldValue == nil || selection == nil
@@ -287,6 +332,11 @@ final class DesktopWorkspace: ObservableObject {
     @Published var compactInspectorOpen = false
     @Published var catalogInspectorCompactLayout = false
     @Published var showingSidebar = true
+    @Published var sidebarHasRoom = false
+    @Published var prefersSidebarLabels = UserDefaults.standard.object(forKey: "desktop.sidebarLabels") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(prefersSidebarLabels, forKey: "desktop.sidebarLabels") }
+    }
+    var showsSidebarLabels: Bool { sidebarHasRoom && prefersSidebarLabels }
     @Published var resourceFinder: DesktopResourceFinderRequest?
     @Published var findRequest = 0
     @Published var logFindRequest = 0
@@ -303,8 +353,17 @@ final class DesktopWorkspace: ObservableObject {
     @Published private var deniedCronScheduleChanges: Set<DesktopResourceReference> = []
     @Published var nodeMaintenance: NodeMaintenanceRequest?
     @Published var podRebuild: PodRebuildRequest?
-    @Published var resourceMutation: ResourceMutationRequest?
-    @Published var configurationEdit: DesktopConfigurationEdit?
+    let editorSession = StudioEditorSession()
+    @Published var resourceMutation: ResourceMutationRequest? {
+        didSet {
+            if let id = oldValue?.id, resourceMutation?.id != id { editorSession.protect(id, active: false) }
+        }
+    }
+    @Published var configurationEdit: DesktopConfigurationEdit? {
+        didSet {
+            if let id = oldValue?.id, configurationEdit?.id != id { editorSession.protect(id, active: false) }
+        }
+    }
     @Published private(set) var configurationFocus: DesktopConfigurationFocus?
     @Published private(set) var configurationCreationMessage: String?
     @Published var preferredConfigurationKeyWidth: CGFloat?
@@ -517,7 +576,7 @@ final class DesktopWorkspace: ObservableObject {
         if !showsResource(kind) {
             nodeMaintenance = nil
             podRebuild = nil
-            resourceMutation = nil
+            if !editorSession.protects(resourceMutation?.id) { resourceMutation = nil }
             batchRequest = nil
             changeKind(previousKinds.last(where: { showsResource($0) }) ?? .pods, preservingPage: true)
         } else if let xraySelection, !showsResource(xraySelection.kind) {
@@ -783,6 +842,7 @@ final class DesktopWorkspace: ObservableObject {
               DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
               Self.validNamespace(row.namespace) else { return false }
         closeCommandHistory()
+        if isShowingBatchArchive { closeBatchArchive() }
         if isShowingCustomResources { closeAuxiliary() }
         dismissRelationInspection()
         if sessionPaneExpanded { sessionPaneExpanded = false }
@@ -1124,6 +1184,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var visibleResourceCount: Int {
+        if usesPVCWorkbench { return visiblePVCs.count }
         if isBatchPage { return matchingBatchRows.count }
         if kind == .pods { return matchingPodRows.count }
         return matchingWorkloadRows.count
@@ -1248,8 +1309,8 @@ final class DesktopWorkspace: ObservableObject {
         let plans = matches.filter { $0.reference.kind == .cronjobs }.count
         let jobs = matches.count - plans
         let scheduleStatuses = Set(DesktopBatchStatus.schedules)
-        let planCount = studioText("\(plans.formatted()) 个计划", language: .english)
-        let jobCount = studioText("\(jobs.formatted()) 个 Job", language: .english)
+        let planCount = studioText("\(plans.formatted()) 个计划")
+        let jobCount = studioText("\(jobs.formatted()) 个 Job")
         if !batchStatusFilters.isEmpty {
             if batchStatusFilters.isSubset(of: scheduleStatuses) { return planCount }
             if batchStatusFilters.isDisjoint(with: scheduleStatuses) { return jobCount }
@@ -1489,8 +1550,9 @@ final class DesktopWorkspace: ObservableObject {
         batchRequest = nil
         nodeMaintenance = nil
         podRebuild = nil
-        resourceMutation = nil
-        configurationEdit = nil
+        // Keep modified editors visible with their original targets. Their scope checks lock writes.
+        if !editorSession.protects(resourceMutation?.id) { resourceMutation = nil }
+        if !editorSession.protects(configurationEdit?.id) { configurationEdit = nil }
         configurationFocus = nil
         maintenanceRequest = nil
         containerRequest = nil
@@ -2014,7 +2076,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func selectedSessionTarget(for launch: DesktopSessionLaunch) -> DesktopResourceRow? {
-        guard hasResourceBrowser,
+        guard hasResourceBrowser, foundInspection == nil, relationInspection == nil, !isShowingBatchArchive,
               hasVisibleInventory, let row = selectedRow, launch.supports(row) else { return nil }
         return row
     }
@@ -2326,7 +2388,8 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func mark(_ row: DesktopResourceRow, enabled: Bool) {
-        guard batchMode, !readOnly, hasVisibleInventory, row.reference.uid != nil,
+        guard batchMode, !readOnly, hasVisibleInventory, row.reference.uid?.isEmpty == false,
+              batchSelection.selectableIDs.contains(row.id),
               rows.contains(where: { $0.reference == row.reference }) else { return }
         batchAnchor = row.id
         if enabled { batchMarks.insert(row.id) } else { batchMarks.remove(row.id) }
@@ -2339,15 +2402,16 @@ final class DesktopWorkspace: ObservableObject {
 
     func markVisibleBatchRows() {
         guard batchMode, !readOnly, hasVisibleInventory else { return }
-        batchMarks.formUnion(visibleRows.filter { $0.reference.uid != nil }.map(\.id))
+        batchMarks.formUnion(batchSelection.selectableIDs)
     }
 
     func markBatchSelection(throughRange: Bool) -> Bool {
         guard batchMode, !readOnly, hasVisibleInventory, let selection else { return false }
-        let visible = visibleRows
-        guard let index = visible.firstIndex(where: { $0.id == selection }), visible[index].reference.uid != nil else { return false }
+        let selectable = batchSelection.selectableIDs
+        let visible = visibleRows.filter { selectable.contains($0.id) }
+        guard let index = visible.firstIndex(where: { $0.id == selection }) else { return false }
         if throughRange, let anchor = visible.firstIndex(where: { $0.id == batchAnchor }) {
-            batchMarks.formUnion(visible[min(anchor, index)...max(anchor, index)].filter { $0.reference.uid != nil }.map(\.id))
+            batchMarks.formUnion(visible[min(anchor, index)...max(anchor, index)].map(\.id))
         } else {
             mark(visible[index], enabled: throughRange || !batchMarks.contains(selection))
         }
@@ -2355,18 +2419,22 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     var batchSelection: BatchResourceSelection {
-        let matches = if isBatchPage || kind.hasReplicaWorkbench { visibleRows }
-            else if kind == .pods { matchingPodRows }
-            else { filteredRows }
-        return .init(marks: batchMarks, visibleRows: matches)
+        .init(marks: batchMarks, visibleRows: visibleRows,
+              matchingIDs: isBatchPage ? Set(matchingBatchRows.map(\.id)) : nil)
     }
 
-    func presentBatch(_ action: BatchAction) {
-        guard batchMode, !readOnly, let connection, hasVisibleInventory else { return }
+    func presentBatch(_ action: BatchAction, includingHidden: Bool = false) {
+        guard batchMode, !readOnly, batchRequest == nil, let connection, hasVisibleInventory else { return }
         // Keep the target list fixed so changes in the live table cannot add unreviewed resources.
-        let targets = batchSelection.targets(for: action, in: rows)
+        let selection = batchSelection
+        let targets = selection.targets(for: action, in: rows, includingHidden: includingHidden)
         guard !targets.isEmpty else { return }
-        batchRequest = .init(action: action, connection: connection, namespace: namespace, resources: targets)
+        let hidden = targets.filter { target in
+            guard let uid = target.uid else { return false }
+            return !selection.selectableIDs.contains(uid)
+        }
+        batchRequest = .init(action: action, connection: connection, namespace: namespace, resources: targets,
+                             hiddenResources: Set(hidden), excludedParentCount: selection.excludedParentCount)
     }
 
     func presentNodeMaintenance(_ action: NodeMaintenanceAction, for row: DesktopResourceRow) {
@@ -2430,7 +2498,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func dismissCustomResourceMutation() {
-        if resourceMutation?.customResourceEditMode != nil { resourceMutation = nil }
+        if resourceMutation?.customResourceEditMode != nil, !editorSession.protects(resourceMutation?.id) { resourceMutation = nil }
     }
 
     private func canEditInspectedCustomResource(_ reference: DesktopResourceReference) -> Bool {
@@ -2548,6 +2616,44 @@ final class DesktopWorkspace: ObservableObject {
         warningsOnly = route.warningsOnly && route.kind == .events
         menuBarRouteRevision &+= 1
         return true
+    }
+
+    var hasActiveListFilters: Bool {
+        !search.isEmpty || searchMode != .contains || invertSearch || warningsOnly || !labelSelector.isEmpty
+            || relatedOwner != nil || !podStatusFilters.isEmpty || !workloadStatusFilters.isEmpty
+            || !batchStatusFilters.isEmpty || serviceTypeFilter != nil || (kind == .replicasets && replicaOwnershipFilter != nil)
+            || (usesPVCWorkbench && pvcFilter != nil)
+    }
+
+    var warningsHideSearchResults: Bool {
+        guard warningsOnly, !search.trimmed.isEmpty, !resourceSearch.isInvalid, kind == .pods,
+              matchingPodRows.isEmpty else { return false }
+        let query = resourceSearch
+        return rows.contains {
+            matchesResourceFilters($0, search: query, includesWarningsFilter: false)
+                && (podStatusFilters.isEmpty || podStatusFilters.contains(DesktopPodState($0)))
+        }
+    }
+
+    func resetListFilters() {
+        clearRelatedOwner()
+        clearNavigationFilters()
+        if usesPVCWorkbench { pvcFilter = nil }
+    }
+
+    // Local filters do not cause a list read. Invalidate an ordinary selection immediately,
+    // without moving actions to the first match or disturbing a separate Finder preview.
+    private func reconcileFilteredSelection() {
+        guard hasResourceBrowser, hasVisibleInventory, !kind.hasClusterWorkbench,
+              foundInspection == nil, relationInspection == nil, pendingSelection == nil,
+              let row = selectedRow else { return }
+        if usesPVCWorkbench {
+            if !visiblePVCs.contains(where: { $0.row.id == row.id }) { selection = nil }
+        } else if !matchesResourceFilters(row, search: resourceSearch)
+            || (kind == .pods && !podStatusFilters.isEmpty && !podStatusFilters.contains(DesktopPodState(row))) {
+            if kind == .pods { podListIdentity = UUID() }
+            selection = nil
+        }
     }
 
     private func clearNavigationFilters() {
@@ -2880,6 +2986,7 @@ final class DesktopWorkspace: ObservableObject {
         if let remembered = pagePositions[request]?.selection, rows.contains(where: { $0.id == remembered }) {
             selection = remembered
             pendingBatchPosition = nil
+            reconcileFilteredSelection()
         }
         if let version = snapshot.watchVersion, snapshot.watchRevision == revision, autoRefresh {
             watchVersion = version
@@ -3753,6 +3860,8 @@ final class DesktopWorkspace: ObservableObject {
         } else if kind.hasReplicaWorkbench, firstLoad || hadSelection || !workloadStatusFilters.isEmpty
             || (kind == .replicasets && replicaOwnershipFilter != nil) {
             reconcileWorkloadSelection(selectFirst: hadSelection)
+        } else if !isBatchPage {
+            reconcileFilteredSelection()
         }
     }
 
@@ -3960,8 +4069,10 @@ final class DesktopWorkspace: ObservableObject {
         }) else {
             if reportMissing, !isBatchPage || loadedBatchKinds.contains(pendingSelection.kind) {
                 navigationIssue = studioText("关联资源不存在、已被替换或当前不可见。")
-                if refreshedBatch {
+                if !isBatchPage || refreshedBatch {
+                    if !isBatchPage { selection = nil }
                     self.pendingSelection = nil
+                    pendingMenuLog = nil
                     restoringNavigation = nil
                 }
             }

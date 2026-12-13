@@ -1,6 +1,56 @@
 import Foundation
 
 extension MaintenanceSmoke {
+    static func verifyBatchJobReplies(_ target: MaintenanceTarget, in root: URL) async throws {
+        let state = root.appendingPathComponent("mutation-state.json")
+        let log = root.appendingPathComponent("mutation-calls.jsonl")
+        let request = BatchResourceRequest(action: .trigger, connection: target.connection, namespace: .named("qa"),
+                                           resources: [target.resource])
+        for mode in ["unexpected EOF", "connection reset by peer", "missing-uid", "denied", "read-only"] {
+            var saved = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! [String: Any]
+            saved["job_reply"] = mode
+            try JSONSerialization.data(withJSONObject: saved).write(to: state)
+            let item = try await BatchResourceOperations.prepare(target.resource, request: request)
+            guard case .resource(_, let preview) = item, let name = preview.jobName else {
+                fatalError("Manual Job preview did not reserve a name")
+            }
+            do {
+                _ = try await BatchResourceOperations.execute(item, onCreatedJob: { _, _ in
+                    fatalError("An unverified Job must not be registered as created")
+                }, validate: {
+                    if mode == "read-only" { throw ConfigurationFailure.readOnly }
+                })
+                fatalError("Expected the fixture to interrupt creation: \(mode)")
+            } catch {
+                let outcome = BatchAction.failureOutcome(error)
+                let record = MaintenanceRecord(action: request.action.title, target: target,
+                                               detail: error.localizedDescription, outcome: outcome)
+                switch mode {
+                case "read-only":
+                    check(outcome == .skipped && record.matches(studioText("已跳过")) && !record.failed,
+                          "read-only changes skip pending writes and keep activity out of failures")
+                case "denied":
+                    check(record.failed, "an explicit rejection takes precedence over a quoted transport error")
+                default:
+                    check((error as? ResourceMutationFailure) == .jobUnverified && outcome == .attention && !record.failed,
+                          "an incomplete identity or lost Job response must stay unverified")
+                    let original = DesktopResourceReference(kind: .jobs, name: name, namespace: target.resource.namespace, uid: nil)
+                    let row = try await DesktopResourceReader.row(original, in: target.connection)
+                    check(ResourceMutations.matchesManualJob(row, name: name, owner: target.resource),
+                          "a read-only check should verify the same manual Job and CronJob")
+                }
+            }
+            let writes = try String(contentsOf: log, encoding: .utf8).split(whereSeparator: \.isNewline).filter { line in
+                let call = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+                let payload = call["payload"] as? [String: Any]
+                let metadata = payload?["metadata"] as? [String: Any]
+                return call["command"] as? String == "create" && metadata?["name"] as? String == name
+            }
+            check(writes.count == (mode == "read-only" ? 0 : 1), "verification must not repeat the Job creation")
+        }
+        print("PASS manual Job disconnects, missing UID, read-back, explicit rejection and read-only skips")
+    }
+
     static func verifyLatestCronJob() {
         let owner = DesktopResourceReference(kind: .cronjobs, name: "nightly", namespace: "qa", uid: "schedule")
         func job(_ name: String, created: String, started: String?, condition: String,
@@ -100,13 +150,54 @@ extension MaintenanceSmoke {
         let warningSelection = BatchResourceSelection(marks: marks, visibleRows: nameMatches.filter(\.warning))
         check(warningSelection.targets(for: .delete, in: rows) == [api.reference],
               "batch delete excludes a same-name mark hidden by the warnings filter")
-        check(warningSelection.targets(for: .restart, in: rows) == [api.reference, worker.reference, healthyAPI.reference],
-              "batch restart preserves all marked targets across local filters")
+        check(warningSelection.targets(for: .restart, in: rows) == [api.reference],
+              "batch restart and delete have the same visible scope")
+        for action in [BatchAction.restart, .delete] {
+            check(warningSelection.targets(for: action, in: rows, includingHidden: true) ==
+                  [api.reference, worker.reference, healthyAPI.reference],
+                  "including hidden marks requires explicit opt-in for each action")
+            check(warningSelection.targets(for: action, in: rows) == [api.reference],
+                  "including hidden marks once does not change the default")
+            let replacement = deployment("api", namespace: "dev", uid: "replacement")
+            check(warningSelection.targets(for: action, in: [replacement], includingHidden: true).isEmpty,
+                  "a same-name replacement cannot inherit an old mark")
+        }
 
         let noVisibleMarks = BatchResourceSelection(marks: marks, visibleRows: [unmarked])
         check(noVisibleMarks.visibleCount == 0 && noVisibleMarks.hiddenCount == 3
-              && noVisibleMarks.targets(for: .delete, in: rows).isEmpty,
-              "batch delete has no targets when the filter hides every marked resource")
-        print("PASS batch delete visibility, review targets and preserved restart selection")
+              && noVisibleMarks.targets(for: .delete, in: rows).isEmpty && noVisibleMarks.targets(for: .restart, in: rows).isEmpty,
+              "batch actions have no default targets when every mark is hidden")
+        let plan = DesktopResourceRow(reference: .init(kind: .cronjobs, name: "nightly", namespace: "dev", uid: "plan"),
+                                       name: "nightly", status: "", summary: "", created: "", warning: false, labels: [:], annotations: [:])
+        let groupingOnly = BatchResourceSelection(marks: [plan.id], visibleRows: [plan], matchingIDs: [])
+        let hidden = BatchResourceSelection(marks: [plan.id], visibleRows: [])
+        for action in [BatchAction.trigger, .suspend, .resume, .delete] {
+            check(groupingOnly.targets(for: action, in: [plan], includingHidden: true).isEmpty,
+                  "group headings are excluded even when selecting other hidden marks")
+            check(hidden.targets(for: action, in: [plan]).isEmpty &&
+                  hidden.targets(for: action, in: [plan], includingHidden: true) == [plan.reference],
+                  "hidden plans require explicit opt-in")
+        }
+        check(BatchAction.restart.acceptedOutcome == .submitted && BatchAction.delete.acceptedOutcome == .submitted
+              && BatchAction.trigger.acceptedOutcome == .succeeded && BatchAction.resume.acceptedOutcome == .succeeded,
+              "submission is distinct from verified creation or schedule changes")
+        check(BatchAction.failureOutcome(ResourceMutationFailure.jobUnverified) == .attention
+              && BatchAction.failureOutcome(WorkloadMaintenance.WriteUnverified()) == .attention
+              && BatchAction.failureOutcome(ResourceMutationFailure.conflict) == .failed,
+              "lost replies and malformed Job responses cannot be counted as failures or successes")
+        let manual = DesktopResourceRow(kind: .jobs, object: ["metadata": [
+            "name": "nightly-manual", "namespace": "dev", "uid": "run",
+            "annotations": ["cronjob.kubernetes.io/instantiate": "manual"],
+            "ownerReferences": [["apiVersion": "batch/v1", "kind": "CronJob", "name": "nightly", "uid": "plan", "controller": true]]
+        ]])!
+        let replacementOwner = DesktopResourceReference(kind: .cronjobs, name: "nightly", namespace: "dev", uid: "replaced")
+        check(ResourceMutations.matchesManualJob(manual, name: "nightly-manual", owner: plan.reference)
+              && !ResourceMutations.matchesManualJob(manual, name: "another-run", owner: plan.reference)
+              && !ResourceMutations.matchesManualJob(manual, name: "nightly-manual", owner: replacementOwner),
+              "confirm only the original manual Job name and CronJob UID")
+        check(studioText("调度", language: .english) == "Schedule" && studioText("名称", language: .simplifiedChinese) == "名称"
+              && studioText("标记", language: .english) == "Mark" && studioText("按名称筛选", language: .english) == "Filter by name",
+              "batch controls use the active locale and bundled translations")
+        print("PASS visible batch scope, hidden opt-in, grouping exclusions, submission outcomes and manual Job identity")
     }
 }

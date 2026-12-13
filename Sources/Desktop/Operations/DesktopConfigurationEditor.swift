@@ -106,6 +106,7 @@ struct DesktopConfigurationEditor: View {
     let isCurrent: () -> Bool
     let onCancel: () -> Void
     let onSaved: (DesktopResourceReference, ConfigurationKey?, Bool) -> Void
+    var draftChanged: (Bool) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var scheme
     @State private var document: KubernetesConfiguration?
@@ -116,6 +117,8 @@ struct DesktopConfigurationEditor: View {
     @State private var entries: [ConfigurationEntry] = [.init(section: .data, format: .text, key: "", value: "")]
     @State private var keyName = ""
     @State private var value = ""
+    @State private var originalValue = ""
+    @State private var confirmingDiscard = false
     @State private var format = ConfigurationFormat.text
     @State private var showValue = false
     @State private var writeEmpty = false
@@ -165,7 +168,16 @@ struct DesktopConfigurationEditor: View {
         if case .removeKey(let key) = edit.action { return key }
         return nil
     }
-    private var canWrite: Bool { isCurrent() && !model.isReadOnly(edit.connection) }
+    private var hasDraft: Bool {
+        if creating {
+            return !name.isEmpty || secretType != .opaque || certificate != nil || privateKey != nil
+                || entries.count != 1 || entries.contains { !$0.key.isEmpty || !$0.value.isEmpty }
+        }
+        return !keyName.isEmpty || writeEmpty || !value.utf8.elementsEqual(originalValue.utf8)
+    }
+    private var canWrite: Bool {
+        isCurrent() && model.connection(for: edit.connection.context) == edit.connection && !model.isReadOnly(edit.connection)
+    }
     private var canReview: Bool {
         guard !busy, canWrite else { return false }
         if creating {
@@ -182,6 +194,10 @@ struct DesktopConfigurationEditor: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if !canWrite, hasDraft {
+                        Label(studioText("范围已改变，草稿已锁定。"), systemImage: "lock")
+                            .foregroundStyle(palette.warning)
+                    }
                     if let failure {
                         Label(failure.localizedDescription, systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(palette.warning)
@@ -229,7 +245,12 @@ struct DesktopConfigurationEditor: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in showValue = false }
-        .interactiveDismissDisabled(busy || filePicker != nil)
+        .interactiveDismissDisabled(busy || filePicker != nil || hasDraft)
+        .onChange(of: hasDraft, initial: true) { _, active in draftChanged(active) }
+        .alert(studioText("放弃未保存的修改？"), isPresented: $confirmingDiscard) {
+            Button(studioText("继续编辑"), role: .cancel) {}
+            Button(studioText("放弃修改"), role: .destructive, action: onCancel)
+        }
     }
 
     private var header: some View {
@@ -441,8 +462,10 @@ struct DesktopConfigurationEditor: View {
         HStack {
             Button(studioText(staged == nil || removedKey != nil ? "取消" : "返回编辑")) {
                 showValue = false
-                if staged == nil || removedKey != nil { onCancel() }
-                else {
+                if staged == nil || removedKey != nil {
+                    if hasDraft { confirmingDiscard = true }
+                    else { onCancel() }
+                } else {
                     staged = nil
                     if failedWrite && !creating { document = nil }
                     else { failure = nil }
@@ -505,6 +528,7 @@ struct DesktopConfigurationEditor: View {
             if let existingKey {
                 let old = existingKey.section == .data ? fresh.data?[existingKey.name] : fresh.binaryData?[existingKey.name]
                 guard let old else { throw ConfigurationFailure.conflict }
+                if !isSecret { originalValue = old }
                 if !keepingInput && !isSecret {
                     value = old
                     format = existingKey.section == .data ? .text : .base64

@@ -1,6 +1,28 @@
 import AppKit
 import SwiftUI
 
+/// The editor keeps the original and local text in memory. Only a new review
+/// against the latest version can generate a patch after a conflict.
+struct DesktopYAMLDraftRecovery {
+    let original: String
+    let local: String
+    let latest: String
+    let localChanges: [DesktopSnapshotChange]?
+    let remoteChanges: [DesktopSnapshotChange]?
+
+    static func reconcile(previous: ResourceMutationPreview, local: String,
+                          updated: ResourceMutationPreview) async throws -> Self? {
+        guard previous.requestID == updated.requestID, previous.identity.uid == updated.identity.uid,
+              previous.identity.kind == updated.identity.kind, previous.identity.apiVersion == updated.identity.apiVersion,
+              let original = previous.yaml, let latest = updated.yaml else { throw ResourceMutationFailure.targetChanged }
+        guard !original.utf8.elementsEqual(local.utf8), !original.utf8.elementsEqual(latest.utf8) else { return nil }
+        async let localChanges = try? DesktopSnapshotChange.compare(previous: original, current: local)
+        async let remoteChanges = try? DesktopSnapshotChange.compare(previous: original, current: latest)
+        return await Self(original: original, local: local, latest: latest,
+                          localChanges: localChanges, remoteChanges: remoteChanges)
+    }
+}
+
 struct DesktopResourceMutationSheet: View {
     let request: ResourceMutationRequest
     @ObservedObject var workspace: DesktopWorkspace
@@ -23,10 +45,20 @@ struct DesktopResourceMutationSheet: View {
     @State private var metadataForm = DesktopResourceMetadataForm.Draft()
     @State private var clusterDraft: ClusterResourceDraft?
     @State private var customDraftForCopy: String?
+    @State private var recovery: DesktopYAMLDraftRecovery?
+    @State private var comparison = Comparison.changes
+    @State private var confirmingDiscard = false
+
+    private enum Comparison { case changes, local, original, latest }
 
     private var target: MaintenanceTarget { request.target }
     private var action: ResourceMutation { request.action }
     private var editsMetadata: Bool { request.customResourceEditMode == .metadata }
+    private var editsYAML: Bool { action == .editYAML && request.clusterEditMode == nil && !editsMetadata }
+    private var hasYAMLChanges: Bool {
+        guard editsYAML, let original = preview?.yaml else { return false }
+        return recovery != nil || !draft.utf8.elementsEqual(original.utf8)
+    }
     private var readOnly: Bool { workbench.isReadOnly(target.connection) }
     private var current: Bool {
         workspace.isCurrent(request) && workbench.connection(for: target.connection.context) == target.connection
@@ -40,7 +72,17 @@ struct DesktopResourceMutationSheet: View {
                 standardSheet
             }
         }
-        .interactiveDismissDisabled(working)
+        .interactiveDismissDisabled(working || hasYAMLChanges || review != nil)
+        .onChange(of: hasYAMLChanges, initial: true) { _, active in
+            guard workspace.resourceMutation?.id == request.id else { return }
+            workspace.editorSession.protect(request.id, active: active)
+        }
+        .alert(studioText("放弃未保存的修改？"), isPresented: $confirmingDiscard) {
+            Button(studioText("继续编辑"), role: .cancel) {}
+            Button(studioText("放弃修改"), role: .destructive) { dismiss() }
+        } message: {
+            Text(verbatim: target.argument)
+        }
         .task(id: attempt) { await load() }
         .task(id: preview?.requestID) { await loadIngressServices() }
     }
@@ -153,15 +195,22 @@ struct DesktopResourceMutationSheet: View {
 
     private var footer: some View {
         HStack {
-            if let customDraftForCopy, requiresReload || attempt > 0 {
+            if editsYAML && (requiresReload || !current || readOnly) && hasYAMLChanges {
+                Button(studioText("复制未保存的草稿")) { workbench.copy(draft) }
+            } else if let customDraftForCopy, !editsYAML, requiresReload || attempt > 0 {
                 Button(studioText("复制未保存的草稿")) { workbench.copy(customDraftForCopy) }
             }
             if requiresReload {
                 Button(studioText("重新读取并核对")) { attempt += 1 }
                     .disabled(working || readOnly || !current)
                     .accessibilityIdentifier("resourceMutationReload")
-            } else if review != nil {
-                Button(studioText("继续编辑")) { review = nil; problem = nil }
+            }
+            if review != nil {
+                Button(studioText("继续编辑")) {
+                    review = nil
+                    if !requiresReload { problem = nil }
+                }
+                    .keyboardShortcut(.cancelAction)
                     .disabled(working)
                     #if DESKTOP_GUI_REGRESSION
                     .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationBack) } }
@@ -169,7 +218,11 @@ struct DesktopResourceMutationSheet: View {
             }
             Spacer()
             if working { ProgressView().controlSize(.small) }
-            Button(studioText("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button(studioText("取消")) {
+                if hasYAMLChanges { confirmingDiscard = true }
+                else { dismiss() }
+            }
+                .keyboardShortcut(review == nil ? .cancelAction : nil)
                 .disabled(working)
                 #if DESKTOP_GUI_REGRESSION
                 .background { if request.clusterEditMode != nil { DesktopGUIRegression.probe(.mutationCancel) } }
@@ -237,19 +290,22 @@ struct DesktopResourceMutationSheet: View {
                 DesktopResourceMetadataForm(draft: $metadataForm)
                     .disabled(working || requiresReload || readOnly || !current)
             } else if action == .editYAML {
-                Text(studioText("可编辑资源字段、标签和注解。资源身份与状态字段受保护。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                YAMLCodeEditor(text: Binding(get: { draft }, set: { source in
-                    draft = source
-                    yamlIssue = nil
-                }), editable: !working && !requiresReload && !readOnly && current,
-                label: studioText("资源 YAML"), submittedIssue: yamlIssue) { source in
-                    try await ResourceMutations.validateYAML(source, preview: preview)
+                if let recovery {
+                    Label(studioText("本地草稿已保留。请在右侧的最新版本中合并修改，再预览。"), systemImage: "arrow.triangle.merge")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 12) {
+                        comparisonPane(recovery)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(studioText("合并结果")).font(.headline)
+                            yamlEditor(preview)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    Text(studioText("可编辑资源字段、标签和注解。资源身份与状态字段受保护。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    yamlEditor(preview)
                 }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .accessibilityIdentifier("resourceMutationYAML")
-                    .frame(minHeight: 270)
             }
         case .delete:
             Text(studioText("由集群按普通删除流程处理此资源及其依赖对象。"))
@@ -279,6 +335,67 @@ struct DesktopResourceMutationSheet: View {
             Text(studioText(suspending ? "暂停期间停止自动创建新 Job，已创建的 Job 保持原有执行流程。"
                           : "恢复后，集群可能立即补跑符合条件的错过任务。"))
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private func yamlEditor(_ preview: ResourceMutationPreview) -> some View {
+        YAMLCodeEditor(text: Binding(get: { draft }, set: { source in
+            draft = source
+            yamlIssue = nil
+        }), editable: !working && !requiresReload && !readOnly && current,
+        label: studioText("资源 YAML"), submittedIssue: yamlIssue) { source in
+            try await ResourceMutations.validateYAML(source, preview: preview)
+        }
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .accessibilityIdentifier("resourceMutationYAML")
+        .frame(minHeight: 270)
+    }
+
+    private func comparisonPane(_ recovery: DesktopYAMLDraftRecovery) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker(studioText("核对版本"), selection: $comparison) {
+                Text(studioText("字段差异")).tag(Comparison.changes)
+                Text(studioText("本地草稿")).tag(Comparison.local)
+                Text(studioText("原始 YAML")).tag(Comparison.original)
+                Text(studioText("最新版本")).tag(Comparison.latest)
+            }
+            .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+            if comparison == .changes {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        changeSummary(studioText("本地草稿"), recovery.localChanges)
+                        Divider()
+                        changeSummary(studioText("最新版本"), recovery.remoteChanges)
+                    }
+                    .padding(8)
+                }
+                .textSelection(.enabled)
+                .background(WorkbenchPalette(scheme: scheme).well, in: .rect(cornerRadius: 6))
+            } else {
+                YAMLCodeView(text: comparison == .local ? recovery.local :
+                                comparison == .original ? recovery.original : recovery.latest)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 270, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityIdentifier("resourceMutationComparison")
+    }
+
+    @ViewBuilder private func changeSummary(_ title: String, _ changes: [DesktopSnapshotChange]?) -> some View {
+        Text(title).font(.headline)
+        if let changes {
+            if changes.isEmpty { Text(studioText("没有需要保存的改动。")).font(.caption) }
+            ForEach(changes) { change in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: change.pointer).fontWeight(.medium)
+                    if let before = change.before { Text(verbatim: "− " + before).foregroundStyle(.secondary) }
+                    if let after = change.after { Text(verbatim: "+ " + after).foregroundStyle(WorkbenchPalette(scheme: scheme).positive) }
+                }
+                .font(.caption.monospaced())
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            Text(studioText("无法比较字段，请切换版本核对 YAML。")).font(.caption)
         }
     }
 
@@ -486,7 +603,12 @@ struct DesktopResourceMutationSheet: View {
     }
 
     private func load() async {
-        preview = nil
+        let previous = editsYAML ? preview : nil
+        if previous == nil { preview = nil }
+        // A first read is cancellable. Lock an existing draft only while a
+        // replacement baseline is being read and compared with its contents.
+        if previous != nil { working = true }
+        defer { if previous != nil { working = false } }
         review = nil
         problem = nil
         yamlIssue = nil
@@ -500,6 +622,18 @@ struct DesktopResourceMutationSheet: View {
             let result = try await ResourceMutations.prepare(request)
             try Task.checkCancellation()
             try validate()
+            if let previous, hasYAMLChanges {
+                let comparison = try await DesktopYAMLDraftRecovery.reconcile(previous: previous, local: draft, updated: result)
+                try Task.checkCancellation()
+                try validate()
+                if let comparison {
+                    recovery = comparison
+                    self.comparison = .changes
+                    draft = comparison.latest
+                }
+                preview = result
+                return
+            }
             if action == .editIngress, let original = result.original {
                 let ingress = try IngressDraft(original: original)
                 ingressForm = .init(focus: request.ingressFocus, configuration: ingress.configuration)

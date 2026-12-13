@@ -36,6 +36,7 @@ enum DesktopGUIRegression {
             fail("The isolated fixture must include custom resources.")
         }
         UserDefaults.standard.set(false, forKey: "automaticallyCheckForUpdates")
+        UserDefaults.standard.set(true, forKey: "desktop.sidebarLabels")
         UserDefaults.standard.set(true, forKey: DesktopBetaFeature.cluster.defaultsKey)
         UserDefaults.standard.set(true, forKey: DesktopBetaFeature.tools.defaultsKey)
         return LEOStudioDelegate(model: WorkbenchModel(files: EnvironmentFiles(directory: directory)))
@@ -61,6 +62,7 @@ enum DesktopGUIRegression {
             guard let controller, let window = controller.window else {
                 throw DesktopReadError("The app did not open a workbench window.")
             }
+            try await verifyEditorSafeguards()
             try await verify(window: window, workspace: controller.workspace, model: model)
             try await verifyHelmNamespaceSwitch(workspace: controller.workspace, model: model)
             try await verifySnapshotSelection(workspace: controller.workspace, model: model)
@@ -69,6 +71,133 @@ enum DesktopGUIRegression {
         } catch {
             fail(error.localizedDescription)
         }
+    }
+
+    private static func verifyEditorSafeguards() async throws {
+        let session = StudioEditorSession()
+        let draftID = UUID()
+        session.protect(draftID, active: true)
+        session.protect(UUID(), active: false)
+        try require(session.protects(draftID) && session.pinnedLanguage == StudioLanguage.preference.resolved(),
+                    "An unrelated dismissal released the protected editor or its view identity.")
+        session.protect(draftID, active: false)
+        try require(!session.hasDraft && session.pinnedLanguage == nil
+                    && StudioEditorSession.confirmDiscard(count: 0, quitting: true),
+                    "A closed editor should follow language changes and allow quitting without a prompt.")
+
+        let original = "spec:\n  replicas: 2\n  image: demo-v1\n"
+        let local = original.replacingOccurrences(of: "demo-v1", with: "demo-v2")
+        let remote = original.replacingOccurrences(of: "replicas: 2", with: "replicas: 4")
+        let requestID = UUID()
+        func preview(_ text: String, uid: String = "sample") -> ResourceMutationPreview {
+            .init(requestID: requestID,
+                  identity: .init(apiVersion: "apps/v1", kind: "Deployment", uid: uid, version: text == original ? "1" : "2"),
+                  yaml: text, original: nil, job: nil, jobName: nil)
+        }
+        let conflict = try await DesktopYAMLDraftRecovery.reconcile(previous: preview(original), local: local, updated: preview(remote))
+        try require(conflict?.local == local && conflict?.original == original && conflict?.latest == remote
+                    && conflict?.localChanges?.map(\.pointer) == ["/spec/image"]
+                    && conflict?.remoteChanges?.map(\.pointer) == ["/spec/replicas"], "YAML recovery lost a version or change.")
+        do {
+            _ = try await DesktopYAMLDraftRecovery.reconcile(previous: preview(original), local: local, updated: preview(remote, uid: "new"))
+            throw DesktopReadError("Accepted recovery against a replacement resource.")
+        } catch ResourceMutationFailure.targetChanged {}
+
+        let entry = ConfigurationEntry(section: .data, format: .text, key: "sample", value: "demo")
+        var edit = entry
+        edit.value = "demo2"
+        try require(!ConfigurationEditorActivity.edited([entry], original: [entry], yaml: original, rendered: original)
+                    && ConfigurationEditorActivity.edited([edit], original: [entry], yaml: "", rendered: nil)
+                    && ConfigurationEditorActivity.edited([entry], original: [entry], yaml: local, rendered: original),
+                    "Configuration drafts must detect both key-value and raw YAML changes.")
+
+        let api = try AIModelConfiguration(address: "https://one.example.invalid/api", model: "example", credentialID: UUID())
+        let address = api.endpoint.absoluteString
+        let other = "https://two.example.invalid/api"
+        guard let target = SavedAPIKeyRemoval(saved: api, address: address) else { throw DesktopReadError("Missing key target.") }
+        var saved = api
+        var removals = 0
+        func persist(_ value: AIModelConfiguration) -> Bool { saved = value; return true }
+        try require(SavedAPIKeyRemoval(saved: api, address: other) == nil, "A different endpoint exposed the removal action.")
+        do {
+            try target.confirm(saved: saved, address: other, persist: persist) { _ in removals += 1 }
+            throw DesktopReadError("A changed endpoint was accepted during removal.")
+        } catch AIModelError.saveFailed {}
+        do {
+            try target.confirm(saved: saved, address: address, persist: persist) { _ in throw AIModelError.keychain }
+            throw DesktopReadError("Simulated Keychain removal error was ignored.")
+        } catch AIModelError.keychain {}
+        try require(saved == api && removals == 0, "A rejected removal lost the saved key association.")
+        try target.confirm(saved: saved, address: address, persist: persist) { if $0 == api { removals += 1 } }
+        try require(saved.credentialID == nil && removals == 1, "The confirmed local key was not removed exactly once.")
+        try verifyKeyReplacement()
+
+        let navigation = StudioSettingsNavigation()
+        navigation.request(.section(.aws))
+        navigation.updateDraftStatus(true, in: .aws)
+        navigation.request(.menuBarFields)
+        try require(navigation.pendingDeparture == .menuBarFields && navigation.section == .aws,
+                    "Status fields bypassed the current draft.")
+        navigation.confirmDeparture(to: .menuBarFields)
+        try require(navigation.section == .workbench && navigation.menuBarFocusRequest != nil,
+                    "Status fields did not open the Workbench section.")
+        print("PASS YAML recovery, replacement UID, configuration drafts, simulated API key removal and status field navigation")
+    }
+
+    private static func verifyKeyReplacement() throws {
+        let first = try AIModelConfiguration(address: "https://one.example.invalid/api", model: "one")
+        let second = try AIModelConfiguration(address: "https://two.example.invalid/api", model: "two")
+        var saved: AIModelConfiguration?
+        var stored = [UUID: URL]()
+        func store(_ key: String, _ endpoint: URL) -> UUID {
+            let id = UUID()
+            stored[id] = endpoint
+            return id
+        }
+        func persist(_ config: AIModelConfiguration) -> Bool { saved = config; return true }
+        func remove(_ config: AIModelConfiguration) throws {
+            guard let id = config.credentialID, stored[id] == config.endpoint else { throw AIModelError.keychain }
+            stored[id] = nil
+        }
+        _ = try APIKeyReplacement.save(first, key: "test-only", saved: nil, approved: nil,
+                                       store: store, persist: persist, remove: remove)
+        guard let originalID = saved?.credentialID else { throw DesktopReadError("No key after first save.") }
+        let modelOnly = try AIModelConfiguration(address: first.endpoint.absoluteString, model: "new", credentialID: originalID)
+        _ = try APIKeyReplacement.save(modelOnly, key: nil, saved: saved, approved: nil,
+                                       store: store, persist: persist, remove: remove)
+        try require(stored == [originalID: first.endpoint] && saved == modelOnly, "Changing models replaced the key.")
+        guard let approval = APIKeyReplacement(saved: saved, destination: second) else {
+            throw DesktopReadError("A provider switch with a new key must request approval.")
+        }
+        for (draft, approval) in [(second, nil), (first, Optional(approval))] {
+            do {
+                _ = try APIKeyReplacement.save(draft, key: "test-only", saved: saved, approved: approval,
+                                               store: store, persist: persist, remove: remove)
+                throw DesktopReadError("Missing or stale key replacement approval was accepted.")
+            } catch AIModelError.saveFailed {}
+        }
+        let rollback = try APIKeyReplacement.save(second, key: "test-only", saved: saved, approved: approval,
+                                                  store: store, persist: { _ in false }, remove: { _ in throw AIModelError.keychain })
+        guard let rollback, let unusedID = rollback.unused.credentialID else { throw DesktopReadError("Missing cleanup retry.") }
+        try require(!rollback.savedNewConfiguration && saved == modelOnly && unusedID != originalID,
+                    "A failed save lost the previous configuration or targeted its key for cleanup.")
+        _ = try APIKeyReplacement.Cleanup.retry(rollback.unused, in: [rollback.unused], saved: saved, remove: remove)
+        try require(stored == [originalID: first.endpoint], "Retrying temporary key cleanup removed a live key.")
+
+        let cleanup = try APIKeyReplacement.save(second, key: "test-only", saved: saved, approved: approval,
+                                                 store: store, persist: persist, remove: { _ in throw AIModelError.keychain })
+        guard let cleanup, let active = saved, let activeID = active.credentialID else {
+            throw DesktopReadError("Missing cleanup information after a committed provider switch.")
+        }
+        try require(cleanup.savedNewConfiguration && cleanup.unused == modelOnly && active.endpoint == second.endpoint,
+                    "A committed provider switch was reported as a failed save.")
+        do {
+            _ = try APIKeyReplacement.Cleanup.retry(active, in: [active], saved: saved, remove: remove)
+            throw DesktopReadError("Cleanup accepted an active key.")
+        } catch AIModelError.saveFailed {}
+        let remaining = try APIKeyReplacement.Cleanup.retry(cleanup.unused, in: [cleanup.unused], saved: saved, remove: remove)
+        try require(remaining.isEmpty && stored == [activeID: second.endpoint], "Cleanup did not preserve the new key.")
+        print("PASS simulated key replacement approval, same-key reuse, failed save, delayed cleanup and active key protection")
     }
 
     private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
@@ -100,6 +229,53 @@ enum DesktopGUIRegression {
         workspace.setKind(.pods)
         try await wait("unfiltered Pods") { workspace.rows.contains { $0.reference.kind == .pods } }
         try require(workspace.selectedRow == nil, "The Pod inventory should start without a selected row.")
+        try require(!workspace.showsSidebarLabels, "The sidebar should yield space to the list at 690 points.")
+        if (window.screen?.visibleFrame.width ?? 0) >= 1024 {
+            func railWidth(in view: NSView?) -> CGFloat? {
+                if let split = view as? NSSplitView, split.isVertical { return split.arrangedSubviews.first?.bounds.width }
+                for child in view?.subviews ?? [] {
+                    if let width = railWidth(in: child) { return width }
+                }
+                return nil
+            }
+            var wide = frame
+            wide.size.width = 1024
+            workspace.showingInspector = true
+            window.setFrame(wide, display: true)
+            try await wait("wide sidebar label width") {
+                workspace.showsSidebarLabels && railWidth(in: window.contentView) == DesktopResourceSidebar.expandedWidth
+            }
+            window.setFrame(frame, display: true)
+            try await wait("return to 690 points with inspector") {
+                window.frame.width == 690 && workspace.compactResourceLayout && !workspace.showsSidebarLabels
+                    && railWidth(in: window.contentView) == DesktopResourceSidebar.width
+            }
+            print("PASS measured the expanded sidebar and returned to the 690-point icon rail")
+        }
+        guard let first = workspace.rows.first, let connection = workspace.connection else {
+            throw DesktopReadError("Missing Pod or connection")
+        }
+        workspace.navigate(to: .init(kind: .pods, name: first.name, namespace: first.namespace, uid: "replaced"))
+        try require(workspace.navigationIssue != nil, "A replaced Pod must not be targeted by name.")
+        workspace.selection = first.id
+        try require(workspace.selectedRow != nil, "Selecting a fixture Pod failed.")
+        let log = DesktopSessionLaunch.logs(container: nil, previous: false)
+        try require(workspace.selectedSessionTarget(for: log)?.id == first.id, "A visible Pod should offer logs.")
+        try require(workspace.inspectFoundResource(first, in: connection, workspaceNamespace: workspace.namespace)
+                    && workspace.selectedSessionTarget(for: log) == nil,
+                    "A detached Finder preview must not use the list selection for a new session.")
+        workspace.dismissFoundResource()
+        workspace.closeRightPane()
+        workspace.search = "no-such-fixture-pod"
+        try require(workspace.selectedRow == nil && workspace.visibleRows.isEmpty,
+                    "A filtered-out Pod must not remain an inspector or action target.")
+        workspace.searchMode = .regex
+        workspace.invertSearch = true
+        workspace.warningsOnly = true
+        workspace.resetListFilters()
+        try require(!workspace.hasActiveListFilters && workspace.visibleRows.count == workspace.rows.count,
+                    "Reset filters must restore all Pod rows and the default search mode.")
+        print("PASS compact sidebar, filtered selection and one-step filter reset")
         workspace.search = "no-such-fixture-pod"
         let expandedFilter = try await verifyInlineGuide(.filtered, in: window)
         try require(expandedFilter.maxY < 385 && !workspace.rows.isEmpty && workspace.visibleRows.isEmpty,

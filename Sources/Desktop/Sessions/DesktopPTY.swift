@@ -1,6 +1,45 @@
 import Darwin
 import Foundation
 
+/// Binds the exact clipboard snapshot to the session and scope being reviewed.
+struct DesktopTerminalPaste {
+    struct Target: Equatable {
+        let id: UUID
+        let title: String
+    }
+    enum Choice { case cancel, stripTrailingNewlines, original }
+
+    static let byteLimit = 64 * 1024
+    let text: String
+    let target: Target
+
+    var tooLarge: Bool { text.utf8.count > Self.byteLimit }
+    var needsReview: Bool {
+        text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
+    var hasTrailingNewline: Bool { text.last?.isNewline == true }
+    var lineCount: Int { text.lazy.filter(\.isNewline).count + (hasTrailingNewline ? 0 : 1) }
+    var preview: String {
+        var result = ""
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" { result += "↵\n" }
+            else if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar) {
+                result += String(format: "<U+%04X>", scalar.value)
+            } else { result.unicodeScalars.append(scalar) }
+        }
+        return result
+    }
+
+    func deliver(_ choice: Choice, to current: Target?, send: (String) -> Void) {
+        guard !tooLarge, target == current, choice != .cancel else { return }
+        var value = text
+        if choice == .stripTrailingNewlines {
+            while value.last?.isNewline == true { value.removeLast() }
+        }
+        if !value.isEmpty { send(value) }
+    }
+}
+
 enum DesktopContainerOperation: String, CaseIterable {
     case shell, attach
 
@@ -209,8 +248,8 @@ final class DesktopPTY: @unchecked Sendable {
     private let inputQueue = DispatchQueue(label: "LEOStudio.terminal.input")
 
     func send(_ text: String) {
-        guard !text.isEmpty else { return }
-        let bytes = Data(text.utf8.prefix(64 * 1024))
+        guard !text.isEmpty, text.utf8.count <= DesktopTerminalPaste.byteLimit else { return }
+        let bytes = Data(text.utf8)
         inputQueue.async {
             let fd = self.lock.withLock { self.master < 0 ? -1 : dup(self.master) }
             guard fd >= 0 else { return }

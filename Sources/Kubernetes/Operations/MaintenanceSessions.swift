@@ -35,7 +35,7 @@ struct ForwardPorts: Equatable, Sendable {
 
 struct MaintenanceRecord: Identifiable {
     enum Outcome: Equatable {
-        case submitted, succeeded, inProgress, stopped, attention, failed
+        case submitted, succeeded, inProgress, stopped, skipped, attention, failed
 
         var title: String {
             switch self {
@@ -43,6 +43,7 @@ struct MaintenanceRecord: Identifiable {
             case .succeeded: studioText("成功")
             case .inProgress: studioText("进行中")
             case .stopped: studioText("已停止")
+            case .skipped: studioText("已跳过")
             case .attention: studioText("需要关注")
             case .failed: studioText("失败")
             }

@@ -19,6 +19,9 @@ struct ConsoleTextView: NSViewRepresentable {
     var selectionChanged: ((Selection?) -> Void)? = nil
     var citationID: UUID? = nil
     var citationRanges: [NSRange] = []
+    var logSearchID: UUID? = nil
+    var logHits: [PodLogDisplayBuffer.Hit] = []
+    var focusedHit: NSRange? = nil
     var logPosition: PodLogBufferPosition? = nil
     var restoreScrollOrigin: CGPoint? = nil
     var saveScrollOrigin: ((CGPoint) -> Void)? = nil
@@ -78,7 +81,9 @@ struct ConsoleTextView: NSViewRepresentable {
             if wraps { view.setFrameSize(NSSize(width: scroll.contentSize.width, height: view.frame.height)) }
         }
 
-        let searchChanged = coordinator.search != search
+        let searchChanged = coordinator.search != search || coordinator.logSearchID != logSearchID
+        let focusChanged = coordinator.focusedHit != focusedHit
+        let foundFirstHit = coordinator.focusedHit == nil && focusedHit != nil
         let citationChanged = coordinator.citationID != citationID
         let previous = coordinator.text
         let source = text as NSString
@@ -147,10 +152,14 @@ struct ConsoleTextView: NSViewRepresentable {
             coordinator.colorMode = colorMode
             coordinator.scheme = scheme
         }
-        if changed || searchChanged || coordinator.citationRanges != citationRanges {
-            if !coordinator.search.isEmpty || !search.isEmpty || !coordinator.citationRanges.isEmpty || !citationRanges.isEmpty {
+        if changed || searchChanged || focusChanged || coordinator.citationRanges != citationRanges {
+            if coordinator.logSearchID != nil || logSearchID != nil || !coordinator.search.isEmpty || !search.isEmpty
+                || !coordinator.citationRanges.isEmpty || !citationRanges.isEmpty {
+                if coordinator.nextMatch != nextMatch || focusChanged && !changed { highlightStart = 0 }
                 highlight(search, in: view, from: highlightStart)
             }
+            coordinator.logSearchID = logSearchID
+            coordinator.focusedHit = focusedHit
             coordinator.search = search
             coordinator.citationRanges = citationRanges
         }
@@ -175,9 +184,13 @@ struct ConsoleTextView: NSViewRepresentable {
         } else if coordinator.jump != jump {
             coordinator.jump = jump
             view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
-        } else if searchChanged || coordinator.nextMatch != nextMatch {
+        } else if searchChanged || coordinator.nextMatch != nextMatch || foundFirstHit {
             coordinator.nextMatch = nextMatch
-            coordinator.match = find(search, in: view, from: searchChanged ? 0 : NSMaxRange(coordinator.match))
+            if let focusedHit {
+                view.scrollRangeToVisible(focusedHit)
+            } else {
+                coordinator.match = find(search, in: view, from: searchChanged ? 0 : NSMaxRange(coordinator.match))
+            }
         } else if changed && followsTail {
             view.scrollRangeToVisible(NSRange(location: (text as NSString).length, length: 0))
         }
@@ -280,6 +293,16 @@ struct ConsoleTextView: NSViewRepresentable {
         let source = view.string as NSString
         let start = min(start, source.length)
         layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: start, length: source.length - start))
+        if let focusedHit {
+            let tint = NSColor.selectedContentBackgroundColor.withAlphaComponent(0.26)
+            for hit in logHits where hit.range.location >= start && hit.range.length > 0 {
+                layout.addTemporaryAttribute(.backgroundColor, value: tint, forCharacterRange: hit.range)
+            }
+            if focusedHit.length > 0 {
+                layout.addTemporaryAttribute(.backgroundColor, value: NSColor.systemOrange.withAlphaComponent(0.55),
+                                             forCharacterRange: focusedHit)
+            }
+        }
         if !search.isEmpty {
             var offset = start
             while offset < source.length {
@@ -303,6 +326,8 @@ struct ConsoleTextView: NSViewRepresentable {
         var colorMode = PodLogColorMode.plain
         var scheme: ColorScheme?
         var search = ""
+        var logSearchID: UUID?
+        var focusedHit: NSRange?
         var wraps: Bool?
         var jump = 0
         var nextMatch = 0

@@ -128,6 +128,7 @@ struct DesktopLogView<SessionTabs: View>: View {
         let citationRanges = session.citationRanges
         let outputID = session.outputID
         let citationID = session.citation?.id
+        let active = presentation.index(for: session.matchAnchor)
         let display = shown.isEmpty && filtering ? studioText("没有匹配的日志") : shown
         let position = showingCitation || shown.isEmpty ? nil : filtering ? presentation.filteredPosition : presentation.position
 
@@ -142,16 +143,18 @@ struct DesktopLogView<SessionTabs: View>: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                searchBar(pattern: presentation.pattern, matchCount: presentation.matchCount, hasTerm: !term.isEmpty)
+                searchBar(presentation, active: active, hasTerm: !term.isEmpty)
                 if session.hasClusterAlreadyExists { clusterAlreadyExistsNotice }
                 if showingCitation { citationNotice(found: citationRanges != nil) }
-                ConsoleTextView(text: display,
-                                search: showingCitation || session.regularExpression || session.invertMatches ? "" : session.search,
+                ConsoleTextView(text: display, search: "",
                                 wraps: session.wrap, followsTail: session.followTail,
                                 jump: jump, nextMatch: nextMatch, colorMode: shown.isEmpty ? .plain : colorMode,
                                 scrollIdentifier: "desktopLogConsole",
                                 selectionChanged: { selection = $0 }, citationID: citationID,
                                 citationRanges: citationRanges ?? [],
+                                logSearchID: showingCitation || term.isEmpty ? nil : presentation.searchID,
+                                logHits: showingCitation ? [] : presentation.hits,
+                                focusedHit: showingCitation ? nil : active.map { presentation.hits[$0].range },
                                 logPosition: position,
                                 restoreScrollOrigin: session.consoleOrigin, saveScrollOrigin: { origin in
                     guard session.outputID == outputID, session.citation?.id == citationID else { return }
@@ -203,27 +206,49 @@ struct DesktopLogView<SessionTabs: View>: View {
             .accessibilityIdentifier("desktopJobLogClusterAlreadyExists")
     }
 
-    private func searchBar(pattern: Result<NSRegularExpression, Error>?, matchCount: Int, hasTerm: Bool) -> some View {
+    private func moveMatch(backwards: Bool) {
+        session.navigateMatch(backwards: backwards)
+        nextMatch &+= 1
+    }
+
+    private func searchBar(_ presentation: PodLogDisplayBuffer.Presentation, active: Int?, hasTerm: Bool) -> some View {
         HStack(spacing: 5) {
             TextField(studioText("查找日志"), text: $session.search)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 75)
                 .focused($searchFocused)
-                .onSubmit { nextMatch += 1 }
+                .onSubmit { moveMatch(backwards: NSEvent.modifierFlags.contains(.shift)) }
                 .accessibilityIdentifier("desktopLogSearch")
-            if case .failure(let issue)? = pattern {
+            if case .failure(let issue)? = presentation.pattern {
                 DesktopSessionStatusNotice(title: studioText("无效的正则表达式"), symbol: "exclamationmark.triangle",
                                            tint: palette.warning, detail: issue.localizedDescription)
             } else if hasTerm {
-                DesktopSessionStatusMark(title: studioText("\(matchCount) 行匹配"), tint: palette.reference,
-                                         count: matchCount, compact: true)
+                let count = presentation.hits.count
+                let index = (active ?? -1) + 1
+                Text("\(index)/\(count)").font(.caption.monospacedDigit()).fixedSize()
+                    .accessibilityLabel(studioText("第 \(index) 处，共 \(count) 处"))
+                    .accessibilityIdentifier("desktopLogMatchPosition")
+                    .help(studioText("\(presentation.matchCount) 行匹配"))
+                Button { moveMatch(backwards: true) } label: {
+                    Label(studioText("上一处"), systemImage: "chevron.up").labelStyle(.iconOnly)
+                }
+                .disabled(active == nil).help(studioText("上一处") + " ⇧↩")
+                .accessibilityIdentifier("desktopLogPreviousMatch")
+                Button { moveMatch(backwards: false) } label: {
+                    Label(studioText("下一处"), systemImage: "chevron.down").labelStyle(.iconOnly)
+                }
+                .disabled(active == nil).help(studioText("下一处") + " ↩")
+                .accessibilityIdentifier("desktopLogNextMatch")
             }
             Menu {
-                Toggle(studioText("仅显示匹配行"), isOn: $session.matchingLinesOnly).disabled(!hasTerm)
+                Toggle(studioText("仅显示匹配行"), isOn: $session.matchingLinesOnly)
+                    .disabled(!hasTerm || session.invertMatches)
                 Toggle(studioText("正则表达式"), isOn: $session.regularExpression)
                 Toggle(studioText("反向筛选"), isOn: $session.invertMatches)
             } label: {
-                Label(studioText("查找选项"), systemImage: "line.3.horizontal.decrease").labelStyle(.iconOnly)
+                Label(studioText("查找选项"), systemImage: session.invertMatches ? "line.3.horizontal.decrease.circle.fill"
+                      : session.matchingLinesOnly ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease")
+                    .labelStyle(.iconOnly)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)

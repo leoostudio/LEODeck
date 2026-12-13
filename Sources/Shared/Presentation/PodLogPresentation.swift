@@ -136,19 +136,42 @@ struct PodLogDisplayBuffer {
         }
     }
 
+    struct Hit {
+        // Absolute UTF-16 offset in the unfiltered stream, even after the buffer rolls.
+        let anchor: Int
+        let range: NSRange
+    }
+
     struct Presentation {
         var text = ""
         var filteredText: String?
         var matchingLines: [Int] = []
         var matchCount = 0
+        var hits: [Hit] = []
+        var searchID = UUID()
         var pattern: Result<NSRegularExpression, Error>?
         var position: PodLogBufferPosition?
         var filteredPosition: PodLogBufferPosition?
+
+        func index(for anchor: Int?) -> Int? {
+            guard !hits.isEmpty else { return nil }
+            guard let anchor else { return 0 }
+            var left = 0
+            var right = hits.count
+            while left < right {
+                let middle = (left + right) / 2
+                if hits[middle].anchor < anchor { left = middle + 1 }
+                else { right = middle }
+            }
+            return min(left, hits.count - 1)
+        }
     }
 
     private struct Match {
         let line: Int
         let text: String
+        let offset: Int
+        let ranges: [NSRange]
     }
 
     private struct Record {
@@ -199,33 +222,42 @@ struct PodLogDisplayBuffer {
         }
 
         let filtering = !query.term.isEmpty && (!query.regex || expression != nil)
-            && (query.matchesOnly || query.regex || query.inverted)
+            && (query.matchesOnly || query.inverted)
         var filtered: [String] = []
+        var hits: [Hit] = []
         var matchingLines: [Int] = []
         var matchCount = 0
         var completeLength = 0
         if !query.term.isEmpty {
             var line = 0
-            for record in records {
-                matchCount += record.matches.count
-                if filtering {
-                    for match in record.matches {
+            var recordStart = 0
+            var filteredLength = 0
+            func append(_ matches: [Match]) {
+                matchCount += matches.count
+                for match in matches {
+                    let source = recordStart + match.offset
+                    let shown = filtering ? filteredLength : source
+                    for range in match.ranges {
+                        hits.append(.init(anchor: displayStart + source + range.location,
+                                          range: NSRange(location: shown + range.location, length: range.length)))
+                    }
+                    if filtering {
                         filtered.append(match.text)
                         matchingLines.append(line + match.line)
-                        completeLength += match.text.utf16.count + 1
+                        filteredLength += match.text.utf16.count + 1
                     }
                 }
+            }
+            for record in records {
+                append(record.matches)
+                recordStart = record.displayEnd - displayStart
                 line += record.lineCount
             }
-            let tail = matches(in: partial)
-            matchCount += tail.count
-            if filtering {
-                for match in tail {
-                    filtered.append(match.text)
-                    matchingLines.append(line + match.line)
-                }
-            }
+            completeLength = filteredLength
+            append(matches(in: partial))
         }
+        presentation.hits = hits
+        presentation.searchID = filteredID
         presentation.matchCount = matchCount
         presentation.matchingLines = matchingLines
         presentation.filteredText = filtering ? filtered.joined(separator: "\n") : nil
@@ -300,9 +332,29 @@ struct PodLogDisplayBuffer {
         guard let query, !query.term.isEmpty, !query.regex || expression != nil else { return [] }
         return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated().compactMap { index, line in
             guard !line.isEmpty else { return nil }
-            let match = expression.map { $0.firstMatch(in: String(line), range: NSRange(location: 0, length: line.utf16.count)) != nil }
-                ?? line.localizedStandardContains(query.term)
-            return match != query.inverted ? .init(line: index, text: String(line)) : nil
+            let value = String(line)
+            let whole = NSRange(location: 0, length: value.utf16.count)
+            var ranges: [NSRange] = []
+            if let expression {
+                expression.enumerateMatches(in: value, range: whole) { match, _, stop in
+                    if let match { ranges.append(match.range) }
+                    if query.inverted { stop.pointee = true }
+                }
+            } else {
+                let source = value as NSString
+                var start = 0
+                while start < whole.length {
+                    let range = source.range(of: query.term, options: [.caseInsensitive, .diacriticInsensitive],
+                                             range: NSRange(location: start, length: whole.length - start))
+                    guard range.location != NSNotFound, range.length > 0 else { break }
+                    ranges.append(range)
+                    if query.inverted { break }
+                    start = NSMaxRange(range)
+                }
+            }
+            guard ranges.isEmpty == query.inverted else { return nil }
+            let offset = text.utf16.distance(from: text.utf16.startIndex, to: line.startIndex)
+            return .init(line: index, text: value, offset: offset, ranges: query.inverted ? [whole] : ranges)
         }
     }
 

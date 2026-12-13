@@ -79,11 +79,13 @@ final class StudioSettingsNavigation: ObservableObject {
         case section(StudioSettingsSection, focusKubectl: Bool = false)
         case environment(DesktopContextKey?)
         case aws(String)
+        case menuBarFields
         case close
     }
 
     @Published private(set) var section: StudioSettingsSection = .general
     @Published var kubectlPathFocusRequest: UUID?
+    @Published var menuBarFocusRequest: UUID?
     @Published private(set) var environmentSelection: DesktopContextKey?
     @Published var awsContextName: String?
     @Published var pendingDeparture: Destination?
@@ -133,6 +135,9 @@ final class StudioSettingsNavigation: ObservableObject {
         case .aws(let name):
             awsContextName = name
             section = .aws
+        case .menuBarFields:
+            section = .workbench
+            menuBarFocusRequest = UUID()
         case .close:
             closeWindow()
         }
@@ -180,7 +185,10 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { navigation.canClose() }
 
-    func windowWillClose(_ notification: Notification) { navigation.kubectlPathFocusRequest = nil }
+    func windowWillClose(_ notification: Notification) {
+        navigation.kubectlPathFocusRequest = nil
+        navigation.menuBarFocusRequest = nil
+    }
 }
 
 struct AWSContextProfileOptions: View {
@@ -235,6 +243,7 @@ struct StudioSettingsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(StudioLanguage.defaultsKey) private var language = StudioLanguage.system
     @FocusState private var focusedToolPath: ToolPath?
+    @FocusState private var focusedMenuBarField: MenuBarField?
     @FocusState private var focusedKubeconfigEntry: UUID?
     @State private var awsPath = ""
     @State private var awsDefaultProfile = ""
@@ -347,7 +356,16 @@ struct StudioSettingsView: View {
     @ViewBuilder private func sectionContent(scroll: ScrollViewProxy) -> some View {
         switch navigation.section {
         case .general: generalSection
-        case .workbench: workbenchSection
+        case .workbench:
+            let request = navigation.menuBarFocusRequest
+            workbenchSection.task(id: request) {
+                guard let request, let first = MenuBarField.allCases.first else { return }
+                await Task.yield()
+                guard !Task.isCancelled, navigation.menuBarFocusRequest == request else { return }
+                scroll.scrollTo(first, anchor: .center)
+                focusedMenuBarField = first
+                navigation.menuBarFocusRequest = nil
+            }
         case .tools:
             let request = navigation.kubectlPathFocusRequest
             toolsSection
@@ -540,7 +558,7 @@ struct StudioSettingsView: View {
                     StudioStatusLabel(StudioStatus(title: shortcutIssue, severity: .attention))
                 }
             } footer: {
-                Text(studioText("在工作台中，⌘K 打开「查找资源」。可录制包含 ⌘ 或 ⌃ 的其他组合键。"))
+                Text(studioText("在工作台中，⌘K 打开「查找资源」。可录制包含 ⌘ 或 ⌃ 的其他组合键。终端输入时，⌃ 组合键优先发给终端。"))
             }
         }
         .formStyle(.grouped)
@@ -645,8 +663,10 @@ struct StudioSettingsView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                    .focused($focusedMenuBarField, equals: field)
                     .accessibilityIdentifier("statusField.\(field.rawValue)")
                 }
+                .id(field)
                 .padding(.horizontal, 11)
                 .frame(height: 34)
                 if field != MenuBarField.allCases.last { rule }

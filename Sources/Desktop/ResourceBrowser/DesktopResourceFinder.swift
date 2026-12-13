@@ -24,11 +24,13 @@ struct DesktopResourceFinder: View {
     @State private var pendingSubmit: PendingSubmission?
     @State private var labels: [DesktopResourceSearchInventory.Label] = []
     @State private var editingLabel = false
+    @State private var draftLabels: [DesktopResourceSearchInventory.Label] = []
     @State private var draftKey = ""
     @State private var draftValue = ""
     @State private var highlighted: DesktopResourceReference?
     @State private var openingResource: DetailRequest?
     @State private var openIssue: String?
+    @State private var submittedIncompleteScope = false
     @State private var confirmedEmptyQuery: DesktopResourceSearchHistory.Query?
 
     private struct Request: Equatable {
@@ -119,9 +121,17 @@ struct DesktopResourceFinder: View {
             .union(draftScope?.selection ?? []).filter { !$0.isAggregate }
         return [.all] + named.sorted { $0.title < $1.title }
     }
+    private var allKindsTitle: String {
+        studioText("全部 \(DesktopResourceSearchInventory.supportedKinds.count.formatted()) 种类型")
+    }
+
+    private func displayTitle(_ namespace: DesktopNamespace) -> String {
+        namespace.isAggregate ? DesktopNamespace.configured(namespaces).title : namespace.title
+    }
+
     private var scopeTitle: String {
         let selection = availableSearchScope.selection
-        if selection.count == 1, let namespace = selection.first { return namespace.title }
+        if selection.count == 1, let namespace = selection.first { return displayTitle(namespace) }
         return studioText("\(selection.count) 个命名空间")
     }
     private var currentLoad: Loaded? {
@@ -143,7 +153,7 @@ struct DesktopResourceFinder: View {
     }
     private var showingResults: Bool { !showingHistory && draftScope == nil && !editingLabel }
     private var availableKeys: [String] {
-        let selectedKeys = Set(labels.map(\.key))
+        let selectedKeys = Set((editingLabel ? draftLabels : labels).map(\.key))
         return Set(visibleIndexes.values.flatMap { $0.inventory.labelKeys }).subtracting(selectedKeys).sorted()
     }
 
@@ -219,7 +229,10 @@ struct DesktopResourceFinder: View {
             }
         }
         .task(id: target) { if let target { await loadDetails(target) } }
-        .onChange(of: currentQuery, initial: true) { updateSearch(currentQuery) }
+        .onChange(of: currentQuery, initial: true) {
+            submittedIncompleteScope = false
+            updateSearch(currentQuery)
+        }
         .onChange(of: presentation, initial: true) { _, current in
             confirmedEmptyQuery = current.confirmedEmptyQuery(preserving: confirmedEmptyQuery)
         }
@@ -254,10 +267,8 @@ struct DesktopResourceFinder: View {
             openingResource = nil
             openIssue = nil
         }
+        .onChange(of: confirmed) { if confirmed == scopes.count { submittedIncompleteScope = false } }
         .onChange(of: showingResults) { if !showingResults { pendingSubmit = nil; openingResource = nil } }
-        .onChange(of: draftKey) {
-            if !values.contains(draftValue) { draftValue = values.first ?? "" }
-        }
         .onExitCommand(perform: close)
     }
 
@@ -324,17 +335,23 @@ struct DesktopResourceFinder: View {
         }
     }
 
+    private var kindPicker: some View {
+        Picker(studioText("资源类型"), selection: $kind) {
+            Text(allKindsTitle).tag(nil as DesktopResourceKind?)
+            ForEach(DesktopResourceSearchInventory.supportedKinds) { kind in
+                Text(kind.title).tag(Optional(kind))
+            }
+        }
+        .labelsHidden()
+        .accessibilityIdentifier("desktopResourceFinderKind")
+    }
+
     private var controls: some View {
         HStack(spacing: 8) {
-            Picker(studioText("资源类型"), selection: $kind) {
-                Text(studioText("全部类型")).tag(nil as DesktopResourceKind?)
-                ForEach(DesktopResourceSearchInventory.supportedKinds) { kind in
-                    Text(kind.title).tag(Optional(kind))
-                }
+            ViewThatFits(in: .horizontal) {
+                kindPicker.pickerStyle(.segmented).fixedSize()
+                kindPicker.pickerStyle(.menu).frame(maxWidth: 151)
             }
-            .labelsHidden()
-            .frame(maxWidth: 135)
-            .accessibilityIdentifier("desktopResourceFinderKind")
             Button {
                 showingHistory = false
                 editingLabel = false
@@ -354,9 +371,10 @@ struct DesktopResourceFinder: View {
             }
             .buttonStyle(.bordered)
             .tint(draftScope != nil ? palette.reference : nil)
+            .layoutPriority(1)
             .accessibilityLabel(studioText("搜索范围"))
             .accessibilityValue(scopeTitle)
-            .help(availableSearchScope.namespaces.map(\.title).joined(separator: ", "))
+            .help(request.namespaces.map(\.title).joined(separator: ", "))
             .accessibilityIdentifier("desktopResourceFinderScope")
             Button(action: editLabel) {
                 HStack(spacing: 5) {
@@ -435,8 +453,8 @@ struct DesktopResourceFinder: View {
     private func historyRow(_ query: DesktopResourceSearchHistory.Query) -> some View {
         let labelTitles = query.labels.map(\.title).joined(separator: ", ")
         let title = query.name.isEmpty ? labelTitles : query.name
-        let namespaces = query.scope.namespaces.map(\.title).joined(separator: ", ")
-        let metadata = [query.kind?.title ?? studioText("全部类型"), namespaces, query.name.isEmpty ? "" : labelTitles]
+        let namespaces = query.scope.available(configuredNamespaces: self.namespaces, fallback: workspaceNamespace).namespaces.map(displayTitle).joined(separator: ", ")
+        let metadata = [query.kind?.title ?? allKindsTitle, namespaces, query.name.isEmpty ? "" : labelTitles]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         return Button { restore(query) } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -466,13 +484,13 @@ struct DesktopResourceFinder: View {
                         Toggle(isOn: Binding(get: { draftScope?.selection.contains(namespace) == true }, set: { selected in
                             draftScope?.set(namespace, selected: selected)
                         })) {
-                            DesktopScopeLabel(title: namespace.title, appearance: appearance, defaultIcon: .grid)
+                            DesktopScopeLabel(title: displayTitle(namespace), appearance: appearance, defaultIcon: .grid)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                         .toggleStyle(.checkbox)
                         .disabled(namespace.isAggregate && namespaces.isEmpty)
                         .tint(palette.reference)
-                        .help(namespace.title)
+                        .help(displayTitle(namespace))
                         .accessibilityIdentifier("desktopResourceFinderNamespace-" + namespace.title)
                         .frame(minHeight: labelRowHeight)
                     }
@@ -537,9 +555,9 @@ struct DesktopResourceFinder: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    ForEach(labels, id: \.key) { label in
+                    ForEach(draftLabels, id: \.key) { label in
                         Button {
-                            labels.removeAll { $0.key == label.key }
+                            draftLabels.removeAll { $0.key == label.key }
                             if draftKey.isEmpty, let first = availableKeys.first { draftKey = first }
                         } label: {
                             Label(label.title, systemImage: "xmark.circle.fill")
@@ -555,20 +573,33 @@ struct DesktopResourceFinder: View {
             HStack {
                 Spacer()
                 Button(studioText("取消"), action: closeLabelEditor)
-                if !availableKeys.isEmpty {
-                    Button(studioText("应用")) {
-                        guard availableKeys.contains(draftKey), values.contains(draftValue) else { return }
-                        labels.append(.init(key: draftKey, value: draftValue))
-                        closeLabelEditor()
-                    }
-                    .disabled(!values.contains(draftValue))
-                    .accessibilityIdentifier("desktopResourceFinderApplyLabel")
+                let canAdd = availableKeys.contains(draftKey) && values.contains(draftValue)
+                if !labels.isEmpty || !draftLabels.isEmpty {
+                    Button(studioText("添加标签")) {
+                        draftLabels.append(.init(key: draftKey, value: draftValue))
+                        draftKey = availableKeys.first ?? ""
+                    }.disabled(!canAdd)
                 }
+                Button(studioText("应用")) {
+                    if labels.isEmpty, draftLabels.isEmpty, canAdd {
+                        draftLabels.append(.init(key: draftKey, value: draftValue))
+                    }
+                    labels = draftLabels
+                    closeLabelEditor()
+                }
+                .disabled(draftLabels == labels && (!labels.isEmpty || !canAdd))
+                .accessibilityIdentifier("desktopResourceFinderApplyLabel")
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .controlSize(.small)
+        .onChange(of: availableKeys) {
+            if editingLabel, !availableKeys.contains(draftKey) { draftKey = availableKeys.first ?? "" }
+        }
+        .onChange(of: values) {
+            if !values.contains(draftValue) { draftValue = values.first ?? "" }
+        }
     }
 
     private func resultContent(_ matches: SearchMatches?, active: DesktopResourceRow?, presentation: DesktopFinderResultPresentation,
@@ -612,17 +643,26 @@ struct DesktopResourceFinder: View {
                                 Text(studioText("输入资源名称或添加标签。")).foregroundStyle(.secondary).padding(.horizontal, 6)
                             } else if groups.isEmpty {
                                 if canReportCount {
-                                    Text(studioText("没有符合筛选的资源")).foregroundStyle(.secondary).padding(.horizontal, 6)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(studioText("没有符合筛选的资源"))
+                                        Text(request.kinds.map(\.title).joined(separator: " · "))
+                                        Text(request.namespaces.map(\.title).joined(separator: ", "))
+                                        Button(studioText("调整命名空间…")) {
+                                            namespaceEntry = ""
+                                            draftScope = availableSearchScope
+                                        }.buttonStyle(.link)
+                                    }
+                                    .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 6)
                                 }
                             } else {
                                 if let exactMatchCount = matches?.selection.exactMatchCount, exactMatchCount > 1 {
-                                    Text(studioText("找到 \(exactMatchCount.formatted()) 个同名资源。请查看资源类型和命名空间。"))
+                                    Text(studioText("找到 \(exactMatchCount.formatted()) 个同名资源。请用方向键选择或点按目标。"))
                                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
                                         .accessibilityIdentifier("desktopResourceFinderSameNameResults")
                                 }
                                 ForEach(groups) { group in
                                     if kind == nil {
-                                        sectionTitle(group.kind.title)
+                                        sectionTitle(group.exact ? studioText("完全匹配") + " · " + group.kind.title : group.kind.title)
                                             .padding(.horizontal, 6)
                                             .frame(minHeight: groupHeadingHeight, alignment: .leading)
                                     }
@@ -638,13 +678,17 @@ struct DesktopResourceFinder: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .accessibilityIdentifier("desktopResourceFinderResults")
-                .onChange(of: highlighted) { if let highlighted { scroll.scrollTo(highlighted) } }
+                .onChange(of: active?.reference, initial: true) { _, target in
+                    if let target { scroll.scrollTo(target) }
+                }
             }
             if openingResource != nil {
                 ProgressView(studioText("正在打开资源…")).controlSize(.small)
                     .padding(.horizontal, 14).padding(.bottom, 7)
             } else if let openIssue {
                 issueLabel(openIssue, lineLimit: 2).help(openIssue)
+            } else if submittedIncompleteScope && confirmed < total {
+                issueLabel(studioText("部分范围尚未核实。请用方向键选择或点按结果。"), lineLimit: 2)
                     .padding(.horizontal, 14).padding(.bottom, 7)
             }
         }
@@ -692,6 +736,7 @@ struct DesktopResourceFinder: View {
         guard !editingLabel else { closeLabelEditor(); return }
         showingHistory = false
         draftScope = nil
+        draftLabels = labels
         draftKey = availableKeys.first ?? ""
         draftValue = values.first ?? ""
         editingLabel = true
@@ -699,12 +744,17 @@ struct DesktopResourceFinder: View {
 
     private func closeLabelEditor() {
         editingLabel = false
+        draftLabels = []
         nameFocused = true
     }
 
     private func move(_ offset: Int) -> KeyPress.Result {
         guard showingResults, let results = authorizedMatches(for: currentQuery, indexes: visibleIndexes),
               let active = results.active(highlighted: highlighted), let index = results.positions[active.reference] else { return .ignored }
+        pendingSubmit = nil
+        openingResource = nil
+        openIssue = nil
+        submittedIncompleteScope = false
         highlighted = results.rows[min(max(index + offset, 0), results.rows.count - 1)].reference
         return .handled
     }
@@ -715,9 +765,9 @@ struct DesktopResourceFinder: View {
         let query = currentQuery
         let indexes = visibleIndexes
         let current = authorizedMatches(for: query, indexes: indexes)
-        if let row = current?.active(highlighted: highlighted) {
+        if let current, current.request == searchRequest(for: query, indexes: indexes) {
             pendingSubmit = nil
-            open(row)
+            submitSelection(in: current)
             return .handled
         }
         if let search = searchRequest(for: query, indexes: indexes), current?.request != search {
@@ -725,6 +775,23 @@ struct DesktopResourceFinder: View {
             return .handled
         }
         return .ignored
+    }
+
+    private func submitSelection(in results: SearchMatches) {
+        guard let row = results.active(highlighted: highlighted) else { return }
+        // A prefix from an early scope must not win over a later exact match.
+        // Keep partial results usable through an explicit click or arrow-key choice.
+        if highlighted != row.reference,
+           currentLoad?.coverage.covers(request.inventoryScopes, access: workspace.inventoryAccess) != true {
+            submittedIncompleteScope = true
+            return
+        }
+        if results.selection.exactMatchCount > 1, highlighted != row.reference {
+            highlighted = row.reference
+            openIssue = studioText("同名资源，请用方向键选择或再次按回车确认高亮项。")
+            return
+        }
+        open(row)
     }
 
     private func close() {
@@ -775,11 +842,13 @@ struct DesktopResourceFinder: View {
     }
 
     private func open(_ row: DesktopResourceRow) {
-        guard openingResource == nil, request.kinds.contains(row.reference.kind) else { return }
+        guard openingResource?.resource != row.reference, request.kinds.contains(row.reference.kind) else { return }
         let namespace = DesktopNamespace.named(row.namespace)
         guard request.namespaces.contains(namespace) else { return }
         let scope = DesktopInventoryAccess.Scope.list(row.reference.kind, namespace: namespace)
         guard let part = currentLoad?.coverage.parts[scope], part.isVisible(in: scope, access: workspace.inventoryAccess) else { return }
+        pendingSubmit = nil
+        highlighted = row.reference
         openIssue = nil
         openingResource = .init(resource: row.reference, query: currentQuery, inventoryRequest: request,
                                 access: .init(scope: scope, ticket: part.ticket))
@@ -879,7 +948,7 @@ struct DesktopResourceFinder: View {
 
     private func match(_ request: SearchRequest, indexes: [DesktopInventoryAccess.Scope: InventoryIndex]) async {
         let worker = Task.detached(priority: .userInitiated) {
-            let groups = DesktopResourceSearchInventory.groups(in: indexes.values.map(\.inventory),
+            let groups = DesktopResourceSearchInventory.rankedGroups(in: indexes.values.map(\.inventory),
                                                                name: request.query.name, labels: request.query.labels)
             let rows = groups.flatMap(\.rows)
             let positions = Dictionary(rows.enumerated().map { ($0.element.reference, $0.offset) }, uniquingKeysWith: { first, _ in first })
@@ -892,8 +961,9 @@ struct DesktopResourceFinder: View {
         matched = result
         if let pendingSubmit, pendingSubmit.query == request.query {
             self.pendingSubmit = nil
-            if showingResults, pendingSubmit.tickets.allSatisfy({ indexes[$0.key]?.ticket == $0.value }),
-               let row = result.active(highlighted: highlighted) { open(row) }
+            if showingResults, pendingSubmit.tickets.allSatisfy({ indexes[$0.key]?.ticket == $0.value }) {
+                submitSelection(in: result)
+            }
         }
     }
 

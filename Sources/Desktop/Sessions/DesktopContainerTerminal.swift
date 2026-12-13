@@ -301,7 +301,7 @@ private struct DesktopContainerConsole: View {
         VStack(alignment: .leading, spacing: 6) {
             let status = session.presentationStatus
             DesktopTerminalSurface(display: session.display, running: session.running, interactive: session.interactive,
-                                   isVisible: isVisible, send: session.send, resize: session.resize, scope: scope,
+                                   isVisible: isVisible, target: { session.inputTarget }, send: session.send, resize: session.resize, scope: scope,
                                    endedHint: session.failed ? nil : status.title)
             if session.failed {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -372,7 +372,7 @@ private struct DesktopLocalTerminalConsole: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             DesktopTerminalSurface(display: session.display, running: session.running && !session.stopping,
-                                   interactive: true, isVisible: isVisible, send: session.send, resize: session.resize,
+                                   interactive: true, isVisible: isVisible, target: { session.inputTarget }, send: session.send, resize: session.resize,
                                    showsInputHint: false)
             footer
             if revealedIssue == .localTerminal {
@@ -532,6 +532,7 @@ private struct DesktopTerminalSurface: View {
     let running: Bool
     let interactive: Bool
     let isVisible: Bool
+    let target: () -> DesktopTerminalPaste.Target?
     let send: (String) -> Void
     let resize: (Int, Int) -> Void
     var scope: String? = nil
@@ -555,7 +556,7 @@ private struct DesktopTerminalSurface: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             DesktopTTYView(display: display, acceptsInput: acceptsInput, autoFocus: isVisible && acceptsInput,
-                           help: inputHint, send: send, focusChanged: { inputFocused = $0 })
+                           help: inputHint, target: target, send: send, focusChanged: { inputFocused = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(.rect(cornerRadius: 6))
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
@@ -605,6 +606,7 @@ private struct DesktopTTYView: NSViewRepresentable {
     let acceptsInput: Bool
     let autoFocus: Bool
     let help: String?
+    let target: () -> DesktopTerminalPaste.Target?
     let send: (String) -> Void
     let focusChanged: (Bool) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -616,6 +618,7 @@ private struct DesktopTTYView: NSViewRepresentable {
     func updateNSView(_ view: TerminalScrollView, context: Context) {
         let terminal = view.terminal
         terminal.send = acceptsInput ? send : nil
+        terminal.pasteTarget = autoFocus ? target : nil
         terminal.focusChanged = focusChanged
         terminal.setAccessibilityHelp(help)
         terminal.setAutoFocus(autoFocus)
@@ -650,6 +653,44 @@ private final class TerminalScrollView: NSScrollView {
 
 }
 
+@MainActor
+enum DesktopTerminalInteraction {
+    static func takesControlKey(_ responder: NSResponder?) -> Bool {
+        (responder as? TerminalTextView)?.send != nil
+    }
+
+    static func confirmClose(_ sessions: [String], quitting: Bool) -> Bool {
+        guard !sessions.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = quitting ? studioText("退出并断开 \(sessions.count) 个终端会话？")
+            : studioText("关闭窗口并断开 \(sessions.count) 个终端会话？")
+        alert.informativeText = studioText("正在运行的命令可能中断，窗口中的终端输出将被清除。")
+        alert.accessoryView = preview(sessions.joined(separator: "\n"), label: studioText("活跃终端会话"))
+        alert.addButton(withTitle: studioText("取消"))
+        alert.addButton(withTitle: quitting ? studioText("退出 \(DeckBrand.name)") : studioText("关闭窗口"))
+            .hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    static func preview(_ text: String, label: String) -> NSScrollView {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: 120))
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        let content = NSTextView(frame: scroll.contentView.bounds)
+        content.autoresizingMask = [.width]
+        content.isVerticallyResizable = true
+        content.isEditable = false
+        content.isRichText = false
+        content.textContainerInset = NSSize(width: 5, height: 5)
+        content.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        content.string = text
+        content.setAccessibilityLabel(label)
+        scroll.documentView = content
+        return scroll
+    }
+}
+
 private final class TerminalTextView: NSTextView {
     private static let regularFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private static let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
@@ -660,6 +701,7 @@ private final class TerminalTextView: NSTextView {
     private var rendered: DesktopTerminalScreen.Display?
     private var renderedInDarkMode = false
     var send: ((String) -> Void)?
+    var pasteTarget: (() -> DesktopTerminalPaste.Target?)?
     var focusChanged: ((Bool) -> Void)?
     var cursor: DesktopTerminalScreen.Cursor? {
         didSet { if cursor != oldValue { needsDisplay = true } }
@@ -806,7 +848,7 @@ private final class TerminalTextView: NSTextView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if send != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        if hasInputFocus, send != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
            event.charactersIgnoringModifiers == "v" {
             paste(nil)
             return true
@@ -820,7 +862,38 @@ private final class TerminalTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        if let text = NSPasteboard.general.string(forType: .string) { send?(text) }
+        guard hasInputFocus, let window, window.attachedSheet == nil,
+              let send, let target = pasteTarget?(), let text = NSPasteboard.general.string(forType: .string) else { return }
+        let paste = DesktopTerminalPaste(text: text, target: target)
+        let alert = NSAlert()
+        if paste.tooLarge {
+            alert.messageText = studioText("粘贴内容超过 64 KiB")
+            alert.informativeText = studioText("内容共 \(text.utf8.count.formatted()) 字节。未向终端发送任何内容，请缩短后重试。")
+            alert.beginSheetModal(for: window)
+            return
+        }
+        guard paste.needsReview else {
+            paste.deliver(.original, to: target, send: send)
+            return
+        }
+        alert.alertStyle = .warning
+        alert.messageText = studioText("向终端粘贴 \(paste.lineCount) 行内容？")
+        let ending = paste.hasTrailingNewline ? studioText("末尾含换行。") : ""
+        alert.informativeText = target.title + "\n" + ending + studioText("换行或控制字符可能立即执行命令。")
+        alert.accessoryView = DesktopTerminalInteraction.preview(paste.preview, label: studioText("粘贴预览"))
+        alert.addButton(withTitle: studioText("取消"))
+        if paste.hasTrailingNewline { alert.addButton(withTitle: studioText("去掉末尾换行并粘贴")) }
+        alert.addButton(withTitle: studioText("原样粘贴")).hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self, weak window] response in
+            guard let self, let window, self.window === window, !isHiddenOrHasHiddenAncestor, let send = self.send else { return }
+            let choice: DesktopTerminalPaste.Choice
+            switch response {
+            case .alertSecondButtonReturn: choice = paste.hasTrailingNewline ? .stripTrailingNewlines : .original
+            case .alertThirdButtonReturn where paste.hasTrailingNewline: choice = .original
+            default: choice = .cancel
+            }
+            paste.deliver(choice, to: pasteTarget?(), send: send)
+        }
     }
 
     override func keyDown(with event: NSEvent) {

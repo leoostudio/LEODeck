@@ -148,6 +148,11 @@ elif command == "get":
     resource_type = operand.split("/", 1)[0].split(".", 1)[0]
     if resource_type == "namespaces" and "/" not in operand:
         print("qa\nother")
+    elif resource_type == "jobs" and "/" in operand:
+        created = state.get(key("Job/" + operand.split("/", 1)[1]))
+        if not created:
+            fail("Error from server (NotFound): Job not found")
+        emit(created)
     elif resource_type in groups:
         kind = groups[resource_type]
         scope = namespace if kind in ("Node", "Namespace") else namespace or "qa"
@@ -259,6 +264,19 @@ elif command == "create":
     assert payload["metadata"]["name"].startswith("worker-manual-")
     assert payload["metadata"]["ownerReferences"][0]["uid"] == uid("CronJob")
     assert payload["spec"] == object_for("CronJob")["spec"]["jobTemplate"]["spec"]
+    reply = state.get("job_reply")
+    if reply == "denied":
+        fail("Error from server (Forbidden): admission webhook rejected the request: unexpected EOF")
+    name = payload["metadata"]["name"]
+    if key("Job/" + name) in state:
+        fail("Error from server (AlreadyExists): Job already exists")
+    payload["metadata"].update({"uid": "created-" + name, "resourceVersion": "1"})
+    state[key("Job/" + name)] = payload
+    save_state()
+    if reply in ("unexpected EOF", "connection reset by peer"):
+        fail("error: POST /jobs: " + reply)
+    if reply == "missing-uid":
+        del payload["metadata"]["uid"]
     emit(payload)
 else:
     fail("unhandled fixture command")

@@ -83,6 +83,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         else { window.contentViewController = content }
         let visibilityChanges: [AnyPublisher<Void, Never>] = [
             workspace.$showingSidebar.map { _ in () }.eraseToAnyPublisher(),
+            workspace.$prefersSidebarLabels.map { _ in () }.eraseToAnyPublisher(),
             workspace.$connection.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingInspector.map { _ in () }.eraseToAnyPublisher(),
             workspace.$showingAssistant.map { _ in () }.eraseToAnyPublisher(),
@@ -265,6 +266,11 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         updateResourceFinderGeometry()
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        StudioEditorSession.confirmDiscard(count: workspace.editorSession.hasDraft ? 1 : 0, quitting: false)
+            && DesktopTerminalInteraction.confirmClose(workspace.runningTerminalTitles, quitting: false)
+    }
+
     func windowWillClose(_ notification: Notification) {
         assistantToolbarUpdates?.cancel()
         if let inputMonitor {
@@ -293,6 +299,10 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
         // Finder and the resource table now share a window. Let Finder consume its own input.
         guard finderOverlay == nil else { return false }
+        if event.modifierFlags.contains(.control), DesktopTerminalInteraction.takesControlKey(window.firstResponder) {
+            doubleShift.reset()
+            return false
+        }
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             handleResourceClick(event)
@@ -601,6 +611,7 @@ private final class DesktopSplitLayout {
     private let resourceHost: NSViewController
     private weak var workspace: DesktopWorkspace?
     private var widthUpdates: AnyCancellable?
+    private var sidebarWidth: NSLayoutConstraint?
     private var sessionHeight: CGFloat = 285
     private var preferredInspectorWidths: [DesktopInspectorSplitView.WidthMode: CGFloat] = [:]
     private var centerWidth: CGFloat = 0
@@ -611,7 +622,7 @@ private final class DesktopSplitLayout {
         self.workspace = workspace
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openToolsSettings: openToolsSettings))
+                                                       openToolsSettings: openToolsSettings), protecting: workspace.editorSession)
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
         let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
                                                        maintenance: workspace.maintenance, openAISettings: openAISettings))
@@ -623,6 +634,8 @@ private final class DesktopSplitLayout {
         sidebar.minimumThickness = DesktopResourceSidebar.width
         sidebar.maximumThickness = DesktopResourceSidebar.width
         sidebar.canCollapse = true
+        sidebarWidth = sidebarHost.view.widthAnchor.constraint(equalToConstant: DesktopResourceSidebar.expandedWidth)
+        sidebarWidth?.priority = .init(rawValue: 489)
         sidebar.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
 
         inspector = NSSplitViewItem(inspectorWithViewController: inspectorHost)
@@ -753,20 +766,39 @@ private final class DesktopSplitLayout {
     }
 
     private func updateSidebar(visible: Bool) {
-        guard visible == sidebar.isCollapsed else { return }
         let split = controller.splitView
-        let remainingWidth = split.bounds.width - (visible ? DesktopResourceSidebar.width + split.dividerThickness : 0)
+        let width = workspace?.showsSidebarLabels == true ? DesktopResourceSidebar.expandedWidth : DesktopResourceSidebar.width
+        let resizing = sidebar.maximumThickness != width
+        guard visible == sidebar.isCollapsed || resizing else { return }
+        // Leave the icon rail as the hard minimum so a jump from a wide window
+        // to the minimum size can shrink before the inspector has collapsed.
+        if resizing { sidebar.maximumThickness = width }
+        sidebarWidth?.isActive = visible && width == DesktopResourceSidebar.expandedWidth
+        let remainingWidth = split.bounds.width - (visible ? width + split.dividerThickness : 0)
         if remainingWidth > 0 && remainingWidth < activeCompactThreshold {
             updateCompactMode(remainingWidth)
             set(inspector, collapsed: true)
         }
         set(sidebar, collapsed: !visible)
         split.layoutSubtreeIfNeeded()
+        if visible, split.bounds.width >= width, abs(split.arrangedSubviews[0].bounds.width - width) > 0.5 {
+            split.setPosition(width, ofDividerAt: 0)
+            split.layoutSubtreeIfNeeded()
+        }
         updateWidth(split.arrangedSubviews[1].bounds.width, forceLayout: true)
     }
 
     private func updateWidth(_ width: CGFloat, forceLayout: Bool = false) {
-        guard width > 0, forceLayout || width != centerWidth else { return }
+        guard width > 0 else { return }
+        if let workspace {
+            let hasRoom = controller.splitView.bounds.width >= 1000
+            if workspace.sidebarHasRoom != hasRoom {
+                workspace.sidebarHasRoom = hasRoom
+                updateSidebar(visible: workspace.showingSidebar)
+                if workspace.prefersSidebarLabels { return }
+            }
+        }
+        guard forceLayout || width != centerWidth else { return }
         centerWidth = width
         workspace?.updateSessionLayout(width: width)
         updateCompactMode(width)
@@ -831,8 +863,8 @@ private final class DesktopSplitLayout {
         if item.isCollapsed != collapsed { item.isCollapsed = collapsed }
     }
 
-    private static func host<V: View>(_ view: V) -> NSViewController {
-        let host = NSHostingController(rootView: view.studioLocalized())
+    private static func host<V: View>(_ view: V, protecting editor: StudioEditorSession = .init()) -> NSViewController {
+        let host = NSHostingController(rootView: view.studioLocalized(protecting: editor))
         host.sizingOptions = []
         return host
     }
@@ -871,7 +903,7 @@ private final class DesktopInspectorSplitView: NSSplitView {
 
         func defaultWidth(available: CGFloat) -> CGFloat {
             switch self {
-            case .standard: maximumWidth(available: available)
+            case .standard: min(620, max(minimumWidth, floor(available * 0.51)))
             case .configuration: floor(available / 2)
             case .catalog: DesktopCatalogInspectorLayout.defaultDockWidth(in: available)
             }
@@ -1077,6 +1109,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         case manageContext
         case refresh
         case namespace(DesktopNamespace)
+        case temporaryNamespace
         case useEnvironmentDefaultNamespace
         case manageEnvironment
     }
@@ -1085,6 +1118,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
     private let workbench: WorkbenchModel
     private let openEnvironmentSettings: (DesktopContextKey?) -> Void
     private let scopeEditor = NSPopover()
+    private let namespaceEditor = NSPopover()
     private var editingContext: DesktopContextKey?
     private var updates: AnyCancellable?
 
@@ -1108,6 +1142,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         configureMenuButton(contextButton, label: "Context", id: "desktopContext", action: #selector(showContexts))
         configureMenuButton(namespaceButton, label: "Namespace", id: "desktopNamespace", action: #selector(showNamespaces))
         scopeEditor.behavior = .transient
+        namespaceEditor.behavior = .transient
 
         updatePresentation()
         setFrameSize(intrinsicContentSize)
@@ -1133,7 +1168,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             ?? DesktopScopeAppearance()
         let hasNamespaces = !workspace.configuredNamespaces.isEmpty
         let namespaceAppearance = workspace.connection.map {
-            workbench.preferences.namespaceAppearance(for: hasNamespaces ? workspace.namespace.name : nil, in: $0.environmentScope)
+            workbench.preferences.namespaceAppearance(for: workspace.namespace.name, in: $0.environmentScope)
         } ?? contextAppearance
         let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label }
         let contextPrompt = studioText("选择 Context")
@@ -1145,6 +1180,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             scopeEditor.performClose(nil)
         }
 
+        if namespaceEditor.isShown, hasNamespaces || workspace.connection == nil { namespaceEditor.performClose(nil) }
         namespaceButton.isEnabled = context != nil
         let current = currentNamespacePresentation
         let namespaceHelp: String
@@ -1155,17 +1191,14 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         } else if workspace.isShowingPulse, workspace.namespace.isAggregate {
             namespaceValue = studioText("选择一个命名空间")
             namespaceHelp = namespaceValue
-        } else if workspace.isShowingPulse, let namespace = workspace.namespace.name {
-            namespaceValue = current.alias ?? namespace
-            namespaceHelp = current.help
-        } else if !hasNamespaces {
-            namespaceValue = studioText("配置命名空间…")
-            namespaceHelp = studioText("请在设置 → 环境中添加命名空间。")
+        } else if !hasNamespaces, let name = workspace.namespace.name {
+            namespaceValue = studioText("\(name) · 临时")
+            namespaceHelp = current.help + "\n" + studioText("此命名空间尚未添加到环境设置。")
         } else {
-            namespaceValue = current.alias ?? current.name
+            namespaceValue = current.title
             namespaceHelp = current.help
         }
-        namespaceButton.present(value: namespaceValue, help: namespaceHelp, appearance: namespaceAppearance, placeholder: !hasNamespaces)
+        namespaceButton.present(value: namespaceValue, help: namespaceHelp, appearance: namespaceAppearance, placeholder: context == nil)
         updateSize(from: previousSize)
         needsLayout = true
     }
@@ -1187,6 +1220,17 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         menu.addItem(menuItem(studioText("在设置中管理环境…"), action: .manageEnvironment))
         menu.addItem(menuItem(studioText("重新检测 kubeconfig"), action: .refresh))
         contextButton.show(menu)
+    }
+
+    private func showNamespaceEditor() {
+        guard namespaceButton.window != nil, let connection = workspace.connection,
+              workspace.configuredNamespaces.isEmpty else { return }
+        let editor = DesktopTemporaryNamespaceEditor(workspace: workspace, workbench: workbench,
+            connection: connection, name: workspace.namespace.name ?? "") { [weak self] in
+                self?.namespaceEditor.performClose(nil)
+            }
+        namespaceEditor.contentViewController = NSHostingController(rootView: editor.studioLocalized())
+        namespaceEditor.show(relativeTo: namespaceButton.bounds, of: namespaceButton, preferredEdge: .minY)
     }
 
     private func showContextEditor() {
@@ -1216,9 +1260,11 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         let configured = workspace.configuredNamespaces
         let canSwitch = workspace.connection != nil && !configured.isEmpty
         if configured.isEmpty {
-            let hint = NSMenuItem(title: studioText("请在设置 → 环境中添加命名空间。"), action: nil, keyEquivalent: "")
-            hint.isEnabled = false
-            menu.addItem(hint)
+            menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
+            let temporary = menuItem(studioText("切换临时命名空间…"), action: .temporaryNamespace)
+            temporary.isEnabled = workspace.connection != nil
+            temporary.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
+            menu.addItem(temporary)
         } else {
             menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
             let preferred = preferences.workspaceNamespace(for: context, scope: scope, configuredNamespaces: configured).name
@@ -1230,8 +1276,8 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             menu.addItem(reset)
             menu.addItem(.separator())
         }
-        if !workspace.isShowingPulse {
-            let all = menuItem(DesktopNamespace.all.title, action: .namespace(.all), checked: workspace.namespace.isAggregate)
+        if !workspace.isShowingPulse, !configured.isEmpty {
+            let all = menuItem(DesktopNamespace.configured(configured).title, action: .namespace(.all), checked: workspace.namespace.isAggregate)
             all.isEnabled = canSwitch
             applyNamespaceAppearance(to: all, name: nil, in: scope,
                                      detail: studioText("仅查询在设置中保存的命名空间。"))
@@ -1287,6 +1333,8 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             workspace.synchronize(with: workbench)
             guard !workspace.isShowingPulse || namespace.name != nil else { return }
             workspace.setNamespace(namespace)
+        case .temporaryNamespace:
+            DispatchQueue.main.async { [weak self] in self?.showNamespaceEditor() }
         case .useEnvironmentDefaultNamespace:
             workspace.synchronize(with: workbench)
             workspace.useEnvironmentDefaultNamespace(workbench: workbench)
@@ -1294,6 +1342,91 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             let scope = selectedContext.map(workbench.contextScope(for:))
             DispatchQueue.main.async { [weak self] in self?.openEnvironmentSettings(scope) }
         }
+    }
+}
+
+private struct DesktopTemporaryNamespaceEditor: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    let connection: DesktopConnection
+    @State var name: String
+    let close: () -> Void
+    @State private var options: [String] = []
+    @State private var reading = false
+    @State private var save = false
+    @State private var issue: String?
+    @FocusState private var focused: Bool
+
+    private var current: Bool {
+        workspace.connection == connection && workspace.configuredNamespaces.isEmpty
+            && workbench.connection(for: connection.context) == connection
+            && workbench.preferences.configuredNamespaces(in: connection.environmentScope).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(connection.context.name).font(.headline).lineLimit(2).truncationMode(.middle)
+            HStack {
+                TextField(studioText("命名空间名称"), text: $name)
+                    .focused($focused).textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("desktopTemporaryNamespace")
+                    .onSubmit(apply)
+                if reading {
+                    ProgressView().controlSize(.small)
+                } else if options.isEmpty {
+                    Button(studioText("读取 Namespace…")) { reading = true }
+                } else {
+                    Menu(studioText("选择 Namespace…")) {
+                        ForEach(options, id: \.self) { value in Button(value) { name = value } }
+                    }.fixedSize()
+                }
+            }
+            if let issue { Text(issue).font(.callout).foregroundStyle(.secondary) }
+            if !name.isEmpty, !DesktopWorkspace.validNamespace(name.trimmed) {
+                Text(studioText("请输入有效的 Namespace。")).font(.callout).foregroundStyle(.orange)
+            }
+            Toggle(studioText("添加到环境设置"), isOn: $save)
+            Text(studioText(save ? "保存后，工作台将仅在已配置的命名空间之间切换。"
+                                  : "只切换当前窗口，不修改环境设置。"))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(studioText("取消"), action: close).keyboardShortcut(.cancelAction)
+                Button(studioText(save ? "保存并切换" : "切换"), action: apply)
+                    .keyboardShortcut(.defaultAction).disabled(!current || !DesktopWorkspace.validNamespace(name.trimmed))
+            }
+        }
+        .padding().frame(width: 365)
+        .onAppear { focused = true }
+        .onChange(of: current) { if !current { close() } }
+        .task(id: reading) {
+            guard reading, current else { return }
+            issue = nil
+            do {
+                let result = try await DesktopResourceReader.namespaces(in: connection)
+                guard !Task.isCancelled, current else { return }
+                options = Set(result).sorted()
+                if options.isEmpty { issue = studioText("没有列出 Namespace，可手动填写名称。") }
+            } catch {
+                guard !Task.isCancelled, current else { return }
+                issue = studioText("无法列出 Namespace，可手动填写已知名称。")
+            }
+            reading = false
+        }
+    }
+
+    private func apply() {
+        let value = name.trimmed
+        guard current, DesktopWorkspace.validNamespace(value) else { return }
+        if save {
+            guard workbench.saveContextSettings(displayName: nil, readOnly: nil,
+                namespaceChanges: [value: .init(includeInSettings: true)], for: connection.environmentScope) else {
+                issue = workbench.storageIssue ?? studioText("保存失败")
+                return
+            }
+            workspace.synchronize(with: workbench)
+        }
+        if workspace.setNamespace(.named(value)) { close() }
     }
 }
 

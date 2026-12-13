@@ -107,6 +107,15 @@ extension MaintenanceSmoke {
         let merged = DesktopResourceSearchInventory.groups(in: parts, name: " API ", labels: []).flatMap(\.rows)
         check(merged.map(\.reference) == [pod, devDeployment, prodDeployment, partialDeployment, service].map(\.reference),
               "progressively indexed namespaces retain type order and exact-name ordering across parts")
+        let ranked = DesktopResourceSearchInventory.rankedGroups(in: parts, name: " API ", labels: [])
+        check(ranked.flatMap(\.rows).map(\.reference) == [devDeployment, prodDeployment, service, pod, partialDeployment].map(\.reference)
+              && Set(ranked.map(\.id)).count == ranked.count,
+              "the first visible Finder result matches Return even when the same kind has partial and exact results")
+        let prefixes = (1...30).map { row(.pods, "api-worker-\($0)", in: "qa") }
+        let crowded = DesktopResourceSearchInventory.rankedGroups(in: [.init(prefixes), .init([service]), .init([devDeployment])],
+                                                                 name: "api", labels: []).flatMap(\.rows)
+        check(crowded.prefix(2).map(\.reference) == [devDeployment.reference, service.reference] && crowded.count == 32,
+              "two exact targets stay above a screenful of earlier partial matches")
         let selection = DesktopResourceSearchInventory.KeyboardSelection(rows: merged, name: "api", highlighted: nil)
         check(selection.active?.reference == devDeployment.reference && selection.exactMatchCount == 3,
               "results from separate scope indexes preserve global exact keyboard selection")

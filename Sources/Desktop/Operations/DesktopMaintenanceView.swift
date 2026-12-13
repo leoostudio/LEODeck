@@ -2239,6 +2239,7 @@ private struct MaintenanceActivityRow: View {
         case .succeeded: ("checkmark.circle", palette.positive)
         case .inProgress: ("circle.dotted", palette.reference)
         case .stopped: ("stop.circle", palette.muted)
+        case .skipped: ("forward.end", palette.muted)
         case .attention: ("exclamationmark.triangle", palette.warning)
         case .failed: ("exclamationmark.octagon", palette.critical)
         }

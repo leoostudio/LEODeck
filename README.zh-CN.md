@@ -20,7 +20,7 @@ LEO Deck 是面向 macOS 26 及以上版本的开源 Kubernetes 客户端。通�
 
 ## 安装
 
-LEO Deck 0.2.14 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.14/LEO-Deck-0.2.14-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.14) · [从源码构建](#构建和运行)
+LEO Deck 0.2.15 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。打开 DMG，将 **LEO Deck.app** 拖到**应用程序**，复制完成后从**应用程序**打开。[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.15/LEO-Deck-0.2.15-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.15) · [从源码构建](#构建和运行)
 
 **首次打开受阻？** 测试版采用临时签名，未经 Apple 公证。请先确认安装包来自官方 GitHub 发布页，并核对 SHA-256。从**应用程序**尝试打开后，如果「系统设置 → 隐私与安全」出现**仍要打开**，可以在那里确认打开。[Apple 安全打开 App 指南](https://support.apple.com/zh-cn/102445)
 
@@ -43,6 +43,14 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 2. 在工作台工具栏选择 **Context** 和 **Namespace**，然后打开 **Pods** 等资源列表。
 3. 在**设置 → 环境**中点选 Context 卡片，可设置其显示名称、颜色、图标、命名空间别名，以及新工作台的默认命名空间，点按「保存环境」后应用。开启**此 Context 只读**可限制 LEO Deck 内的操作，并停止应用对该目标的端口转发。集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
 
+### 筛选和操作资源
+
+- 宽窗口可通过侧栏顶部按钮收起或显示资源名称，窗口缩窄时自动切换为图标。
+- 按 `⌘K` 查找 Pods、Deployments 或 Services。选择已配置的命名空间时，仅检索当前环境中列出的范围。完全匹配的结果排在前面。同名资源有多项时，核对资源类型和命名空间，再按回车确认。
+- **全部状态**只重置状态按钮。**清除全部筛选**同时移除名称、标签和**仅异常**等条件。如果筛选隐藏了选中的 Pod，点选新目标或按回车查看首项。
+- 批量操作默认只处理可见且匹配的标记。需要扩大本次范围时，选择**同时纳入隐藏标记…**。仅用于分组的父 CronJob 不参与操作。手动触发 Job 后若显示**等待核实**，先核对原 Job，避免重复创建。
+- YAML 保存遇到版本冲突时，重新读取并对照原始版本、本地草稿和最新版本。在最新版本上合并修改，再次预览后保存。
+
 ### AWS 认证
 
 打开**设置 → AWS 认证**并开启集成，即可配置 AWS CLI 路径、刷新本机 Profile，以及选择集成默认 Profile。应用会识别 kubeconfig 使用 `aws eks get-token` 的 context。如果使用自定义 AWS 凭据脚本，可选中对应 context 并手动启用集成。
@@ -57,6 +65,8 @@ kubeconfig 固定的 Profile 优先。其余 AWS context 可单独指定 Profile
 ## 终端集成
 
 按 `⌘⇧T`，或从**显示 → 打开本地终端**启动工作台内的 zsh 会话。会话会跟随当前 Context 和选定的具体命名空间。Context 处于只读模式或工作台正在浏览所有命名空间时，会话会暂停 Kubernetes 连接。
+
+终端粘贴多行文本时会先显示预览，可去掉末尾换行再粘贴。超过 64 KiB 的内容会整段拒绝。终端获得焦点时，Control 组合键优先发送到终端。
 
 请在 LEO Deck 运行期间执行应用生成的 Kubernetes 命令。命令使用生成时对应 Context 的配置快照。
 

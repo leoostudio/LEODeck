@@ -1751,7 +1751,30 @@ enum WorkspaceP2Regression {
         try check(workspace.visibleRows.map(\.id) == ["qa-plan", "failed-run"] && workspace.visibleResourceCount == 1
                   && failed.jobRun?.failureReason == "BackoffLimitExceeded" && failed.jobRun?.finished != nil,
                   "the failure filter expands the owning plan and selects the failed execution")
+        workspace.setBatchMode(true)
+        let parentRow = try require(workspace.visibleRows.first { $0.id == "qa-plan" }, "parent grouping row")
+        workspace.mark(parentRow, enabled: true)
+        workspace.selectBatchRow(parentRow.id)
+        try check(!workspace.markBatchSelection(throughRange: false) && workspace.batchMarks.isEmpty,
+                  "a nonmatching parent cannot be marked by click or Space")
+        workspace.selectBatchRow(failed.id)
+        workspace.markVisibleBatchRows()
+        try check(workspace.batchMarks == [failed.id] && workspace.batchSelection.excludedParentCount == 1,
+                  "mark visible targets the matched Job, not its CronJob heading")
+        workspace.presentBatch(.delete)
+        let preview = try require(workspace.batchRequest, "failed Job batch preview")
+        try check(preview.resources == [failed.reference] && preview.excludedParentCount == 1,
+                  "only the failed Job is offered for deletion")
         workspace.toggleBatchPlan("qa-plan")
+        try check(workspace.batchRequest?.resources == [failed.reference] && workspace.batchSelection.visibleCount == 0,
+                  "the preview is frozen even when the visible selection changes")
+        workspace.batchRequest = nil
+        workspace.clearBatchMarks()
+        workspace.markVisibleBatchRows()
+        workspace.presentBatch(.delete)
+        try check(workspace.batchMarks.isEmpty && workspace.batchRequest == nil,
+                  "a collapsed matching Job never leaves its parent as the sole delete candidate")
+        workspace.setBatchMode(false)
         await workspace.load(request, revision: workspace.revision)
         try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.id == failed.id,
                   "refresh preserves the filter, disclosure and inspector selection")
@@ -1775,6 +1798,13 @@ enum WorkspaceP2Regression {
         try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.batchStatus == .paused,
                   "schedule filters select plans independently of Job execution state")
         let pausedPlan = try require(workspace.selectedRow, "paused plan")
+        workspace.setBatchMode(true)
+        workspace.markVisibleBatchRows()
+        workspace.presentBatch(.resume)
+        try check(workspace.batchRequest?.resources == [pausedPlan.reference],
+                  "a matched CronJob remains eligible for an explicit schedule action")
+        workspace.batchRequest = nil
+        workspace.setBatchMode(false)
         workspace.presentResourceMutation(.configureCronSchedule, for: pausedPlan)
         try check(workspace.resourceMutation?.action == .configureCronSchedule
                   && workspace.resourceMutation?.target.resource == pausedPlan.reference

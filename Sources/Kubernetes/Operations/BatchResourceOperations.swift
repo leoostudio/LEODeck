@@ -22,24 +22,67 @@ enum BatchAction: String, CaseIterable, Identifiable, Sendable {
         case .trigger, .suspend, .resume: kind == .cronjobs
         }
     }
+
+    var acceptedOutcome: MaintenanceRecord.Outcome {
+        switch self {
+        case .delete, .restart: .submitted
+        case .trigger, .suspend, .resume: .succeeded
+        }
+    }
+
+    static func failureOutcome(_ error: Error) -> MaintenanceRecord.Outcome {
+        if (error as? ConfigurationFailure) == .readOnly || (error as? ResourceMutationFailure) == .changedScope {
+            return .skipped
+        }
+        if error is WorkloadMaintenance.WriteUnverified { return .attention }
+        return (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
+    }
+
+    func confirmationTitle(for targets: [DesktopResourceReference]) -> String {
+        guard let first = targets.first else { return title }
+        let count = targets.count.formatted()
+        guard targets.allSatisfy({ $0.kind == first.kind }) else {
+            return studioText("删除 \(count) 项资源")
+        }
+        let type = targets.count > 1 && StudioLanguage.preference.resolved() == .english
+            ? first.kind.title : first.kind.objectKind
+        switch self {
+        case .delete: return studioText("删除 \(count) 个 \(type)")
+        case .restart: return studioText("重启 \(count) 个 \(type)")
+        case .trigger: return studioText("触发 \(count) 个 \(type)")
+        case .suspend: return studioText("暂停 \(count) 个 \(type)")
+        case .resume: return studioText("恢复 \(count) 个 \(type)")
+        }
+    }
 }
 
 struct BatchResourceSelection {
     private let marks: Set<DesktopResourceRow.ID>
     private let visibleMarks: Set<DesktopResourceRow.ID>
+    private let contextualParents: Set<DesktopResourceRow.ID>
+    let selectableIDs: Set<DesktopResourceRow.ID>
 
-    init(marks: Set<DesktopResourceRow.ID>, visibleRows: [DesktopResourceRow]) {
+    init(marks: Set<DesktopResourceRow.ID>, visibleRows: [DesktopResourceRow],
+         matchingIDs: Set<DesktopResourceRow.ID>? = nil) {
         self.marks = marks
-        visibleMarks = marks.intersection(visibleRows.lazy.filter { $0.reference.uid != nil }.map(\.id))
+        let visibleIDs = Set(visibleRows.lazy.filter { $0.reference.uid?.isEmpty == false }.map(\.id))
+        selectableIDs = matchingIDs.map { visibleIDs.intersection($0) } ?? visibleIDs
+        // The batch outline renders a CronJob above matching Jobs, even when the plan
+        // itself does not match. A grouping row must never be an implicit target.
+        contextualParents = visibleIDs.subtracting(selectableIDs)
+        visibleMarks = marks.intersection(selectableIDs)
     }
 
     var visibleCount: Int { visibleMarks.count }
     var hiddenCount: Int { marks.count - visibleCount }
+    var excludedParentCount: Int { contextualParents.count }
+    var hiddenCandidateCount: Int { hiddenCount - marks.intersection(contextualParents).count }
 
-    func targets(for action: BatchAction, in rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
-        let eligibleMarks = action == .delete ? visibleMarks : marks
+    func targets(for action: BatchAction, in rows: [DesktopResourceRow],
+                 includingHidden: Bool = false) -> [DesktopResourceReference] {
+        let eligibleMarks = includingHidden ? marks.subtracting(contextualParents) : visibleMarks
         return rows.lazy.filter {
-            eligibleMarks.contains($0.id) && $0.reference.uid != nil && action.supports($0.reference.kind)
+            eligibleMarks.contains($0.id) && $0.reference.uid?.isEmpty == false && action.supports($0.reference.kind)
         }.map(\.reference).sorted { ($0.namespace, $0.name) < ($1.namespace, $1.name) }
     }
 }
@@ -50,6 +93,8 @@ struct BatchResourceRequest: Identifiable, Sendable {
     let connection: DesktopConnection
     let namespace: DesktopNamespace
     let resources: [DesktopResourceReference]
+    var hiddenResources: Set<DesktopResourceReference> = []
+    var excludedParentCount = 0
 }
 
 enum BatchPreparedItem: Sendable {

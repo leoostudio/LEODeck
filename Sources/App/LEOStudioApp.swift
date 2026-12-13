@@ -31,6 +31,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let updates = StudioUpdateController()
     private let betaPreferences = DesktopBetaPreferences()
     private let panel = WorkbenchPanel()
+    private let menuEditor = StudioEditorSession()
     private var outsideClickMonitor: Any?
     private var filePicker: NSSavePanel?
     private var statusItem: NSStatusItem?
@@ -77,6 +78,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             model: model,
             maintenance: maintenance,
             betaPreferences: betaPreferences,
+            editorSession: menuEditor,
             chooseFile: { [weak self] selection in self?.chooseFile(selection) },
             saveYAMLFile: { [weak self] name, selection in
                 guard let self else { selection(nil); return }
@@ -84,7 +86,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             },
             openSettings: { [weak self] in self?.showSettings() },
             openToolsSettings: { [weak self] in self?.presentSettings(.tools) },
-            openMenuBarSettings: { [weak self] in self?.presentSettings(.general) },
+            openMenuBarSettings: { [weak self] in self?.presentSettings(focusMenuBar: true) },
             openEnvironmentSettings: { [weak self] in
                 guard let self else { return }
                 self.presentSettings(.environment, environment: self.model.activeContext.map(self.model.contextScope(for:)))
@@ -109,7 +111,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 guard let self, item.scope == self.model.kubernetesLookupScope else { return }
                 self.openDesktopFromMenu().workspace.openMenuLog(item)
             }
-        ).studioLocalized())
+        ).studioLocalized(protecting: menuEditor))
         host.sizingOptions = []
         panel.contentViewController = host
         panel.delegate = self
@@ -153,6 +155,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let drafts = desktopWindows.count { $0.workspace.editorSession.hasDraft } + (menuEditor.hasDraft ? 1 : 0)
+        guard StudioEditorSession.confirmDiscard(count: drafts, quitting: true) else { return .terminateCancel }
+        let sessions = desktopWindows.flatMap { $0.workspace.runningTerminalTitles }
+        return DesktopTerminalInteraction.confirmClose(sessions, quitting: true) ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         desktopWindows.forEach { $0.workspace.close() }
         maintenance.stopAll()
@@ -170,7 +179,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func showSettings() { presentSettings() }
 
     private func presentSettings(_ section: StudioSettingsSection? = nil, focusKubectlPath: Bool = false,
-                                 environment: DesktopContextKey? = nil, awsContext: String? = nil) {
+                                 environment: DesktopContextKey? = nil, awsContext: String? = nil, focusMenuBar: Bool = false) {
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
@@ -181,7 +190,9 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             )
         }
         guard let settingsWindow else { return }
-        if section == .environment {
+        if focusMenuBar {
+            settingsWindow.navigation.request(.menuBarFields)
+        } else if section == .environment {
             settingsWindow.navigation.request(.environment(environment))
         } else if let awsContext {
             settingsWindow.navigation.request(.aws(awsContext))

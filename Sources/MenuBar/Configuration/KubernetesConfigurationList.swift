@@ -5,6 +5,7 @@ struct KubernetesConfigurationList: View {
     let chooseFile: (@escaping (URL) -> Void) -> Void
     let saveYAMLFile: (String, @escaping (URL?) -> Void) -> Void
     let back: () -> Void
+    @Binding var activity: ConfigurationEditorActivity
 
     @Environment(\.colorScheme) private var scheme
     @State private var search = ""
@@ -57,7 +58,11 @@ struct KubernetesConfigurationList: View {
             case .action(let action):
                 KubernetesConfigurationEditor(
                     model: model, resource: action.resource, scope: action.scope, operation: action.operation,
-                    imported: action.imported, back: returnToList, onCompleted: { finish(action) }
+                    imported: action.imported, back: returnToList, onCompleted: { finish(action) },
+                    activityChanged: { state in
+                        guard case .action(let current) = destination, current.id == action.id else { return }
+                        activity = state
+                    }
                 )
                 .id(action.id)
             case .importYAML(let id, let scope):
@@ -104,7 +109,7 @@ struct KubernetesConfigurationList: View {
             }
         }
         .onChange(of: model.kubernetesLookupScope) {
-            returnToList()
+            if !activity.protected { returnToList() }
             completion = nil
             loaded = nil
             selected.removeAll()
@@ -393,12 +398,16 @@ struct KubernetesConfigurationList: View {
     }
 
     private func returnToList() {
+        activity = .init()
         destination = nil
     }
 
     private func finish(_ action: Action) {
-        guard case .action(let current) = destination, current.id == action.id,
-              action.scope == model.kubernetesLookupScope else { return }
+        guard case .action(let current) = destination, current.id == action.id else { return }
+        guard action.scope == model.kubernetesLookupScope else {
+            returnToList()
+            return
+        }
         let verb: String
         switch action.operation {
         case .create: verb = studioText("已创建")

@@ -277,7 +277,8 @@ enum DesktopNamespace: Codable, Hashable, Sendable {
     var title: String {
         switch self {
         case .named(let name): name
-        case .all, .configured: studioText("全部命名空间")
+        case .all: studioText("全部命名空间")
+        case .configured(let names): studioText("已配置的 \(names.count.formatted()) 个命名空间")
         }
     }
 

@@ -50,13 +50,14 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     @Published private(set) var state = PodLogConnectionState.waiting
     @Published private(set) var diagnostics: String?
     @Published private(set) var truncated = false
-    @Published var search = ""
+    @Published var search = "" { didSet { if oldValue != search { matchAnchor = nil } } }
     @Published var followTail = true
     @Published var wrap = true
-    @Published var timestampMode = PodLogTimestampMode.hideKubernetes
+    @Published var timestampMode = PodLogTimestampMode.hideKubernetes { didSet { if oldValue != timestampMode { matchAnchor = nil } } }
     @Published var matchingLinesOnly = false
-    @Published var regularExpression = false
-    @Published var invertMatches = false
+    @Published var regularExpression = false { didSet { if oldValue != regularExpression { matchAnchor = nil } } }
+    @Published var invertMatches = false { didSet { if oldValue != invertMatches { matchAnchor = nil } } }
+    @Published private(set) var matchAnchor: Int?
     @Published var exportError: String?
     @Published private(set) var isInScope = true
     @Published private(set) var citation: Citation?
@@ -138,6 +139,15 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         displayBuffer.resolve(output, id: outputID, offset: outputOffset, mode: timestampMode, query: searchQuery)
     }
 
+    func navigateMatch(backwards: Bool) {
+        clearCitation()
+        let current = presentation
+        guard let index = current.index(for: matchAnchor) else { return }
+        followTail = false
+        let count = current.hits.count
+        matchAnchor = current.hits[(index + (backwards ? count - 1 : 1)) % count].anchor
+    }
+
     var hasClusterAlreadyExists: Bool {
         isInScope && isJobLog && DesktopBatchTroubleshooting.mentionsClusterAlreadyExists(output)
     }
@@ -206,6 +216,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         let existing = resumeTime == nil ? "" : complete
         if resumeTime == nil {
             clearCitation()
+            matchAnchor = nil
             outputID = UUID()
             consoleOrigin = nil
             outputOffset = 0

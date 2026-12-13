@@ -171,7 +171,17 @@ enum CustomResourceWorkspaceRegression {
                   "namespace changes invalidate the edit and return the open pane to its guide")
 
         let restricted = try require(model.contexts.first { $0.name == "desktop-restricted" }, "restricted Context")
+        workspace.inspectCatalogResource(.instance(entry, olderCheckout.row), in: connection,
+                                         namespace: workspace.namespace, allowEditing: true)
+        workspace.presentCustomResourceMutation(for: olderCheckout.row, mode: .yaml)
+        let draft = try require(workspace.resourceMutation, "YAML draft request")
+        try check(workspace.isCurrent(draft), "the original catalog scope permits editing")
+        workspace.editorSession.protect(draft.id, active: true)
         workspace.setContext(restricted, workbench: model)
+        try check(workspace.resourceMutation?.id == draft.id && !workspace.isCurrent(draft),
+                  "connection replacement keeps a modified YAML sheet and locks writes against the old target")
+        workspace.resourceMutation = nil
+        try check(!workspace.editorSession.hasDraft, "dismissing the sheet releases the window's draft guard")
         let restrictedConnection = try require(workspace.connection, "restricted connection")
         let available = try await DesktopCustomResourceCatalog.load(in: restrictedConnection)
         let unknown = try require(available.entries.first { $0.id == entry.id }, "API Discovery fallback")
@@ -188,6 +198,18 @@ enum CustomResourceWorkspaceRegression {
             try check(error.isAccessDenied, "instance list 403 is distinct from an empty list")
         }
 
+        workspace.setKind(.configmaps)
+        let creation = DesktopConfigurationEdit(connection: restrictedConnection, reference: nil,
+                                                workspaceNamespace: workspace.namespace, action: .create(.configmaps))
+        workspace.configurationEdit = creation
+        try check(workspace.configurationIsCurrent(creation), "the configuration starts in its original scope")
+        workspace.editorSession.protect(creation.id, active: true)
+        workspace.setContext(initial, workbench: model)
+        try check(workspace.configurationEdit?.id == creation.id && !workspace.configurationIsCurrent(creation),
+                  "switching Context keeps a configuration draft attached to its original connection")
+        workspace.configurationEdit = nil
+        try check(!workspace.editorSession.hasDraft, "confirming configuration dismissal releases its draft guard")
+        workspace.openCustomResources()
         preference.setEnabled(true, for: .tools)
         preference.setEnabled(false, for: .tools)
         try check(workspace.isShowingCustomResources, "the Tools Beta switch does not affect Custom Resources")

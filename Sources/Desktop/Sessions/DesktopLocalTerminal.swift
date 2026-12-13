@@ -4,6 +4,7 @@ import Foundation
 struct DesktopLocalShell {
     private let directory: URL
     private var publishedScope: Scope?
+    private(set) var scopeID = UUID()
 
     private var state: URL { directory.appendingPathComponent("scope.zsh") }
     private var inactiveKubeconfig: URL { directory.appendingPathComponent("inactive-kubeconfig.json") }
@@ -107,6 +108,7 @@ struct DesktopLocalShell {
     mutating func synchronize(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool) throws {
         let scope = Scope(connection: connection, namespace: namespace, readOnly: readOnly)
         guard publishedScope != scope else { return }
+        scopeID = UUID()
         do {
             // Strip control characters before displaying context names in the terminal.
             let description = scope.explanation.unicodeScalars
@@ -245,6 +247,11 @@ final class DesktopLocalTerminalSession: ObservableObject {
 
     var scopeWarning: DesktopTerminalStatus? {
         scopeIssue.map { _ in .init(phase: .interrupted, title: studioText("Kubernetes 同步失败")) }
+    }
+
+    var inputTarget: DesktopTerminalPaste.Target? {
+        guard running, !stopping, let shell else { return nil }
+        return .init(id: shell.scopeID, title: [studioText("本地终端"), scopeTitle].compactMap { $0 }.joined(separator: " · "))
     }
 
     func start(connection: DesktopConnection?, namespace: DesktopNamespace, readOnly: Bool,

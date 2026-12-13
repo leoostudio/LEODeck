@@ -1,6 +1,48 @@
 import AppKit
 import SwiftUI
 
+struct ConfigurationEditorActivity: Equatable {
+    var hasChanges = false
+    var busy = false
+    var protected: Bool { hasChanges || busy }
+
+    static func edited(_ entries: [ConfigurationEntry], original: [ConfigurationEntry],
+                       yaml: String, rendered: String?) -> Bool {
+        if let rendered, !yaml.utf8.elementsEqual(rendered.utf8) { return true }
+        return !entries.elementsEqual(original) {
+            $0.section == $1.section && $0.format == $1.format &&
+            $0.key.utf8.elementsEqual($1.key.utf8) && $0.value.utf8.elementsEqual($1.value.utf8)
+        }
+    }
+}
+
+/// Keep the prompt inside the nonactivating menu-bar panel. A separate alert
+/// window would make the panel resign key, hiding the draft behind it.
+struct ConfigurationDiscardPrompt: View {
+    let cancel: () -> Void
+    let discard: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.3)
+            VStack(spacing: 14) {
+                Text(studioText("放弃未保存的修改？")).font(.headline)
+                HStack {
+                    Button(studioText("放弃修改"), role: .destructive, action: discard)
+                        .accessibilityIdentifier("configurationDiscard")
+                    Button(studioText("继续编辑"), action: cancel)
+                        .keyboardShortcut(.cancelAction)
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("configurationKeepEditing")
+                }
+            }
+            .padding(18)
+            .background(.regularMaterial, in: .rect(cornerRadius: 12))
+        }
+        .accessibilityAddTraits(.isModal)
+    }
+}
+
 struct KubernetesConfigurationEditor: View {
     @ObservedObject var model: WorkbenchModel
     let resource: KubernetesResource
@@ -12,10 +54,17 @@ struct KubernetesConfigurationEditor: View {
     var validateScope: (() -> Bool)?
     let back: () -> Void
     let onCompleted: () -> Void
+    var activityChanged: (ConfigurationEditorActivity) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var scheme
     @State private var document: KubernetesConfiguration?
     @State private var entries: [ConfigurationEntry] = []
+    @State private var originalEntries: [ConfigurationEntry] = []
+    @State private var importedDraft = false
+    @State private var pendingDeparture: Departure?
+    @State private var suspended = false
+    @State private var checkingScope = false
+    @State private var scopeIssue: String?
     @State private var review: ConfigurationReview?
     @State private var deletion: ConfigurationDeletion?
     @State private var secretType = "Opaque"
@@ -31,6 +80,8 @@ struct KubernetesConfigurationEditor: View {
     @State private var yamlVisible = false
     @State private var parsingYAML = false
 
+    private enum Departure { case back, reload }
+
     private enum Mode: CaseIterable, Identifiable {
         case form, yaml
 
@@ -41,7 +92,14 @@ struct KubernetesConfigurationEditor: View {
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     private var isSecret: Bool { resource.kind == .secret }
     private var readOnly: Bool { model.isReadOnly(scope.connection) }
-    private var canWrite: Bool { !readOnly && (validateScope?() ?? true) }
+    private var scopeMatches: Bool { validateScope?() ?? (scope == model.kubernetesLookupScope) }
+    private var lockedScope: Bool { suspended || !scopeMatches }
+    private var canWrite: Bool { !readOnly && !lockedScope }
+    private var activity: ConfigurationEditorActivity {
+        let changed = importedDraft || (operation == .create && secretType != "Opaque")
+            || ConfigurationEditorActivity.edited(entries, original: originalEntries, yaml: yaml, rendered: yamlFromForm)
+        return .init(hasChanges: changed, busy: saving || parsingYAML || checkingScope)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -67,7 +125,9 @@ struct KubernetesConfigurationEditor: View {
                                 .accessibilityAddTraits(.updatesFrequently)
                         }
 
-                        if operation == .delete {
+                        if lockedScope {
+                            suspendedDraft
+                        } else if operation == .delete {
                             deletionContent
                         } else if let document, let review {
                             reviewContent(review, document: document)
@@ -88,9 +148,31 @@ struct KubernetesConfigurationEditor: View {
                 }
             }
         }
+        .interactiveDismissDisabled(activity.protected || review != nil)
+        .disabled(pendingDeparture != nil)
+        .overlay {
+            if let pendingDeparture {
+                ConfigurationDiscardPrompt(cancel: { self.pendingDeparture = nil }) {
+                    self.pendingDeparture = nil
+                    leave(pendingDeparture)
+                }
+            }
+        }
+        .onChange(of: activity, initial: true) { _, value in activityChanged(value) }
+        .onChange(of: scopeMatches) { _, matches in
+            guard !matches else { return }
+            hideValues()
+            pendingDeparture = nil
+            suspended = true
+            scopeIssue = nil
+            review = nil
+        }
         .task {
+            guard document == nil, !activity.hasChanges else { return }
             if let imported {
                 document = imported.document
+                originalEntries = imported.document.entries
+                importedDraft = true
                 entries = imported.draft.entries
                 secretType = imported.draft.secretType
                 review = imported.review
@@ -104,13 +186,60 @@ struct KubernetesConfigurationEditor: View {
         }
     }
 
+    private var suspendedDraft: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(studioText("范围已改变，草稿已锁定。"), systemImage: "lock")
+            Text(studioText("返回上方的 Context 和 Namespace，核对资源身份后继续编辑。"))
+                .font(.callout).foregroundStyle(.secondary)
+            if let scopeIssue { Text(scopeIssue).font(.caption).foregroundStyle(palette.warning) }
+            if validateScope == nil || scopeMatches {
+                Button(studioText(validateScope == nil ? "返回原范围并核对" : "核对原资源并恢复草稿")) {
+                    Task { await resumeDraft() }
+                }
+                    .disabled(activity.busy || model.lookupScope(for: scope.context, namespace: scope.namespace) != scope)
+                    .accessibilityIdentifier("configurationResumeDraft")
+                if checkingScope { ProgressView().controlSize(.small) }
+            }
+        }
+    }
+
+    @MainActor private func resumeDraft() async {
+        guard !activity.busy, let document,
+              model.lookupScope(for: scope.context, namespace: scope.namespace) == scope else { return }
+        checkingScope = true
+        scopeIssue = nil
+        defer { checkingScope = false }
+        do {
+            guard (validateScope != nil || model.selectDesktopScope(context: scope.context, namespace: scope.namespace)), scopeMatches else {
+                throw ConfigurationFailure.environmentChanged
+            }
+            let fresh = try await model.readConfiguration(resource, in: scope, allowMissing: operation == .create, validate: validateScope)
+            guard scopeMatches else { throw ConfigurationFailure.environmentChanged }
+            if operation == .create {
+                guard fresh == nil else { throw ConfigurationFailure.conflict }
+            } else {
+                guard let fresh, fresh.metadata.uid == document.metadata.uid else { throw ConfigurationFailure.conflict }
+                if fresh.metadata.resourceVersion != document.metadata.resourceVersion {
+                    needsReload = true
+                    failure = ConfigurationFailure.conflict.errorDescription
+                }
+            }
+            hideValues()
+            review = nil
+            suspended = false
+        } catch {
+            scopeIssue = (error as? ConfigurationFailure)?.errorDescription ?? ConfigurationFailure.read.errorDescription
+        }
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button(action: navigateBack) {
                 Label(review == nil ? (validateScope == nil ? studioText("配置管理") : studioText("取消")) : studioText("返回编辑"), systemImage: "chevron.left")
             }
             .buttonStyle(.plain)
-            .disabled(saving || parsingYAML)
+            .disabled(activity.busy)
+            .keyboardShortcut(validateScope != nil && pendingDeparture == nil ? .cancelAction : nil)
 
             Text(headerTitle)
                 .font(.system(size: 17, weight: .semibold))
@@ -183,8 +312,9 @@ struct KubernetesConfigurationEditor: View {
 
     @ViewBuilder
     private func editContent(_ document: KubernetesConfiguration) -> some View {
-        let locked = operation != .create && document.immutable == true
-        if locked {
+        let immutable = operation != .create && document.immutable == true
+        let locked = immutable || !canWrite
+        if immutable {
             Label(studioText("此资源设为 immutable，键值为只读。"), systemImage: "lock")
                 .font(.system(size: 11))
                 .foregroundStyle(palette.muted)
@@ -222,7 +352,7 @@ struct KubernetesConfigurationEditor: View {
     }
 
     private var reloadDraftButton: some View {
-        Button(studioText("放弃草稿并重新读取")) { Task { await load() } }
+        Button(studioText("放弃草稿并重新读取")) { requestDeparture(.reload) }
             .buttonStyle(.borderless)
             .disabled(saving || parsingYAML || loading)
     }
@@ -380,11 +510,25 @@ struct KubernetesConfigurationEditor: View {
     }
 
     private func navigateBack() {
-        hideValues()
         if review != nil {
+            hideValues()
             review = nil
         } else {
-            back()
+            requestDeparture(.back)
+        }
+    }
+
+    private func requestDeparture(_ departure: Departure) {
+        guard !activity.busy else { return }
+        if activity.hasChanges { pendingDeparture = departure }
+        else { leave(departure) }
+    }
+
+    private func leave(_ departure: Departure) {
+        hideValues()
+        switch departure {
+        case .back: back()
+        case .reload: Task { await load() }
         }
     }
 
@@ -437,6 +581,7 @@ struct KubernetesConfigurationEditor: View {
         defer { parsingYAML = false }
         do {
             if mode == .yaml { try await synchronizeYAML(document) }
+            guard canWrite else { throw ConfigurationFailure.environmentChanged }
             let changes = try document.review(entries, operation: operation, secretType: secretType)
             hideValues()
             failure = nil
@@ -457,6 +602,8 @@ struct KubernetesConfigurationEditor: View {
         document = nil
         deletion = nil
         entries = []
+        originalEntries = []
+        importedDraft = false
         review = nil
         mode = .form
         yaml = ""
@@ -477,6 +624,7 @@ struct KubernetesConfigurationEditor: View {
                 if let expectedUID, fresh.metadata.uid != expectedUID { throw ConfigurationFailure.conflict }
                 document = fresh
                 entries = fresh.entries
+                originalEntries = entries
                 if startsInYAML { await switchMode(to: .yaml, document: fresh) }
             case .delete:
                 deletion = try await model.prepareConfigurationDeletion(resource, in: scope)

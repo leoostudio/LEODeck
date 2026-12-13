@@ -5,6 +5,7 @@ struct WorkbenchView: View {
     @ObservedObject var model: WorkbenchModel
     @ObservedObject var maintenance: MaintenanceSessions
     @ObservedObject var betaPreferences: DesktopBetaPreferences
+    let editorSession: StudioEditorSession
     let chooseFile: (@escaping (URL) -> Void) -> Void
     let saveYAMLFile: (String, @escaping (URL?) -> Void) -> Void
     let openSettings: () -> Void
@@ -23,6 +24,9 @@ struct WorkbenchView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editor: Editor?
+    @State private var configurationActivity = ConfigurationEditorActivity()
+    @State private var configurationSessionID = UUID()
+    @State private var pendingNavigation: (() -> Void)?
     @State private var namespace = ""
     @State private var quickDraft: QuickActionLayout?
     @State private var commandGroup = CommandGroup.kubernetes
@@ -67,6 +71,7 @@ struct WorkbenchView: View {
     }
 
     private var screen: Screen {
+        if configurationActivity.protected { return .configuration }
         guard model.page != .environment else { return .page(model.page) }
         if let output = model.output { return .output(output.id) }
         switch editor {
@@ -98,16 +103,33 @@ struct WorkbenchView: View {
         .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(palette.border).allowsHitTesting(false) }
         .foregroundStyle(palette.ink)
         .animation(PanelMotion.page(reduceMotion), value: scheme)
+        .disabled(pendingNavigation != nil)
+        .overlay {
+            if let action = pendingNavigation {
+                ConfigurationDiscardPrompt(cancel: { pendingNavigation = nil }) {
+                    pendingNavigation = nil
+                    guard !configurationActivity.busy else { return }
+                    closeEditor()
+                    action()
+                }
+            }
+        }
+        .onChange(of: configurationActivity.protected) {
+            editorSession.protect(configurationSessionID, active: configurationActivity.protected)
+        }
         .onChange(of: model.page) {
-            editor = nil
+            if !configurationActivity.protected { editor = nil }
             quickDraft = nil
         }
         .onChange(of: model.panelVisible) { _, visible in
-            if !visible { quickDraft = nil }
+            if !visible { quickDraft = nil; pendingNavigation = nil }
         }
-        .onChange(of: model.kubernetesLookupScope) { model.refreshOutputAfterScopeChange() }
+        .onChange(of: model.kubernetesLookupScope) {
+            pendingNavigation = nil
+            model.refreshOutputAfterScopeChange()
+        }
         .onChange(of: model.output?.id) { _, id in
-            if id != nil { editor = nil }
+            if id != nil && !configurationActivity.protected { editor = nil }
         }
         .task(id: NamespaceLookup(connection: model.kubernetesLookupScope?.connection, visible: model.panelVisible)) {
             if model.panelVisible, model.kubernetesLookupScope != nil { await model.refreshNamespaces() }
@@ -115,9 +137,9 @@ struct WorkbenchView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.page != .environment, let output = model.output {
+        if model.page != .environment, let output = model.output, !configurationActivity.protected {
             CommandResultsView(output: output, model: model, back: closeEditor)
-        } else if model.page != .environment, let editor {
+        } else if let editor, model.page != .environment || configurationActivity.protected {
             editorView(editor)
         } else {
             ScrollView {
@@ -178,16 +200,21 @@ struct WorkbenchView: View {
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.addItem(NativeMenuActionItem(studioText("跟随 kubeconfig"), checked: model.preferences.contextName == nil) {
-                model.selectContext(nil)
-                namespace = ""
+                requestNavigation {
+                    model.selectContext(nil)
+                    namespace = ""
+                }
             })
             if !model.contexts.isEmpty { menu.addItem(.separator()) }
             for context in model.contexts {
                 let alias = model.contextAlias(for: context)
                 let title = alias.map { $0 == context.name ? $0 : $0 + " · " + context.name } ?? context.name
                 menu.addItem(NativeMenuActionItem(title, checked: model.activeContext == context && model.preferences.contextName != nil) {
-                    model.selectContext(context)
-                    namespace = ""
+                    guard context != model.activeContext || model.preferences.contextName == nil else { return }
+                    requestNavigation {
+                        model.selectContext(context)
+                        namespace = ""
+                    }
                 })
             }
             menu.addItem(.separator())
@@ -206,7 +233,13 @@ struct WorkbenchView: View {
         let current = model.menuBarNamespacePresentation
         let value = current?.title ?? studioText("请先选择 Context")
         return NativeMenuButton(makeMenu: {
-            let menu = model.makeMenuBarNamespaceMenu { namespace = "" }
+            let menu = model.makeMenuBarNamespaceMenu { name in
+                guard name != model.activeNamespace else { return }
+                requestNavigation {
+                    model.selectNamespace(name)
+                    namespace = ""
+                }
+            }
             menu.addItem(.separator())
             menu.addItem(NativeMenuActionItem(studioText("从集群读取 namespaces"), enabled: !model.loadingNamespaces && model.kubernetesLookupScope != nil) {
                 Task { await model.refreshNamespaces() }
@@ -271,11 +304,19 @@ struct WorkbenchView: View {
         .accessibilityIdentifier("quickScopeStatus")
     }
 
+    private func requestNavigation(_ action: @escaping () -> Void) {
+        guard !configurationActivity.busy else { return }
+        if configurationActivity.hasChanges { pendingNavigation = action }
+        else { action() }
+    }
+
     private func selectPage(_ page: WorkbenchPage) {
-        editor = nil
-        quickDraft = nil
-        model.navigate(to: page)
-        if page == .commands { searchFocused = true }
+        requestNavigation {
+            editor = nil
+            quickDraft = nil
+            model.navigate(to: page)
+            if page == .commands { searchFocused = true }
+        }
     }
 
     private var contextTitle: String? {
@@ -387,6 +428,10 @@ struct WorkbenchView: View {
 
     private func openShortcut(_ item: QuickActionItem) {
         guard shortcutAvailable(item.action) else { return }
+        if configurationActivity.protected {
+            requestNavigation { openShortcut(item) }
+            return
+        }
         switch item.action {
         case .query(let query):
             if let route = desktopRoute(for: query), let scope = model.kubernetesLookupScope { openResource?(route, scope) }
@@ -651,7 +696,8 @@ struct WorkbenchView: View {
     private func editorView(_ editor: Editor) -> some View {
         switch editor {
         case .configuration:
-            KubernetesConfigurationList(model: model, chooseFile: chooseFile, saveYAMLFile: saveYAMLFile, back: closeEditor)
+            KubernetesConfigurationList(model: model, chooseFile: chooseFile, saveYAMLFile: saveYAMLFile,
+                                        back: closeEditor, activity: $configurationActivity)
         case .terminal(let action, let shortcut):
             PresetEditor(
                 action: action,
@@ -724,6 +770,7 @@ struct WorkbenchView: View {
 
     private func closeEditor() {
         editor = nil
+        configurationActivity = .init()
         model.dismissOutput()
     }
 
@@ -812,8 +859,9 @@ struct WorkbenchView: View {
 }
 
 extension WorkbenchModel {
-    func makeMenuBarNamespaceMenu(onSelection: @escaping () -> Void = {}) -> NSMenu {
+    func makeMenuBarNamespaceMenu(onSelection: ((String?) -> Void)? = nil) -> NSMenu {
         let menu = NSMenu()
+        let select = onSelection ?? { self.selectNamespace($0) }
         menu.autoenablesItems = false
         guard let context = activeContext, let current = menuBarNamespacePresentation else { return menu }
         menu.addNamespaceHeader(current)
@@ -824,8 +872,7 @@ extension WorkbenchModel {
             return name == current.name ? nil : NamespacePresentation(name: name, alias: alias, source: nil).title
         }
         let reset = NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
-            self.selectNamespace(nil)
-            onSelection()
+            select(nil)
         }
         let defaultIcon = preferences.namespaceAppearance(for: defaultName, in: scope).icon
         reset.setScopeAppearance(.init(icon: defaultIcon), defaultIcon: .grid)
@@ -834,8 +881,7 @@ extension WorkbenchModel {
         let choices = Set(namespaceChoices).union(preferences.styledNamespaceNames(in: scope))
         for name in choices.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
             let item = NativeMenuActionItem(name, checked: current.name == name) {
-                self.selectNamespace(name)
-                onSelection()
+                select(name)
             }
             let icon = preferences.namespaceAppearance(for: name, in: scope).icon
             item.setScopeAppearance(.init(icon: icon), defaultIcon: .grid)

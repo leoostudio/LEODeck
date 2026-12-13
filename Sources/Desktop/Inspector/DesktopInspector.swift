@@ -1085,7 +1085,6 @@ struct DesktopInspector: View {
     }
 
     private func podSummary(_ pod: PodResult) -> some View {
-        let statusWidth: CGFloat = 128
         let readinessWidth: CGFloat = 96
         let restartsWidth: CGFloat = 72
         let spacing: CGFloat = 10
@@ -1111,9 +1110,10 @@ struct DesktopInspector: View {
 
         return ViewThatFits(in: .horizontal) {
             HStack(alignment: .lastTextBaseline, spacing: spacing) {
-                status.frame(width: statusWidth, alignment: .leading)
+                status.fixedSize(horizontal: true, vertical: false)
                 ready.frame(width: readinessWidth, alignment: .leading)
                 restarts.frame(width: restartsWidth, alignment: .leading)
+                Spacer(minLength: 0)
             }
             VStack(alignment: .leading, spacing: spacing) {
                 status
@@ -1186,18 +1186,42 @@ struct DesktopInspector: View {
     }
 
     @ViewBuilder private func podHeaderActions(_ pod: PodResult, issue: String?) -> some View {
-        PodHeaderAction(title: studioText("进入容器"), symbol: "terminal",
-                        hint: issue ?? studioText("在底部容器终端打开 Shell"),
-                        enabled: issue == nil && workspace.pendingPodTerminal == nil) {
-            workspace.enterPod(row, in: connection)
-        }
-        .accessibilityIdentifier("desktopEnterPod")
         let canOpenLog = workspace.canOpenLog(row)
+        if request.overviewWarning {
+            if let previous = previousLogContainer(pod), canOpenLog {
+                Button {
+                    workspace.openLog(row, container: previous, previous: true)
+                } label: {
+                    Label(studioText("查看上次日志"), systemImage: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .help(previous)
+                .accessibilityIdentifier("desktopInspectorOpenPreviousPodLog")
+            } else {
+                Button { workspace.inspectorTab = .events } label: {
+                    Label(studioText("查看事件"), systemImage: "list.bullet.rectangle")
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("desktopInspectorPrimaryEvents")
+            }
+        }
         PodHeaderAction(title: studioText("查看日志"), symbol: "doc.text",
                         hint: studioText(canOpenLog ? "查看日志" : "容器日志不可用"), enabled: canOpenLog) {
             workspace.openLog(row, container: pod.defaultContainer ?? pod.containers.first?.name)
         }
         .accessibilityIdentifier("desktopInspectorOpenPodLog")
+        if !request.overviewWarning || issue == nil {
+            PodHeaderAction(title: studioText("进入容器"), symbol: "terminal",
+                            hint: issue ?? studioText("在底部容器终端打开 Shell"),
+                            enabled: issue == nil && workspace.pendingPodTerminal == nil) {
+                workspace.enterPod(row, in: connection)
+            }
+            .accessibilityIdentifier("desktopEnterPod")
+        }
+    }
+
+    private func previousLogContainer(_ pod: PodResult) -> String? {
+        pod.containers.first { $0.name == pod.health?.blockingContainer && $0.restarts > 0 }?.name
     }
 
     private var podScope: String {
@@ -1531,11 +1555,12 @@ struct DesktopInspector: View {
         return VStack(alignment: .leading, spacing: 6) {
             if let warning {
                 Label(warning.name, systemImage: "exclamationmark.triangle").font(.callout.weight(.semibold)).foregroundStyle(color)
-            } else {
-                DesktopPodStatusMark(state: .init(row), detail: row.presentationStatus.title, showsLabel: true)
+            } else if let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: nil) {
+                Text(guide.instructions.meaning).font(.callout.weight(.medium)).foregroundStyle(color)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let container {
-                Text(container.name).font(.callout.weight(.medium)).textSelection(.enabled)
+                Label(container.name, systemImage: "shippingbox").font(.callout.weight(.medium)).textSelection(.enabled)
                 if let termination = container.termination {
                     field(studioText("退出记录"), termination)
                 }
@@ -1546,11 +1571,10 @@ struct DesktopInspector: View {
             if let observed = warning?.eventDetail?.lastObserved {
                 Text(observed, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
-            Button(studioText("查看事件")) { revealPodEvents(proxy) }.buttonStyle(.link)
-            if let container, container.restarts > 0, workspace.canOpenLog(row) {
-                Button(studioText("查看上次日志")) { workspace.openLog(row, container: container.name, previous: true) }
-                    .buttonStyle(.link)
-                    .accessibilityIdentifier("desktopInspectorOpenPreviousPodLog")
+            if previousLogContainer(pod) != nil, workspace.canOpenLog(row) {
+                Button { revealPodEvents(proxy) } label: {
+                    Label(studioText("查看事件"), systemImage: "list.bullet.rectangle")
+                }.buttonStyle(.bordered).controlSize(.small)
             }
             if let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: warning) {
                 DisclosureGroup(isExpanded: $showsPodTroubleshooting) {

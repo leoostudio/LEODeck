@@ -581,6 +581,91 @@ struct DesktopAIAssistantPane: View {
     }
 }
 
+struct SavedAPIKeyRemoval: Identifiable, Equatable {
+    let id: UUID
+    let host: String
+    private let configuration: AIModelConfiguration
+
+    init?(saved: AIModelConfiguration?, address: String) {
+        guard let saved, let id = saved.credentialID, let host = saved.endpoint.host,
+              saved.endpoint.absoluteString == address.trimmed else { return nil }
+        self.id = id
+        self.host = host
+        configuration = saved
+    }
+
+    func confirm(saved: AIModelConfiguration?, address: String,
+                 persist: (AIModelConfiguration) -> Bool, remove: (AIModelConfiguration) throws -> Void) throws {
+        guard self == Self(saved: saved, address: address) else { throw AIModelError.saveFailed }
+        var updated = configuration
+        updated.credentialID = nil
+        guard persist(updated) else { throw AIModelError.saveFailed }
+        do {
+            try remove(configuration)
+        } catch {
+            // Keep the association usable when Keychain declined removal.
+            guard persist(configuration) else { throw AIModelError.saveFailed }
+            throw error
+        }
+    }
+}
+
+/// Only one API configuration is persisted. A new key replaces the old
+/// Keychain item after the user approves the exact endpoints and saved ID.
+struct APIKeyReplacement: Equatable {
+    let previous: AIModelConfiguration
+    let destination: AIModelConfiguration
+
+    init?(saved: AIModelConfiguration?, destination: AIModelConfiguration) {
+        guard let saved, saved.credentialID != nil, destination.credentialID == nil else { return nil }
+        previous = saved
+        self.destination = destination
+    }
+
+    struct Cleanup: Equatable {
+        let unused: AIModelConfiguration
+        let savedNewConfiguration: Bool
+
+        // A delayed retry must never touch the active configuration, even if
+        // the user has changed settings since the failure was shown.
+        static func retry(_ item: AIModelConfiguration, in pending: [AIModelConfiguration],
+                          saved: AIModelConfiguration?, remove: (AIModelConfiguration) throws -> Void) throws -> [AIModelConfiguration] {
+            guard let id = item.credentialID, id != saved?.credentialID, pending.contains(item) else {
+                throw AIModelError.saveFailed
+            }
+            try remove(item)
+            return pending.filter { $0.credentialID != id }
+        }
+    }
+
+    static func save(_ draft: AIModelConfiguration, key: String?, saved: AIModelConfiguration?,
+                     approved: Self?, store: (String, URL) throws -> UUID,
+                     persist: (AIModelConfiguration) -> Bool,
+                     remove: (AIModelConfiguration) throws -> Void) throws -> Cleanup? {
+        guard approved == Self(saved: saved, destination: draft) else { throw AIModelError.saveFailed }
+        var next = draft
+        if let key {
+            guard draft.credentialID == nil else { throw AIModelError.saveFailed }
+            next.credentialID = try store(key, draft.endpoint)
+        } else {
+            guard let id = draft.credentialID, saved?.credentialID == id, draft.endpoint == saved?.endpoint
+            else { throw AIModelError.missingKey }
+        }
+        guard persist(next) else {
+            if key != nil {
+                do { try remove(next) }
+                catch { return Cleanup(unused: next, savedNewConfiguration: false) }
+            }
+            throw AIModelError.saveFailed
+        }
+        if let approved {
+            do { try remove(approved.previous) }
+            catch { return Cleanup(unused: approved.previous, savedNewConfiguration: true) }
+        }
+        return nil
+    }
+}
+
 struct StudioAISettingsView: View {
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var betaPreferences: DesktopBetaPreferences
@@ -589,6 +674,20 @@ struct StudioAISettingsView: View {
     @State private var address = ""
     @State private var model = ""
     @State private var key = ""
+    private enum KeyConfirmation: Identifiable {
+        case remove(SavedAPIKeyRemoval)
+        case replace(APIKeyReplacement)
+
+        var id: String {
+            switch self {
+            case .remove(let target): "remove-" + target.id.uuidString
+            case .replace(let target): "replace-" + target.destination.endpoint.absoluteString
+            }
+        }
+    }
+    @State private var keyConfirmation: KeyConfirmation?
+    // Keep only configuration references for failed cleanup, never key material.
+    @AppStorage("aiPendingCredentialCleanup") private var pendingCleanup = Data()
     @State private var executable = ""
     @State private var arguments = ""
     @State private var modelPath = ""
@@ -606,7 +705,8 @@ struct StudioAISettingsView: View {
     @State private var testTask: Task<Void, Never>?
 
     private var saved: AIModelConfiguration? { workbench.preferences.aiModel }
-    private var canReuseKey: Bool { saved?.endpoint.absoluteString == address.trimmed && saved?.credentialID != nil }
+    private var removableKey: SavedAPIKeyRemoval? { SavedAPIKeyRemoval(saved: saved, address: address) }
+    private var canReuseKey: Bool { removableKey != nil }
     private var isEnabled: Bool { betaPreferences.enabled.contains(.aiAssistant) }
     private var apiPreset: AIAPIPreset? { AIAPIPreset.matching(address) }
     private var savedAgent: AIAgentCLIConfiguration? { workbench.preferences.aiAgentCLI }
@@ -661,19 +761,48 @@ struct StudioAISettingsView: View {
                             .accessibilityIdentifier("aiSaveConfiguration")
                     }
                     Spacer()
-                    if mode == .api, saved?.credentialID != nil {
-                        Button(studioText("移除 API Key"), role: .destructive, action: removeKey)
-                            .disabled(testTask != nil)
+                }
+                if mode == .api, let target = removableKey {
+                    Button(studioText("移除 \(target.host) 的本地密钥…"), role: .destructive) {
+                        keyConfirmation = .remove(target)
                     }
+                    .disabled(testTask != nil)
+                    .accessibilityIdentifier("aiRemoveSavedKey")
                 }
                 if let status {
                     Label(status, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
                         .foregroundStyle(failed ? .orange : .secondary)
                         .accessibilityIdentifier("aiSettingsStatus")
                 }
+                if mode == .api {
+                    ForEach(unusedCredentials, id: \.credentialID) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(studioText("\(item.endpoint.absoluteString) 的未使用密钥仍在本机钥匙串中。"))
+                                .foregroundStyle(.secondary).textSelection(.enabled)
+                            Button(studioText("重试清理未使用的密钥")) { retryCleanup(item) }
+                                .disabled(testTask != nil)
+                                .accessibilityHint(item.endpoint.absoluteString)
+                                .accessibilityIdentifier("aiRetryKeyCleanup")
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
+        .alert(item: $keyConfirmation) { confirmation in
+            switch confirmation {
+            case .remove(let target):
+                Alert(title: Text(studioText("移除 \(target.host) 的本地 API Key？")),
+                      message: Text(studioText("只会删除这台 Mac 钥匙串中的副本。若要再次使用，请重新输入密钥。")),
+                      primaryButton: .destructive(Text(studioText("移除"))) { removeKey(target) },
+                      secondaryButton: .cancel(Text(studioText("取消"))))
+            case .replace(let target):
+                Alert(title: Text(studioText("保存新配置并替换本地密钥？")),
+                      message: Text(studioText("仅保留一个 API 配置。保存 \(target.destination.endpoint.absoluteString) 后，将移除 \(target.previous.endpoint.absoluteString) 的旧本地密钥。此操作不会吊销服务端密钥。")),
+                      primaryButton: .destructive(Text(studioText("替换并保存"))) { save(approved: target) },
+                      secondaryButton: .cancel(Text(studioText("取消"))))
+            }
+        }
         .onAppear {
             mode = workbench.preferences.aiConnectionMode ?? (saved == nil ? .agentCLI : .api)
             address = saved?.endpoint.absoluteString ?? ""
@@ -897,11 +1026,30 @@ struct StudioAISettingsView: View {
                                           modelPath: path.isEmpty ? nil : path)
     }
 
-    private func save() {
+    private func save() { save(approved: nil) }
+
+    private func save(approved: APIKeyReplacement?) {
+        guard testTask == nil, approved == nil || mode == .api else { return }
         do {
             switch mode {
             case .agentCLI: return
-            case .api: try saveAPI()
+            case .api:
+                let draft = try apiDraft()
+                if approved == nil, let target = APIKeyReplacement(saved: saved, destination: draft.configuration) {
+                    keyConfirmation = .replace(target)
+                    return
+                }
+                if let cleanup = try APIKeyReplacement.save(draft.configuration, key: draft.key, saved: saved, approved: approved,
+                    store: AIModelCredentials.store, persist: { workbench.saveAIProvider(.api($0)) }, remove: AIModelCredentials.remove) {
+                    rememberUnused(unusedCredentials + [cleanup.unused])
+                    if cleanup.savedNewConfiguration {
+                        self.key = ""
+                        report(studioText("新配置已保存，旧密钥未能移除。"), failed: true)
+                    } else {
+                        report(studioText("新配置未保存，临时密钥未能移除。"), failed: true)
+                    }
+                    return
+                }
             case .cli:
                 guard try workbench.saveAIProvider(.cli(cliDraft())) else { throw AIModelError.saveFailed }
             }
@@ -912,27 +1060,33 @@ struct StudioAISettingsView: View {
         }
     }
 
-    private func saveAPI() throws {
-        var (configuration, key) = try apiDraft()
-        let previous = saved
-        if let key { configuration.credentialID = try AIModelCredentials.store(key, endpoint: configuration.endpoint) }
-        guard workbench.saveAIProvider(.api(configuration)) else {
-            if key != nil { try AIModelCredentials.remove(configuration) }
-            throw AIModelError.saveFailed
-        }
-        if let previous, previous.credentialID != configuration.credentialID {
-            try AIModelCredentials.remove(previous)
+    private var unusedCredentials: [AIModelConfiguration] {
+        let entries = (try? JSONDecoder().decode([AIModelConfiguration].self, from: pendingCleanup)) ?? []
+        return entries.filter { $0.credentialID != nil && $0.credentialID != saved?.credentialID }
+    }
+
+    private func rememberUnused(_ entries: [AIModelConfiguration]) {
+        if let data = try? JSONEncoder().encode(entries) { pendingCleanup = data }
+    }
+
+    private func retryCleanup(_ item: AIModelConfiguration) {
+        guard testTask == nil, mode == .api else { return }
+        do {
+            let remaining = try APIKeyReplacement.Cleanup.retry(item, in: unusedCredentials, saved: saved,
+                                                                remove: AIModelCredentials.remove)
+            rememberUnused(remaining)
+            report(studioText("已清理未使用的密钥。"))
+        } catch {
+            report(error.localizedDescription, failed: true)
         }
     }
 
-    private func removeKey() {
-        guard let previous = saved else { return }
+    private func removeKey(_ target: SavedAPIKeyRemoval) {
+        guard mode == .api, testTask == nil else { return }
         do {
-            var configuration = previous
-            configuration.credentialID = nil
-            guard workbench.saveAIProvider(.api(configuration), activate: false) else { throw AIModelError.saveFailed }
-            key = ""
-            try AIModelCredentials.remove(previous)
+            try target.confirm(saved: saved, address: address, persist: {
+                workbench.saveAIProvider(.api($0), activate: false)
+            }, remove: AIModelCredentials.remove)
             report(studioText("API Key 已移除。"))
         } catch {
             report(error.localizedDescription, failed: true)
