@@ -1025,6 +1025,7 @@ enum WorkspaceP2Regression {
                   "the 5,000-row list has a confirmed, sorted baseline with matching status counts")
 
         workspace.selection = "uid-700"
+        try check(workspace.selectedRow?.name == "pod-700", "locate the selected Pod before the Watch reorders rows")
         workspace.saveScrollOffset(420, for: request)
         var publications = 0
         var publishedDeniedRow = false
@@ -1052,7 +1053,7 @@ enum WorkspaceP2Regression {
         try check(publications > 0 && publications < events.count / 4,
                   "a burst publishes a bounded number of list updates before the Watch exits")
         try check(workspace.rows.count == 5_000 && workspace.rows[300].reference.uid == "replacement-300"
-                  && workspace.selection == "uid-700" && workspace.scrollOffset(for: request) == 420,
+                  && workspace.selectedRow?.id == "uid-700" && workspace.scrollOffset(for: request) == 420,
                   "ordered same-name replacement, deletion, selection and scroll position survive a Watch burst")
         let shared = workspace.cachedResources(.pods, in: request.connection, namespace: request.namespace)?.value
         try check(shared?.map(\.reference) == workspace.rows.map(\.reference),
@@ -1744,7 +1745,17 @@ enum WorkspaceP2Regression {
                   && outline.standalone.first?.batchStatus == .succeeded,
                   "group by controller UID and namespace and distinguish failed Pods from a failed Job")
 
+        let originalOrder = workspace.sortOrder
+        workspace.sortOrder = [.init(order: .reverse)]
+        try check(workspace.batchOutline.standalone.map(\.id) == ["uncontrolled", "completed"], "re-sort cached Jobs")
+        workspace.sortOrder = originalOrder
+        workspace.search = "failed-run"
+        try check(workspace.batchStatusCounts == [.failed: 1] && workspace.visibleResourceCount == 1
+                  && workspace.batchOutline.matchingIDs == ["failed-run"], "search excludes grouping-only parents from counts and marks")
+        workspace.search = ""
         workspace.filterBatchStatus(.failed)
+        try check(workspace.batchStatusCounts[.running] == 1 && workspace.visibleResourceCount == 1,
+                  "status counts include other statuses after clearing search")
         let failed = try require(workspace.selectedRow, "selected failure")
         try check(DesktopBatchTroubleshooting.job(reason: failed.jobRun?.failureReason, message: failed.jobRun?.failureMessage) == .clusterAlreadyExists,
                   "a cluster conflict in the Job message takes precedence over the generic retry advice")
@@ -1894,7 +1905,42 @@ enum WorkspaceP2Regression {
                 "spec": ["containers": [["name": "web"]]], "status": ["phase": phase]]
     }
 
+    private static func verifyDeploymentReplicaDisplay() throws {
+        func display(_ desired: Int, _ state: [String: Any], paused: Bool = false) throws -> DesktopDeploymentReplicaDisplay {
+            let spec: [String: Any] = ["replicas": desired, "paused": paused]
+            let progress = try require(DesktopWorkloadProgress(kind: .deployments, metadata: ["generation": 3],
+                spec: spec, state: state), "Deployment progress")
+            let health = DesktopWorkloadHealth.read(kind: .deployments, progress: progress, spec: spec, state: state)
+            return .init(progress: progress, status: health.status)
+        }
+        let healthy: [String: Any] = ["observedGeneration": 3, "replicas": 1, "updatedReplicas": 1,
+                                      "readyReplicas": 1, "availableReplicas": 1]
+        let single = try display(1, healthy)
+        try check(single == .summary("1 个副本已就绪、可用且已更新") && !single.showsMetrics(expanded: false)
+                  && single.showsMetrics(expanded: true), "healthy replica counts are available on demand")
+        let paused = try display(1, healthy, paused: true)
+        try check(paused.showsMetrics(expanded: false), "a paused rollout keeps counts visible even at target")
+        let waiting = try display(1, healthy.merging(["observedGeneration": 2]) { _, new in new })
+        try check(waiting == .waiting && !waiting.showsMetrics(expanded: true), "stale counts stay hidden even when expanded")
+        let idle = try display(0, ["observedGeneration": 3])
+        try check(idle == .summary("已缩至零，无运行副本") && !idle.showsMetrics(expanded: false)
+                  && idle.showsMetrics(expanded: true), "confirmed zero replicas have an expandable summary")
+        let draining = try display(0, healthy)
+        try check(draining.showsMetrics(expanded: false), "a scale-down in progress is not idle")
+        let rolling = try display(4, ["observedGeneration": 3, "replicas": 5, "readyReplicas": 4,
+                                     "availableReplicas": 4, "updatedReplicas": 2])
+        try check(rolling == .details(note: "还有 2 个目标副本待更新") && rolling.showsMetrics(expanded: false),
+                  "a surge keeps the desired count as the update target")
+        let unavailable = try display(4, ["observedGeneration": 3, "replicas": 4, "readyReplicas": 3,
+                                         "availableReplicas": 2, "updatedReplicas": 4])
+        try check(unavailable == .details(note: "可用副本比目标少 2 个"), "availability uses its own counter")
+        let failed = try display(1, healthy.merging(["conditions": [["type": "ReplicaFailure", "status": "True"]]])
+            { _, new in new })
+        try check(failed.showsMetrics(expanded: false), "a failure takes precedence over matching counters")
+    }
+
     private static func verifyDeploymentWorkbench(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
+        try verifyDeploymentReplicaDisplay()
         func owner(_ kind: String, _ name: String, _ uid: String, controller: Bool = true) -> [String: Any] {
             ["apiVersion": "apps/v1", "kind": kind, "name": name, "uid": uid, "controller": controller]
         }
@@ -1957,7 +2003,7 @@ enum WorkspaceP2Regression {
         let replica = try require(revisions.active.first, "active ReplicaSet")
         workspace.selection = deployment.id
         let deploymentState = workspace.workloadInspector(for: deployment.reference)
-        deploymentState.openSections = [.history, .events, .raw]
+        deploymentState.openSections = [.replicas, .history, .events, .raw]
         deploymentState.output = .rollout
         deploymentState.warningsOnly = true
         workspace.saveWorkloadInspectorScroll(160, tab: .overview, state: deploymentState)
@@ -2002,7 +2048,7 @@ enum WorkspaceP2Regression {
         workspace.navigateBackInInspector()
         let restored = workspace.workloadInspector(for: deployment.reference)
         try check(workspace.relationInspection == nil && workspace.selectedRow?.reference == deployment.reference
-                  && restored.openSections == [.history, .events, .raw] && restored.output == .rollout && restored.warningsOnly
+                  && restored.openSections == [.replicas, .history, .events, .raw] && restored.output == .rollout && restored.warningsOnly
                   && restored.scrollOffsets[.overview] == 160 && workspace.activeLog == log.id,
                   "returning to the Deployment restores disclosures and scroll while keeping the log session active")
 
@@ -2203,6 +2249,21 @@ enum WorkspaceP2Regression {
         let visibleReplicas = try [
             replica("audit", uid: "audit-previous"), replica("worker", uid: "worker-live", managed: false)
         ].map { try require(DesktopResourceRow(kind: .replicasets, object: $0), "ReplicaSet inventory row") }
+        let cpu = DesktopTableSort(column: .init(kind: .cpu))
+        let memory = DesktopTableSort(column: .init(kind: .memory), order: .reverse)
+        var reads = 0
+        let sorted = DesktopTableSort.sorted(fallbackPods, by: [cpu, memory]) { row in
+            reads += 1
+            switch row.name {
+            case "cache-0": return .init(cpu: "10m", memory: "1Mi")
+            case "report-wpl5m": return .init(cpu: "0.01", memory: "2Mi")
+            case "agent-vk5g2": return .init(cpu: "2m", memory: "1Mi")
+            default: return nil
+            }
+        }
+        try check(reads == fallbackPods.count && sorted.map(\.name) ==
+                  ["audit-pod", "worker-pod", "unknown-pod", "agent-vk5g2", "report-wpl5m", "cache-0"],
+                  "multi-column sorting resolves each metric once and preserves order for absent samples")
         let mixedRows = workspace.visibleRows + fallbackPods
         let mixed = DesktopPodGroup.sections(visible: mixedRows, all: mixedRows,
             replicaSets: workspace.podReplicaSets.merging(DesktopPodGroup.replicaSetInfo(visibleReplicas)) { current, _ in current })

@@ -20,7 +20,7 @@ In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI 
 
 ## Install
 
-LEO Deck 0.2.15 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.15/LEO-Deck-0.2.15-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.15) · [Build from source](#build-and-launch)
+LEO Deck 0.2.16 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.16/LEO-Deck-0.2.16-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.16) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -48,6 +48,7 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 - On wide windows, use the button above the resource sidebar to hide or restore its labels. The sidebar switches to icons when space is limited.
 - Press `⌘K` to search Pods, Deployments, or Services. The configured namespace group searches only the names in the current environment. Exact matches come first. When names repeat, check the resource type and namespace before pressing Return again.
 - **All Statuses** resets the status buttons. **Clear All Filters** also clears the name, label selector, and **Issues only** filter. When a filter hides the selected Pod, select a result or press Return to inspect it.
+- In a Deployment, choose **Details** under **Replica Status** to see ready, available, and updated counts. The counts appear automatically during a rollout or when replicas fall short of the target.
 - Batch actions use visible, matching marks by default. Choose **Include Hidden Marks…** for a single action if necessary. A CronJob shown only to group matching Jobs is excluded. If a manual Job is awaiting verification, check the original Job before triggering another one.
 - When a YAML update conflicts with a remote change, reload and compare the original, draft, and latest versions. Apply your changes to the latest version and review the merged YAML before saving.
 

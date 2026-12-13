@@ -109,7 +109,7 @@ struct DesktopResourceInspection: Identifiable {
 
 @Observable
 final class DesktopWorkloadInspectorState {
-    enum Section { case history, parameters, events, troubleshooting, relations, metadata, raw }
+    enum Section { case replicas, history, parameters, events, troubleshooting, relations, metadata, raw }
 
     let resource: DesktopResourceReference
     var openSections: Set<Section> = []
@@ -206,7 +206,11 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var kind: DesktopResourceKind = .pods
     @Published private(set) var configuredNamespaces: [String] = []
     @Published private(set) var rows: [DesktopResourceRow] = [] {
-        didSet { podListPresentation = nil }
+        didSet {
+            selectedIndex = nil
+            podListPresentation = nil
+            cachedBatch = nil
+        }
     }
     @Published private(set) var batchArchiveVisible = false
     @Published private(set) var batchArchiveSelection: UUID?
@@ -231,7 +235,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var inventoryAccess = DesktopInventoryAccess()
     @Published private(set) var podMetrics: [String: DesktopPodMetric] = [:] {
         didSet {
-            guard sortOrder.contains(where: { $0.column?.kind == .cpu || $0.column?.kind == .memory }) else { return }
+            guard sortOrder.contains(where: \.usesMetrics) else { return }
             podListPresentation?.sortedRows = nil
             podListPresentation?.sections = nil
         }
@@ -435,18 +439,25 @@ final class DesktopWorkspace: ObservableObject {
     private var workloadPageFilters: [DesktopResourceKind: WorkloadPageFilters] = [:]
     private var podListPresentation: PodListPresentation?
 
-    private struct PodListPresentation {
-        struct Filters: Equatable {
-            let search: String
-            let mode: DesktopSearchMode
-            let inverted: Bool
-            let warningsOnly: Bool
-            let statuses: Set<DesktopPodState>
-            let sortOrder: [DesktopTableSort]
-            let language: StudioLanguage
-        }
+    private var cachedBatch: (filters: ListFilters<DesktopBatchStatus>, outline: DesktopBatchOutline)?
 
-        let filters: Filters
+    private struct ListFilters<Status: Hashable>: Equatable {
+        let search: String
+        let mode: DesktopSearchMode
+        let inverted: Bool
+        let warningsOnly: Bool
+        let statuses: Set<Status>
+        let sortOrder: [DesktopTableSort]
+        let language: StudioLanguage
+    }
+
+    private func listFilters<Status>(_ statuses: Set<Status>) -> ListFilters<Status> {
+        .init(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly,
+              statuses: statuses, sortOrder: sortOrder, language: .preference)
+    }
+
+    private struct PodListPresentation {
+        let filters: ListFilters<DesktopPodState>
         let matches: [DesktopResourceRow]
         let counts: [DesktopPodState: Int]
         var sortedRows: [DesktopResourceRow]?
@@ -659,7 +670,14 @@ final class DesktopWorkspace: ObservableObject {
 
     var resourceTitle: String { isBatchPage ? studioText("批处理") : kind.title }
 
-    var selectedRow: DesktopResourceRow? { rows.first { $0.id == selection } }
+    private var selectedIndex: Int?
+
+    var selectedRow: DesktopResourceRow? {
+        guard let selection else { return nil }
+        if let selectedIndex, rows[selectedIndex].id == selection { return rows[selectedIndex] }
+        selectedIndex = rows.firstIndex { $0.id == selection }
+        return selectedIndex.map { rows[$0] }
+    }
 
     var foundResource: DesktopResourceRow? { foundInspection?.row }
 
@@ -1021,6 +1039,7 @@ final class DesktopWorkspace: ObservableObject {
 
     private var filteredRows: [DesktopResourceRow] {
         let search = resourceSearch
+        if search.text.isEmpty && !warningsOnly && (kind != .services || serviceTypeFilter == nil) { return rows }
         return rows.filter { matchesResourceFilters($0, search: search) }
     }
 
@@ -1038,7 +1057,7 @@ final class DesktopWorkspace: ObservableObject {
                 let endpointWarning = serviceReadiness(for: row).map { $0.total == 0 || $0.ready < $0.total } ?? false
                 guard endpointWarning || row.service?.waitsForLoadBalancer == true || row.warning else { return false }
             }
-            return search.matches([row.name] + (row.service?.searchableAddresses ?? []))
+            return search.text.isEmpty || search.matches([row.name] + (row.service?.searchableAddresses ?? []))
         }
         if warningsOnly && includesWarningsFilter {
             let abnormal = row.reference.kind.hasReplicaWorkbench
@@ -1047,6 +1066,7 @@ final class DesktopWorkspace: ObservableObject {
                     || row.autoscaler?.limited == true || row.autoscaler?.metricsUnavailable == true
             guard abnormal else { return false }
         }
+        if search.text.isEmpty { return true }
         switch row.reference.kind {
         case .nodes:
             return search.matches([row.name, row.nodeStatus?.internalIP ?? ""] + row.labels.map { $0 + "=" + $1 })
@@ -1148,8 +1168,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func podList() -> PodListPresentation {
-        let filters = PodListPresentation.Filters(search: search, mode: searchMode, inverted: invertSearch,
-            warningsOnly: warningsOnly, statuses: podStatusFilters, sortOrder: sortOrder, language: .preference)
+        let filters = listFilters(podStatusFilters)
         if let cached = podListPresentation, cached.filters == filters { return cached }
         let query = resourceSearch
         var matches: [DesktopResourceRow] = []
@@ -1185,7 +1204,7 @@ final class DesktopWorkspace: ObservableObject {
 
     var visibleResourceCount: Int {
         if usesPVCWorkbench { return visiblePVCs.count }
-        if isBatchPage { return matchingBatchRows.count }
+        if isBatchPage { return batchOutline.matchCount }
         if kind == .pods { return matchingPodRows.count }
         return matchingWorkloadRows.count
     }
@@ -1277,37 +1296,24 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func sortedRows(_ rows: [DesktopResourceRow]) -> [DesktopResourceRow] {
-        rows.sorted { lhs, rhs in
-            for comparator in sortOrder {
-                let isMetric = comparator.column?.kind == .cpu || comparator.column?.kind == .memory
-                let result = comparator.compare(lhs, rhs,
-                    leftMetrics: isMetric ? metrics(for: lhs)?.total : nil,
-                    rightMetrics: isMetric ? metrics(for: rhs)?.total : nil)
-                if result != .orderedSame { return result == .orderedAscending }
-            }
-            return false
-        }
-    }
-
-    var batchStatusCounts: [DesktopBatchStatus: Int] {
-        filteredRows.reduce(into: [:]) { counts, row in
-            if let status = row.batchStatus { counts[status, default: 0] += 1 }
-        }
-    }
-
-    private var matchingBatchRows: [DesktopResourceRow] {
-        guard !batchStatusFilters.isEmpty else { return filteredRows }
-        return filteredRows.filter { $0.batchStatus.map(batchStatusFilters.contains) == true }
+        DesktopTableSort.sorted(rows, by: sortOrder) { metrics(for: $0)?.total }
     }
 
     var batchOutline: DesktopBatchOutline {
-        .init(inventory: sortedRows(rows.filter { $0.reference.kind == .cronjobs }), matches: sortedRows(matchingBatchRows))
+        let filters = listFilters(batchStatusFilters)
+        if let cachedBatch, cachedBatch.filters == filters { return cachedBatch.outline }
+        let outline = DesktopBatchOutline(plans: sortedRows(rows.filter { $0.reference.kind == .cronjobs }),
+                                          candidates: filteredRows, statuses: filters.statuses, sort: sortedRows)
+        cachedBatch = (filters, outline)
+        return outline
     }
 
+    var batchStatusCounts: [DesktopBatchStatus: Int] { batchOutline.counts }
+
     var batchResourceCount: String {
-        let matches = matchingBatchRows
-        let plans = matches.filter { $0.reference.kind == .cronjobs }.count
-        let jobs = matches.count - plans
+        let outline = batchOutline
+        let plans = outline.matchingPlanCount
+        let jobs = outline.matchCount - plans
         let scheduleStatuses = Set(DesktopBatchStatus.schedules)
         let planCount = studioText("\(plans.formatted()) 个计划")
         let jobCount = studioText("\(jobs.formatted()) 个 Job")
@@ -1343,12 +1349,12 @@ final class DesktopWorkspace: ObservableObject {
             batchStatusFilters.removeAll()
         }
         batchCollapsedMatches.removeAll()
-        if let row = selectedRow, matchingBatchRows.contains(where: { $0.id == row.id }) { revealBatchOwner(of: row) }
+        if let row = selectedRow, batchOutline.matchingIDs.contains(row.id) { revealBatchOwner(of: row) }
         else { selectBatchRow(firstBatchMatch?.id) }
     }
 
     var firstBatchMatch: DesktopResourceRow? {
-        let ids = Set(matchingBatchRows.map(\.id))
+        let ids = batchOutline.matchingIDs
         return visibleRows.first { ids.contains($0.id) }
     }
 
@@ -2420,7 +2426,7 @@ final class DesktopWorkspace: ObservableObject {
 
     var batchSelection: BatchResourceSelection {
         .init(marks: batchMarks, visibleRows: visibleRows,
-              matchingIDs: isBatchPage ? Set(matchingBatchRows.map(\.id)) : nil)
+              matchingIDs: isBatchPage ? batchOutline.matchingIDs : nil)
     }
 
     func presentBatch(_ action: BatchAction, includingHidden: Bool = false) {

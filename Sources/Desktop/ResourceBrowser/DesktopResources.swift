@@ -386,19 +386,31 @@ struct DesktopBatchOutline {
     let standalone: [DesktopResourceRow]
     let ungrouped: [DesktopResourceRow]
 
-    init(inventory: [DesktopResourceRow], matches: [DesktopResourceRow]) {
-        let availablePlans = inventory.filter { $0.reference.kind == .cronjobs }
+    private(set) var matchingIDs: Set<DesktopResourceRow.ID> = []
+    private(set) var matchCount = 0
+    private(set) var matchingPlanCount = 0
+    private(set) var counts: [DesktopBatchStatus: Int] = [:]
+
+    init(plans availablePlans: [DesktopResourceRow], candidates: [DesktopResourceRow], statuses: Set<DesktopBatchStatus>,
+         sort: ([DesktopResourceRow]) -> [DesktopResourceRow]) {
         let owners = Set(availablePlans.lazy.filter { $0.reference.uid != nil }.map(\.reference))
-        let matchingPlans = Set(matches.lazy.filter { $0.reference.kind == .cronjobs }.map(\.reference))
+        var matchingPlans: Set<DesktopResourceReference> = []
         var children: [DesktopResourceReference: [DesktopResourceRow]] = [:]
         var standalone: [DesktopResourceRow] = []
         var ungrouped: [DesktopResourceRow] = []
-        for job in matches where job.reference.kind == .jobs {
-            if let owner = job.cronJobOwner {
-                if owners.contains(owner) { children[owner, default: []].append(job) }
-                else { ungrouped.append(job) }
+        for row in candidates {
+            if let status = row.batchStatus { counts[status, default: 0] += 1 }
+            guard statuses.isEmpty || row.batchStatus.map(statuses.contains) == true else { continue }
+            matchCount += 1
+            matchingIDs.insert(row.id)
+            if row.reference.kind == .cronjobs {
+                matchingPlans.insert(row.reference)
+                matchingPlanCount += 1
+            } else if let owner = row.cronJobOwner {
+                if owners.contains(owner) { children[owner, default: []].append(row) }
+                else { ungrouped.append(row) }
             } else {
-                standalone.append(job)
+                standalone.append(row)
             }
         }
         plans = availablePlans.compactMap { plan in
@@ -406,8 +418,8 @@ struct DesktopBatchOutline {
             guard matchingPlans.contains(plan.reference) || !runs.isEmpty else { return nil }
             return Plan(row: plan, runs: Self.recentFirst(runs))
         }
-        self.standalone = standalone
-        self.ungrouped = ungrouped
+        self.standalone = sort(standalone)
+        self.ungrouped = sort(ungrouped)
     }
 
     static func recentFirst(_ jobs: [DesktopResourceRow]) -> [DesktopResourceRow] {
@@ -578,6 +590,47 @@ struct DesktopWorkloadHealth: Sendable {
         }
         if current != desired { return .init(status: .adjusting) }
         return .init(status: available >= desired && ready >= desired ? .healthy : .attention)
+    }
+}
+
+enum DesktopDeploymentReplicaDisplay: Equatable {
+    case waiting
+    case summary(String)
+    case details(note: String?)
+
+    init(progress: DesktopWorkloadProgress, status: DesktopWorkloadStatus) {
+        guard progress.currentGeneration != false else { self = .waiting; return }
+        guard let desired = progress.desired else { self = .details(note: nil); return }
+
+        // Keep the counts visible during surges and while a failure or pause is active.
+        if progress.current == desired, progress.ready == desired,
+           progress.available == desired, progress.updated == desired {
+            if status == .idle {
+                self = .summary(studioText("已缩至零，无运行副本"))
+                return
+            }
+            if status == .healthy {
+                self = .summary(desired == 1 ? studioText("1 个副本已就绪、可用且已更新")
+                    : studioText("\(desired.formatted()) 个副本均已就绪、可用且已更新"))
+                return
+            }
+        }
+
+        if let available = progress.available, available < desired {
+            self = .details(note: studioText("可用副本比目标少 \((desired - available).formatted()) 个"))
+        } else if let updated = progress.updated, updated < desired {
+            self = .details(note: studioText("还有 \((desired - updated).formatted()) 个目标副本待更新"))
+        } else {
+            self = .details(note: nil)
+        }
+    }
+
+    func showsMetrics(expanded: Bool) -> Bool {
+        switch self {
+        case .waiting: false
+        case .summary: expanded
+        case .details: true
+        }
     }
 }
 
@@ -861,12 +914,12 @@ struct DesktopResourceRow: Identifiable, Sendable {
     private var reportedSchedulingBlocked = false
 
     var id: String {
-        let prefix = [.jobs, .cronjobs].contains(reference.kind) ? reference.kind.rawValue + "/" : ""
-        return reference.uid ?? "\(prefix)\(namespace)/\(reference.name)"
+        if let uid = reference.uid { return uid }
+        let prefix = reference.kind == .jobs || reference.kind == .cronjobs ? reference.kind.rawValue + "/" : ""
+        return "\(prefix)\(namespace)/\(reference.name)"
     }
     var namespace: String { reference.namespace }
     var cronSuspended: Bool { cronTiming?.suspended == true }
-    var batchCadence: String? { cronTiming?.cadenceDescription }
     var jobRun: DesktopWorkloadDetails.JobRun? {
         if case .job(let run) = workloadDetails { return run }
         return nil
@@ -1249,13 +1302,14 @@ enum DesktopPodState: String, CaseIterable, Hashable {
 
     init(_ row: DesktopResourceRow) {
         let phase = row.podPhase
-        if phase == "Succeeded" { self = .completed }
-        else if phase == "Terminating" { self = .terminating }
-        else if row.presentationStatus.severity == .failure { self = .failure }
-        else if row.presentationStatus.severity == .healthy { self = .ready }
-        else if phase == "Pending" { self = .waiting }
-        else if row.presentationStatus.severity == .attention { self = .unready }
-        else { self = .unknown }
+        if phase == "Succeeded" { self = .completed; return }
+        if phase == "Terminating" { self = .terminating; return }
+        switch row.presentationStatus.severity {
+        case .failure: self = .failure
+        case .healthy: self = .ready
+        case .attention: self = phase == "Pending" ? .waiting : .unready
+        case .neutral: self = phase == "Pending" ? .waiting : .unknown
+        }
     }
 
     init(container: PodResult.Container) {

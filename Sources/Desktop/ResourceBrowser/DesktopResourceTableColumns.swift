@@ -104,12 +104,39 @@ struct DesktopTableSort: SortComparator {
     var column: DesktopResourceColumn? = nil
     var order: SortOrder = .forward
 
+    private typealias Usage = (cpu: Double?, memory: Double?)
+
+    var usesMetrics: Bool { column?.kind == .cpu || column?.kind == .memory }
+
     func compare(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow) -> ComparisonResult {
-        compare(lhs, rhs, leftMetrics: nil, rightMetrics: nil)
+        compare(lhs, rhs, nil, nil)
     }
 
-    func compare(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow,
-                 leftMetrics: DesktopCompute?, rightMetrics: DesktopCompute?) -> ComparisonResult {
+    // Sort indices so swaps don't move entire resource rows. Resolve metric timestamps,
+    // container totals and units once per row, preserving the displayed precision.
+    static func sorted(_ rows: [DesktopResourceRow], by order: [Self],
+                       metrics: (DesktopResourceRow) -> DesktopCompute?) -> [DesktopResourceRow] {
+        guard rows.count > 1, !order.isEmpty else { return rows }
+        let needsCPU = order.contains { $0.column?.kind == .cpu }
+        let needsMemory = order.contains { $0.column?.kind == .memory }
+        let usage: [Usage] = needsCPU || needsMemory ? rows.map { row in
+            let total = metrics(row)
+            return (cpu: needsCPU ? total?.cpu.flatMap(DesktopCompute.quantity) : nil,
+                    memory: needsMemory ? total?.memory.flatMap(DesktopCompute.quantity) : nil)
+        } : []
+        let indices = rows.indices.sorted { (i: Int, j: Int) in
+            let lhs = usage.isEmpty ? nil : usage[i]
+            let rhs = usage.isEmpty ? nil : usage[j]
+            for sort in order {
+                let result = sort.compare(rows[i], rows[j], lhs, rhs)
+                if result != .orderedSame { return result == .orderedAscending }
+            }
+            return false
+        }
+        return indices.map { rows[$0] }
+    }
+
+    private func compare(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow, _ lhsUsage: Usage?, _ rhsUsage: Usage?) -> ComparisonResult {
         let result: ComparisonResult
         switch column?.kind {
         case nil: result = lhs.name.localizedStandardCompare(rhs.name)
@@ -128,8 +155,8 @@ struct DesktopTableSort: SortComparator {
             let path = column?.path ?? ""
             result = (lhs.tableField(path) ?? "").localizedStandardCompare(rhs.tableField(path) ?? "")
         case .cpu, .memory:
-            let left = (column?.kind == .cpu ? leftMetrics?.cpu : leftMetrics?.memory).flatMap(DesktopCompute.quantity)
-            let right = (column?.kind == .cpu ? rightMetrics?.cpu : rightMetrics?.memory).flatMap(DesktopCompute.quantity)
+            let left = column?.kind == .cpu ? lhsUsage?.cpu : lhsUsage?.memory
+            let right = column?.kind == .cpu ? rhsUsage?.cpu : rhsUsage?.memory
             result = left == right ? .orderedSame : (left ?? -1) < (right ?? -1) ? .orderedAscending : .orderedDescending
         }
         guard order == .reverse, result != .orderedSame else { return result }

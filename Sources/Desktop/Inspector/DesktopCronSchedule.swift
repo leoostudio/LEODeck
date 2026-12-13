@@ -63,10 +63,6 @@ struct DesktopCronJobTiming: Sendable {
         return dates
     }
 
-    var cadenceDescription: String {
-        cadenceDescription(language: .english)
-    }
-
     func cadenceDescription(language: StudioLanguage) -> String {
         let fields = expression.split(separator: " ")
         guard fields.count == 5, fields[2] == "*", fields[3] == "*" else { return expression }

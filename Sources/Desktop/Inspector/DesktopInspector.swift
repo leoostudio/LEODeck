@@ -832,24 +832,75 @@ struct DesktopInspector: View {
         .accessibilityIdentifier("desktopDeploymentInspectorHeader")
     }
 
-    private var deploymentReplicas: some View {
-        let progress = row.workloadProgress
-        let observed = progress?.currentGeneration != false
-        let desired = progress?.desired?.formatted() ?? "—"
-        return podSection(studioText("副本状态"), symbol: "square.stack") {
-            VStack(alignment: .leading, spacing: 7) {
-                deploymentReplicaMetric("就绪 / 目标", value: observed ? progress?.ready : nil, desired: desired)
-                deploymentReplicaMetric("可用 / 目标", value: observed ? progress?.available : nil, desired: desired)
-                deploymentReplicaMetric("已更新 / 目标", value: observed ? progress?.updated : nil, desired: desired)
-                podCaption(studioText("当前副本"), (observed ? progress?.current : nil)?.formatted() ?? "—")
+    @ViewBuilder private var deploymentReplicas: some View {
+        if let progress = row.workloadProgress {
+            let status = row.workloadStatus
+            let display = DesktopDeploymentReplicaDisplay(progress: progress, status: status)
+            let expanded = workloadDisclosure(.replicas)
+            let showsMetrics = display.showsMetrics(expanded: expanded.wrappedValue)
+            let desired = progress.desired?.formatted() ?? "—"
+            let tint = status.color(palette)
+            VStack(alignment: .leading, spacing: 9) {
+                Divider()
+                HStack(alignment: .firstTextBaseline) {
+                    sectionTitle(studioText("副本状态"), symbol: "square.stack")
+                    Spacer(minLength: 8)
+                    Text(showsMetrics
+                         ? studioText("当前 \(progress.current?.formatted() ?? "—") · 目标 \(desired)")
+                         : studioText("目标 \(desired)"))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                switch display {
+                case .waiting:
+                    Label(studioText("等待控制器确认新配置"), systemImage: "clock")
+                        .font(.callout).foregroundStyle(.secondary)
+                case .summary(let summary):
+                    HStack(spacing: 6) {
+                        Image(systemName: status.symbol).foregroundStyle(tint).accessibilityHidden(true)
+                        Text(summary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button { expanded.wrappedValue.toggle() } label: {
+                            HStack(spacing: 3) {
+                                Text(showsMetrics ? studioText("收起") : studioText("明细"))
+                                Image(systemName: showsMetrics ? "chevron.up" : "chevron.down").accessibilityHidden(true)
+                            }
+                        }
+                        .buttonStyle(.link).font(.caption).fixedSize()
+                        .accessibilityIdentifier("desktopDeploymentReplicaDetails")
+                    }
+                case .details:
+                    EmptyView()
+                }
+                if showsMetrics {
+                    HStack(spacing: 14) {
+                        deploymentReplicaMetric("就绪", value: progress.ready, desired: progress.desired, tint: tint)
+                        Divider()
+                        deploymentReplicaMetric("可用", value: progress.available, desired: progress.desired, tint: tint)
+                        Divider()
+                        deploymentReplicaMetric("已更新", value: progress.updated, desired: progress.desired, tint: tint)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    if case .details(let note?) = display {
+                        Text(note).font(.caption).foregroundStyle(tint).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
+            .accessibilityIdentifier("desktopWorkloadProgress")
         }
-        .accessibilityIdentifier("desktopWorkloadProgress")
     }
 
-    private func deploymentReplicaMetric(_ title: StudioMessage, value: Int?, desired: String) -> some View {
-        podCaption(studioText(title), "\(value?.formatted() ?? "—") / \(desired)")
-            .accessibilityElement(children: .combine)
+    private func deploymentReplicaMetric(_ title: StudioMessage, value: Int?, desired: Int?, tint: Color) -> some View {
+        let belowTarget = if let value, let desired { value < desired } else { false }
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(studioText(title)).font(.caption).foregroundStyle(.secondary)
+            Text(value?.formatted() ?? "—")
+                .font(.title2.weight(.semibold).monospacedDigit())
+                .foregroundStyle(belowTarget ? tint : palette.ink)
+                .lineLimit(1).minimumScaleFactor(0.7).textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private var deploymentOverview: some View {

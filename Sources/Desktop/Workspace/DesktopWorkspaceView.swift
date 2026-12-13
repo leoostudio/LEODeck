@@ -68,70 +68,59 @@ struct DesktopWorkspaceView: View {
               reconnectSeconds: workspace.refreshIntervals[.watchReconnect])
     }
 
-    private struct PVCRefreshPlan: Equatable {
+    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
+
+    private struct SupplementPlan: Equatable {
         struct Claim: Hashable {
             let reference: DesktopResourceReference
             let volume: String?
             let bound: Bool
         }
 
-        let refresh: RefreshPlan
-        let claims: Set<Claim>
-    }
+        enum Target: Equatable {
+            case cluster(DesktopNamespace), claims(Set<Claim>), services(Set<DesktopResourceReference>)
+            case podOwners(Set<DesktopResourceReference>), workloads, metrics
+        }
 
-    private var pvcRefreshPlan: PVCRefreshPlan? {
-        guard workspace.hasResourceBrowser, workspace.usesPVCWorkbench, !workspace.rows.isEmpty else { return nil }
-        return .init(refresh: refreshPlan, claims: Set(workspace.rows.map {
-            .init(reference: $0.reference, volume: $0.pvc?.volumeName, bound: $0.status == "Bound")
-        }))
-    }
-
-    private struct TimedRefreshPlan: Equatable {
         let refresh: RefreshPlan
         let seconds: Int
+        let target: Target
     }
 
-    private struct ServiceEndpointRefreshPlan: Equatable {
-        let refresh: RefreshPlan
-        let seconds: Int
-        let services: Set<DesktopResourceReference>
+    private var supplementPlan: SupplementPlan? {
+        let refresh = refreshPlan
+        guard let kind = refresh.request?.kind else { return nil }
+        let seconds = workspace.refreshIntervals[.workloadRelations]
+        switch kind {
+        case .nodes, .namespaces:
+            guard workspace.hasResourceBrowser else { return nil }
+            return .init(refresh: refresh, seconds: kind == .nodes ? workspace.refreshIntervals[.podMetrics] : seconds,
+                         target: .cluster(workspace.clusterNamespaceScope))
+        case .persistentvolumeclaims:
+            guard workspace.hasResourceBrowser, workspace.usesPVCWorkbench, !workspace.rows.isEmpty else { return nil }
+            let claims = Set(workspace.rows.lazy.map {
+                SupplementPlan.Claim(reference: $0.reference, volume: $0.pvc?.volumeName, bound: $0.status == "Bound")
+            })
+            return .init(refresh: refresh, seconds: 30, target: .claims(claims))
+        case .services:
+            guard workspace.hasResourceBrowser else { return nil }
+            let services = Set(workspace.rows.lazy.filter { $0.service?.kind != .externalName }.map(\.reference))
+            return services.isEmpty ? nil : .init(refresh: refresh, seconds: seconds, target: .services(services))
+        case .pods:
+            let replicas = Set(workspace.rows.lazy.compactMap(\.controllerOwner).filter {
+                $0.kind == .replicasets && $0.uid?.isEmpty == false
+            })
+            return replicas.isEmpty ? nil : .init(refresh: refresh, seconds: seconds, target: .podOwners(replicas))
+        default:
+            return kind.hasReplicaWorkbench ? .init(refresh: refresh, seconds: seconds, target: .workloads) : nil
+        }
     }
 
-    private var serviceEndpointRefreshPlan: ServiceEndpointRefreshPlan? {
-        guard workspace.hasResourceBrowser, refreshPlan.request?.kind == .services else { return nil }
-        let services = Set(workspace.rows.lazy.filter { $0.service?.kind != .externalName }.map(\.reference))
-        return services.isEmpty ? nil : .init(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations],
-                                             services: services)
-    }
-
-    private struct ClusterSupplementPlan: Equatable {
-        let refresh: RefreshPlan
-        let namespace: DesktopNamespace
-        let seconds: Int
-    }
-
-    private var clusterSupplementPlan: ClusterSupplementPlan? {
-        guard workspace.hasResourceBrowser, let kind = refreshPlan.request?.kind,
-              kind == .nodes || kind == .namespaces else { return nil }
-        return .init(refresh: refreshPlan, namespace: workspace.clusterNamespaceScope,
-                     seconds: workspace.refreshIntervals[kind == .nodes ? .podMetrics : .workloadRelations])
-    }
-
-    private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
-
-    private struct PodOwnershipPlan: Equatable {
-        let refresh: RefreshPlan
-        let seconds: Int
-        let replicas: Set<DesktopResourceReference>
-    }
-
-    private var podOwnershipPlan: PodOwnershipPlan? {
-        guard let request = refreshPlan.request, request.kind == .pods else { return nil }
-        let replicas = Set(workspace.rows.compactMap(\.controllerOwner).filter {
-            $0.kind == .replicasets && $0.uid?.isEmpty == false
-        })
-        return replicas.isEmpty ? nil : .init(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations],
-                                              replicas: replicas)
+    // Metrics and ownership refresh independently on the Pod page.
+    private var metricsPlan: SupplementPlan? {
+        let refresh = refreshPlan
+        guard refresh.request?.kind == .pods else { return nil }
+        return .init(refresh: refresh, seconds: workspace.refreshIntervals[.podMetrics], target: .metrics)
     }
 
     private struct PodFilters: Equatable {
@@ -158,6 +147,9 @@ struct DesktopWorkspaceView: View {
     }
 
     var body: some View {
+        let list = listRefreshPlan
+        let supplement = supplementPlan
+        let metrics = metricsPlan
         ZStack(alignment: .topTrailing) {
             resourceArea
                 .opacity(showingCompactDetails ? 0 : 1)
@@ -202,69 +194,9 @@ struct DesktopWorkspaceView: View {
             else { resourceTableFocused = true }
         }
         .onChange(of: resourceSearchFocused) { workspace.resourceSearchActive = resourceSearchFocused }
-        .task(id: listRefreshPlan) { [plan = listRefreshPlan] in await refresh(plan) }
-        .task(id: clusterSupplementPlan) { [plan = clusterSupplementPlan] in
-            guard let plan, let request = plan.refresh.request else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadClusterSupplement(request, scope: plan.namespace, revision: plan.refresh.revision)
-                }
-                guard plan.refresh.repeats else { return }
-                do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
-            } while !Task.isCancelled && plan == clusterSupplementPlan
-        }
-        .task(id: pvcRefreshPlan) { [plan = pvcRefreshPlan] in
-            guard let plan, let request = plan.refresh.request else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadPVCInventory(request, revision: plan.refresh.revision)
-                }
-                guard plan.refresh.repeats else { return }
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            } while !Task.isCancelled && plan == pvcRefreshPlan
-        }
-        .task(id: serviceEndpointRefreshPlan) { [plan = serviceEndpointRefreshPlan] in
-            guard let plan, let request = plan.refresh.request else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadServiceEndpoints(request, revision: plan.refresh.revision)
-                }
-                guard plan.refresh.repeats else { return }
-                do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
-            } while !Task.isCancelled && plan == serviceEndpointRefreshPlan
-        }
-        .task(id: TimedRefreshPlan(refresh: refreshPlan, seconds: workspace.refreshIntervals[.workloadRelations])) {
-            [plan = refreshPlan, seconds = workspace.refreshIntervals[.workloadRelations]] in
-            guard let request = plan.request, request.kind.hasReplicaWorkbench else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadWorkloadRelations(request, revision: plan.revision)
-                }
-                guard plan.repeats else { return }
-                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            } while !Task.isCancelled && plan == refreshPlan
-        }
-        .task(id: podOwnershipPlan) { [plan = podOwnershipPlan] in
-            guard let plan, let request = plan.refresh.request else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadPodReplicaSets(request, revision: plan.refresh.revision)
-                }
-                guard plan.refresh.repeats else { return }
-                do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
-            } while !Task.isCancelled && plan == podOwnershipPlan
-        }
-        .task(id: TimedRefreshPlan(refresh: refreshPlan, seconds: workspace.refreshIntervals[.podMetrics])) {
-            [plan = refreshPlan, seconds = workspace.refreshIntervals[.podMetrics]] in
-            guard let request = plan.request, request.kind == .pods else { return }
-            repeat {
-                await CommandHistory.$source.withValue(.backgroundRefresh) {
-                    await workspace.loadMetrics(request, revision: plan.revision)
-                }
-                guard plan.repeats else { return }
-                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            } while !Task.isCancelled && plan == refreshPlan
-        }
+        .task(id: list) { await refresh(list) }
+        .task(id: supplement) { await refreshSupplement(supplement) }
+        .task(id: metrics) { await refreshSupplement(metrics) }
         .task(id: workspace.xraySelection) {
             await workspace.loadXRaySelection(workspace.xraySelection, request: workspace.xrayRequest)
         }
@@ -646,14 +578,22 @@ struct DesktopWorkspaceView: View {
                 .accessibilityIdentifier("desktopListOptions")
                 if showsPodMode { podListMode.pickerStyle(.segmented).labelsHidden().fixedSize() }
             }
-            if workspace.connection != nil {
-                if workspace.isBatchPage, let connection = workspace.connection {
+            if let connection = workspace.connection {
+                if workspace.isBatchPage {
                     batchStatusFilters
                     DesktopBatchTimeZonePicker(workbench: workbench, connection: connection)
                         .id(connection.environmentScope)
+                } else if workspace.kind == .pods {
+                    statusFilters(DesktopPodState.allCases, counts: workspace.podStatusCounts, selected: workspace.podStatusFilters,
+                                  resetID: "desktopClearPodStatusFilters", prefix: "desktopPodStatusFilter-") { state in
+                        if let state { workspace.togglePodStatusFilter(state) } else { workspace.clearPodStatusFilters() }
+                    }
+                } else {
+                    statusFilters(DesktopWorkloadStatus.states(for: workspace.kind), counts: workspace.workloadStatusCounts,
+                                  selected: workspace.workloadStatusFilters, resetID: "desktopWorkloadStatus-all",
+                                  prefix: "desktopWorkloadStatus-", action: workspace.filterWorkloadStatus)
+                        .accessibilityIdentifier("desktopWorkloadStatusFilters")
                 }
-                else if workspace.kind == .pods { podStatusFilters }
-                else { workloadStatusFilters }
             }
             if workspace.batchMode { batchControls(width: width) }
         }
@@ -668,23 +608,20 @@ struct DesktopWorkspaceView: View {
         .accessibilityIdentifier("desktopPodListMode")
     }
 
-    private var podStatusFilters: some View {
-        let counts = workspace.podStatusCounts
-        let hidden = DesktopPodState.allCases.filter { counts[$0, default: 0] == 0 && !workspace.podStatusFilters.contains($0) }
+    private func statusFilters<State: ResourceFilterStatus>(_ states: [State], counts: [State: Int], selected: Set<State>,
+                                                            resetID: String, prefix: String, action: @escaping (State?) -> Void) -> some View {
+        let hidden = states.filter { counts[$0, default: 0] == 0 && !selected.contains($0) }
         return WorkloadFilterLayout {
-            statusFilterButton(studioText("全部状态"), symbol: "list.bullet", tint: palette.reference,
-                               count: counts.values.reduce(0, +), selected: workspace.podStatusFilters.isEmpty,
-                               identifier: "desktopClearPodStatusFilters", action: workspace.clearPodStatusFilters)
-            ForEach(DesktopPodState.allCases.filter { !hidden.contains($0) }, id: \.self) { state in
-                statusFilterButton(state.title, symbol: state.symbol, tint: state.color(palette),
-                                   count: counts[state, default: 0], selected: workspace.podStatusFilters.contains(state),
-                                   identifier: "desktopPodStatusFilter-" + state.rawValue) { workspace.togglePodStatusFilter(state) }
+            DesktopStatusFilterButton(title: studioText("全部状态"), symbol: "list.bullet", tint: palette.reference,
+                                      count: counts.values.reduce(0, +), selected: selected.isEmpty, identifier: resetID) { action(nil) }
+            ForEach(states.filter { !hidden.contains($0) }, id: \.self) { state in
+                DesktopStatusFilterButton(title: state.title, symbol: state.symbol, tint: state.color(palette),
+                                          count: counts[state, default: 0], selected: selected.contains(state),
+                                          identifier: prefix + state.rawValue) { action(state) }
             }
             if !hidden.isEmpty {
                 Menu(studioText("更多状态")) {
-                    ForEach(hidden, id: \.self) { state in
-                        Button(state.title + " (0)") { workspace.togglePodStatusFilter(state) }
-                    }
+                    ForEach(hidden, id: \.self) { state in Button(state.title + " (0)") { action(state) } }
                 }.fixedSize()
             }
         }
@@ -2194,10 +2131,14 @@ struct DesktopWorkspaceView: View {
             workspace.inspectSelection(tab: .overview)
             return .handled
         }
-        .focused($resourceTableFocused)
-        .accessibilityIdentifier("desktopResourceTable")
-        return ScrollViewReader { proxy in
-            table.id([showBinding, showAllocation, showPods])
+        return scrollableTable(table, id: [showBinding, showAllocation, showPods])
+    }
+
+    private func scrollableTable(_ table: some View, id: some Hashable) -> some View {
+        ScrollViewReader { proxy in
+            table.focused($resourceTableFocused)
+                .accessibilityIdentifier("desktopResourceTable")
+                .id(id)
                 .background { resourceScrollTracker }
                 .onAppear {
                     if savedResourceScrollOffset == nil, let selection = workspace.selection { proxy.scrollTo(selection) }
@@ -2246,8 +2187,9 @@ struct DesktopWorkspaceView: View {
         let parents = workload && workspace.kind == .deployments && !workspace.batchMode
             ? Dictionary(uniqueKeysWithValues: rows.map { ($0.reference, $0) }) : [:]
         let groups = parents.mapValues { workspace.revisions(for: $0).active }
-        let displayRows = rows.flatMap { row in
-            workspace.expandedDeployments.contains(row.reference) ? [row] + (groups[row.reference] ?? []) : [row]
+        let expanded = workspace.expandedDeployments
+        let displayRows = groups.isEmpty || expanded.isEmpty ? rows : rows.flatMap { row in
+            expanded.contains(row.reference) ? [row] + (groups[row.reference] ?? []) : [row]
         }
         let selectedID = workloadTableSelection(displayRows, parents: parents)
         let columnIdentity = [usesResourceList ? "list" : "table", workspace.batchMode ? "batch" : "single"]
@@ -2316,20 +2258,8 @@ struct DesktopWorkspaceView: View {
             workspace.inspectSelection(tab: row.reference.kind.configurationKind == nil ? nil : .yaml)
             return .handled
         }
-        .focused($resourceTableFocused)
-        .accessibilityIdentifier("desktopResourceTable")
-
-        return ScrollViewReader { proxy in
-            // Rebuild the native header when columns change so reused headers cannot drift from their cells.
-            table.id(columnIdentity)
-                .background { resourceScrollTracker }
-                .onAppear {
-                    if savedResourceScrollOffset == nil, let selection = workspace.selection { proxy.scrollTo(selection) }
-                }
-                .onChange(of: workspace.selection) { _, selection in
-                    if let selection { proxy.scrollTo(selection) }
-                }
-        }
+        // Rebuild the native header when columns change so reused headers cannot drift from their cells.
+        return scrollableTable(table, id: columnIdentity)
     }
 
     private func workloadTableSelection(_ rows: [DesktopResourceRow], parents: [DesktopResourceReference: DesktopResourceRow])
@@ -2470,41 +2400,6 @@ struct DesktopWorkspaceView: View {
         .accessibilityLabel(studioText("按状态筛选"))
     }
 
-    private var workloadStatusFilters: some View {
-        let counts = workspace.workloadStatusCounts
-        let states = DesktopWorkloadStatus.states(for: workspace.kind)
-        let hidden = states.filter { counts[$0, default: 0] == 0 && !workspace.workloadStatusFilters.contains($0) }
-        return WorkloadFilterLayout {
-            workloadStatusButton(nil, count: counts.values.reduce(0, +))
-            ForEach(states.filter { !hidden.contains($0) }) { status in
-                workloadStatusButton(status, count: counts[status, default: 0])
-            }
-            if !hidden.isEmpty {
-                Menu(studioText("更多状态")) {
-                    ForEach(hidden) { status in
-                        Button(status.title + " (0)") { workspace.filterWorkloadStatus(status) }
-                    }
-                }.fixedSize()
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(studioText("按状态筛选"))
-        .accessibilityIdentifier("desktopWorkloadStatusFilters")
-    }
-
-    private func workloadStatusButton(_ status: DesktopWorkloadStatus?, count: Int) -> some View {
-        statusFilterButton(status?.title ?? studioText("全部状态"), symbol: status?.symbol ?? "list.bullet",
-                           tint: status?.color(palette) ?? palette.reference, count: count,
-                           selected: status.map(workspace.workloadStatusFilters.contains) ?? workspace.workloadStatusFilters.isEmpty,
-                           identifier: "desktopWorkloadStatus-" + (status?.rawValue ?? "all")) { workspace.filterWorkloadStatus(status) }
-    }
-
-    private func statusFilterButton(_ title: String, symbol: String, tint: Color, count: Int, selected: Bool,
-                                    identifier: String, action: @escaping () -> Void) -> some View {
-        DesktopStatusFilterButton(title: title, symbol: symbol, tint: tint, count: count,
-                                  selected: selected, identifier: identifier, action: action)
-    }
-
     private var replicaOwnershipPicker: some View {
         Picker(studioText("归属"), selection: Binding(get: { workspace.replicaOwnershipFilter }, set: workspace.filterReplicaOwnership)) {
             Text(studioText("全部归属")).tag(nil as DesktopReplicaOwnership?)
@@ -2528,7 +2423,7 @@ struct DesktopWorkspaceView: View {
         case .paused: studioText("暂停")
         default: status?.title ?? studioText("全部状态")
         }
-        return statusFilterButton(title, symbol: status?.symbol ?? "list.bullet", tint: status?.color(palette) ?? palette.reference,
+        return DesktopStatusFilterButton(title: title, symbol: status?.symbol ?? "list.bullet", tint: status?.color(palette) ?? palette.reference,
                                   count: count, selected: status.map(workspace.batchStatusFilters.contains) ?? workspace.batchStatusFilters.isEmpty,
                                   identifier: "desktopBatchStatus-" + (status?.rawValue ?? "all")) { workspace.filterBatchStatus(status) }
     }
@@ -2610,14 +2505,7 @@ struct DesktopWorkspaceView: View {
             workspace.inspectSelection()
             return .handled
         }
-        .focused($resourceTableFocused)
-        .accessibilityIdentifier("desktopResourceTable")
-        return ScrollViewReader { proxy in
-            table.id(BatchTableLayout(marking: workspace.batchMode, timeWidth: timeWidth))
-                .background { resourceScrollTracker }
-                .onAppear { if savedResourceScrollOffset == nil, let id = workspace.selection { proxy.scrollTo(id) } }
-                .onChange(of: workspace.selection) { _, id in if let id { proxy.scrollTo(id) } }
-        }
+        return scrollableTable(table, id: BatchTableLayout(marking: workspace.batchMode, timeWidth: timeWidth))
     }
 
     private struct BatchTableLayout: Hashable {
@@ -2974,6 +2862,25 @@ struct DesktopWorkspaceView: View {
     private func applyLabels() {
         workspace.applyLabels(labels)
         editingLabels = false
+    }
+
+    private func refreshSupplement(_ plan: SupplementPlan?) async {
+        guard let plan, let request = plan.refresh.request else { return }
+        let revision = plan.refresh.revision
+        repeat {
+            await CommandHistory.$source.withValue(.backgroundRefresh) {
+                switch plan.target {
+                case .cluster(let scope): await workspace.loadClusterSupplement(request, scope: scope, revision: revision)
+                case .claims: await workspace.loadPVCInventory(request, revision: revision)
+                case .services: await workspace.loadServiceEndpoints(request, revision: revision)
+                case .workloads: await workspace.loadWorkloadRelations(request, revision: revision)
+                case .podOwners: await workspace.loadPodReplicaSets(request, revision: revision)
+                case .metrics: await workspace.loadMetrics(request, revision: revision)
+                }
+            }
+            guard plan.refresh.repeats else { return }
+            do { try await Task.sleep(for: .seconds(plan.seconds)) } catch { return }
+        } while !Task.isCancelled && plan == (plan.target == .metrics ? metricsPlan : supplementPlan)
     }
 
     private func refresh(_ task: ListRefreshPlan) async {
@@ -3361,6 +3268,15 @@ struct DesktopResourceSearchField: View {
         .frame(minWidth: minimumWidth)
     }
 }
+
+private protocol ResourceFilterStatus: Hashable, RawRepresentable where RawValue == String {
+    var title: String { get }
+    var symbol: String { get }
+    func color(_ palette: WorkbenchPalette) -> Color
+}
+
+extension DesktopPodState: ResourceFilterStatus {}
+extension DesktopWorkloadStatus: ResourceFilterStatus {}
 
 struct DesktopStatusFilterButton: View {
     let title: String
@@ -3772,15 +3688,19 @@ struct DesktopResourceSidebar: View {
             .accessibilityAddTraits(.isHeader)
     }
 
+    private func catalogIcon(_ item: NavigationItem) -> some View {
+        Image(systemName: item.symbol)
+            .frame(width: 18)
+            .accessibilityHidden(true)
+    }
+
     private func catalogRow(_ item: NavigationItem) -> some View {
         Button { activate(item) } label: {
-            Label {
-                Text(item.title)
-            } icon: {
-                Image(systemName: item.symbol)
+            HStack(spacing: 6) {
+                catalogIcon(item)
                     .foregroundStyle(item.isSelected ? selectedTint : .primary)
+                Text(item.title).lineLimit(1)
             }
-            .lineLimit(1)
             .padding(.horizontal, 6)
             .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
             .background(item.isSelected ? selectionBackground : .clear, in: .rect(cornerRadius: 5))
@@ -3862,7 +3782,7 @@ struct DesktopResourceSidebar: View {
                 HStack(spacing: 8) {
                     Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
                         .accessibilityHidden(true)
-                    if let item { Image(systemName: item.symbol).accessibilityHidden(true) }
+                    if let item { catalogIcon(item) }
                     Text(title).lineLimit(1)
                     if item == nil { Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1) }
                     Spacer(minLength: 0)
