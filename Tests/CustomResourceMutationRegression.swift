@@ -32,6 +32,10 @@ extension MaintenanceSmoke {
         check(metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"] == nil,
               "custom metadata form excludes protected annotations")
         metadata.annotations["app.example/note"] = "updated"
+        let annotationsOnly = try await ResourceMutations.review(metadata, preview: initial)
+        let diff = try YAMLMergeEngine.differences(from: initial.original!, to: annotationsOnly.editedJSON!)
+        check(diff.count == 1 && !annotationsOnly.after.contains("labels:"),
+              "an empty labels form does not add a phantom map to the field or YAML preview")
         metadata.labels["app.example/team"] = "platform"
         let local = try await ResourceMutations.review(metadata, preview: initial)
         check(Set(local.fields) == ["metadata.labels", "metadata.annotations"],
@@ -41,6 +45,19 @@ extension MaintenanceSmoke {
             let specChange = try await ResourceMutations.review(altered, preview: initial)
             try await expectError("受保护字段") {
                 _ = try await ResourceMutations.validateOnServer(specChange, request: edit, preview: initial, validate: {})
+            }
+            let spoof = try await ResourceMutations.review(yaml + "\nmetadata.labels: spoof\n", preview: initial)
+            try await expectError("受保护字段") {
+                _ = try await ResourceMutations.validateOnServer(spoof, request: edit, preview: initial, validate: {})
+            }
+            try await expectError("Unicode") {
+                _ = try await ResourceMutations.review(yaml + "\nextra: {é: one, e\u{301}: two}\n", preview: initial)
+            }
+            var yamlEdit = edit
+            yamlEdit.customResourceEditMode = .yaml
+            let checked = try await ResourceMutations.validateOnServer(specChange, request: yamlEdit, preview: initial, validate: {})
+            try await expectError("所选目标不一致") {
+                _ = try await ResourceMutations.execute(edit, preview: initial, review: checked, validate: {})
             }
         }
 

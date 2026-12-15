@@ -450,7 +450,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     fileprivate var toolbarEnvironmentColor: DesktopScopeColor? { workspace.environmentColor(in: workbench) }
-    fileprivate var assistantProvider: AIProviderConfiguration? { workbench.preferences.aiProvider }
+    fileprivate var assistantProvider: AIProviderConfiguration? { workbench.preferences.aiProvider(for: workspace.connection) }
 
     fileprivate var toolbarButtonChanges: some Publisher<Void, Never> {
         Publishers.Merge(workspace.objectWillChange, workbench.objectWillChange).receive(on: DispatchQueue.main)

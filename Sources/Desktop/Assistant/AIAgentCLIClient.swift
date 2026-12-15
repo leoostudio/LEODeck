@@ -162,7 +162,7 @@ struct AIAgentCLIClient: AIModelClient {
     }
 
     func complete(_ messages: [AIModelMessage]) async throws -> String {
-        let input = Data(messages.map { "[\($0.role.uppercased())]\n\($0.content)" }.joined(separator: "\n\n").utf8)
+        let input = AIRequestBuilder.cliData(messages)
         guard input.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         let tool = configuration.tool
         let arguments = switch tool {

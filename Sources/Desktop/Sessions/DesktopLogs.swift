@@ -100,8 +100,9 @@ struct DesktopLogView<SessionTabs: View>: View {
     @Binding var colorMode: PodLogColorMode
     let findRequest: Int
     let searchFocusChanged: (Bool) -> Void
-    let attachLog: ((String, [Int]?) -> Void)?
+    let attachLog: ((AILogEvidence) -> Void)?
     let aiBrand: AIProviderBrand?
+    var strictPrivacy = false
     var issueToReveal: DesktopLogSession.Issue?
     var dismissIssue: (() -> Void)?
     @ViewBuilder let sessionTabs: () -> SessionTabs
@@ -112,10 +113,13 @@ struct DesktopLogView<SessionTabs: View>: View {
     @State private var exporting = false
     @State private var exportFile: DesktopLogFile?
     @State private var selection: ConsoleTextView.Selection?
+    @State private var preparing: Task<Void, Never>?
+    @State private var attachmentIssue: String?
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     var body: some View {
+        let source = session.aiSource
         let presentation = session.presentation
         let term = session.search.trimmed
         let showingCitation = session.citation != nil
@@ -124,7 +128,6 @@ struct DesktopLogView<SessionTabs: View>: View {
         let selectedLog = selection.flatMap { selection in
             Range(selection.range, in: shown).flatMap { shown[$0] == selection.text ? selection : nil }
         }
-        let attachTitle = selectedLog == nil ? studioText("附加最近日志到诊断") : studioText("附加选中日志到诊断")
         let citationRanges = session.citationRanges
         let outputID = session.outputID
         let citationID = session.citation?.id
@@ -135,8 +138,24 @@ struct DesktopLogView<SessionTabs: View>: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 sessionTabs()
-                logSettings(shown: shown, selectedLog: selectedLog, filtered: filtering,
-                            attachTitle: attachTitle, sourceMatches: presentation.matchingLines)
+                if preparing != nil {
+                    ProgressView().controlSize(.small)
+                    Button(studioText("取消"), action: cancelAttachment).buttonStyle(.link)
+                } else if let selectedLog, let attachLog {
+                    Button {
+                        prepare(.init(source: source, portion: .selection, shown: shown,
+                                      matchingLines: filtering ? presentation.matchingLines : nil,
+                                      selection: (selectedLog.text, selectedLog.range), strict: strictPrivacy), attachLog)
+                    } label: {
+                        AIProviderLabel(title: studioText("附加选中日志到诊断"), brand: aiBrand)
+                            .labelStyle(.iconOnly)
+                    }
+                    .help(studioText("附加选中日志到诊断"))
+                    .accessibilityIdentifier("desktopAttachSelectionToAssistant")
+                    .buttonStyle(.borderless)
+                }
+                logSettings(source: source, shown: shown, selectedLog: selectedLog, filtered: filtering,
+                            sourceMatches: presentation.matchingLines)
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             .background(palette.surface)
@@ -144,6 +163,14 @@ struct DesktopLogView<SessionTabs: View>: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 searchBar(presentation, active: active, hasTerm: !term.isEmpty)
+                if let attachmentIssue {
+                    HStack {
+                        Label(attachmentIssue, systemImage: "exclamationmark.circle").foregroundStyle(palette.warning)
+                        Spacer()
+                        Button(studioText("关闭")) { self.attachmentIssue = nil }.buttonStyle(.link)
+                    }
+                    .font(.caption)
+                }
                 if session.hasClusterAlreadyExists { clusterAlreadyExistsNotice }
                 if showingCitation { citationNotice(found: citationRanges != nil) }
                 ConsoleTextView(text: display, search: "",
@@ -177,19 +204,23 @@ struct DesktopLogView<SessionTabs: View>: View {
         }
         .controlSize(.small)
         .onChange(of: session.search) {
+            cancelAttachment()
             session.clearCitation()
             if !session.search.isEmpty { session.followTail = false }
         }
         .onChange(of: session.container) { selection = nil }
         .onChange(of: session.previous) { selection = nil }
         .onChange(of: session.range) { selection = nil }
-        .onChange(of: session.timestampMode) { session.clearCitation(); selection = nil }
-        .onChange(of: session.regularExpression) { session.clearCitation(); selection = nil }
-        .onChange(of: session.matchingLinesOnly) { session.clearCitation(); selection = nil }
-        .onChange(of: session.invertMatches) { session.clearCitation(); selection = nil }
+        .onChange(of: session.timestampMode) { cancelAttachment(); session.clearCitation(); selection = nil }
+        .onChange(of: session.regularExpression) { cancelAttachment(); session.clearCitation(); selection = nil }
+        .onChange(of: session.matchingLinesOnly) { cancelAttachment(); session.clearCitation(); selection = nil }
+        .onChange(of: session.invertMatches) { cancelAttachment(); session.clearCitation(); selection = nil }
         .onChange(of: findRequest) { searchFocused = true }
         .onChange(of: searchFocused) { searchFocusChanged(searchFocused) }
-        .onDisappear { searchFocusChanged(false) }
+        .onChange(of: session.outputID) { cancelAttachment(); selection = nil }
+        .onChange(of: attachLog == nil) { cancelAttachment() }
+        .onChange(of: strictPrivacy) { cancelAttachment() }
+        .onDisappear { searchFocusChanged(false); cancelAttachment() }
         .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
                       defaultFilename: session.target.name + ".log") { result in
             exportFile = nil
@@ -285,9 +316,11 @@ struct DesktopLogView<SessionTabs: View>: View {
         }
     }
 
-    private func logSettings(shown: String, selectedLog: ConsoleTextView.Selection?, filtered: Bool,
-                             attachTitle: String, sourceMatches: [Int]) -> some View {
-        Menu {
+    private func logSettings(source: AILogSource, shown: String, selectedLog: ConsoleTextView.Selection?,
+                             filtered: Bool, sourceMatches: [Int]) -> some View {
+        let hasSelection = selection != nil
+        let matching = filtered ? sourceMatches : nil
+        return Menu {
             Section(studioText("日志来源")) {
                 logTargetControls
             }
@@ -322,24 +355,39 @@ struct DesktopLogView<SessionTabs: View>: View {
                 }
                 Button(studioText("保存所选日志…")) { if let selectedLog { export(selectedLog.text) } }
                     .disabled(selectedLog == nil)
-                if let attachLog {
+            }
+            if let attachLog {
+                Section(studioText("AI 辅助诊断")) {
                     Button {
-                        if let selectedLog, let lines = sourceLines(for: selectedLog, in: shown,
-                                                                    filtered: filtered ? sourceMatches : nil) {
-                            attachLog(selectedLog.text, lines)
+                        if hasSelection {
+                            guard let selectedLog else {
+                                attachmentIssue = studioText("无法定位所选日志，请重新选择。")
+                                return
+                            }
+                            prepare(.init(source: source, portion: .selection, shown: shown, matchingLines: matching,
+                                          selection: (selectedLog.text, selectedLog.range), strict: strictPrivacy), attachLog)
                         } else {
-                            attachLog(session.output, nil)
+                            prepare(.init(source: source, portion: filtered ? .filtered : .original, shown: shown,
+                                          matchingLines: matching, strict: strictPrivacy), attachLog)
                         }
                     } label: {
                         Label {
-                            Text(attachTitle)
+                            Text(hasSelection ? studioText("附加选中日志到诊断") : filtered
+                                 ? studioText("附加当前筛选结果到诊断") : studioText("附加最近原始日志到诊断"))
                         } icon: {
                             AIProviderMark(brand: aiBrand, fallback: "paperclip")
                         }
                     }
-                    .disabled(!session.isInScope || session.target.uid?.isEmpty != false || session.output.isEmpty)
                     .accessibilityIdentifier("desktopAttachLogsToAssistant")
+                    if !hasSelection {
+                        Button(filtered ? studioText("附加筛选结果中的警告与错误") : studioText("附加最近警告与错误")) {
+                            prepare(.init(source: source, portion: .warnings, shown: shown,
+                                          matchingLines: matching, strict: strictPrivacy), attachLog)
+                        }
+                        .accessibilityIdentifier("desktopAttachWarningsToAssistant")
+                    }
                 }
+                .disabled(!session.isInScope || session.target.uid?.isEmpty != false || shown.isEmpty || preparing != nil)
             }
         } label: {
             Label(studioText("日志设置"), systemImage: "slider.horizontal.3")
@@ -439,12 +487,25 @@ struct DesktopLogView<SessionTabs: View>: View {
         .font(.caption)
     }
 
-    private func sourceLines(for selection: ConsoleTextView.Selection, in text: String, filtered: [Int]?) -> [Int]? {
-        guard !selection.text.trimmed.isEmpty, let range = Range(selection.range, in: text) else { return nil }
-        let start = text[..<range.lowerBound].lazy.filter(\.isNewline).count
-        let lineCount = selection.text.lazy.filter(\.isNewline).count + 1
-        let indices = start..<(start + lineCount)
-        return filtered.map { lines in indices.compactMap { lines.indices.contains($0) ? lines[$0] : nil } } ?? Array(indices)
+    private func prepare(_ request: AILogRequest, _ attachLog: @escaping (AILogEvidence) -> Void) {
+        cancelAttachment()
+        preparing = Task {
+            let evidence = await session.prepareAIEvidence(request)
+            guard !Task.isCancelled else { return }
+            preparing = nil
+            if let evidence {
+                attachLog(evidence)
+            } else {
+                attachmentIssue = request.portion == .warnings ? studioText("当前日志中没有可附加的警告或错误。")
+                    : studioText("无法定位所选日志，请重新选择。")
+            }
+        }
+    }
+
+    private func cancelAttachment() {
+        preparing?.cancel()
+        preparing = nil
+        attachmentIssue = nil
     }
 
     private func export(_ text: String) {

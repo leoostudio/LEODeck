@@ -5,9 +5,10 @@ import SwiftUI
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
+        case aiComposer, aiEvidence, aiOverview, aiConversation
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
         case clusterQuotaTab, clusterQuotaEdit
-        case snapshotDocument
+        case snapshotDocument, yamlText, yamlReload, yamlLocal, yamlApply, yamlChanges, yamlGrip, yamlApprove
         case mutationField(String), mutationReview, mutationBack, mutationCancel, mutationConfirm
         case mutationDifferences, mutationError, quotaWarning
     }
@@ -39,6 +40,7 @@ enum DesktopGUIRegression {
         UserDefaults.standard.set(true, forKey: "desktop.sidebarLabels")
         UserDefaults.standard.set(true, forKey: DesktopBetaFeature.cluster.defaultsKey)
         UserDefaults.standard.set(true, forKey: DesktopBetaFeature.tools.defaultsKey)
+        UserDefaults.standard.set(true, forKey: DesktopBetaFeature.aiAssistant.defaultsKey)
         return LEOStudioDelegate(model: WorkbenchModel(files: EnvironmentFiles(directory: directory)))
     }
 
@@ -62,6 +64,18 @@ enum DesktopGUIRegression {
             guard let controller, let window = controller.window else {
                 throw DesktopReadError("The app did not open a workbench window.")
             }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_ONLY"] == "1" {
+                let workspace = controller.workspace
+                try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
+                workspace.setKind(.pods)
+                try await wait("fixture Pod") { workspace.rows.first?.pod != nil }
+                guard let row = workspace.rows.first, let connection = workspace.connection else {
+                    throw DesktopReadError("Missing diagnostic fixture")
+                }
+                try await verifyDiagnosis(window: window, workspace: workspace, model: model, row: row, connection: connection)
+                NSApp.terminate(nil)
+                return
+            }
             try await verifyEditorSafeguards()
             try await verify(window: window, workspace: controller.workspace, model: model)
             try await verifyHelmNamespaceSwitch(workspace: controller.workspace, model: model)
@@ -73,7 +87,42 @@ enum DesktopGUIRegression {
         }
     }
 
+    private static func verifyYAMLPreviewReturn() async throws {
+        let session = YAMLEditorSession()
+        let initial = String(repeating: "  - name: demo\n", count: 100)
+        var draft = initial
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        func editor() -> AnyView {
+            AnyView(YAMLCodeEditor(text: binding, editable: true, label: "YAML", baseline: initial, session: session))
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 350),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: editor())
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        guard let view = editableControl(in: host, at: NSPoint(x: 240, y: 160)) as? NSTextView else {
+            throw DesktopReadError("Missing native YAML editor.")
+        }
+        view.setSelectedRange(NSRange(location: 900, length: 0))
+        view.insertTab(nil)
+        let caret = view.selectedRange()
+        view.scrollRangeToVisible(caret)
+        guard let y = view.enclosingScrollView?.contentView.bounds.minY, y > 0, caret.location == 902 else {
+            throw DesktopReadError("Tab failed to insert two spaces in a scrolled editor.")
+        }
+        host.rootView = AnyView(Text("Preview"))
+        host.layoutSubtreeIfNeeded()
+        try await wait("YAML preview") { view.window == nil }
+        host.rootView = editor()
+        host.layoutSubtreeIfNeeded()
+        try await wait("YAML scroll restoration") { view.enclosingScrollView?.contentView.bounds.minY == y }
+        try require(view.selectedRange() == caret && view.undoManager?.canUndo == true, "Preview lost selection or undo.")
+        view.undoManager?.undo()
+        try require(draft == initial, "Undo after YAML preview did not restore the original document.")
+    }
+
     private static func verifyEditorSafeguards() async throws {
+        try await verifyYAMLPreviewReturn()
         let session = StudioEditorSession()
         let draftID = UUID()
         session.protect(draftID, active: true)
@@ -96,14 +145,28 @@ enum DesktopGUIRegression {
         }
         let conflict = try await DesktopYAMLDraftRecovery.reconcile(previous: preview(original), local: local, updated: preview(remote))
         try require(conflict?.local == local && conflict?.original == original && conflict?.latest == remote
-                    && conflict?.localChanges?.map(\.pointer) == ["/spec/image"]
-                    && conflict?.remoteChanges?.map(\.pointer) == ["/spec/replicas"], "YAML recovery lost a version or change.")
+                    && conflict?.engine.automatic.map(\.id) == ["/spec/image"]
+                    && conflict?.engine.remoteOnly.map(\.id) == ["/spec/replicas"]
+                    && conflict?.proposed.contains("demo-v2") == true && conflict?.proposed.contains("replicas: 4") == true, "YAML recovery lost a version or change.")
         do {
             _ = try await DesktopYAMLDraftRecovery.reconcile(previous: preview(original), local: local, updated: preview(remote, uid: "new"))
             throw DesktopReadError("Accepted recovery against a replacement resource.")
         } catch ResourceMutationFailure.targetChanged {}
 
         let entry = ConfigurationEntry(section: .data, format: .text, key: "sample", value: "demo")
+        var overwrite = ConfigurationKeyOverwrite()
+        overwrite.observe("name: café")
+        overwrite.observe("name: café")
+        try require(!overwrite.blocked, "An unrelated key change blocked a quick edit.")
+        overwrite.observe("name: cafe\u{301}")
+        try require(overwrite.blocked, "A byte-level key change bypassed review.")
+        overwrite.approved = true
+        try require(!overwrite.blocked, "Approval did not unblock the current review.")
+        overwrite.observe("name: newer")
+        try require(overwrite.blocked, "Quick edit reused approval across a second conflict.")
+        overwrite.approved = true
+        overwrite.observe("name: newer")
+        try require(overwrite.blocked, "Reload forgot the earlier overwrite risk.")
         var edit = entry
         edit.value = "demo2"
         try require(!ConfigurationEditorActivity.edited([entry], original: [entry], yaml: original, rendered: original)
@@ -200,7 +263,46 @@ enum DesktopGUIRegression {
         print("PASS simulated key replacement approval, same-key reuse, failed save, delayed cleanup and active key protection")
     }
 
-    private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+    private static func verifyDiagnosis(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel,
+                                        row: DesktopResourceRow, connection: DesktopConnection) async throws {
+        let assistant = workspace.aiAssistant
+        let api = try AIModelConfiguration(address: "https://example.invalid/v1/chat/completions",
+                                           model: "fixture", credentialID: UUID())
+        try require(model.saveAIProvider(.api(api)), "Cannot prepare fixture diagnosis provider")
+        let alternate = try AIModelConfiguration(address: "https://other.invalid/v1/chat/completions",
+                                                 model: "other-fixture", credentialID: UUID())
+        try require(model.saveAIProvider(.api(alternate), retainAPI: true)
+            && model.preferences.aiAlternateModels == [api], "The second saved profile lost the original key reference")
+        try require(model.selectAIProvider(AIProviderConfiguration.api(api).selectionID, for: connection)
+            && model.preferences.aiProvider(for: connection) == .api(api), "Cluster-specific provider was not selected")
+        defer {
+            _ = model.selectAIProvider("", for: connection)
+            assistant.close()
+            workspace.hideAssistant()
+            workspace.hideSessions()
+        }
+        workspace.diagnose(row, in: connection)
+        try await wait("AI overview with fixture status") {
+            assistant.snapshot != nil && observations[.aiOverview] != nil && observations[.aiComposer] != nil
+        }
+        try require(assistant.scope?.pod == row.reference && assistant.turns.isEmpty && assistant.phase == .idle,
+                    "Opening the diagnosis collected the wrong resource or sent a request")
+        let composer = try bounds(of: .aiComposer)
+        try require(composer.minX >= 0 && composer.maxX <= window.frame.width + 1 && composer.height > 15,
+                    "The AI composer is clipped in the narrow window.")
+        assistant.page = .evidence
+        try await wait("AI evidence options") { observations[.aiEvidence] != nil }
+        assistant.question = "fixture api_key=hidden-value"
+        let preview = assistant.preview(for: .api(api))
+        try require(preview?.canSend == true && preview?.messages.last?.content.contains("hidden-value") == false,
+                    "The AI request preview is not redacted")
+        assistant.page = .conversation
+        try await wait("AI conversation") { observations[.aiConversation] != nil }
+        try require(assistant.turns.isEmpty && assistant.question.contains("fixture"), "Tab switch lost the draft")
+        print("PASS native AI overview, masked preview, evidence, conversation, retained profiles and cluster selection")
+    }
+
+    private static func prepareNarrowFixture(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
         await model.refresh()
         guard let context = model.contexts.first(where: { $0.name == "desktop-fixture" }) else {
             throw DesktopReadError("The fixture Context was not loaded.")
@@ -221,6 +323,11 @@ enum DesktopGUIRegression {
         window.makeKeyAndOrderFront(nil)
         try await wait("690-point window") { window.frame.size == frame.size && workspace.compactResourceLayout }
 
+    }
+
+    private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
+        let frame = window.frame
         workspace.setKind(.daemonsets)
         let expandedEmpty = try await verifyInlineGuide(.empty, in: window)
         try require(expandedEmpty.maxY < 385, "The empty guide covers the list area.")
@@ -255,6 +362,7 @@ enum DesktopGUIRegression {
         guard let first = workspace.rows.first, let connection = workspace.connection else {
             throw DesktopReadError("Missing Pod or connection")
         }
+        try await verifyDiagnosis(window: window, workspace: workspace, model: model, row: first, connection: connection)
         workspace.navigate(to: .init(kind: .pods, name: first.name, namespace: first.namespace, uid: "replaced"))
         try require(workspace.navigationIssue != nil, "A replaced Pod must not be targeted by name.")
         workspace.selection = first.id
@@ -430,6 +538,129 @@ enum DesktopGUIRegression {
                     && auditCount("cluster-patch", resource: "horizontalpodautoscalers", in: fixture) == 1,
                     "HPA editing should preview twice and submit one confirmed update.")
         print("PASS 690-point HPA policy editor, validation, diff and Confirm Save with read-back")
+        try await verifyYAMLConflict(window: window, workspace: workspace, row: updated, fixture: fixture)
+    }
+
+    private static func dragYAMLGrip(_ sheet: NSWindow, by offset: NSPoint) async throws {
+        try await wait("resize grip") { observations[.yamlGrip] != nil }
+        let grip = try bounds(of: .yamlGrip)
+        let origin = NSPoint(x: grip.midX, y: sheet.frame.height - grip.midY)
+        let point = sheet.convertPoint(toScreen: origin)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+            let destination = type == .leftMouseDown ? point : NSPoint(x: point.x + offset.x, y: point.y + offset.y)
+            guard let event = NSEvent.mouseEvent(with: type, location: sheet.convertPoint(fromScreen: destination),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+            else { throw DesktopReadError("Could not synthesize a resize gesture.") }
+            sheet.sendEvent(event)
+        }
+        try await Task.sleep(for: .milliseconds(350))
+    }
+
+    private static func resizeYAMLSheet(_ sheet: NSWindow, parent: NSWindow, draft: String) async throws {
+        try require(sheet.frame.width < parent.frame.width && sheet.frame.height < parent.frame.height,
+                    "YAML sheet did not adapt to the narrow workbench.")
+        let original = try bounds(of: .yamlText)
+        // The first drag must work even when another workbench window has focus.
+        let other = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 180, height: 120),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        other.makeKeyAndOrderFront(nil)
+        defer { other.orderOut(nil) }
+        try require(!sheet.isKeyWindow, "The YAML sheet did not lose focus before the resize test.")
+        try await dragYAMLGrip(sheet, by: NSPoint(x: 115, y: -120))
+        let larger = try bounds(of: .yamlText)
+        try require(sheet.styleMask.contains(.resizable) && larger.width > original.width + 60 &&
+                    larger.height > original.height + 30 && observations[.yamlText]?.message == draft,
+                    "Dragging the YAML grip failed or changed the draft. Before \(original) after \(larger) window \(sheet.frame)")
+        try checkControls([.mutationCancel, .mutationReview], in: sheet, footer: true)
+    }
+
+    private static func verifyYAMLConflict(window: NSWindow, workspace: DesktopWorkspace,
+                                           row: DesktopResourceRow, fixture: URL) async throws {
+        observations.removeAll()
+        workspace.presentResourceMutation(.editYAML, for: row)
+        try await wait("ordinary HPA YAML editor") {
+            observations[.yamlText]?.message?.contains("maxReplicas: 12") == true && observations[.mutationReview] != nil
+        }
+        guard let sheet = window.attachedSheet, let original = observations[.yamlText]?.message else {
+            throw DesktopReadError("Missing YAML editor")
+        }
+        let edited = original.replacingOccurrences(of: "maxReplicas: 12", with: "maxReplicas: 14")
+        try await enter(edited, in: .yamlText, sheet: sheet)
+        try await wait("local YAML edit") { observations[.yamlText]?.message == edited }
+
+        try await resizeYAMLSheet(sheet, parent: window, draft: edited)
+
+        // The competing operator updates a different field and the same field.
+        let file = fixture.appendingPathComponent("checkout-hpa.json")
+        var resized = sheet.frame.size
+        func updateCluster(minimum: Int, maximum: Int) throws {
+            var resource = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+            var metadata = resource["metadata"] as! [String: Any]
+            metadata["resourceVersion"] = String(100 + minimum)
+            resource["metadata"] = metadata
+            var spec = resource["spec"] as! [String: Any]
+            spec["minReplicas"] = minimum
+            spec["maxReplicas"] = maximum
+            resource["spec"] = spec
+            try JSONSerialization.data(withJSONObject: resource).write(to: file, options: .atomic)
+        }
+        try updateCluster(minimum: 3, maximum: 13)
+        try clickButton(.mutationReview, in: sheet)
+        for minimum in [3, 4] {
+            try await wait("conflict before reload") { observations[.yamlReload] != nil }
+            for element: Element in [.yamlApply, .yamlLocal, .mutationConfirm, .yamlApprove, .yamlChanges] {
+                observations[element] = nil
+            }
+            try clickButton(.yamlReload, in: sheet)
+            try await wait("visible conflict choices") {
+                // HSplitView can report an offscreen button before the divider settles.
+                guard let local = observations[.yamlLocal]?.frame, !local.isEmpty,
+                      CGRect(origin: .zero, size: sheet.frame.size).contains(local) else { return false }
+                return observations[.yamlApply]?.message == "1" &&
+                    observations[.yamlText]?.message?.contains("minReplicas: \(minimum)") == true
+            }
+            try require(sheet.frame.size == resized, "Conflict reset the YAML window size.")
+            try clickButton(.mutationReview, in: sheet)
+            try require(observations[.mutationConfirm] == nil, "Unresolved YAML conflict reached confirmation.")
+            try clickButton(.yamlLocal, in: sheet)
+            try await wait("select local conflict value") { observations[.yamlApply]?.message == "0" }
+            if minimum == 4 {
+                try await dragYAMLGrip(sheet, by: NSPoint(x: -115, y: 120))
+                try require(sheet.frame.width < resized.width && sheet.frame.height < resized.height &&
+                            observations[.yamlApply]?.message == "0", "Shrinking the sheet lost the conflict choice.")
+                resized = sheet.frame.size
+                try checkControls([.mutationCancel, .mutationReview], in: sheet, footer: true)
+            }
+            try clickButton(.yamlApply, in: sheet)
+            try await wait("merge keeps both edits") {
+                let text = observations[.yamlText]?.message
+                return text?.contains("minReplicas: \(minimum)") == true && text?.contains("maxReplicas: 14") == true
+            }
+            try clickButton(.mutationReview, in: sheet)
+            try await wait("field-level preview after rebase") {
+                observations[.yamlChanges]?.message == "/spec/maxReplicas" && observations[.mutationConfirm] != nil
+            }
+            try require(sheet.frame.size == resized, "Preview reset the YAML window size.")
+            try await wait("new approval for remote overwrite") { observations[.yamlApprove]?.message == "false" }
+            try clickButton(.mutationConfirm, in: sheet)
+            try await Task.sleep(for: .milliseconds(200))
+            try require(try auditCount("cluster-patch", resource: "horizontalpodautoscalers", in: fixture) == 1,
+                        "The YAML patch was submitted without fresh approval.")
+            try clickButton(.yamlApprove, in: sheet)
+            try await wait("remote overwrite acknowledged") { observations[.yamlApprove]?.message == "true" }
+            observations[.yamlReload] = nil
+            // Change the object again between dry run and the first submission.
+            if minimum == 3 { try updateCluster(minimum: 4, maximum: 15) }
+            try clickButton(.mutationConfirm, in: sheet)
+        }
+        try await wait("merged manifest saved") { window.attachedSheet == nil && workspace.resourceMutation == nil }
+        let result = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        let saved = result["spec"] as! [String: Any]
+        try require(saved["minReplicas"] as? Int == 4 && saved["maxReplicas"] as? Int == 14 &&
+                    (try auditCount("cluster-patch", resource: "horizontalpodautoscalers", in: fixture)) == 2,
+                    "YAML merge lost a field or submitted a duplicate patch.")
+        print("PASS native YAML resize, consecutive conflicts, renewed approval and verified save")
     }
 
     private static func openClusterEditor(_ mode: ClusterResourceEditMode, kind: DesktopResourceKind, name: String,

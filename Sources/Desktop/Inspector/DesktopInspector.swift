@@ -1622,6 +1622,11 @@ struct DesktopInspector: View {
             if let observed = warning?.eventDetail?.lastObserved {
                 Text(observed, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
+            if workspace.canDiagnose(row) {
+                Button(studioText("AI 辅助诊断")) { workspace.diagnose(row, in: connection) }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .accessibilityIdentifier("desktopDiagnosePodIssue")
+            }
             if previousLogContainer(pod) != nil, workspace.canOpenLog(row) {
                 Button { revealPodEvents(proxy) } label: {
                     Label(studioText("查看事件"), systemImage: "list.bullet.rectangle")

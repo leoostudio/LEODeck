@@ -2541,6 +2541,78 @@ enum WorkspaceP2Regression {
         try check(afterReplacement.count == 3 && assistant.issue != nil,
                   "a Pod replaced after preview cannot send evidence to the model")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "3", phase: "Running")])
+        let reviewer = DesktopAIAssistant(isEnabled: true, defaults: fixture.defaults)
+        defer { reviewer.close() }
+        let reviewClient = AIAssistantRegression.ModelFixture()
+        reviewer.open(scope)
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "4", phase: "Pending")])
+        reviewer.send(configuration: configuration, client: reviewClient)
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        let blockedRequests = await reviewClient.requests
+        try check(reviewer.needsReview && blockedRequests.isEmpty, "same UID state change requires explicit snapshot review")
+        reviewer.send(configuration: configuration, client: reviewClient, historical: true)
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        try check(reviewer.turns.first?.input.evidence.first?.text.contains("Running") == true, "explicit historical analysis keeps original evidence")
+        try check(reviewer.savedReports.isEmpty && reviewer.turns.first?.historical == true, "saving a report requires explicit action")
+        reviewer.saveLatestReport()
+        reviewer.saveLatestReport()
+        try check(reviewer.savedReports.count == 1 && reviewer.savedReports.first?.text.contains("fixture-warning-message") == false,
+                  "local reports omit raw evidence and deduplicate a turn")
+        let report = try require(reviewer.savedReports.first, "saved report")
+        reviewer.deleteReport(report.id)
+        try check(reviewer.savedReports.isEmpty, "local reports can be removed independently of the conversation")
+        reviewer.refresh()
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        reviewer.question = "What changed?"
+        let changed = try require(reviewer.preview(for: configuration), "updated request")
+        try check(changed.historyCount == 0 && changed.input.previousObservations.contains { $0.contains("Running") && $0.contains("Pending") },
+                  "refresh includes deterministic changes without stale model answers")
+        reviewer.excluded.insert(.status)
+        try check(reviewer.preview(for: configuration)?.input.previousObservations.isEmpty == true,
+                  "excluding status also removes historical state")
+        reviewer.excluded.remove(.status)
+        reviewer.includeHistory = false
+        try check(reviewer.preview(for: configuration)?.input.previousObservations.isEmpty == true, "history preference controls comparisons")
+        reviewer.offlineOnly = true
+        reviewer.send(configuration: configuration, client: reviewClient)
+        let offlineRequests = await reviewClient.requests
+        try check(offlineRequests.count == 1 && reviewer.phase == .idle, "offline only blocks an injected network client")
+        reviewer.offlineOnly = false
+        reviewer.confirmExternal = true
+        reviewer.send(configuration: configuration, client: reviewClient)
+        try check(reviewer.issue != nil && reviewer.phase == .idle, "network send requires explicit review")
+        let frozen = try require(reviewer.preview(for: configuration), "frozen confirmation")
+        reviewer.question = "new question"
+        reviewer.sendConfirmed(configuration: configuration, historical: false, preview: frozen)
+        try check(reviewer.issue == studioText("发送内容已变化，请重新预览。"), "an edited draft invalidates earlier confirmation")
+        reviewer.confirmExternal = false
+        let log = try require(logSession.aiEvidence(text: "fixture-repeat", selectedLines: [2]), "temporary log")
+        reviewer.open(scope, log: log)
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        reviewer.strictPrivacy = true
+        try check(reviewer.preview(for: configuration)?.canSend == false, "old log requires reattachment under stricter rules")
+        reviewer.excluded.insert(.log)
+        try check(reviewer.preview(for: configuration)?.canSend == true, "deselecting the log permits a status-only request")
+        reviewer.strictPrivacy = false
+
+        let replica = DesktopResourceReference(kind: .replicasets, name: "ai-replica", namespace: "qa", uid: "replica-id")
+        try fixture.writeReplicaSets([["apiVersion": "apps/v1", "kind": "ReplicaSet",
+            "metadata": ["name": replica.name, "uid": "replica-id", "namespace": "qa", "resourceVersion": "1"],
+            "spec": ["replicas": 2], "status": ["replicas": 1, "readyReplicas": 0]]])
+        let owner: [String: Any] = ["kind": "ReplicaSet", "name": replica.name, "uid": "replica-id", "controller": true,
+                                    "apiVersion": "apps/v1"]
+        var child = pod("private-child", uid: "child-id", version: "1", phase: "Pending")
+        child["metadata"] = ["namespace": "qa", "name": "private-child", "uid": "child-id", "ownerReferences": [owner]]
+        try fixture.writePods([child, pod("unrelated", uid: "other-id", version: "1", phase: "Running")])
+        reviewer.open(.init(connection: connection, workspaceNamespace: workspace.namespace, pod: replica))
+        try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        let aggregate = try require(reviewer.preview(for: configuration), "ReplicaSet request")
+        let related = try require(aggregate.input.evidence.first { $0.id == "S2" }, "ReplicaSet child status")
+        try check(aggregate.input.resourceKind == "ReplicaSet" && related.text.contains("Pod × 1")
+            && !related.text.contains("private-child") && !related.text.contains("Running")
+            && !aggregate.input.evidence.contains { $0.kind == .event }, "only matching owner UIDs and event targets enter summaries")
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "5", phase: "Running")])
         let rawOutput = logSession.output
         try check(logSession.wrap && logSession.timestampMode == .hideKubernetes
                   && rawOutput.contains("2026-01-01T12:00:00Z")

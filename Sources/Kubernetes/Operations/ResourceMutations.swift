@@ -67,7 +67,7 @@ struct ResourceMutationRequest: Identifiable, Sendable {
     var customResourceEditMode: CustomResourceEditMode? = nil
     var clusterEditMode: ClusterResourceEditMode? = nil
 
-    var needsServerPreflight: Bool { customResourceEditMode != nil || clusterEditMode != nil }
+    var needsServerPreflight: Bool { action == .editYAML }
     var title: String { clusterEditMode?.title ?? action.title }
 }
 
@@ -98,6 +98,10 @@ struct ResourceYAMLReview: Sendable {
     let before: String
     let after: String
     let fields: [String]
+    fileprivate(set) var editedJSON: Data?
+    fileprivate var metadataOnly = false
+    fileprivate var checkedCustomMode: CustomResourceEditMode?
+    var implicitScalar: YAMLPosition?
     var ingressChanges: [IngressConfiguration.Change] = []
     fileprivate(set) var serverPreflightPassed = false
     fileprivate(set) var clusterEditMode: ClusterResourceEditMode?
@@ -112,18 +116,19 @@ struct ResourceMetadataDraft: Equatable, Sendable {
 }
 
 enum ResourceMutationFailure: LocalizedError {
-    case targetChanged, conflict, protectedFields, noChanges, invalidJob, changedScope
+    case targetChanged, conflict, manifestUnverified, protectedFields, noChanges, invalidJob, changedScope
     case schedulePermissionDenied, scheduleUnverified, jobUnverified, invalidCronExpression, legacyCronTimeZone
     case invalidMetadataKeys
 
     var maintenanceOutcome: MaintenanceRecord.Outcome {
-        self == .scheduleUnverified || self == .jobUnverified ? .attention : .failed
+        self == .scheduleUnverified || self == .jobUnverified || self == .manifestUnverified ? .attention : .failed
     }
 
     var errorDescription: String? {
         switch self {
         case .targetChanged: studioText("资源身份与所选目标不一致，可能已被替换。")
         case .conflict: studioText("资源在确认后已变更。请重新读取并核对目标。")
+        case .manifestUnverified: studioText("无法核实修改是否生效。请重新读取并核对资源，避免重复提交。")
         case .protectedFields: studioText("请保留资源身份和受保护字段。状态由集群维护。")
         case .noChanges: studioText("没有需要保存的改动。")
         case .invalidJob: studioText("CronJob 缺少有效的 Job 模板。")
@@ -218,8 +223,8 @@ enum ResourceMutations {
         }
     }
 
-    static func validateYAML(_ yaml: String, preview: ResourceMutationPreview) async throws {
-        _ = try await validatedObjects(yaml, preview: preview)
+    static func validateYAML(_ yaml: String, preview: ResourceMutationPreview, cache: YAMLParseCache? = nil) async throws {
+        _ = try await validatedObjects(yaml, preview: preview, cache: cache)
     }
 
     static func canEditCustomResource(_ target: MaintenanceTarget) async throws -> Bool {
@@ -273,11 +278,11 @@ enum ResourceMutations {
         return try await review(ConfigurationYAMLParser.renderResource(json(edited)), preview: preview)
     }
 
-    private static func validatedObjects(_ source: String, preview: ResourceMutationPreview) async throws
-        -> (before: [String: Any], after: [String: Any], metadata: [String: Any]) {
+    private static func validatedObjects(_ source: String, preview: ResourceMutationPreview, cache: YAMLParseCache?) async throws
+        -> (before: [String: Any], after: [String: Any], metadata: [String: Any], implicit: YAMLPosition?) {
         guard let original = preview.original else { throw ResourceMutationFailure.targetChanged }
         let before = try object(original)
-        let yaml = try await ConfigurationYAMLParser.parseEditing(source, resource: true)
+        let yaml = try await (cache ?? YAMLParseCache()).parse(source)
         let after = try object(yaml.data)
         let previousMetadata = fields(before["metadata"])
         func protectedField(_ path: [String]) -> YAMLDiagnostic {
@@ -307,27 +312,34 @@ enum ResourceMutations {
             throw yaml.diagnostic(studioText("字段需要字符串。请给数字或布尔值加引号。"),
                                   at: path + (badKey.map { [$0] } ?? []))
         }
-        return (before, after, metadata)
+        return (before, after, metadata, yaml.implicit)
     }
 
-    static func review(_ yaml: String, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
-        let (before, after, metadata) = try await validatedObjects(yaml, preview: preview)
+    static func review(_ yaml: String, preview: ResourceMutationPreview, cache: YAMLParseCache? = nil) async throws -> ResourceYAMLReview {
+        let validated = try await validatedObjects(yaml, preview: preview, cache: cache)
+        let before = validated.before
+        var after = validated.after
+        var metadata = validated.metadata
         let previousMetadata = fields(before["metadata"])
         let identityKeys = Set(["apiVersion", "kind", "metadata"])
-        let keys = Set(before.keys).union(after.keys).subtracting(identityKeys)
         var changes: [[String: Any]] = []
         var changedFields: [String] = []
-        for key in keys.sorted() {
-            if let change = change(at: "/" + pointer(key), from: before[key], to: after[key]) {
-                changes.append(change)
-                changedFields.append(key)
-            }
+        for key in try YAMLMergeEngine.distinctKeys(before, after) where !identityKeys.contains(key) {
+            let count = changes.count
+            try collectChanges(at: "/" + pointer(key), from: before[key], to: after[key], into: &changes)
+            if changes.count != count { changedFields.append(key) }
         }
+        // A CR can have a literal top-level key named "metadata.labels".
+        // Authorize the metadata form from patch construction, not display labels.
+        let metadataOnly = changes.isEmpty
         for key in editableMetadata {
             let old = fields(previousMetadata[key])
             let new = fields(metadata[key])
-            let members = Set(old.keys).union(new.keys)
-            let memberChanges = members.sorted().compactMap { member in
+            // Missing and empty maps have identical editable content. Member
+            // removals keep an existing map (and any hidden annotations) intact.
+            if new.isEmpty { metadata[key] = previousMetadata[key] == nil ? nil : new }
+            let members = try YAMLMergeEngine.distinctKeys(old, new)
+            let memberChanges = members.compactMap { member in
                 change(at: "/metadata/" + key + "/" + pointer(member), from: old[member], to: new[member])
             }
             guard !memberChanges.isEmpty else { continue }
@@ -338,8 +350,14 @@ enum ResourceMutations {
             changedFields.append("metadata." + key)
         }
         guard !changes.isEmpty else { throw ResourceMutationFailure.noChanges }
-        let rendered = try await ConfigurationYAMLParser.renderResource(json(after))
-        return try manifestReview(preview, changes: changes, fields: changedFields, before: preview.yaml ?? "", after: rendered)
+        after["metadata"] = metadata
+        let edited = try json(after)
+        let rendered = try await ConfigurationYAMLParser.renderResource(edited)
+        var review = try manifestReview(preview, changes: changes, fields: changedFields, before: preview.yaml ?? "", after: rendered)
+        review.editedJSON = edited
+        review.metadataOnly = metadataOnly
+        review.implicitScalar = validated.implicit
+        return review
     }
 
     static func review(_ draft: IngressDraft, preview: ResourceMutationPreview) async throws -> ResourceYAMLReview {
@@ -380,40 +398,158 @@ enum ResourceMutations {
     @MainActor
     static func validateOnServer(_ review: ResourceYAMLReview, request: ResourceMutationRequest,
                                  preview: ResourceMutationPreview, validate: () throws -> Void) async throws -> ResourceYAMLReview {
-        guard request.action == .editYAML, request.needsServerPreflight,
+        guard let original = preview.original, request.needsServerPreflight, request.action.supports(request.target.resource.kind),
               review.requestID == request.id, preview.requestID == request.id,
               review.identity == preview.identity, request.target.resource.uid == review.identity.uid,
               request.clusterEditMode == review.clusterEditMode,
-              request.clusterEditMode?.allows(request.target.resource) ?? supportsCustomResourceEditing(request.target.resource) else {
+              request.clusterEditMode != nil || review.editedJSON != nil,
+              request.clusterEditMode?.allows(request.target.resource) ?? true,
+              request.customResourceEditMode == nil || supportsCustomResourceEditing(request.target.resource) else {
             throw ResourceMutationFailure.targetChanged
         }
-        if request.customResourceEditMode == .metadata,
-           !review.fields.allSatisfy({ $0 == "metadata.labels" || $0 == "metadata.annotations" }) {
+        if request.customResourceEditMode == .metadata, !review.metadataOnly {
             throw ResourceMutationFailure.protectedFields
         }
         try validate()
         let target = request.target
         guard try await readIdentity(target) == review.identity else { throw ResourceMutationFailure.conflict }
         try validate()
-        let result = try await CommandRunner.runInMemory(
-            target.command(patchArguments(target, review.identity) + ["--dry-run=server", "-o", "name"]),
-            input: review.patch, timeout: 20)
+        let response = try await patch(target, review: review, dryRun: true)
+        if let expected = review.editedJSON {
+            try await verifyDryRun(response, target: target, original: original, expected: expected,
+                                   identity: review.identity)
+        }
         try Task.checkCancellation()
         try validate()
-        guard result.succeeded, !result.timedOut, !result.truncated else {
-            if !result.timedOut, !result.truncated,
-               let current = try? await readIdentity(target), current != review.identity {
-                throw ResourceMutationFailure.conflict
-            }
-            throw DesktopReadError(result: result)
-        }
         var validated = review
+        validated.checkedCustomMode = request.customResourceEditMode
         validated.serverPreflightPassed = true
         return validated
     }
 
-    private static func patchArguments(_ target: MaintenanceTarget, _ identity: ResourceMutationIdentity) -> [String] {
-        ["patch", target.resource.versionedName(identity.apiVersion), "--type=json", "--patch-file=/dev/stdin"]
+    @MainActor
+    private static func patch(_ target: MaintenanceTarget, review: ResourceYAMLReview, dryRun: Bool) async throws -> Data {
+        var arguments = ["patch", target.resource.versionedName(review.identity.apiVersion), "--type=json", "--patch-file=/dev/stdin"]
+        if dryRun { arguments += ["--dry-run=server", "-o", review.editedJSON == nil ? "name" : "json"] }
+        try Task.checkCancellation()
+        let result: CommandResult
+        do {
+            result = try await CommandRunner.runInMemory(target.command(arguments), input: review.patch, timeout: 20,
+                                                         outputLimit: ConfigurationYAMLFile.maximumBytes)
+        } catch is CancellationError {
+            if dryRun { throw CancellationError() }
+            // The child may have sent its request before cancellation.
+            throw ResourceMutationFailure.manifestUnverified
+        } catch {
+            guard !dryRun, (error as? CocoaError)?.code == .fileReadUnknown else { throw error }
+            throw WorkloadMaintenance.WriteUnverified()
+        }
+        if result.timedOut || result.truncated || !result.exitedNormally {
+            if dryRun { throw DesktopReadError(result: result) }
+            throw WorkloadMaintenance.WriteUnverified()
+        }
+        if result.succeeded { return result.stdout }
+        let message = result.errorText.lowercased()
+        if DesktopAccessDenial(diagnostic: message) != nil { throw DesktopReadError(result: result) }
+        if message.contains("(notfound)") { throw ResourceMutationFailure.targetChanged }
+        if !dryRun, message.isEmpty || message.contains("error from server (timeout)") ||
+            message.contains("error from server (servertimeout)") ||
+            WorkloadMaintenance.lostWriteReply(message, includingTimeout: true) {
+            throw WorkloadMaintenance.WriteUnverified()
+        }
+        // Some API servers report a failed JSON Patch test as a generic 422.
+        // Check identity without retrying the patch. A replaced UID is never a merge candidate.
+        if message.contains("(conflict)") || message.contains("(invalid)") || message.contains("422")
+            || message.contains("the server rejected our request") || message.contains("test failed")
+            || message.contains("testing value") || message.contains("test operation") || message.contains("object has been modified") {
+            let current: ResourceMutationIdentity?
+            do { current = try await readIdentity(target) }
+            catch is DesktopReadError { current = nil }
+            if message.contains("(conflict)") || (current != nil && current != review.identity) {
+                throw ResourceMutationFailure.conflict
+            }
+        }
+        let summary = studioText(dryRun ? "服务端校验失败。" : "提交失败。")
+        throw DesktopReadError(result.errorText.isEmpty ? summary : summary + "\n" + result.errorText.prefix(1_200))
+    }
+
+    // A successful exit alone does not mean the server kept the submitted
+    // fields. Unknown CR fields may be pruned or changed by admission.
+    private static func verifyDryRun(_ data: Data, target: MaintenanceTarget, original: Data,
+                                     expected: Data, identity: ResourceMutationIdentity) async throws {
+        let returned = try object(data)
+        let actual = try matchingIdentity(returned, resource: target.resource)
+        guard actual.apiVersion == identity.apiVersion else { throw ResourceMutationFailure.targetChanged }
+        var projected = editableObject(returned, resource: target.resource)
+        let proposed = try object(expected)
+        // Kubernetes omits empty labels and annotations after removing the last key.
+        var metadata = fields(projected["metadata"])
+        for key in editableMetadata where metadata[key] == nil && fields(proposed["metadata"])[key] != nil {
+            metadata[key] = [String: String]()
+        }
+        projected["metadata"] = metadata
+        guard matches(proposed, actual: projected, original: try object(original)) else {
+            throw DesktopReadError(studioText("服务端预检返回的字段与草稿不一致，请检查字段类型和默认值。"))
+        }
+    }
+
+    /// Accept new default fields but reject a dropped, changed or resurrected
+    /// value. Lists are ordered, so defaults inside a new container are fine
+    /// while reordering or replacing its existing contents is not.
+    private static func matches(_ expected: Any?, actual: Any?, original: Any?) -> Bool {
+        if let proposed = expected as? [String: Any], let result = actual as? [String: Any] {
+            let old = fields(original)
+            guard (try? YAMLMergeEngine.distinctKeys(proposed, result)) != nil else { return false }
+            for key in old.keys where proposed[key] == nil && result[key] != nil { return false }
+            for (key, value) in proposed where !matches(value, actual: result[key], original: old[key]) { return false }
+            return true
+        }
+        if let proposed = expected as? [Any], let result = actual as? [Any] {
+            guard proposed.count == result.count else { return false }
+            let old = original as? [Any] ?? []
+            // An insertion shifts the old indices. Never attribute fields of
+            // another named member to the newly inserted item.
+            var named: [String: Any] = [:]
+            for entry in old {
+                guard let name = fields(entry)["name"] as? String, named[name] == nil else {
+                    named.removeAll()
+                    break
+                }
+                named[name] = entry
+            }
+            return proposed.indices.allSatisfy { index in
+                var previous: Any? = old.indices.contains(index) ? old[index] : nil
+                if !named.isEmpty, let name = fields(proposed[index])["name"] as? String { previous = named[name] }
+                return matches(proposed[index], actual: result[index], original: previous)
+            }
+        }
+        return equal(expected, actual)
+    }
+
+    private static func verifyManifestWrite(_ target: MaintenanceTarget, review: ResourceYAMLReview,
+                                            original: Data?) async throws {
+        guard let updated = try? await readObject(target) else { throw ResourceMutationFailure.manifestUnverified }
+        let identity = try matchingIdentity(updated, resource: target.resource)
+        guard identity.apiVersion == review.identity.apiVersion, identity.version != review.identity.version,
+              let operations = try JSONSerialization.jsonObject(with: review.patch) as? [[String: Any]] else {
+            throw ResourceMutationFailure.manifestUnverified
+        }
+        // The version alone may have advanced due to status updates. Verify every
+        // submitted value, including removals, without comparing unrelated fields.
+        let before = try original.map(object)
+        for operation in operations where operation["op"] as? String != "test" {
+            guard let path = operation["path"] as? String else { throw ResourceMutationFailure.manifestUnverified }
+            let keys = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            func value(in document: [String: Any]?) -> Any? {
+                keys.reduce(document as Any?) { parent, segment in
+                    let key = segment.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+                    return fields(parent)[key]
+                }
+            }
+            guard matches(operation["value"], actual: value(in: updated), original: value(in: before)) else {
+                throw ResourceMutationFailure.manifestUnverified
+            }
+        }
     }
 
     @MainActor
@@ -430,17 +566,20 @@ enum ResourceMutations {
         switch request.action {
         case .editYAML, .editIngress:
             guard let review, review.requestID == request.id, review.identity == preview.identity,
-                  review.clusterEditMode == request.clusterEditMode else {
+                  review.clusterEditMode == request.clusterEditMode,
+                  review.checkedCustomMode == request.customResourceEditMode,
+                  request.action != .editIngress || review.editedJSON == nil else {
                 throw ResourceMutationFailure.targetChanged
             }
             if request.needsServerPreflight, !review.serverPreflightPassed {
                 throw ResourceMutationFailure.targetChanged
             }
-            try await WorkloadMaintenance.runWrite(target.command(patchArguments(target, preview.identity)), input: review.patch)
-            guard let updated = try? await readIdentity(target),
-                  updated.uid == preview.identity.uid, updated.version != preview.identity.version else {
-                throw DesktopReadError(studioText("已提交修改，暂未能核实新版本。请刷新资源。"))
+            do {
+                _ = try await patch(target, review: review, dryRun: false)
+            } catch is WorkloadMaintenance.WriteUnverified {
+                // A timeout or disconnect may follow an accepted write. Only read back.
             }
+            try await verifyManifestWrite(target, review: review, original: preview.original)
             return studioText("已保存并核对资源新版本")
         case .delete:
             let command = try deletionCommand(request, preview: preview)
@@ -593,10 +732,7 @@ enum ResourceMutations {
     private static func fields(_ value: Any?) -> [String: Any] { value as? [String: Any] ?? [:] }
 
     private static func object(_ data: Data) throws -> [String: Any] {
-        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ConfigurationFailure.invalidYAML
-        }
-        return result
+        try YAMLMergeEngine.object(data)
     }
 
     private static func json(_ value: Any) throws -> Data {
@@ -613,6 +749,18 @@ enum ResourceMutations {
         guard !equal(first, second) else { return nil }
         guard let second else { return ["op": "remove", "path": path] }
         return ["op": first == nil ? "add" : "replace", "path": path, "value": second]
+    }
+
+    // JSON Patch requires an existing parent. Recurse only through maps present
+    // in both documents, and replace arrays atomically under the version test.
+    private static func collectChanges(at path: String, from first: Any?, to second: Any?, into changes: inout [[String: Any]]) throws {
+        if let old = first as? [String: Any], let new = second as? [String: Any] {
+            for key in try YAMLMergeEngine.distinctKeys(old, new) {
+                try collectChanges(at: path + "/" + pointer(key), from: old[key], to: new[key], into: &changes)
+            }
+        } else if let operation = change(at: path, from: first, to: second) {
+            changes.append(operation)
+        }
     }
 
     private static func pointer(_ key: String) -> String {

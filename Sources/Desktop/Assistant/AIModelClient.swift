@@ -235,12 +235,16 @@ struct AIChatCompletionsClient: AIModelClient {
         let choices: [Choice]
     }
 
+    static func requestData(model: String, messages: [AIModelMessage]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        return try encoder.encode(RequestBody(model: model, messages: messages))
+    }
+
     func complete(_ messages: [AIModelMessage]) async throws -> String {
         guard AIModelConfiguration.isAllowed(configuration.endpoint) else { throw AIModelError.invalidEndpoint }
         try AIModelCredentials.validate(key)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let body = try encoder.encode(RequestBody(model: configuration.model, messages: messages))
+        let body = try Self.requestData(model: configuration.model, messages: messages)
         guard body.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         var request = URLRequest(url: configuration.endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
         request.httpMethod = "POST"
@@ -277,5 +281,41 @@ struct AIChatCompletionsClient: AIModelClient {
             if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
             throw error.code == .timedOut ? AIModelError.timedOut : AIModelError.connectionFailed
         }
+    }
+}
+
+extension AIProviderConfiguration {
+    var selectionID: String {
+        switch self {
+        case .api(let api): "api-" + (api.credentialID?.uuidString ?? "")
+        case .agentCLI(let agent): "agent-" + agent.tool.rawValue
+        case .cli: "offline"
+        }
+    }
+
+    var selectionLabel: String {
+        switch self {
+        case .api(let api): (api.endpoint.host ?? api.endpoint.absoluteString) + " · " + api.model
+        case .agentCLI(let agent): agent.tool.title
+        case .cli(let cli): studioText("离线 CLI") + " · " + cli.executable.lastPathComponent
+        }
+    }
+}
+
+extension Preferences {
+    var aiChoices: [AIProviderConfiguration] {
+        var choices = [AIProviderConfiguration]()
+        if let cli = aiLocalCLI { choices.append(.cli(cli)) }
+        if let agent = aiAgentCLI { choices.append(.agentCLI(agent)) }
+        for api in [aiModel].compactMap({ $0 }) + (aiAlternateModels ?? []) where api.credentialID != nil {
+            choices.append(.api(api))
+        }
+        return choices
+    }
+
+    func aiProvider(for connection: DesktopConnection?) -> AIProviderConfiguration? {
+        guard let connection, let id = aiClusterProviders?[AIPrivacyPolicy.key(connection)] else { return aiProvider }
+        // If the pinned provider disappears, require another explicit choice. Don't fall back to a different host.
+        return aiChoices.first { $0.selectionID == id }
     }
 }

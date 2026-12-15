@@ -422,6 +422,15 @@ enum WorkloadMaintenance {
         try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]), input: data)
     }
 
+    // An explicit API rejection can itself quote a disconnected admission webhook.
+    static func lostWriteReply(_ message: String, includingTimeout: Bool = false) -> Bool {
+        guard !message.contains("error from server ("), DesktopAccessDenial(diagnostic: message) == nil else { return false }
+        if includingTimeout, ["timed out", "timeout", "deadline exceeded"].contains(where: message.contains) { return true }
+        return message == "eof" || message.hasSuffix(": eof") ||
+            ["unexpected eof", "connection reset", "connection lost", "broken pipe", "transport is closing",
+             "stream error:"].contains(where: message.contains)
+    }
+
     @discardableResult
     static func runWrite(_ command: Command, input: Data? = nil, verifyOnDisconnect: Bool = false) async throws -> Data {
         try Task.checkCancellation()
@@ -440,12 +449,7 @@ enum WorkloadMaintenance {
                 .contains(where: message.contains) {
                 throw WriteUnverified()
             }
-            // A lost POST response can follow a successful create. A server rejection
-            // can also quote a disconnected webhook, so keep that a definite failure.
-            if verifyOnDisconnect, !message.contains("error from server ("), DesktopAccessDenial(diagnostic: message) == nil,
-               message == "eof" || message.hasSuffix(": eof") ||
-                ["unexpected eof", "connection reset", "connection lost", "broken pipe", "transport is closing",
-                 "stream error:"].contains(where: message.contains) {
+            if verifyOnDisconnect, lostWriteReply(message) {
                 throw WriteUnverified()
             }
             throw DesktopReadError(result: result)

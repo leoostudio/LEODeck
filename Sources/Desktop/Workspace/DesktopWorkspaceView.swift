@@ -2335,6 +2335,12 @@ struct DesktopWorkspaceView: View {
 
     @ViewBuilder private func resourceContextActions(_ row: DesktopResourceRow) -> some View {
         Button(studioText("检查资源")) { workspace.selection = row.id; workspace.inspectSelection() }
+        if let connection = workspace.connection, workspace.canDiagnose(row) {
+            Button(studioText(row.eventDetail == nil ? "AI 辅助诊断" : "诊断事件关联资源")) {
+                workspace.diagnose(row, in: connection)
+            }
+            .accessibilityIdentifier("desktopDiagnoseResource")
+        }
         if row.reference.kind.configurationKind != nil || row.pod != nil || row.reference.kind == .persistentvolumeclaims {
             Button(studioText("查看 YAML")) {
                 workspace.selection = row.id
@@ -2818,7 +2824,7 @@ struct DesktopWorkspaceView: View {
         case .editResource(let startsInYAML):
             existingConfigurationEditor(edit, startsInYAML: startsInYAML)
         case .addKey, .changeKey, .removeKey, .create:
-            DesktopConfigurationEditor(model: workbench, edit: edit, namespaceChoices: workspace.namespaceChoices,
+            let editor = DesktopConfigurationEditor(model: workbench, edit: edit, namespaceChoices: workspace.namespaceChoices,
                 isCurrent: { workspace.configurationIsCurrent(edit) },
                 onCancel: { workspace.configurationEdit = nil },
                 onSaved: { workspace.completeConfiguration(edit, reference: $0, key: $1, createdTLS: $2) },
@@ -2826,7 +2832,11 @@ struct DesktopWorkspaceView: View {
                     guard workspace.configurationEdit?.id == edit.id else { return }
                     workspace.editorSession.protect(edit.id, active: active)
                 })
-                .frame(width: edit.creationKind == nil ? 490 : 530, height: edit.creationKind == nil ? 410 : 465)
+            if case .changeKey(let key) = edit.action, key.syntax == .yaml, edit.kind == .configmaps {
+                editor.modifier(YAMLSheetLayout(minimum: .init(width: 560, height: 455), preferred: .init(width: 830, height: 640)))
+            } else {
+                editor.frame(width: edit.creationKind == nil ? 490 : 530, height: edit.creationKind == nil ? 410 : 465)
+            }
         }
     }
 
@@ -2849,7 +2859,7 @@ struct DesktopWorkspaceView: View {
                     workspace.editorSession.protect(edit.id, active: state.hasChanges)
                 }
             )
-            .frame(minWidth: 560, idealWidth: 680, minHeight: 450, idealHeight: 560)
+            .modifier(YAMLSheetLayout(minimum: .init(width: 560, height: 490), preferred: .init(width: 830, height: 640)))
         } else {
             VStack {
                 Text(studioText("环境已切换，请重新选择资源。"))
@@ -4609,13 +4619,11 @@ struct DesktopLogPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let session = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
-                let canAttach = workspace.canAttachLogToAssistant(session, scope: assistant.scope, expired: assistant.expired)
+                let canAttach = workspace.canStartLogDiagnosis(session)
                 DesktopLogView(session: session, colorMode: $colorMode, findRequest: workspace.logFindRequest,
                                searchFocusChanged: { workspace.logSearchFocused = $0 },
-                               attachLog: canAttach ? { text, lines in
-                                   workspace.attachLogToAssistant(session, text: text, selectedLines: lines)
-                               } : nil,
-                               aiBrand: aiBrand,
+                               attachLog: canAttach ? { log in workspace.attachLogToAssistant(session, log: log) } : nil,
+                               aiBrand: aiBrand, strictPrivacy: assistant.strictPrivacy(for: session.connection),
                                issueToReveal: revealedIssue(for: session), dismissIssue: workspace.dismissSessionIssue) {
                     sessionBar
                 }

@@ -889,6 +889,7 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var configurationReferences: Set<DesktopResourceReference> = []
     var serviceSelector: [String: String] = [:]
     var containerResources: [String: (requests: DesktopCompute, limits: DesktopCompute)] = [:]
+    var containerProbes: [String: [String]] = [:]
     var podResources: (requests: DesktopCompute, limits: DesktopCompute)?
     var node: String? = nil
     private(set) var nodeStatus: DesktopNodeStatus?
@@ -1114,6 +1115,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
                     guard let name = container["name"] as? String else { continue }
                     let values = container["resources"] as? [String: [String: String]] ?? [:]
                     containerResources[name] = Self.computeResources(values)
+                    let probes = Self.probeSummaries(container)
+                    if !probes.isEmpty { containerProbes[name] = probes }
                 }
             }
         }
@@ -1130,6 +1133,23 @@ struct DesktopResourceRow: Identifiable, Sendable {
             controllerOwner = controller.flatMap { Self.ownerReference($0, namespace: namespace) }
             hasUnresolvedController = controller != nil && controllerOwner == nil
             owner = (controller ?? references.first).flatMap { Self.ownerReference($0, namespace: namespace) }
+        }
+    }
+
+    // Keep only the check type, numeric ports and timing. Paths, headers and exec arguments can contain secrets.
+    private static func probeSummaries(_ container: [String: Any]) -> [String] {
+        ["readinessProbe", "livenessProbe", "startupProbe"].compactMap { key in
+            guard let probe = container[key] as? [String: Any],
+                  let method = ["httpGet", "tcpSocket", "grpc", "exec"].first(where: { probe[$0] is [String: Any] })
+            else { return nil }
+            var fields = [key, method]
+            if let port = (probe[method] as? [String: Any])?["port"] as? Int, (1...65535).contains(port) {
+                fields.append("port=\(port)")
+            }
+            for option in ["timeoutSeconds", "periodSeconds", "failureThreshold", "initialDelaySeconds"] {
+                if let value = probe[option] as? Int { fields.append("\(option)=\(value)") }
+            }
+            return fields.joined(separator: " ")
         }
     }
 

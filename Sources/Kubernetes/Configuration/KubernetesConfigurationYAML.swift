@@ -177,14 +177,42 @@ struct YAMLDiagnostic: LocalizedError, Equatable, Sendable {
     }
 }
 
-struct ParsedYAML {
+/// One parsed revision per resource editing session. Never cache a server
+/// verdict or share documents between editors, resources or connections.
+actor YAMLParseCache {
+    private var last: (source: String, parsed: ParsedYAML)?
+
+    func parse(_ source: String) async throws -> ParsedYAML {
+        try Task.checkCancellation()
+        if let last, last.source.utf8.elementsEqual(source.utf8) { return last.parsed }
+        let parsed = try await ConfigurationYAMLParser.parseEditing(source, resource: true)
+        try Task.checkCancellation()
+        last = (source, parsed)
+        return parsed
+    }
+}
+
+struct ParsedYAML: Sendable {
     struct Field: Decodable {
         let path: [String]
         let position: YAMLPosition
+        let implicit: YAMLPosition?
     }
 
     let data: Data
     let fields: [[String]: YAMLPosition]
+    let implicit: YAMLPosition?
+
+    func position(forChangeID id: String) -> YAMLPosition? {
+        var path = id.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map {
+            $0.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+        }
+        while !path.isEmpty {
+            if let position = fields[path] { return position }
+            path.removeLast()
+        }
+        return nil
+    }
 
     func diagnostic(_ error: any Error, at path: [String]) -> YAMLDiagnostic {
         diagnostic(error.localizedDescription, at: path)
@@ -212,7 +240,8 @@ enum ConfigurationYAMLParser {
         guard let separator = bytes.firstIndex(of: 0x0A) else { throw ConfigurationFailure.invalidYAML }
         let fields = try JSONDecoder().decode([ParsedYAML.Field].self, from: bytes.prefix(upTo: separator))
         return ParsedYAML(data: Data(bytes.suffix(from: bytes.index(after: separator))),
-                          fields: Dictionary(fields.map { ($0.path, $0.position) }, uniquingKeysWith: { first, _ in first }))
+                          fields: Dictionary(fields.map { ($0.path, $0.position) }, uniquingKeysWith: { first, _ in first }),
+                          implicit: fields.first?.implicit)
     }
 
     static func renderResource(_ json: Data) async throws -> String {
@@ -237,7 +266,7 @@ enum ConfigurationYAMLParser {
         try Task.checkCancellation()
         guard !result.truncated else { throw ConfigurationFailure.invalidYAML }
         if !result.succeeded {
-            if mode == "single" || mode == "resource",
+            if mode == "single" || mode == "resource" || mode == "render",
                let diagnostic = try? JSONDecoder().decode(ParserDiagnostic.self, from: result.stderr) {
                 throw diagnostic.localized
             }
@@ -263,6 +292,8 @@ enum ConfigurationYAMLParser {
             case "documents": message = studioText("编辑器需要一份 YAML 文档。")
             case "mapping": message = studioText("YAML 文档的根节点必须是字段映射。")
             case "key": message = studioText("此编辑器要求使用字符串作为键。")
+            case "precision": message = studioText("转换 YAML 会改变数值精度，已停止处理。")
+            case "roundtrip": message = studioText("转换 YAML 会改变资源内容，已停止处理。")
             case "scalar": message = studioText("此处的值无法转换为 Kubernetes 支持的类型。需要文本时请加引号。")
             case "unsupported": message = studioText("此编辑器不支持该 YAML 节点、锚点、别名或标签。")
             case "quoted": message = studioText("请检查字符串的引号是否完整，以及转义是否合法。")
@@ -275,6 +306,8 @@ enum ConfigurationYAMLParser {
 
     // Psych handles YAML syntax. The node check rejects ambiguous duplicate keys and alias expansion.
     private static let script = #"""
+    require 'bigdecimal'
+
     class ValidationError < StandardError
       attr_reader :diagnostic
 
@@ -318,14 +351,29 @@ enum ConfigurationYAMLParser {
         node.children.each { |child| validate(child, scanner, depth + 1, true) }
       elsif !node.is_a?(Psych::Nodes::Scalar)
         reject_node('unsupported', node)
-      elsif node.tag.nil? && node.plain && node.value.match?(/\A[0-9.+-]/)
-        scalar_value(node, scanner, 'scalar')
+      elsif resource && node.tag == 'tag:yaml.org,2002:float'
+        check_precision(node, Float(node.value.delete('_')))
+      elsif node.tag.nil? && node.plain && node.value.match?(/\A(?:[0-9.+-]|yes$|no$|on$|off$)/i)
+        parsed = scalar_value(node, scanner, 'scalar')
+        check_precision(node, parsed) if resource && parsed.is_a?(Float)
+        if resource && !parsed.is_a?(String) && node.value.match?(/\A(?:yes|no|on|off|[+-]?0[0-9_]+|[+-]?[0-9]+:[0-9:.]+)\z/i)
+          @implicit ||= position(node)
+        end
       end
     end
 
+    def check_precision(node, value)
+      raw = node.value.delete('_')
+      return if raw.include?(':') # sexagesimal, already flagged as implicit
+      reject_node('precision', node) unless value.finite? && BigDecimal(raw) == BigDecimal(value.to_s)
+    rescue ArgumentError
+      reject_node('scalar', node)
+    end
+
     def source_fields(root, resource)
-      locations = [{path: [], position: position(root)}]
-      # Only index fields used by editor rules. The document itself can be much larger.
+      locations = [{path: [], position: position(root), implicit: @implicit}]
+      # Prioritize fields used by validation. Index remaining nested resource
+      # fields for conflict navigation within a bounded path budget.
       record = lambda do |node, path|
         next unless node.is_a?(Psych::Nodes::Mapping)
         node.children.each_slice(2) do |key, value|
@@ -341,6 +389,31 @@ enum ConfigurationYAMLParser {
         end
       end
       record.call(root, [])
+      if resource
+        nested = lambda do |node, path|
+          return if locations.size >= 8192 || path.sum(&:bytesize) > 512
+          if node.is_a?(Psych::Nodes::Mapping)
+            node.children.each_slice(2) do |key, value|
+              break if locations.size >= 8192
+              next if key.value.bytesize > 512 || (path.empty? && key.value == 'metadata')
+              field = path + [key.value]
+              locations << {path: field, position: position(key)} unless path.empty?
+              nested.call(value, field) unless value.is_a?(Psych::Nodes::Scalar)
+            end
+          elsif node.is_a?(Psych::Nodes::Sequence)
+            node.children.each do |item|
+              break if locations.size >= 8192
+              next unless item.is_a?(Psych::Nodes::Mapping)
+              pair = item.children.each_slice(2).find { |key, _| key.value == 'name' }
+              next unless pair && pair.last.is_a?(Psych::Nodes::Scalar) && pair.last.value.bytesize <= 512
+              field = path + ['@name=' + pair.last.value]
+              locations << {path: field, position: position(item)}
+              nested.call(item, field)
+            end
+          end
+        end
+        nested.call(root, [])
+      end
       locations
     end
 
@@ -394,7 +467,14 @@ enum ConfigurationYAMLParser {
     begin
       source = STDIN.read
       if ARGV.first == 'render'
-        STDOUT.write(Psych.dump(JSON.parse(source)))
+        # A rounded server value would otherwise become an unrelated edit on
+        # the next save, even if the user only changed a different field.
+        object = JSON.parse(source)
+        original = JSON.parse(source, decimal_class: BigDecimal)
+        reject_node('precision', nil) unless JSON.parse(JSON.generate(object), decimal_class: BigDecimal) == original
+        rendered = Psych.dump(object)
+        reject_node('roundtrip', nil) unless Psych.safe_load(rendered) == object
+        STDOUT.write(rendered)
         exit
       end
       tree = Psych.parse_stream(source)

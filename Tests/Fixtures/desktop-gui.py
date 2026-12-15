@@ -290,7 +290,10 @@ def fixture_patch(root, context, args, namespace, operand):
     if not dry_run:
         item["metadata"]["resourceVersion"] = str(int(item["metadata"]["resourceVersion"]) + 1)
         (root / "certificate-edit.json").write_text(json.dumps(item))
-    print(f"certificate.{CERT_GROUP}/checkout-tls")
+    if dry_run and "-o" in args and args[args.index("-o") + 1] == "json":
+        emit(item)
+    else:
+        print(f"certificate.{CERT_GROUP}/checkout-tls")
 
 
 def cluster_edit_rows(root, resource, namespace):
@@ -342,7 +345,10 @@ def cluster_fixture_patch(root, context, args, namespace, operand):
         item["metadata"]["resourceVersion"] = str(int(item["metadata"]["resourceVersion"]) + 1)
         (root / "checkout-hpa.json").write_text(json.dumps(item))
     record(root, "cluster-dry-run" if dry_run else "cluster-patch", namespace, resource=resource)
-    print(f"{resource}/{item['metadata']['name']}")
+    if dry_run and "-o" in args and args[args.index("-o") + 1] == "json":
+        emit(item)
+    else:
+        print(f"{resource}/{item['metadata']['name']}")
     return True
 
 

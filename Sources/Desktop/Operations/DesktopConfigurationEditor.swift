@@ -94,8 +94,23 @@ struct DesktopConfigurationValueSheet: View {
             }
         }
         .tint(appearance.kindColor)
-        .frame(minWidth: 540, idealWidth: 690, minHeight: 430, idealHeight: 535)
+        .modifier(YAMLSheetLayout(minimum: .init(width: 560, height: 455), preferred: .init(width: 830, height: 640)))
         .accessibilityIdentifier("desktopConfigurationDocumentSheet")
+    }
+}
+
+/// Each quick edit targets one existing key. Once its server value has
+/// changed, every new review must obtain its own overwrite approval.
+struct ConfigurationKeyOverwrite {
+    private var lastValue: String?
+    private(set) var changed = false
+    var approved = false
+    var blocked: Bool { changed && !approved }
+
+    mutating func observe(_ value: String) {
+        if let lastValue, !lastValue.utf8.elementsEqual(value.utf8) { changed = true }
+        lastValue = value
+        approved = false
     }
 }
 
@@ -128,6 +143,8 @@ struct DesktopConfigurationEditor: View {
     @State private var busy = false
     @State private var failure: ConfigurationFailure?
     @State private var failedWrite = false
+    @State private var overwrite = ConfigurationKeyOverwrite()
+    @State private var yamlSession = YAMLEditorSession()
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable {
@@ -202,6 +219,13 @@ struct DesktopConfigurationEditor: View {
                         Label(failure.localizedDescription, systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(palette.warning)
                             .accessibilityIdentifier("desktopConfigurationQuickError")
+                    }
+                    if staged != nil, overwrite.changed, !failedWrite {
+                        Label(studioText("此键的集群值已更改。"), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(palette.warning)
+                        Toggle(studioText("我已核对并确认覆盖集群改动"), isOn: $overwrite.approved)
+                            .toggleStyle(.checkbox).disabled(busy || !canWrite)
+                            .accessibilityIdentifier("desktopConfigurationConfirmOverwrite")
                     }
                     if let staged, let removedKey {
                         Label(studioText("将删除此键。"), systemImage: "exclamationmark.triangle")
@@ -291,8 +315,9 @@ struct DesktopConfigurationEditor: View {
             }
             if isSecret { secretValueField }
             else if existingKey?.syntax == .yaml {
-                YAMLCodeEditor(text: $value, editable: !busy && canWrite, label: studioText("新值"))
-                    .frame(minHeight: 280)
+                YAMLCodeEditor(text: $value, editable: !busy && canWrite, label: studioText("新值"),
+                               baseline: originalValue, session: yamlSession)
+                    .containerRelativeFrame(.vertical) { height, _ in max(220, height - 32) }
                     .accessibilityIdentifier("desktopConfigurationQuickValue")
             } else {
                 Text(studioText(existingKey == nil ? "值" : "新值")).font(.caption)
@@ -486,11 +511,11 @@ struct DesktopConfigurationEditor: View {
                 if let command = staged.review.terminalCommand(in: staged.scope) {
                     ConfigurationPatchCopyActions(command: command, patchTemplate: staged.review.terminalPatchTemplate,
                                                   identifier: "desktopConfigurationCopyPatchCommand", copy: model.copy)
-                        .disabled(busy || !canWrite || failure == .conflict || failure == .uncertainWrite)
+                        .disabled(busy || !canWrite || failedWrite || overwrite.blocked)
                 }
                 Button(studioText(removedKey != nil ? "确认删除" : creating ? "确认新建" : "确认保存"),
                        role: removedKey == nil ? nil : .destructive) { Task { await save(staged) } }
-                    .buttonStyle(.borderedProminent).disabled(busy || !canWrite || failedWrite)
+                    .buttonStyle(.borderedProminent).disabled(busy || !canWrite || failedWrite || overwrite.blocked)
                     .accessibilityIdentifier("desktopConfigurationQuickSave")
             } else if removedKey == nil {
                 Button(studioText(creating ? "预览创建" : "预览改动")) { Task { await prepareReview() } }
@@ -519,15 +544,16 @@ struct DesktopConfigurationEditor: View {
             try await model.verifyConfigurationPatchPermission(resource, in: scope, validate: isCurrent)
             let fresh = try await model.loadConfiguration(resource, in: scope, validate: isCurrent)
             guard fresh.metadata.uid == ref.uid else { throw ConfigurationFailure.conflict }
-            if let removedKey {
-                let review = try fresh.reviewRemoving(removedKey)
-                staged = .init(document: fresh, scope: scope, resource: resource, review: review, key: nil)
-                failedWrite = false
-                return
-            }
-            if let existingKey {
+            if let existingKey = existingKey ?? removedKey {
                 let old = existingKey.section == .data ? fresh.data?[existingKey.name] : fresh.binaryData?[existingKey.name]
                 guard let old else { throw ConfigurationFailure.conflict }
+                overwrite.observe(old)
+                if let removedKey {
+                    let review = try fresh.reviewRemoving(removedKey)
+                    staged = .init(document: fresh, scope: scope, resource: resource, review: review, key: nil)
+                    failedWrite = false
+                    return
+                }
                 if !isSecret { originalValue = old }
                 if !keepingInput && !isSecret {
                     value = old
@@ -550,6 +576,7 @@ struct DesktopConfigurationEditor: View {
         busy = true
         showValue = false
         failure = nil
+        overwrite.approved = false
         failedWrite = false
         defer { busy = false }
         do {
@@ -594,7 +621,8 @@ struct DesktopConfigurationEditor: View {
     }
 
     private func save(_ staged: Staged) async {
-        guard !busy, !failedWrite, canWrite, let kind = edit.kind else { return }
+        guard self.staged?.review.id == staged.review.id, !busy, !failedWrite, !overwrite.blocked,
+              canWrite, let kind = edit.kind else { return }
         busy = true
         defer { busy = false }
         do {

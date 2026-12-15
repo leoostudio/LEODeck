@@ -185,6 +185,8 @@ struct DesktopRefreshIntervals: Codable, Equatable, Sendable {
 
 struct Preferences: Codable, Sendable {
     var aiModel: AIModelConfiguration?
+    var aiAlternateModels: [AIModelConfiguration]?
+    var aiClusterProviders: [String: String]?
     var aiConnectionMode: AIConnectionMode?
     var aiLocalCLI: AILocalCLIConfiguration?
     var aiAgentCLI: AIAgentCLIConfiguration?

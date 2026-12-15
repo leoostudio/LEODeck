@@ -43,8 +43,9 @@ cp "$translations" "$test_app/Contents/Resources/"
 xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
     "$project_root/Tests/MaintenanceSmoke.swift" \
+    "$project_root/Tests/"{YAMLMergeRegression,YAMLEditorRegression,YAMLRecoveryRegression}.swift \
     "$project_root/Tests/KindE2E.swift" \
-    "$project_root/Tests/AIAssistantRegression.swift" \
+    "$project_root/Tests/"{AIAssistantRegression,AIEvidencePrivacyRegression,AIPodDiagnosisRegression,AIDiagnosisFlowRegression}.swift \
     "$project_root/Tests/CommandRunnerRegression.swift" \
     "$project_root/Tests/CommandHistoryRegression.swift" \
     "$project_root/Tests/BatchSelectionRegression.swift" \
@@ -64,8 +65,8 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
     "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
     "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceRequests}.swift \
-    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AIProviderCatalog,DesktopAIAssistant}.swift \
-    "$project_root/Sources/Shared/Text/YAMLSyntax.swift" \
+    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AIProviderCatalog,DesktopAIAssistant,AIEvidencePrivacy,AIPodDiagnosis,AIRequestBuilder,AIResourceDiagnosis}.swift \
+    "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery}.swift \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
     "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \

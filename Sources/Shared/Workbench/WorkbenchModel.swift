@@ -1177,14 +1177,33 @@ final class WorkbenchModel: ObservableObject {
     }
 
     @discardableResult
-    func saveAIProvider(_ configuration: AIProviderConfiguration, activate: Bool = true) -> Bool {
+    func saveAIProvider(_ configuration: AIProviderConfiguration, activate: Bool = true, retainAPI: Bool = false) -> Bool {
         var next = preferences
         switch configuration {
-        case .api(let api): next.aiModel = api
+        case .api(let api):
+            if retainAPI {
+                var alternatives = (next.aiAlternateModels ?? []).filter { $0.credentialID != api.credentialID }
+                if let saved = next.aiModel, let id = saved.credentialID, id != api.credentialID,
+                   !alternatives.contains(where: { $0.credentialID == id }) {
+                    alternatives.append(saved)
+                }
+                next.aiAlternateModels = alternatives
+            }
+            next.aiModel = api
         case .cli(let cli): next.aiLocalCLI = cli
         case .agentCLI(let cli): next.aiAgentCLI = cli
         }
         if activate { next.aiConnectionMode = configuration.mode }
+        return persist(next)
+    }
+
+    @discardableResult
+    func selectAIProvider(_ id: String, for connection: DesktopConnection) -> Bool {
+        guard id.isEmpty || preferences.aiChoices.contains(where: { $0.selectionID == id }) else { return false }
+        var next = preferences
+        var assignments = next.aiClusterProviders ?? [:]
+        assignments[AIPrivacyPolicy.key(connection)] = id.isEmpty ? nil : id
+        next.aiClusterProviders = assignments
         return persist(next)
     }
 

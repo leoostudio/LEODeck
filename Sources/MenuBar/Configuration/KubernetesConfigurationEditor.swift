@@ -72,6 +72,13 @@ struct KubernetesConfigurationEditor: View {
     @State private var loading = true
     @State private var saving = false
     @State private var needsReload = false
+    @State private var pendingMerge: ConfigurationDraftRecovery?
+    @State private var choices = YAMLMergeChoices()
+    @State private var mergeHistory = ConfigurationMergeHistory()
+    @State private var overwriteConfirmed = false
+    @State private var hasMerged = false
+    @State private var yamlBaseline: String?
+    @State private var yamlSession = YAMLEditorSession()
     @State private var failure: String?
     @State private var mode = Mode.form
     @State private var yaml = ""
@@ -96,7 +103,7 @@ struct KubernetesConfigurationEditor: View {
     private var lockedScope: Bool { suspended || !scopeMatches }
     private var canWrite: Bool { !readOnly && !lockedScope }
     private var activity: ConfigurationEditorActivity {
-        let changed = importedDraft || (operation == .create && secretType != "Opaque")
+        let changed = mergeHistory.firstDraft != nil || pendingMerge != nil || importedDraft || (operation == .create && secretType != "Opaque")
             || ConfigurationEditorActivity.edited(entries, original: originalEntries, yaml: yaml, rendered: yamlFromForm)
         return .init(hasChanges: changed, busy: saving || parsingYAML || checkingScope)
     }
@@ -129,10 +136,13 @@ struct KubernetesConfigurationEditor: View {
                             suspendedDraft
                         } else if operation == .delete {
                             deletionContent
+                        } else if let pendingMerge {
+                            mergeContent(pendingMerge)
                         } else if let document, let review {
                             reviewContent(review, document: document)
                         } else if let document {
                             editContent(document)
+                                .disabled(parsingYAML)
                         } else if !loading {
                             primaryAction(studioText("重新读取")) { Task { await load() } }
                         }
@@ -164,6 +174,7 @@ struct KubernetesConfigurationEditor: View {
             hideValues()
             pendingDeparture = nil
             suspended = true
+            pendingMerge = nil
             scopeIssue = nil
             review = nil
         }
@@ -314,6 +325,21 @@ struct KubernetesConfigurationEditor: View {
     private func editContent(_ document: KubernetesConfiguration) -> some View {
         let immutable = operation != .create && document.immutable == true
         let locked = immutable || !canWrite
+        if hasMerged && !needsReload {
+            let edited = ConfigurationEditorActivity.edited(entries, original: originalEntries, yaml: yaml, rendered: yamlFromForm)
+            Label(edited ? studioText("已在最新版本上合并，请重新预览。") : studioText("与集群最新版本一致，无需保存。"),
+                  systemImage: "arrow.triangle.merge").font(.caption).foregroundStyle(.secondary)
+        }
+        if let firstDraft = mergeHistory.firstDraft, !isSecret || (mode == .yaml && yamlVisible) {
+            DisclosureGroup(studioText("首次草稿")) {
+                YAMLCodeView(text: firstDraft).frame(height: 160)
+            }.font(.caption)
+            if let lastDraft = mergeHistory.lastDraft {
+                DisclosureGroup(studioText("上次合并前的草稿")) {
+                    YAMLCodeView(text: lastDraft).frame(height: 160)
+                }.font(.caption)
+            }
+        }
         if immutable {
             Label(studioText("此资源设为 immutable，键值为只读。"), systemImage: "lock")
                 .font(.system(size: 11))
@@ -351,7 +377,12 @@ struct KubernetesConfigurationEditor: View {
         if failure != nil || needsReload { reloadDraftButton }
     }
 
-    private var reloadDraftButton: some View {
+    @ViewBuilder private var reloadDraftButton: some View {
+        if needsReload, operation == .edit {
+            Button(studioText("重新读取并合并")) { Task { await reloadKeepingDraft() } }
+                .disabled(activity.busy || !canWrite)
+                .accessibilityIdentifier("configurationReloadKeepingDraft")
+        }
         Button(studioText("放弃草稿并重新读取")) { requestDeparture(.reload) }
             .buttonStyle(.borderless)
             .disabled(saving || parsingYAML || loading)
@@ -395,11 +426,13 @@ struct KubernetesConfigurationEditor: View {
                 yaml = source
                 yamlIssue = nil
             }), editable: canWrite && !locked && !parsingYAML, label: resource.kind.title + " YAML",
-            submittedIssue: yamlIssue, validate: canWrite && !locked ? { source in
+            submittedIssue: yamlIssue, baseline: yamlBaseline, session: isSecret ? nil : yamlSession, validate: canWrite && !locked ? { source in
                 _ = try await document.parseYAML(source, operation: operation)
             } : nil)
                 .padding(6)
-                .frame(height: 190)
+                .containerRelativeFrame(.vertical) { height, _ in
+                    validateScope == nil ? 190 : max(220, height - 140)
+                }
                 .background(palette.well, in: RoundedRectangle(cornerRadius: 8))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             Text(isSecret ? studioText("data 使用 Base64，也可在 stringData 中填写文本。") : studioText("支持 data 和 binaryData，资源身份保持与当前编辑目标一致。"))
@@ -468,21 +501,29 @@ struct KubernetesConfigurationEditor: View {
     }
 
     private func reviewContent(_ review: ConfigurationReview, document: KubernetesConfiguration) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let needsConfirmation = mergeHistory.touchesRemote(review)
+        let blocked = saving || needsReload || !canWrite || (needsConfirmation && !overwriteConfirmed)
+        return VStack(alignment: .leading, spacing: 10) {
             ConfigurationDiffView(document: document, review: review, submitting: saving)
+            if needsConfirmation && !needsReload {
+                Toggle(studioText("我已核对并确认覆盖集群改动"), isOn: $overwriteConfirmed)
+                    .toggleStyle(.checkbox)
+                    .disabled(saving)
+                    .accessibilityIdentifier("configurationConfirmOverwrite")
+            }
+            if needsReload { reloadDraftButton }
             HStack {
                 Button(studioText("继续编辑"), action: navigateBack)
-                    .disabled(saving)
-                if needsReload { reloadDraftButton }
+                    .disabled(saving || parsingYAML)
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
                 if let command = review.terminalCommand(in: scope) {
                     ConfigurationPatchCopyActions(command: command, patchTemplate: review.terminalPatchTemplate,
                                                   identifier: "configurationCopyPatchCommand", copy: model.copy)
-                        .disabled(saving || needsReload || !canWrite || scope.connection != model.connection(for: scope.context))
+                        .disabled(blocked || scope.connection != model.connection(for: scope.context))
                 }
                 primaryAction(operation == .create ? studioText("确认新建") : studioText("确认保存")) { Task { await save(review) } }
-                    .disabled(saving || failure != nil || !canWrite)
+                    .disabled(blocked || failure != nil)
             }
         }
     }
@@ -543,6 +584,7 @@ struct KubernetesConfigurationEditor: View {
         defer { parsingYAML = false }
         do {
             if selection == .yaml {
+                yamlBaseline = try document.yaml(originalEntries, operation: operation, secretType: secretType)
                 let formatted = try document.yaml(entries, operation: operation, secretType: secretType)
                 if !formatted.utf8.elementsEqual(yamlFromForm?.utf8 ?? "".utf8) {
                     yaml = formatted
@@ -584,6 +626,7 @@ struct KubernetesConfigurationEditor: View {
             guard canWrite else { throw ConfigurationFailure.environmentChanged }
             let changes = try document.review(entries, operation: operation, secretType: secretType)
             hideValues()
+            overwriteConfirmed = false
             failure = nil
             review = changes
         } catch let diagnostic as YAMLDiagnostic {
@@ -595,8 +638,79 @@ struct KubernetesConfigurationEditor: View {
         }
     }
 
+    private func mergeContent(_ merge: ConfigurationDraftRecovery) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(studioText("合并配置改动"), systemImage: "arrow.triangle.merge").font(.headline)
+            if isSecret {
+                Label(studioText("值已隐藏"), systemImage: "lock").font(.caption)
+            }
+            YAMLMergeChoicesView(engine: merge.engine, choices: $choices, display: merge.display) {
+                applyMerge(merge)
+            }
+            Button(studioText("返回编辑")) { pendingMerge = nil }
+        }
+    }
+
+    @MainActor private func reloadKeepingDraft() async {
+        guard operation == .edit, let document, needsReload, canWrite, !activity.busy else { return }
+        parsingYAML = true
+        defer { parsingYAML = false }
+        hideValues()
+        review = nil
+        failure = nil
+        yamlIssue = nil
+        do {
+            if mode == .yaml { try await synchronizeYAML(document) }
+            guard canWrite else { throw ConfigurationFailure.environmentChanged }
+            let draft = try document.yaml(entries, operation: .edit, secretType: secretType)
+            let fresh = try await model.loadConfiguration(resource, in: scope, validate: validateScope)
+            guard canWrite else { throw ConfigurationFailure.environmentChanged }
+            let merge = try ConfigurationDraftRecovery(original: document, entries: entries, latest: fresh)
+            mergeHistory.record(merge, draft: mode == .yaml ? yaml : draft)
+            choices = YAMLMergeChoices()
+            if merge.engine.conflicts.isEmpty { applyMerge(merge) }
+            else { pendingMerge = merge }
+        } catch let diagnostic as YAMLDiagnostic {
+            yamlIssue = diagnostic
+        } catch {
+            failure = (error as? ConfigurationFailure ?? .read).errorDescription
+        }
+    }
+
+    private func applyMerge(_ merge: ConfigurationDraftRecovery) {
+        guard canWrite, needsReload else { return }
+        do {
+            let latest = merge.latest
+            let merged = try merge.resolve(choices)
+            let original = latest.entries
+            let baseline = try latest.yaml(original, operation: .edit, secretType: secretType)
+            let formatted = try latest.yaml(merged, operation: .edit, secretType: secretType)
+            document = latest
+            originalEntries = original
+            entries = merged
+            importedDraft = false
+            yamlBaseline = baseline
+            yaml = formatted
+            yamlFromForm = formatted
+            yamlSession = YAMLEditorSession()
+            pendingMerge = nil
+            needsReload = false
+            failure = nil
+            yamlIssue = nil
+            hideValues()
+            hasMerged = true
+        } catch {
+            failure = (error as? ConfigurationFailure ?? .invalidYAML).errorDescription
+        }
+    }
+
     @MainActor private func load() async {
         loading = true
+        pendingMerge = nil
+        mergeHistory = ConfigurationMergeHistory()
+        hasMerged = false
+        yamlBaseline = nil
+        yamlSession = YAMLEditorSession()
         needsReload = false
         failure = nil
         document = nil
@@ -637,7 +751,8 @@ struct KubernetesConfigurationEditor: View {
     }
 
     @MainActor private func save(_ review: ConfigurationReview) async {
-        guard !saving, !needsReload, failure == nil, canWrite else { return }
+        guard self.review?.id == review.id, !activity.busy, !needsReload, failure == nil, canWrite,
+              !mergeHistory.touchesRemote(review) || overwriteConfirmed else { return }
         saving = true
         defer { saving = false }
         do {

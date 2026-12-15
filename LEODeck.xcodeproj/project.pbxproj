@@ -19,6 +19,11 @@
         000000000000000000000223 /* DesktopLogSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000222; };
         000000000000000000000225 /* DesktopContainerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000224; };
         000000000000000000000228 /* AIModelClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000227; };
+        000000000000000000000581 /* AIEvidencePrivacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000580; };
+        000000000000000000000583 /* AIPodDiagnosis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000582; };
+        000000000000000000000585 /* AIRequestBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000584; };
+        000000000000000000000587 /* AIResourceDiagnosis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000586; };
+        000000000000000000000589 /* StudioAISettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000588; };
         00000000000000000000022A /* DesktopAIAssistant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000229; };
         00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022B; };
         00000000000000000000022E /* AILocalCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022D; };
@@ -75,6 +80,9 @@
         0000000000000000000000E3 /* QuickActionSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F3; };
         0000000000000000000000E4 /* QuickActionGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F4; };
         0000000000000000000000E5 /* ConsoleTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000F5; };
+        492EF49870A401D8A0D0C001 /* YAMLMergeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 492EF49870A401D8A0D0C002; };
+        492EF49870A401D8A0D0C011 /* YAMLRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 492EF49870A401D8A0D0C012; };
+        492EF49870A401D8A0D0C021 /* YAMLMergeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 492EF49870A401D8A0D0C022; };
         000000000000000000000106 /* YAMLSyntax.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000116; };
         000000000000000000000107 /* YAMLCodeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000117; };
         000000000000000000000340 /* DesktopCustomResourceBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000341; };
@@ -134,6 +142,11 @@
         000000000000000000000220 /* DesktopWorkspaceRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspaceRequests.swift; sourceTree = "<group>"; };
         000000000000000000000222 /* DesktopLogSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLogSession.swift; sourceTree = "<group>"; };
         000000000000000000000227 /* AIModelClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIModelClient.swift; sourceTree = "<group>"; };
+        000000000000000000000580 /* AIEvidencePrivacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIEvidencePrivacy.swift; sourceTree = "<group>"; };
+        000000000000000000000582 /* AIPodDiagnosis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPodDiagnosis.swift; sourceTree = "<group>"; };
+        000000000000000000000584 /* AIRequestBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIRequestBuilder.swift; sourceTree = "<group>"; };
+        000000000000000000000586 /* AIResourceDiagnosis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIResourceDiagnosis.swift; sourceTree = "<group>"; };
+        000000000000000000000588 /* StudioAISettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAISettingsView.swift; sourceTree = "<group>"; };
         000000000000000000000229 /* DesktopAIAssistant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistant.swift; sourceTree = "<group>"; };
         00000000000000000000022B /* DesktopAIAssistantView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistantView.swift; sourceTree = "<group>"; };
         00000000000000000000022D /* AILocalCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AILocalCLIClient.swift; sourceTree = "<group>"; };
@@ -192,6 +205,9 @@
         0000000000000000000000F3 /* QuickActionSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionSettings.swift; sourceTree = "<group>"; };
         0000000000000000000000F4 /* QuickActionGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickActionGrid.swift; sourceTree = "<group>"; };
         0000000000000000000000F5 /* ConsoleTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConsoleTextView.swift; sourceTree = "<group>"; };
+        492EF49870A401D8A0D0C002 /* YAMLMergeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLMergeEngine.swift; sourceTree = "<group>"; };
+        492EF49870A401D8A0D0C012 /* YAMLRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLRecovery.swift; sourceTree = "<group>"; };
+        492EF49870A401D8A0D0C022 /* YAMLMergeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLMergeViews.swift; sourceTree = "<group>"; };
         000000000000000000000116 /* YAMLSyntax.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLSyntax.swift; sourceTree = "<group>"; };
         000000000000000000000117 /* YAMLCodeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YAMLCodeView.swift; sourceTree = "<group>"; };
         000000000000000000000341 /* DesktopCustomResourceBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCustomResourceBrowser.swift; sourceTree = "<group>"; };
@@ -309,6 +325,11 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000227 /* AIModelClient.swift */,
+                000000000000000000000580 /* AIEvidencePrivacy.swift */,
+                000000000000000000000582 /* AIPodDiagnosis.swift */,
+                000000000000000000000584 /* AIRequestBuilder.swift */,
+                000000000000000000000586 /* AIResourceDiagnosis.swift */,
+                000000000000000000000588 /* StudioAISettingsView.swift */,
                 000000000000000000000229 /* DesktopAIAssistant.swift */,
                 00000000000000000000022B /* DesktopAIAssistantView.swift */,
                 00000000000000000000022D /* AILocalCLIClient.swift */,
@@ -556,6 +577,9 @@
             children = (
                 0000000000000000000000F5 /* ConsoleTextView.swift */,
                 000000000000000000000117 /* YAMLCodeView.swift */,
+                492EF49870A401D8A0D0C002 /* YAMLMergeEngine.swift */,
+                492EF49870A401D8A0D0C012 /* YAMLRecovery.swift */,
+                492EF49870A401D8A0D0C022 /* YAMLMergeViews.swift */,
                 000000000000000000000116 /* YAMLSyntax.swift */,
             );
             path = Text;
@@ -645,6 +669,11 @@
                 000000000000000000000B93 /* DesktopBatchLogs.swift in Sources */,
                 000000000000000000000223 /* DesktopLogSession.swift in Sources */,
                 000000000000000000000228 /* AIModelClient.swift in Sources */,
+                000000000000000000000581 /* AIEvidencePrivacy.swift in Sources */,
+                000000000000000000000583 /* AIPodDiagnosis.swift in Sources */,
+                000000000000000000000585 /* AIRequestBuilder.swift in Sources */,
+                000000000000000000000587 /* AIResourceDiagnosis.swift in Sources */,
+                000000000000000000000589 /* StudioAISettingsView.swift in Sources */,
                 00000000000000000000022A /* DesktopAIAssistant.swift in Sources */,
                 00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */,
                 00000000000000000000022E /* AILocalCLIClient.swift in Sources */,
@@ -686,6 +715,9 @@
                 0000000000000000000000C8 /* StudioLanguage.swift in Sources */,
                 0000000000000000000000C9 /* StudioLocalizedView.swift in Sources */,
                 0000000000000000000000E5 /* ConsoleTextView.swift in Sources */,
+                492EF49870A401D8A0D0C001 /* YAMLMergeEngine.swift in Sources */,
+                492EF49870A401D8A0D0C011 /* YAMLRecovery.swift in Sources */,
+                492EF49870A401D8A0D0C021 /* YAMLMergeViews.swift in Sources */,
                 000000000000000000000106 /* YAMLSyntax.swift in Sources */,
                 000000000000000000000107 /* YAMLCodeView.swift in Sources */,
                 0000000000000000000000E4 /* QuickActionGrid.swift in Sources */,
@@ -769,12 +801,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 18;
+                CURRENT_PROJECT_VERSION = 19;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.16;
+                MARKETING_VERSION = 0.2.17;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -786,12 +818,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 18;
+                CURRENT_PROJECT_VERSION = 19;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.16;
+                MARKETING_VERSION = 0.2.17;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

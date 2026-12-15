@@ -45,6 +45,9 @@ struct MaintenanceSmoke {
         try await verifyUpdateChecks()
         try await verifyGitHubAuthorization()
         try await AIAssistantRegression.verifyTransport()
+        try await AIEvidencePrivacyRegression.run()
+        try await AIPodDiagnosisRegression.run()
+        try await AIDiagnosisFlowRegression.run()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         try await AIAssistantRegression.verifyAgentCLI(in: root)
         verifyLogLevels()
@@ -55,6 +58,9 @@ struct MaintenanceSmoke {
         verifyResourceSearch()
         try verifyResourceSearchHistory()
         try verifyResourceDiscovery()
+        try verifyYAMLMerge()
+        try verifyYAMLEditor()
+        try await verifyYAMLRecovery()
         try await verifyYAMLEditing()
         try await verifyFocusedConfiguration(in: root)
         try await verifyResourceMutations(in: root)
@@ -557,6 +563,25 @@ struct MaintenanceSmoke {
         } catch let issue as YAMLDiagnostic {
             check(issue.position == YAMLPosition(line: 1, column: 7), "YAML unsupported scalar points to the value")
         }
+        do {
+            _ = try await ConfigurationYAMLParser.renderResource(Data(#"{"ratio":0.1234567890123456789}"#.utf8))
+            check(false, "Rendering must not round an unrelated field in the original resource")
+        } catch let issue as YAMLDiagnostic {
+            check(issue.localizedDescription.contains("精度"), "Explain server value precision loss")
+        }
+        for number in ["0.1234567890123456789", "!!float 0.1234567890123456789"] {
+            do {
+                _ = try await ConfigurationYAMLParser.parseEditing("spec:\n  ratio: " + number, resource: true)
+                check(false, "Reject a draft that would silently round a number")
+            } catch let issue as YAMLDiagnostic {
+                check(issue.position?.line == 2, "Show the affected line for a lossy number")
+            }
+        }
+        let rendered = try await ConfigurationYAMLParser.renderResource(Data(#"{"ratio":0.125,"id":9007199254740993,"name":"0.1234567890123456789"}"#.utf8))
+        let parsed = try await ConfigurationYAMLParser.parseEditing(rendered, resource: true)
+        let values = try YAMLMergeEngine.object(parsed.data)
+        check(values["ratio"] as? Double == 0.125 && values["id"] as? Int == 9007199254740993 &&
+              values["name"] as? String == "0.1234567890123456789", "Safe decimals, integers and strings survive conversion")
 
         let metadata = KubernetesConfiguration.Metadata(name: "sample", namespace: "qa", uid: "fixture", resourceVersion: "1")
         let config = KubernetesConfiguration(kind: "ConfigMap", metadata: metadata, type: nil,
@@ -2453,7 +2478,7 @@ struct MaintenanceSmoke {
                                                      uid: "\(contextName)-qa-\(kindName)-worker")
             return .init(action: action, target: .init(connection: connection, resource: reference), workspaceNamespace: .named("qa"))
         }
-        try Data(#"{"conflict_patch_once":true}"#.utf8).write(to: state)
+        try Data(#"{"deployment_reply":"conflict"}"#.utf8).write(to: state)
         let edit = request(.editYAML, .deployments, "Deployment")
         let first = try await ResourceMutations.prepare(edit)
         let yaml = first.yaml!
@@ -2465,21 +2490,78 @@ struct MaintenanceSmoke {
         } catch let issue as YAMLDiagnostic {
             check(issue.field == ["metadata", "name"] && issue.position != nil, "resource YAML preview locates protected fields")
         }
+        let invalid = try await ResourceMutations.review(yaml.replacingOccurrences(of: "replicas: 2", with: "replicas: many"), preview: first)
+        try await expectError("spec.replicas must be an integer") {
+            _ = try await ResourceMutations.validateOnServer(invalid, request: edit, preview: first, validate: {})
+        }
         let edited = yaml.replacingOccurrences(of: "replicas: 2", with: "replicas: 3")
         let review = try await ResourceMutations.review(edited, preview: first)
-        check(review.fields == ["spec"], "preview identifies only edited fields")
-        try await expectError("确认后已变更") {
+        let operations = try JSONSerialization.jsonObject(with: review.patch) as! [[String: Any]]
+        check(review.fields == ["spec"] && review.editedJSON != nil
+              && operations.compactMap { $0["path"] as? String } == ["/metadata/uid", "/metadata/resourceVersion", "/spec/replicas"],
+              "ordinary YAML uses a narrow patch guarded by UID and version tests")
+        try await expectError("所选目标不一致") {
             _ = try await ResourceMutations.execute(edit, preview: first, review: review, validate: {})
         }
+        let inserting = yaml.replacingOccurrences(of: "containers:\n",
+            with: "containers:\n      - name: injected\n        image: fixture/server:3\n")
+        let image = try await ResourceMutations.review(inserting, preview: first)
+        let annotation = try await ResourceMutations.review(yaml.replacingOccurrences(of: "app.example/note: fixture", with: "app.example/replacement: changed"),
+                                                            preview: first)
+        let defaulted = try await ResourceMutations.validateOnServer(image, request: edit, preview: first, validate: {})
+        check(defaulted.serverPreflightPassed, "a new defaulted container field is compatible with the requested image")
+        for (field, proposal) in [("image", image), ("replicas", review), ("deletion", annotation)] {
+            try JSONSerialization.data(withJSONObject: ["deployment_reply": "conflict", "dry_run_discard": field]).write(to: state)
+            try await expectError("字段与草稿不一致") {
+                _ = try await ResourceMutations.validateOnServer(proposal, request: edit, preview: first, validate: {})
+            }
+        }
+        try Data(#"{"deployment_reply":"conflict"}"#.utf8).write(to: state)
+        let checked = try await ResourceMutations.validateOnServer(review, request: edit, preview: first, validate: {})
+        let afterDryRun = try await ResourceMutations.prepare(edit)
+        check(checked.serverPreflightPassed && checked.patch == review.patch && afterDryRun.identity == first.identity,
+              "ordinary Deployment uses the reviewed patch for dry run without modifying the object")
+        do {
+            _ = try await ResourceMutations.execute(edit, preview: first, review: checked, validate: {})
+            check(false, "a generic 422 with a changed version must not submit a stale manifest")
+        } catch ResourceMutationFailure.conflict {}
         let current = try await ResourceMutations.prepare(edit)
-        check(current.identity.version == "12", "conflict requires a newly read version")
-        let second = try await ResourceMutations.review(edited, preview: current)
+        check(current.identity.version == "12" && current.yaml!.contains("fixture/server:2"), "conflict carries a real remote image change")
+        guard let merged = try await DesktopYAMLDraftRecovery.reconcile(previous: first, local: edited, updated: current,
+                                                                         reviewedJSON: review.editedJSON) else {
+            fatalError("Expected a three-way merge for concurrent replica and image changes")
+        }
+        check(merged.engine.conflicts.isEmpty, "independent replica and image changes merge automatically")
+        let revised = try await ResourceMutations.review(merged.proposed, preview: current)
+        let second = try await ResourceMutations.validateOnServer(revised, request: edit, preview: current, validate: {})
         try await expectError("只读模式") {
             _ = try await ResourceMutations.execute(edit, preview: current, review: second, validate: { throw ConfigurationFailure.readOnly })
         }
         _ = try await ResourceMutations.execute(edit, preview: current, review: second, validate: {})
         let verified = try await ResourceMutations.prepare(edit)
-        check(verified.yaml?.contains("replicas: 3") == true, "edit round-trip")
+        check(verified.yaml!.contains("replicas: 3") && verified.yaml!.contains("fixture/server:2"),
+              "a fresh review changes replicas and retains the concurrent image update")
+
+        for mode in ["denied", "timeout", "server_timeout", "no_response", "version_only", "disconnect"] {
+            var options = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! [String: Any]
+            options["deployment_reply"] = mode
+            try JSONSerialization.data(withJSONObject: options).write(to: state)
+            let before = try await ResourceMutations.prepare(edit)
+            let text = before.yaml!.replacingOccurrences(of: "replicas: 3", with: "replicas: 4")
+            let local = try await ResourceMutations.review(text, preview: before)
+            let ready = try await ResourceMutations.validateOnServer(local, request: edit, preview: before, validate: {})
+            do {
+                _ = try await ResourceMutations.execute(edit, preview: before, review: ready, validate: {})
+                check(mode == "disconnect", "only a matching read-back confirms an interrupted manifest write")
+            } catch ResourceMutationFailure.manifestUnverified {
+                check(["timeout", "server_timeout", "no_response", "version_only"].contains(mode)
+                      && ResourceMutationFailure.manifestUnverified.maintenanceOutcome == .attention,
+                      "a timeout or an unrelated resourceVersion change stays unverified")
+            } catch let error as DesktopReadError {
+                check(mode == "denied" && error.localizedDescription.contains("admission webhook denied"),
+                      "explicit admission rejection takes precedence over quoted transport failures")
+            }
+        }
 
         let denied = request(.editYAML, .deployments, "Deployment", "prod-fixture")
         try await expectError("权限不足") { _ = try await ResourceMutations.prepare(denied) }
@@ -2487,8 +2569,11 @@ struct MaintenanceSmoke {
         let api = DesktopAPIResource(name: "widgets", kind: "Widget", group: "example.test", version: "v1", namespaced: true)
         let custom = request(.editYAML, .discovered(api), "Widget")
         let crd = try await ResourceMutations.prepare(custom)
-        let crdEdit = try await ResourceMutations.review(crd.yaml!.replacingOccurrences(of: "- array", with: "- edit"), preview: crd)
-        _ = try await ResourceMutations.execute(custom, preview: crd, review: crdEdit, validate: {})
+        let crdEdit = try await ResourceMutations.review(crd.yaml!.replacingOccurrences(of: "safe: true", with: "safe: false"), preview: crd)
+        let crdOperations = try JSONSerialization.jsonObject(with: crdEdit.patch) as! [[String: Any]]
+        check(crdOperations.last?["path"] as? String == "/spec/payload", "array edits remain atomic under the version test")
+        let crdReady = try await ResourceMutations.validateOnServer(crdEdit, request: custom, preview: crd, validate: {})
+        _ = try await ResourceMutations.execute(custom, preview: crd, review: crdReady, validate: {})
 
         let ingress = request(.editIngress, .ingresses, "Ingress")
         let loadedIngress = try await ResourceMutations.prepare(ingress)
@@ -2560,9 +2645,10 @@ struct MaintenanceSmoke {
         let calls = try lines.split(whereSeparator: \.isNewline).map {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
         }
-        let writes = calls.filter { ["patch", "delete", "create"].contains($0["command"] as? String ?? "") }
-        check(writes.count == 7 && writes.allSatisfy { $0["context"] as? String == "dev-fixture" && $0["namespace"] as? String == "qa" },
-              "no prod writes and no submission after the read-only or stale CronJob guards")
+        let writes = calls.filter { ["patch", "delete", "create"].contains($0["command"] as? String ?? "")
+            && !($0["args"] as! [String]).contains("--dry-run=server") }
+        check(writes.count == 13 && writes.allSatisfy { $0["context"] as? String == "dev-fixture" && $0["namespace"] as? String == "qa" },
+              "no duplicate writes on disconnect, rejected dry runs, read-only targets or stale CronJobs")
         try await verifyBatchJobReplies(trigger.target, in: root)
     }
 

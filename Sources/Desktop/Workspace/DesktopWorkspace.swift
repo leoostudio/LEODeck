@@ -548,6 +548,10 @@ final class DesktopWorkspace: ObservableObject {
         showingPulse = startsOnPulse
         betaFeatures = betaPreferences.enabled
         aiAssistant = DesktopAIAssistant(isEnabled: betaPreferences.enabled.contains(.aiAssistant))
+        aiAssistant.metricForScope = { [weak self] scope in
+            guard let self, self.connection == scope.connection, scope.isPod else { return nil }
+            return self.podMetrics[scope.pod.namespace + "/" + scope.pod.name]
+        }
         betaUpdates = betaPreferences.$enabled.sink { [weak self] in self?.updateBetaFeatures($0) }
     }
 
@@ -566,6 +570,7 @@ final class DesktopWorkspace: ObservableObject {
 
         aiAssistant.setEnabled(enabled.contains(.aiAssistant))
         if disabled.contains(.aiAssistant) { hideAssistant() }
+        if let target = aiAssistant.scope?.pod, !showsResource(target.kind) { aiAssistant.expire() }
         if disabled.contains(.tools), !isShowingCustomResources {
             closeAuxiliary()
         }
@@ -1435,7 +1440,8 @@ final class DesktopWorkspace: ObservableObject {
 
     func synchronize(with workbench: WorkbenchModel) {
         guard !closed else { return }
-        aiAssistant.providerChanged(to: workbench.preferences.aiProvider)
+        aiAssistant.providerForScope = { [weak workbench] scope in workbench?.preferences.aiProvider(for: scope.connection) }
+        aiAssistant.providerChanged(to: workbench.preferences.aiProvider(for: connection))
         let intervals = workbench.preferences.desktopRefreshIntervals ?? .init()
         if refreshIntervals != intervals { refreshIntervals = intervals }
         defer { synchronizeLocalTerminal() }
@@ -1965,10 +1971,29 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     private func aiScope(for pod: DesktopResourceReference, connection: DesktopConnection) -> AIPodScope? {
-        guard shows(.aiAssistant), !closed, connection == self.connection, pod.kind == .pods, pod.uid?.isEmpty == false,
-              KubernetesResourceKind.validName(pod.name), Self.validNamespace(pod.namespace),
-              namespace.contains(pod.namespace) else { return nil }
+        guard shows(.aiAssistant), !closed, connection == self.connection, inventoryAccess.authenticationIssue == nil,
+              pod.kind.aiResourceTitle != nil, showsResource(pod.kind), pod.uid?.isEmpty == false,
+              KubernetesResourceKind.validName(pod.name) else { return nil }
+        if pod.kind.clusterScoped {
+            guard pod.namespace.isEmpty, pod.kind != .namespaces || namespace.contains(pod.name) else { return nil }
+        } else {
+            guard Self.validNamespace(pod.namespace), namespace.contains(pod.namespace) else { return nil }
+        }
         return .init(connection: connection, workspaceNamespace: namespace, pod: pod)
+    }
+
+    func canDiagnose(_ row: DesktopResourceRow) -> Bool {
+        guard let connection else { return false }
+        let target = row.eventDetail?.target ?? row.reference
+        return aiScope(for: target, connection: connection) != nil
+    }
+
+    func diagnose(_ row: DesktopResourceRow, in connection: DesktopConnection) {
+        let target = row.eventDetail?.target ?? row.reference
+        guard let scope = aiScope(for: target, connection: connection) else { return }
+        aiAssistant.open(scope)
+        showAssistant()
+        aiAssistant.page = .overview
     }
 
     private var inspectedAIPodScope: AIPodScope? {
@@ -1997,10 +2022,20 @@ final class DesktopWorkspace: ObservableObject {
 
     func attachLogToAssistant(_ session: DesktopLogSession, text: String, selectedLines: [Int]?) {
         guard canAttachLogToAssistant(session), logs.contains(where: { $0 === session }), session.isInScope,
-              let scope = aiScope(for: session.target, connection: session.connection),
               let log = session.aiEvidence(text: text, selectedLines: selectedLines) else { return }
+        attachLogToAssistant(session, log: log)
+    }
+
+    func canStartLogDiagnosis(_ session: DesktopLogSession) -> Bool {
+        session.isInScope && session.target.kind == .pods && aiScope(for: session.target, connection: session.connection) != nil
+    }
+
+    func attachLogToAssistant(_ session: DesktopLogSession, log: AILogEvidence) {
+        guard canStartLogDiagnosis(session), logs.contains(where: { $0 === session }),
+              log.sessionID == session.id, log.container == session.container, log.previous == session.previous,
+              let scope = aiScope(for: session.target, connection: session.connection) else { return }
         aiAssistant.open(scope, log: log)
-        selectAssistantTab()
+        showAssistant()
     }
 
     func showAssistant() {
@@ -2039,6 +2074,15 @@ final class DesktopWorkspace: ObservableObject {
         }
         inspectorTab = tab
         showResourceInspector()
+        return true
+    }
+
+    func revealAIPreviousLog(_ scope: AIPodScope, container: String) async -> Bool {
+        guard scope.isPod, canRevealAIScope(scope),
+              let row = try? await DesktopResourceReader.row(scope.pod, in: scope.connection),
+              !Task.isCancelled, canRevealAIScope(scope),
+              let pod = row.pod, pod.containers.contains(where: { $0.name == container && $0.restarts > 0 }) else { return false }
+        startLog(connection: scope.connection, row: row, pod: pod, container: container, previous: true, range: nil)
         return true
     }
 

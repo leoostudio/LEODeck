@@ -12,7 +12,17 @@ The script builds a separate test app and uses a fresh offline Kubernetes fixtur
 
 The same window opens the node label, namespace quota, and HPA policy forms through the workbench's edit requests. The test enters values in the native fields, verifies the server dry-run differences and footer bounds, and checks that Continue Editing preserves the draft. It cancels the label and quota previews, checks the below-usage quota warning and invalid HPA replica range, and confirms one HPA update in the offline fixture before reading it back.
 
+The suite checks YAML selection, scroll position, and undo across preview. It opens the editor in a 690-point window and gives another window focus. The first drag on the lower-right grip must enlarge the editing area without losing the draft. Two simulated HPA edits trigger conflicts before preview and again before submission. Each round checks the field preview, window size, and fresh overwrite approval. Shrinking the sheet during the second conflict must preserve the selected value. The saved HPA must contain the latest remote minimum and the local maximum with only one successful YAML patch.
+
+Also drag the divider in the conflict view and the YAML preview. Confirm both panes stay readable and the footer remains accessible. Try the same window resize with a ConfigMap YAML key and the full configuration editor.
+
 The test also switches between namespaces with the Helm browser open and verifies that saving a resource snapshot opens its YAML.
+
+## AI diagnosis
+
+Run `LEODECK_TEST_AI_ONLY=1 ./scripts/test-desktop-ui.command` for just the bilingual AI checks. The 690 × 520 fixture verifies the three tabs, draft preservation, masked request preview, alternate API profiles and a cluster-specific selection. The fixture has no real API key and makes no model requests.
+
+For a manual check, filter container logs before attaching them. Inspect the request and confirm that hidden lines stay out. Change the privacy policy and confirm that the original excerpt must be reattached or deselected. Open a fresh snapshot, wait 30 seconds, and confirm that sending requires a choice between refreshing and using the historical snapshot.
 
 ## Manual walkthrough
 

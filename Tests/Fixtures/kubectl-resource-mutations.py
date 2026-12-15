@@ -63,6 +63,8 @@ def object_for(kind, ns=namespace):
     version = state.get(key(kind, ns) + "/version", 11)
     pod = {"containers": [{"name": "server", "image": "fixture/server:1"}], "restartPolicy": "Never"}
     if kind == "Deployment":
+        pod["containers"][0]["image"] = state.get(key(kind, ns) + "/image", "fixture/server:1")
+        pod["containers"][0]["imagePullPolicy"] = "Always"
         spec = {"replicas": state.get(key(kind, ns) + "/replicas", 2),
                 "selector": {"matchLabels": {"app": "demo"}},
                 "template": {"metadata": {"labels": {"app": "demo"}}, "spec": {"containers": pod["containers"]}}}
@@ -104,7 +106,7 @@ def object_for(kind, ns=namespace):
             "behavior": {"scaleDown": {"stabilizationWindowSeconds": 240, "policies": [{"type": "Pods", "value": 2, "periodSeconds": 30}]}},
         })
     else:
-        spec = {"payload": ["array", {"safe": True}]}
+        spec = state.get(key(kind, ns) + "/spec", {"payload": ["array", {"safe": True}]})
     result = {"apiVersion": {"Deployment": "apps/v1", "CronJob": "batch/v1", "Pod": "v1",
                            "Widget": "example.test/v1", "Ingress": "networking.k8s.io/v1",
                            "Node": "v1", "Namespace": "v1", "ResourceQuota": "v1", "HorizontalPodAutoscaler": "autoscaling/v2"}[kind],
@@ -181,10 +183,6 @@ elif command == "patch":
             "horizontalpodautoscalers.v2.autoscaling/worker": "HorizontalPodAutoscaler"}[operand]
     assert namespace == ("" if kind in ("Node", "Namespace") else "qa")
     assert "--patch-file=/dev/stdin" in args and "--type=json" in args
-    if state.pop("conflict_patch_once", False):
-        state[key(kind) + "/version"] = 12
-        save_state()
-        fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     obj = object_for(kind)
     assert payload[0] == {"op": "test", "path": "/metadata/uid", "value": uid(kind)}
     assert payload[1]["op"] == "test" and payload[1]["path"] == "/metadata/resourceVersion"
@@ -192,14 +190,59 @@ elif command == "patch":
         fail("Error from server (Conflict): testing value /metadata/resourceVersion failed")
     assert all(item["path"] != "/status" for item in payload)
     if "--dry-run=server" in args:
-        assert kind in ("Widget", "Node", "Namespace", "ResourceQuota", "HorizontalPodAutoscaler") and argument("-o") == "name"
-        if state.get("reject_widget_dry_run"):
+        if kind == "Deployment" and any(change["path"] == "/spec/replicas" and type(change.get("value")) is not int
+                                        for change in payload[2:]):
+            fail("Error from server (Invalid): spec.replicas must be an integer")
+        if kind == "Widget" and state.get("reject_widget_dry_run"):
             fail("Error from server (Invalid): fixture admission denied the change")
-        print(operand)
+        if kind in ("Deployment", "Widget"):
+            assert argument("-o") == "json"
+            for change in payload[2:]:
+                parent = obj
+                parts = [part.replace("~1", "/").replace("~0", "~") for part in change["path"].split("/")[1:]]
+                for part in parts[:-1]:
+                    parent = parent[part]
+                if change["op"] == "remove":
+                    del parent[parts[-1]]
+                else:
+                    parent[parts[-1]] = change["value"]
+            if kind == "Deployment":
+                containers = obj["spec"]["template"]["spec"]["containers"]
+                for entry in containers:
+                    entry.setdefault("imagePullPolicy", "IfNotPresent")
+                if state.get("dry_run_discard") == "image":
+                    del containers[0]["image"]
+                if state.get("dry_run_discard") == "replicas":
+                    obj["spec"]["replicas"] = 1
+                if state.get("dry_run_discard") == "deletion":
+                    obj["metadata"]["annotations"]["app.example/note"] = "fixture"
+            emit(obj)
+        else:
+            assert argument("-o") == "name"
+            print(operand)
         raise SystemExit()
+    reply = state.pop("deployment_reply", None) if kind == "Deployment" else None
+    if reply == "conflict":
+        state[key(kind) + "/version"] = 12
+        state[key(kind) + "/image"] = "fixture/server:2"
+        save_state()
+        fail("Error from server (Invalid): the server rejected our request due to an error in our request")
+    if reply in ("timeout", "server_timeout", "denied", "no_response"):
+        save_state()
+        if reply == "denied":
+            fail("Error from server (Invalid): admission webhook denied the change due to an i/o timeout")
+        if reply == "server_timeout":
+            fail("Error from server (Timeout): the request did not complete within the allowed time")
+        if reply == "no_response":
+            fail("")
+        fail("Unable to connect to the server: context deadline exceeded")
     for change in payload[2:]:
-        if change["path"] == "/spec" and kind == "Deployment":
-            state[key(kind) + "/replicas"] = change["value"]["replicas"]
+        if kind == "Deployment":
+            assert change["path"] == "/spec/replicas" and change["op"] == "replace"
+            if reply != "version_only":
+                state[key(kind) + "/replicas"] = change["value"]
+        if kind == "Widget" and change["path"] == "/spec/payload":
+            state[key(kind) + "/spec"] = {"payload": change["value"]}
         if kind == "Ingress":
             assert change["path"] in ("/spec/ingressClassName", "/spec/rules", "/spec/tls", "/spec/defaultBackend")
             field = change["path"].split("/")[-1]
@@ -235,6 +278,8 @@ elif command == "patch":
             state[key(kind) + "/spec"] = change["value"]
     state[key(kind) + "/version"] = int(obj["metadata"]["resourceVersion"]) + 1
     save_state()
+    if reply == "disconnect":
+        fail("unexpected EOF")
     emit(object_for(kind))
 elif command == "delete":
     assert context == "dev-fixture" and namespace == "qa"

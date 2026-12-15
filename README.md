@@ -18,9 +18,17 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 
 In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI or Claude Code installation and select **Test and Enable**. The test sends synthetic data using the CLI's existing sign-in. Codex requires a valid file-based sign-in in `~/.codex/auth.json`. Renew an expired sign-in in Terminal before testing. **Model API** offers presets for DeepSeek, OpenAI, Google Gemini, OpenRouter, Z.ai, Zhipu BigModel, and SiliconFlow. **Offline CLI** runs a local model in a network-disabled sandbox.
 
+### AI-assisted diagnosis
+
+Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, node, or namespace and choose **AI-assisted diagnosis**. You can also start from a cluster overview issue or a log selection. Opening the panel reads resource status, related summaries and warnings. Pod diagnostics can include recent cached metrics. Model requests require a send action.
+
+- **Overview** shows built-in guidance, suggested questions and snapshot changes. Refreshing keeps the attached log excerpt. Attach it again to include new lines. Sending rechecks resource identity. If the state changes or the snapshot is over 30 seconds old, refresh or choose the original snapshot.
+- **Evidence** lets you select a provider for this cluster, enable strict redaction, confirm online sends or allow only offline inference. AI settings can retain multiple API profiles and extra field names to mask. Check the full preview because automatic redaction may miss sensitive business data. Requests over 24 KiB drop older turns and then older warnings before asking for confirmation. The request budget never further trims the chosen log excerpt.
+- **Conversation** separates model observations from possible causes. Follow the citations and verify the explanation against live state. Export the latest diagnosis or manually keep up to ten reports per resource in local preferences under **Evidence**. Saved reports stay out of model requests. Clear them in AI settings.
+
 ## Install
 
-LEO Deck 0.2.16 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.16/LEO-Deck-0.2.16-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.16) · [Build from source](#build-and-launch)
+LEO Deck 0.2.17 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.17/LEO-Deck-0.2.17-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.17) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -50,7 +58,11 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 - **All Statuses** resets the status buttons. **Clear All Filters** also clears the name, label selector, and **Issues only** filter. When a filter hides the selected Pod, select a result or press Return to inspect it.
 - In a Deployment, choose **Details** under **Replica Status** to see ready, available, and updated counts. The counts appear automatically during a rollout or when replicas fall short of the target.
 - Batch actions use visible, matching marks by default. Choose **Include Hidden Marks…** for a single action if necessary. A CronJob shown only to group matching Jobs is excluded. If a manual Job is awaiting verification, check the original Job before triggering another one.
-- When a YAML update conflicts with a remote change, reload and compare the original, draft, and latest versions. Apply your changes to the latest version and review the merged YAML before saving.
+- Drag the lower-right corner of the desktop YAML editor to resize it. Drag the divider to adjust the column widths when resolving conflicts or comparing YAML.
+- In the YAML editor, use `⌘F` to find or replace text, `Tab` and `Shift Tab` to adjust indentation, and the toolbar arrows to jump between changes. For ordinary resources, press `⌘Return` to preview. If the server drops or rewrites a proposed value during the dry run, saving is blocked. Review the field differences, full YAML, or JSON Patch before confirming.
+- On a version conflict, reload the resource. Independent edits merge into the latest version. For each conflict, choose **Keep Mine** or **Keep Cluster**, then **Apply Choices**. You can edit the result and inspect the initial draft before previewing again. A replacement object with the same name cannot receive the old draft.
+- For full ConfigMap and Secret edits, choose **Reload and Merge** to resolve conflicts by key. Secret values stay hidden by default. Drafts are held in the current editing session. If a save is unverified, reload and check the actual values before resubmitting.
+- If the merged draft would overwrite cluster changes, check the approval box in the preview. A new conflict requires fresh approval. Quick edits and deletions also require approval if reloading reveals that the key's value has changed.
 
 ### AWS authentication
 

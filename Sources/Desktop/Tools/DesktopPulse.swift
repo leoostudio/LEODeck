@@ -584,9 +584,18 @@ struct DesktopPulse: View {
             }
             ForEach(issues.prefix(6)) { issue in
                 Divider()
-                Button { open(issue.section, in: scope, selecting: issue.row.reference) } label: {
-                    item(issue.row, status: issue.title, severity: issue.severity, navigable: true)
-                }.buttonStyle(.plain)
+                HStack {
+                    Button { open(issue.section, in: scope, selecting: issue.row.reference) } label: {
+                        item(issue.row, status: issue.title, severity: issue.severity, navigable: true)
+                    }.buttonStyle(.plain)
+                    if workspace.canDiagnose(issue.row) {
+                        Button { workspace.diagnose(issue.row, in: scope.connection) } label: {
+                            Label(studioText("AI 辅助诊断"), systemImage: "sparkles").labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(studioText("AI 辅助诊断"))
+                    }
+                }
             }
             if issues.count > 6 {
                 Text(studioText("显示前 6 项，请打开资源卡片查看其余对象。"))

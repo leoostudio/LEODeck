@@ -169,7 +169,21 @@ struct KubernetesConfiguration: Decodable {
             }
             if !edits.isEmpty {
                 changes.append(contentsOf: edits)
-                operations.append(PatchOperation(op: "add", path: "/" + section.rawValue, value: .map(new)))
+                guard operation == .edit else { continue }
+                // An empty section can be absent in the API response. In all
+                // other cases only send the keys the user actually reviewed.
+                if old.isEmpty {
+                    operations.append(PatchOperation(op: "add", path: "/" + section.rawValue, value: .map(new)))
+                } else {
+                    for edit in edits {
+                        let path = ConfigurationKey(section: section, name: edit.key).patchPath
+                        if let value = edit.new {
+                            operations.append(.init(op: edit.old == nil ? "add" : "replace", path: path, value: .string(value)))
+                        } else {
+                            operations.append(.init(op: "remove", path: path))
+                        }
+                    }
+                }
             }
         }
         let input: Data
@@ -187,6 +201,7 @@ struct KubernetesConfiguration: Decodable {
         }
         return ConfigurationReview(changes: changes, operation: operation, secretType: type,
                                    kind: kind, metadata: metadata, input: input,
+                                   expected: try ConfigurationReview.digest(maps[.data], maps[.binaryData]),
                                    secretPatch: operation == .edit ? secretPatchTemplate(for: changes) : nil)
     }
 
@@ -251,6 +266,7 @@ struct KubernetesConfiguration: Decodable {
                                        old: isSecret ? oldValue.map { _ in "" } : oldValue, new: isSecret ? "" : newValue)
         return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
                                    metadata: metadata, input: try PatchOperation.encoded(operations),
+                                   expected: try ConfigurationReview.digest(updatedData, updatedBinaryData),
                                    secretPatch: secretPatchTemplate(for: [diff]))
     }
 
@@ -260,8 +276,13 @@ struct KubernetesConfiguration: Decodable {
               let oldValue = values(in: key.section)[key.name] else { throw ConfigurationFailure.conflict }
         let operations = patchPreconditions + [PatchOperation(op: "remove", path: key.patchPath)]
         let diff = ConfigurationChange(section: key.section, key: key.name, old: isSecret ? "" : oldValue, new: nil)
+        var updatedData = data
+        var updatedBinaryData = binaryData
+        if key.section == .data { updatedData?[key.name] = nil }
+        else { updatedBinaryData?[key.name] = nil }
         return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
                                    metadata: metadata, input: try PatchOperation.encoded(operations),
+                                   expected: try ConfigurationReview.digest(updatedData, updatedBinaryData),
                                    secretPatch: isSecret ? operations : nil)
     }
 
@@ -272,7 +293,7 @@ struct KubernetesConfiguration: Decodable {
 
     private func secretPatchTemplate(for changes: [ConfigurationChange]) -> [PatchOperation]? {
         guard isSecret, changes.allSatisfy({ $0.section == .data }) else { return nil }
-        // Build the template from key names and operation types. The save payload can contain the whole Secret.
+        // Build the template from key names and operation types, never Secret values.
         let placeholder = "<BASE64>"
         if data?.isEmpty != false {
             let keys = Dictionary(uniqueKeysWithValues: changes.map { ($0.key, placeholder) })
@@ -303,13 +324,35 @@ struct KubernetesConfiguration: Decodable {
 struct ConfigurationReview {
     static let secretPatchFilename = "secret-patch.json"
 
+    let id = UUID()
     let changes: [ConfigurationChange]
     let operation: ConfigurationOperation
     let secretType: String?
     fileprivate let kind: String
     fileprivate let metadata: KubernetesConfiguration.Metadata
     fileprivate let input: Data
+    fileprivate let expected: SHA256.Digest
     fileprivate let secretPatch: [PatchOperation]?
+
+    // Compare actual UTF-8 bytes for both sections, even for a masked review.
+    // Swift String equality alone collapses distinct Unicode representations.
+    fileprivate static func digest(_ data: [String: String]?, _ binaryData: [String: String]?) throws -> SHA256.Digest {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try SHA256.hash(data: encoder.encode([data ?? [:], binaryData ?? [:]]))
+    }
+
+    func confirms(_ saved: KubernetesConfiguration) -> Bool {
+        guard saved.kind == kind, saved.metadata.name == metadata.name,
+              saved.metadata.namespace == metadata.namespace,
+              !saved.metadata.uid.isEmpty, !saved.metadata.resourceVersion.isEmpty else { return false }
+        if operation == .edit {
+            guard saved.metadata.uid == metadata.uid, saved.metadata.resourceVersion != metadata.resourceVersion else { return false }
+        } else if operation == .create {
+            guard secretType == nil || secretType == saved.type else { return false }
+        } else { return false }
+        return (try? Self.digest(saved.data, saved.binaryData)) == expected
+    }
 
     var terminalPatchTemplate: String? {
         guard let secretPatch, changes.contains(where: { $0.operation != .remove }) else { return nil }
@@ -338,7 +381,7 @@ struct ConfigurationReview {
         .init(changes: changes.map {
             .init(section: $0.section, key: $0.key, old: $0.old.map { _ in "" }, new: $0.new.map { _ in "" })
         }, operation: operation, secretType: secretType, kind: kind, metadata: metadata, input: input,
-              secretPatch: secretPatch)
+              expected: expected, secretPatch: secretPatch)
     }
 }
 
@@ -578,7 +621,7 @@ private struct PatchOperation: Encodable {
 }
 
 enum ConfigurationFailure: LocalizedError {
-    case environmentChanged, immutable, invalidName, invalidKey, duplicateKey, invalidBase64, unchanged
+    case environmentChanged, immutable, invalidName, invalidKey, duplicateKey, unicodeKeyCollision, invalidBase64, unchanged
     case read, conflict, alreadyExists, permission, permissionCheckFailed, authentication, admissionDenied, readOnly, write, uncertainWrite
     case connection, credentialPlugin, patchInput, invalidResource
     case invalidYAML, yamlFields, yamlTargetChanged, yamlIdentityReadOnly, yamlParserUnavailable
@@ -593,6 +636,7 @@ enum ConfigurationFailure: LocalizedError {
         case .invalidName: studioText("资源名称必须使用小写字母、数字、点或连字符，并以字母或数字开头和结尾。")
         case .invalidKey: studioText("请输入有效的键名，只能使用字母、数字、点、下划线或连字符。")
         case .duplicateKey: studioText("键名重复，请给每个条目使用不同的键名。")
+        case .unicodeKeyCollision: studioText("存在 Unicode 等价但字节不同的键，请保留原键名。")
         case .invalidBase64: studioText("有字段包含无效的 Base64 值。")
         case .unchanged: studioText("没有需要保存的改动。")
         case .read: studioText("读取资源失败。请检查资源名称、连接和权限。")
@@ -694,7 +738,7 @@ extension WorkbenchModel {
             throw current == review.metadata ? ConfigurationFailure.write : ConfigurationFailure.conflict
         }
         guard let document = try? JSONDecoder().decode(KubernetesConfiguration.self, from: output),
-              document.matches(resource, scope: scope) else { throw ConfigurationFailure.uncertainWrite }
+              review.confirms(document) else { throw ConfigurationFailure.uncertainWrite }
         return document
     }
 
@@ -785,12 +829,14 @@ extension WorkbenchModel {
             throw ConfigurationFailure.uncertainWrite
         }
         // The API may have accepted the write even when the client loses or truncates the response.
-        if result.timedOut || result.truncated { throw ConfigurationFailure.uncertainWrite }
+        if result.timedOut || result.truncated || !result.exitedNormally { throw ConfigurationFailure.uncertainWrite }
         if !result.succeeded {
             let message = result.errorText.lowercased()
             if message.contains("denied"), message.contains("admission webhook") || message.contains("validatingadmissionpolicy")
                 || message.contains("validating admission policy") { throw ConfigurationFailure.admissionDenied }
-            if ["timeout", "timed out", "connection reset", "deadline exceeded"].contains(where: message.contains) {
+            if message.isEmpty || message.contains("error from server (timeout)") ||
+                message.contains("error from server (servertimeout)") ||
+                WorkloadMaintenance.lostWriteReply(message, includingTimeout: true) {
                 throw ConfigurationFailure.uncertainWrite
             }
             if let failure = configurationConnectionFailure(message) { throw failure }

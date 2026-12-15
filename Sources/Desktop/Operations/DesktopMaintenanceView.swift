@@ -1103,7 +1103,7 @@ struct DesktopSessionPane: View {
             case .localTerminal:
                 DesktopLocalTerminalPane(workspace: workspace)
             case .logs:
-                DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider?.brand,
+                DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider(for: workspace.connection)?.brand,
                                colorMode: Binding(get: { workbench.podLogColor }, set: workbench.setPodLogColor),
                                launchIssue: workspace.sessionLaunchIssue(requiresWritableContext: false), launchError: launchError,
                                open: { start(.logs(), alwaysChooseTarget: true) })
@@ -1120,8 +1120,8 @@ struct DesktopSessionPane: View {
 
     private var assistantBar: some View {
         HStack {
-            AIProviderLabel(title: workbench.preferences.aiProvider?.providerName ?? studioText("AI 助手"),
-                            brand: workbench.preferences.aiProvider?.brand)
+            AIProviderLabel(title: workbench.preferences.aiProvider(for: workspace.connection)?.providerName ?? studioText("AI 助手"),
+                            brand: workbench.preferences.aiProvider(for: workspace.connection)?.brand)
                 .font(.caption.weight(.semibold))
             Spacer(minLength: 0)
             Button(action: workspace.hideAssistant) {
@@ -1268,7 +1268,7 @@ struct DesktopSessionPane: View {
             if showsAssistantTab {
                 let selected = workspace.assistantTabSelected
                 Button(action: workspace.selectAssistantTab) {
-                    AIProviderLabel(title: studioText("AI 助手"), brand: workbench.preferences.aiProvider?.brand)
+                    AIProviderLabel(title: studioText("AI 助手"), brand: workbench.preferences.aiProvider(for: workspace.connection)?.brand)
                         .foregroundStyle(selected ? palette.ink : palette.muted)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)

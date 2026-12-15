@@ -168,26 +168,29 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         if citation != nil { citation = nil }
     }
 
-    func aiEvidence(text: String, selectedLines: [Int]?) -> AILogEvidence? {
-        AILogEvidence(text: text, container: container, previous: previous, range: range, sessionID: id,
-                      selected: selectedLines != nil, bufferTruncated: truncated) { indices in
-            let sourceIndices = selectedLines.map { selection in
-                indices.compactMap { selection.indices.contains($0) ? selection[$0] : nil }
-            } ?? indices
-            return makeAnchor(for: sourceIndices)
-        }
+    var aiSource: AILogSource {
+        .init(output: output, bufferID: outputID, offset: outputOffset, truncated: truncated,
+              sessionID: id, container: container, previous: previous, displayMode: timestampMode)
     }
 
-    private func makeAnchor(for indices: [Int]) -> DesktopLogAnchor? {
-        let lines = output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        let bytes = output.utf8
-        let positions = indices.compactMap { index -> DesktopLogAnchor.Line? in
-            guard lines.indices.contains(index), !lines[index].isEmpty else { return nil }
-            let line = lines[index]
-            let start = outputOffset + bytes.distance(from: bytes.startIndex, to: line.startIndex)
-            return .init(bytes: start..<(start + line.utf8.count), fingerprint: String(line).hashValue)
+    func aiEvidence(text: String, selectedLines: [Int]?) -> AILogEvidence? {
+        if let selectedLines {
+            return AILogRequest(source: aiSource, portion: .selection, shown: text, matchingLines: selectedLines,
+                                selection: (text, NSRange(text.startIndex..., in: text))).prepare()
         }
-        return positions.isEmpty ? nil : DesktopLogAnchor(bufferID: outputID, lines: positions)
+        guard text == output else { return nil }
+        return AILogRequest(source: aiSource, portion: .original, shown: text, matchingLines: nil).prepare()
+    }
+
+    func prepareAIEvidence(_ request: AILogRequest) async -> AILogEvidence? {
+        func valid() -> Bool {
+            isInScope && request.source.sessionID == id && request.source.bufferID == outputID
+                && request.source.container == container && request.source.previous == previous
+        }
+        guard valid(), !Task.isCancelled else { return nil }
+        let worker = Task.detached(priority: .userInitiated) { request.prepare() }
+        let evidence = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        return valid() && !Task.isCancelled ? evidence : nil
     }
 
     func change(container: String, previous: Bool, range: PodLogRange? = nil) {

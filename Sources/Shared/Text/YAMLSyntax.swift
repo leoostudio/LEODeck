@@ -16,6 +16,27 @@ struct YAMLSourceLines: Sendable {
         self.starts = starts
     }
 
+    // The ranges are in post-edit coordinates, as reported by NSTextStorage.
+    // Re-index a neighbouring line on both sides for split or joined CRLF pairs.
+    func updating(_ source: NSString, edited range: NSRange, delta: Int) -> Self {
+        let first = max(0, number(at: range.location) - 2)
+        let end = min(starts.count, number(at: NSMaxRange(range) - delta) + 1)
+        let limit = end < starts.count ? starts[end] + delta : source.length
+        var updated = Array(starts[...first])
+        var offset = starts[first]
+        while offset < limit {
+            var contentsEnd = offset
+            var next = offset
+            source.getLineStart(nil, end: &next, contentsEnd: &contentsEnd, for: NSRange(location: offset, length: 0))
+            if contentsEnd < next { updated.append(next) }
+            offset = next
+        }
+        if end < starts.count { updated.append(contentsOf: starts[(end + 1)...].lazy.map { $0 + delta }) }
+        return Self(starts: updated)
+    }
+
+    private init(starts: [Int]) { self.starts = starts }
+
     func number(at offset: Int) -> Int {
         var low = 0
         var high = starts.count
@@ -40,6 +61,134 @@ struct YAMLSourceLines: Sendable {
         let offset = start + units
         guard offset < end else { return NSRange(location: end, length: 0) }
         return source.rangeOfComposedCharacterSequence(at: offset)
+    }
+}
+
+/// A single undoable edit. NSTextView selections and ranges use UTF-16 offsets.
+struct YAMLTextEdit {
+    let range: NSRange
+    let replacement: String
+    var selection: NSRange?
+
+    static func newline(_ text: NSString, selection: NSRange) -> Self {
+        let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
+        var end = line.location
+        while end < selection.location, text.character(at: end) == 32 { end += 1 }
+        let indent = text.substring(with: NSRange(location: line.location, length: end - line.location))
+        let crlf = line.length >= 2 && text.character(at: NSMaxRange(line) - 2) == 13 && text.character(at: NSMaxRange(line) - 1) == 10
+        return Self(range: selection, replacement: (crlf ? "\r\n" : "\n") + indent)
+    }
+
+    static func indent(_ text: NSString, selection: NSRange, outdent: Bool) -> Self? {
+        if !outdent && selection.length == 0 { return Self(range: selection, replacement: "  ") }
+        let range = text.lineRange(for: selection)
+        let lines = text.substring(with: range) as NSString
+        var offset = 0
+        var replacement = ""
+        var firstDelta = 0
+        while offset < lines.length {
+            let line = lines.lineRange(for: NSRange(location: offset, length: 0))
+            let original = lines.substring(with: line)
+            if outdent {
+                let count = original.hasPrefix("  ") ? 2 : (original.hasPrefix(" ") || original.hasPrefix("\t") ? 1 : 0)
+                if offset == 0 { firstDelta = -count }
+                replacement += (original as NSString).substring(from: count)
+            } else {
+                firstDelta = 2
+                replacement += "  " + original
+            }
+            offset = NSMaxRange(line)
+        }
+        let delta = replacement.utf16.count - range.length
+        guard delta != 0 else { return nil }
+        let start = max(range.location, selection.location + firstDelta)
+        let end = max(start, NSMaxRange(selection) + delta)
+        return Self(range: range, replacement: replacement, selection: NSRange(location: start, length: end - start))
+    }
+
+    static func match(_ text: NSString, query: String, selection: NSRange, backwards: Bool) -> NSRange? {
+        guard !query.isEmpty else { return nil }
+        let options: NSString.CompareOptions = backwards ? [.literal, .backwards] : [.literal]
+        let range = backwards ? NSRange(location: 0, length: selection.location)
+            : NSRange(location: NSMaxRange(selection), length: text.length - NSMaxRange(selection))
+        var found = text.range(of: query, options: options, range: range)
+        if found.location == NSNotFound { found = text.range(of: query, options: options) }
+        return found.location == NSNotFound ? nil : found
+    }
+
+    static func replace(_ text: NSString, query: String, replacement: String, selection: NSRange, all: Bool,
+                        byteLimit: Int = ConfigurationYAMLFile.maximumBytes) throws -> Self? {
+        guard !query.isEmpty else { return nil }
+        if !all {
+            guard text.substring(with: selection).utf8.elementsEqual(query.utf8) else { return nil }
+            return Self(range: selection, replacement: replacement)
+        }
+        guard text.range(of: query, options: .literal).location != NSNotFound else { return nil }
+        let range = NSRange(location: 0, length: text.length)
+        // Check growth before asking Foundation to allocate the entire replacement.
+        let growth = replacement.utf8.count - query.utf8.count
+        if growth > 0 {
+            var remaining = byteLimit - (text as String).utf8.count
+            if remaining / growth < text.length / query.utf16.count {
+                var start = 0
+                while start < text.length {
+                    let hit = text.range(of: query, options: .literal, range: NSRange(location: start, length: text.length - start))
+                    if hit.location == NSNotFound { break }
+                    guard remaining >= growth else { throw ConfigurationFailure.yamlTooLarge }
+                    remaining -= growth
+                    start = NSMaxRange(hit)
+                }
+            }
+        }
+        let result = text.replacingOccurrences(of: query, with: replacement, options: .literal, range: range)
+        return Self(range: range, replacement: result)
+    }
+}
+
+enum YAMLLineChanges {
+    /// One-based line numbers. A pure deletion points to the nearest surviving line.
+    static func compare(_ baseline: String, _ draft: String) -> IndexSet {
+        guard !baseline.utf8.elementsEqual(draft.utf8) else { return [] }
+        let old = baseline.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let new = draft.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        var start = 0
+        while start < min(old.count, new.count), old[start].utf8.elementsEqual(new[start].utf8) { start += 1 }
+        var leftEnd = old.count
+        var rightEnd = new.count
+        while min(leftEnd, rightEnd) > start, old[leftEnd - 1].utf8.elementsEqual(new[rightEnd - 1].utf8) {
+            leftEnd -= 1
+            rightEnd -= 1
+        }
+        if leftEnd == start && rightEnd == start { return [] }
+        guard !Task.isCancelled else { return [] }
+        // Avoid an unbounded quadratic diff for pasted or reformatted documents.
+        guard max(leftEnd, rightEnd) - start <= 1_024 else {
+            return IndexSet(integersIn: min(start + 1, new.count)...min(max(start + 1, rightEnd), new.count))
+        }
+        let diff = new[start..<rightEnd].difference(from: old[start..<leftEnd]) { $0.utf8.elementsEqual($1.utf8) }
+        var removed = IndexSet()
+        var inserted = IndexSet()
+        for change in diff {
+            switch change {
+            case .remove(let index, _, _): removed.insert(start + index)
+            case .insert(let index, _, _): inserted.insert(start + index)
+            }
+        }
+        var lines = IndexSet()
+        var i = start
+        var j = start
+        while i < leftEnd || j < rightEnd {
+            let deleted = removed.contains(i)
+            while removed.contains(i) { i += 1 }
+            if deleted && !inserted.contains(j) { lines.insert(min(new.count, j + 1)) }
+            while inserted.contains(j) {
+                lines.insert(j + 1)
+                j += 1
+            }
+            i += 1
+            j += 1
+        }
+        return lines
     }
 }
 
