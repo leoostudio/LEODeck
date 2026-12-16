@@ -63,8 +63,8 @@ struct DesktopResourceMutationSheet: View {
         }
         .interactiveDismissDisabled(working || protectsDraft || review != nil)
         .onChange(of: protectsDraft, initial: true) { _, active in
-            guard workspace.resourceMutation?.id == request.id else { return }
-            workspace.editorSession.protect(request.id, active: active)
+            guard workspace.dialogs.resourceMutation?.id == request.id else { return }
+            workspace.dialogs.editorSession.protect(request.id, active: active)
         }
         .alert(studioText("放弃未保存的修改？"), isPresented: $confirmingDiscard) {
             Button(studioText("继续编辑"), role: .cancel) {}

@@ -12,7 +12,7 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 - **Troubleshoot Pods.** Open **View Troubleshooting Steps** in the inspector for a Pod that needs attention. Follow the built-in guide to check events, container details, or previous logs and confirm recovery. You can also stream logs, open a container terminal, and manage local port forwards for eligible Pods and Services.
 - **Manage workloads and YAML.** Check rollouts, restart, scale, or roll back supported workloads. Inspect CronJob run history and estimated next runs, and trigger Jobs where permitted. Review or edit YAML and compare local snapshots for supported resources.
 - **Inspect Helm, access, and metrics.** Browse Helm releases, revisions, manifests, and values in read-only mode. Inspect RBAC bindings and check permissions. View Pod and node metrics when the cluster exposes the metrics API.
-- **Use menu bar shortcuts.** Open frequently used actions from the menu bar. Choose English, Simplified Chinese, or the system language under **Settings → General**.
+- **Check health from the menu bar.** See Pod and node status, track issues in Alerts, and search or pin actions in Commands. Choose English, Simplified Chinese, or the system language under **Settings → General**.
 
 **Settings → Beta Features** lets you enable Cluster, RBAC, Tools, and AI Assistant independently. Beta features are off by default. The built-in Pod troubleshooting steps are available with AI Assistant off.
 
@@ -26,9 +26,19 @@ Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, no
 - **Evidence** lets you select a provider for this cluster, enable strict redaction, confirm online sends or allow only offline inference. AI settings can retain multiple API profiles and extra field names to mask. Check the full preview because automatic redaction may miss sensitive business data. Requests over 24 KiB drop older turns and then older warnings before asking for confirmation. The request budget never further trims the chosen log excerpt.
 - **Conversation** separates model observations from possible causes. Follow the citations and verify the explanation against live state. Export the latest diagnosis or manually keep up to ten reports per resource in local preferences under **Evidence**. Saved reports stay out of model requests. Clear them in AI settings.
 
+### Menu bar monitoring and notifications
+
+Health follows the context and namespace selected in the menu bar. The Pod readiness count excludes successfully completed and terminating Pods. Nodes cover the entire cluster. Related Pods come from the selected namespace. Click a card for trends and issues. If your account cannot list nodes, you can still see authorized Pod data.
+
+By default, data collection runs while Health or Alerts is open. To keep monitoring with the panel closed, open **Settings → Monitoring & Notifications**. Standard mode reuses a matching desktop Watch when available and can fall back to polling. Energy saving mode checks every two minutes. Monitoring pauses during Mac sleep and stops when you quit the app.
+
+- Issues appear immediately on the dashboard. Alerts count after the configured duration and group by controller identity and reason. Frequent restarts count increases across containers of the same Pod over ten minutes. Disconnections, access failures and missing resources do not establish recovery.
+- System notifications are off by default and require background monitoring and macOS permission. Details are hidden by default. Mute a group for a fixed interval or until the current issue ends.
+- Local history defaults to 24 hours. You can shorten it to one hour or turn it off. Each series stores at most one aggregate per minute. Resolved alerts include the resource name, UID, reason and timestamps. Clearing history in Trends preserves mute preferences.
+
 ## Install
 
-LEO Deck 0.2.17 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.17/LEO-Deck-0.2.17-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.17) · [Build from source](#build-and-launch)
+LEO Deck 0.2.18 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.18/LEO-Deck-0.2.18-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.18) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -51,11 +61,13 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 2. In the workspace toolbar, choose a **Context** and **Namespace**, then select a resource such as **Pods**.
 3. In **Settings → Environment**, select a Context card to edit its display name, color, icon, namespace aliases, or default namespace for new workspaces. Save the environment to apply the changes. Enable **Read-only Context** to restrict actions in LEO Deck and stop its active port forwards for that target. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
 
+When you leave **Cluster Connection** or close Settings with pending changes, you can save and scan again, discard the changes, or keep editing.
+
 ### Work with filtered resources
 
 - On wide windows, use the button above the resource sidebar to hide or restore its labels. The sidebar switches to icons when space is limited.
 - Press `⌘K` to search Pods, Deployments, or Services. The configured namespace group searches only the names in the current environment. Exact matches come first. When names repeat, check the resource type and namespace before pressing Return again.
-- **All Statuses** resets the status buttons. **Clear All Filters** also clears the name, label selector, and **Issues only** filter. When a filter hides the selected Pod, select a result or press Return to inspect it.
+- **All Statuses** resets the status buttons. **Clear All Filters** also clears the name, label selector, and **Issues only** filter. If a filter hides the selected resource, choose another row or press Return in the search field to inspect the first match.
 - In a Deployment, choose **Details** under **Replica Status** to see ready, available, and updated counts. The counts appear automatically during a rollout or when replicas fall short of the target.
 - Batch actions use visible, matching marks by default. Choose **Include Hidden Marks…** for a single action if necessary. A CronJob shown only to group matching Jobs is excluded. If a manual Job is awaiting verification, check the original Job before triggering another one.
 - Drag the lower-right corner of the desktop YAML editor to resize it. Drag the divider to adjust the column widths when resolving conflicts or comparing YAML.

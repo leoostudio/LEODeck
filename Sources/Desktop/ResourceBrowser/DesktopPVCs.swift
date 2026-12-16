@@ -381,6 +381,12 @@ struct DesktopPVCOverview {
     let covered: Int
     let needsAttention: Int
     let latestSample: Date?
+    private let firstSample: DesktopPVCMetric?
+    private let measuredAt: Date
+
+    func isCurrent(at now: Date) -> Bool {
+        now >= measuredAt && firstSample?.isCurrent(at: now) != false
+    }
 
     init(_ entries: [DesktopPVCEntry]) {
         let bound = entries.filter { $0.row.status == "Bound" }
@@ -391,5 +397,7 @@ struct DesktopPVCOverview {
         covered = measured.count
         needsAttention = entries.filter(\.needsAttention).count
         latestSample = measured.map(\.sampledAt).max()
+        firstSample = measured.min { $0.sampledAt < $1.sampledAt }
+        measuredAt = entries.first?.now ?? .now
     }
 }

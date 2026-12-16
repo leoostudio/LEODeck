@@ -4,7 +4,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
     @ObservedObject var workbench: WorkbenchModel
     let currentContext: String?
     var offersPendingContexts = false
-    let openToolsSettings: () -> Void
+    let openToolsSettings: (ConnectionFocus) -> Void
     @ViewBuilder let contextActions: ([KubernetesContext]) -> ContextActions
 
     @Environment(\.colorScheme) private var scheme
@@ -202,17 +202,23 @@ struct DesktopClusterSetup<ContextActions: View>: View {
                          studioText("已安装 kubectl 时，可直接指定可执行文件。"), "desktopConfigureKubectl")
                     case .reviewTrust:
                         (studioText("检查 kubeconfig 信任…"), "lock.shield",
-                         studioText("在工具设置中核对配置来源，再允许此 Context 连接。"), "desktopReviewKubeconfigTrust")
+                         studioText("请在集群连接中核对配置来源和凭据命令，再允许连接。"), "desktopReviewKubeconfigTrust")
                     default:
                         (studioText("配置 kubeconfig…"), "folder.badge.plus",
-                         workbench.kubeconfigIssue ?? studioText("在工具设置中添加 kubeconfig 文件并保存。"), "desktopConfigureKubeconfig")
+                         workbench.kubeconfigIssue ?? studioText("在集群连接中添加 kubeconfig 文件并保存。"), "desktopConfigureKubeconfig")
                     }
                     Text(message)
                         .font(.callout)
                         .foregroundStyle(palette.muted)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button(title, systemImage: symbol, action: openToolsSettings)
+                    Button(title, systemImage: symbol) {
+                        if phase == .missingKubectl { openToolsSettings(.kubectl) }
+                        else if phase == .reviewTrust, let request = workbench.kubeconfigTrustRequest(for: currentContext)
+                            ?? workbench.pendingKubeconfigTrust.first {
+                            openToolsSettings(.trust(request.context))
+                        } else { openToolsSettings(.addFile) }
+                    }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .accessibilityIdentifier(identifier)

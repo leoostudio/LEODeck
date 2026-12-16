@@ -100,8 +100,8 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                 VStack(spacing: 0) {
                     header(rows, candidates: candidates, width: width)
                     Divider()
-                    if workspace.compactResourceLayout, workspace.selectedRow == nil || rows.isEmpty {
-                        compactInventoryGuidance(hasMatches: !rows.isEmpty)
+                    if workspace.panes.compactResourceLayout, workspace.selectedRow == nil || rows.isEmpty {
+                        DesktopInventoryGuide(workspace: workspace, compact: true, hasMatches: !rows.isEmpty) { EmptyView() }
                     }
                     inventory(rows, width: width, now: clock.date)
                 }
@@ -164,7 +164,7 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                 if inlineCreation && workspace.canCreateClusterNamespace {
                     createNamespaceButton
                 }
-                inspectorButton
+                DesktopInspectorToggle(workspace: workspace)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("desktopClusterTitleBar")
@@ -188,6 +188,18 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                     }
                 }
                 statusFilters(candidates)
+                if isClusterFiltered(noMatches: rows.isEmpty) {
+                    HStack(spacing: 6) {
+                        Text(filterSummary)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        DesktopResetFilters {
+                            resetFilters()
+                            if kind == .events { window = 0 }
+                            workspace.resetListFilters()
+                        }
+                    }
+                }
             }
             .controlSize(.small)
 
@@ -202,22 +214,6 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
-    }
-
-    @ViewBuilder private var inspectorButton: some View {
-        if workspace.compactResourceLayout, workspace.selectedRow != nil {
-            Button(studioText("查看详情")) { workspace.inspectSelection() }
-                .controlSize(.small)
-                .accessibilityIdentifier("desktopOpenCompactInspector")
-        } else if !workspace.compactResourceLayout, workspace.canShowInspector {
-            let title = studioText(workspace.isInspectorVisible ? "隐藏详情" : "显示详情")
-            Button(action: workspace.toggleInspector) {
-                Label(title, systemImage: "sidebar.right").labelStyle(.iconOnly)
-            }
-            .controlSize(.small)
-            .help(title).accessibilityLabel(title)
-            .accessibilityIdentifier("desktopInspectorToggle")
-        }
     }
 
     private var createNamespaceButton: some View {
@@ -333,10 +329,18 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
         }
     }
 
-    private var isClusterFiltered: Bool {
-        statusFilter.wrappedValue != .all || !namespace.isEmpty || !pool.isEmpty
-            || kind == .events && window != 0 && !workspace.rows.isEmpty
-            || !workspace.search.trimmed.isEmpty || !workspace.labelSelector.isEmpty || workspace.warningsOnly
+    private var filterSummary: String {
+        let scope = namespace == "@cluster" ? studioText("仅集群级") : namespace
+        let searchMode = workspace.searchMode == .contains ? "" : workspace.searchMode.title
+        let inverted = workspace.invertSearch ? studioText("反向筛选") : ""
+        let warnings = kind != .events && workspace.warningsOnly ? studioText("仅异常") : ""
+        return [scope, pool, workspace.labelSelector, searchMode, inverted, warnings]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func isClusterFiltered(noMatches: Bool) -> Bool {
+        workspace.additionalFilterCount > 0 || statusFilter.wrappedValue != .all || !namespace.isEmpty || !pool.isEmpty
+            || (kind == .events && window != 0 && (window != 60 || !workspace.rows.isEmpty && noMatches))
     }
 
     private func select(_ row: DesktopResourceRow, show: Bool) {
@@ -379,7 +383,9 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                     return .handled
                 }
                 .overlay {
-                    if rows.isEmpty && !workspace.compactResourceLayout { inventoryPlaceholder }
+                    if rows.isEmpty && !workspace.panes.compactResourceLayout {
+                        DesktopInventoryGuide(workspace: workspace, compact: false, hasMatches: false) { EmptyView() }
+                    }
                 }
             }
             .onChange(of: workspace.selection, initial: true) { _, selection in
@@ -399,40 +405,6 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                   let selection, let row = rows.first(where: { $0.id == selection }) else { return }
             select(row, show: false)
         })
-    }
-
-    @ViewBuilder private var inventoryPlaceholder: some View {
-        if let error = workspace.inventoryAccess.authenticationIssue ?? workspace.listError {
-            let parts = error.split(separator: "\n", maxSplits: 1)
-            ContentUnavailableView {
-                Label(parts.first.map(String.init) ?? studioText("读取失败"), systemImage: "exclamationmark.triangle")
-            } description: {
-                if let detail = parts.dropFirst().first { Text(String(detail)) }
-            } actions: {
-                Button(studioText("重试"), action: workspace.refresh)
-            }
-        } else if workspace.shouldShowListLoadingPlaceholder {
-            ProgressView(studioText("正在读取资源…"))
-        } else if workspace.updatedAt != nil {
-            ContentUnavailableView(isClusterFiltered ? studioText("没有符合筛选的资源") : studioText("暂无资源"),
-                                   systemImage: "line.3.horizontal.decrease.circle")
-        }
-    }
-
-    private func compactInventoryGuidance(hasMatches: Bool) -> some View {
-        let state = workspace.resourceGuidanceState(hasMatches: hasMatches)
-        return VStack(alignment: .leading, spacing: 4) {
-            DesktopInspectorGuidanceView(guide: kind.inspectorGuidance, state: state, compact: true,
-                                          stateDetail: kind.inspectorGuidanceDetail(for: state))
-            switch state {
-            case .permissionDenied, .unavailable:
-                Button(studioText("重试"), action: workspace.refresh).controlSize(.small)
-                    .padding(.leading, 12)
-            default: EmptyView()
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
     }
 
     @ViewBuilder private var scopeOptions: some View {

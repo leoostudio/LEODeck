@@ -36,9 +36,9 @@ enum CustomResourceWorkspaceRegression {
         }
         try check(request.scope == .custom && workspace.isWorkspaceInspectorVisible && workspace.catalogInspection == nil,
                   "the wide catalog opens its guide without a selected resource")
-        workspace.catalogInspectorCompactLayout = true
+        workspace.panes.catalogInspectorCompactLayout = true
         try check(!workspace.isWorkspaceInspectorVisible, "the compact catalog initially gives its space to the list")
-        workspace.catalogInspectorCompactLayout = false
+        workspace.panes.catalogInspectorCompactLayout = false
         workspace.openAuxiliary(.helm)
         try check(workspace.isShowingCustomResources, "Helm still requires the Tools Beta feature")
 
@@ -83,7 +83,7 @@ enum CustomResourceWorkspaceRegression {
         let pod = try require(podRows.first { $0.row.name == "api-02" }, "fixture Pod")
         try check(pod.specializedRow?.reference.kind == .pods && pod.specializedRow?.pod != nil,
                   "the catalog supplies the existing typed Pod detail")
-        workspace.catalogInspectorCompactLayout = true
+        workspace.panes.catalogInspectorCompactLayout = true
         workspace.closeRightPane()
         workspace.inspectCatalogResource(.instance(pods, pod.row), specializedRow: pod.specializedRow,
                                          in: connection, namespace: workspace.namespace, allowEditing: false)
@@ -93,7 +93,7 @@ enum CustomResourceWorkspaceRegression {
         workspace.closeAuxiliary()
         try check(workspace.catalogInspection == nil && workspace.inspectorTab == .events,
                   "leaving the catalog restores the original inspector tab")
-        workspace.catalogInspectorCompactLayout = false
+        workspace.panes.catalogInspectorCompactLayout = false
         workspace.openCustomResources()
         let otherPodAPI = DesktopAPIResource(name: "pods", singularName: "pod", kind: "Pod", group: "example.com",
                                              version: "v1", namespaced: true, shortNames: [])
@@ -159,14 +159,14 @@ enum CustomResourceWorkspaceRegression {
         try check(events.count == 1 && events.first?.eventDetail?.reason == "Issued", "events use the instance UID")
 
         workspace.presentCustomResourceMutation(for: selected.row, mode: .metadata)
-        try check(workspace.resourceMutation == nil, "editing requires a current inspected row")
+        try check(workspace.dialogs.resourceMutation == nil, "editing requires a current inspected row")
         workspace.inspectCatalogResource(.instance(entry, selected.row), in: connection,
                                          namespace: workspace.namespace, allowEditing: true)
         workspace.presentCustomResourceMutation(for: selected.row, mode: .metadata)
-        let editing = try require(workspace.resourceMutation, "edit request")
+        let editing = try require(workspace.dialogs.resourceMutation, "edit request")
         try check(workspace.isCurrent(editing), "edit is scoped to the inspected instance")
         try check(workspace.setNamespace(.named("ops")), "fixture allows the ops namespace")
-        try check(!workspace.isCurrent(editing) && workspace.resourceMutation == nil && workspace.isShowingCustomResources
+        try check(!workspace.isCurrent(editing) && workspace.dialogs.resourceMutation == nil && workspace.isShowingCustomResources
                   && workspace.catalogInspection == nil && workspace.isWorkspaceInspectorVisible,
                   "namespace changes invalidate the edit and return the open pane to its guide")
 
@@ -174,14 +174,14 @@ enum CustomResourceWorkspaceRegression {
         workspace.inspectCatalogResource(.instance(entry, olderCheckout.row), in: connection,
                                          namespace: workspace.namespace, allowEditing: true)
         workspace.presentCustomResourceMutation(for: olderCheckout.row, mode: .yaml)
-        let draft = try require(workspace.resourceMutation, "YAML draft request")
+        let draft = try require(workspace.dialogs.resourceMutation, "YAML draft request")
         try check(workspace.isCurrent(draft), "the original catalog scope permits editing")
-        workspace.editorSession.protect(draft.id, active: true)
+        workspace.dialogs.editorSession.protect(draft.id, active: true)
         workspace.setContext(restricted, workbench: model)
-        try check(workspace.resourceMutation?.id == draft.id && !workspace.isCurrent(draft),
+        try check(workspace.dialogs.resourceMutation?.id == draft.id && !workspace.isCurrent(draft),
                   "connection replacement keeps a modified YAML sheet and locks writes against the old target")
-        workspace.resourceMutation = nil
-        try check(!workspace.editorSession.hasDraft, "dismissing the sheet releases the window's draft guard")
+        workspace.dialogs.resourceMutation = nil
+        try check(!workspace.dialogs.editorSession.hasDraft, "dismissing the sheet releases the window's draft guard")
         let restrictedConnection = try require(workspace.connection, "restricted connection")
         let available = try await DesktopCustomResourceCatalog.load(in: restrictedConnection)
         let unknown = try require(available.entries.first { $0.id == entry.id }, "API Discovery fallback")
@@ -201,14 +201,14 @@ enum CustomResourceWorkspaceRegression {
         workspace.setKind(.configmaps)
         let creation = DesktopConfigurationEdit(connection: restrictedConnection, reference: nil,
                                                 workspaceNamespace: workspace.namespace, action: .create(.configmaps))
-        workspace.configurationEdit = creation
+        workspace.dialogs.configurationEdit = creation
         try check(workspace.configurationIsCurrent(creation), "the configuration starts in its original scope")
-        workspace.editorSession.protect(creation.id, active: true)
+        workspace.dialogs.editorSession.protect(creation.id, active: true)
         workspace.setContext(initial, workbench: model)
-        try check(workspace.configurationEdit?.id == creation.id && !workspace.configurationIsCurrent(creation),
+        try check(workspace.dialogs.configurationEdit?.id == creation.id && !workspace.configurationIsCurrent(creation),
                   "switching Context keeps a configuration draft attached to its original connection")
-        workspace.configurationEdit = nil
-        try check(!workspace.editorSession.hasDraft, "confirming configuration dismissal releases its draft guard")
+        workspace.dialogs.configurationEdit = nil
+        try check(!workspace.dialogs.editorSession.hasDraft, "confirming configuration dismissal releases its draft guard")
         workspace.openCustomResources()
         preference.setEnabled(true, for: .tools)
         preference.setEnabled(false, for: .tools)

@@ -156,11 +156,11 @@ struct StudioEnvironmentSettings: View {
         let selected = selectedScope == scope
         let shape = RoundedRectangle(cornerRadius: 8)
         let palette = WorkbenchPalette(scheme: scheme)
+        let tint = appearance.color?.foreground ?? palette.muted
         return Button {
             if !selected { navigation.request(.environment(scope)) }
         } label: {
             HStack(spacing: 8) {
-                let tint = appearance.color?.foreground ?? palette.muted
                 Image(systemName: (appearance.icon ?? .server).rawValue)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(tint)
@@ -175,19 +175,19 @@ struct StudioEnvironmentSettings: View {
                     }
                     if active {
                         Label(studioText("工作台当前"), systemImage: "circle.fill")
-                            .font(.caption2).foregroundStyle(palette.reference).lineLimit(1)
+                            .font(.caption2).foregroundStyle(tint).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 0)
                 if selected {
                     Image(systemName: "checkmark").font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.reference).accessibilityHidden(true)
+                        .foregroundStyle(tint).accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 8)
             .frame(height: 61)
-            .background(selected ? palette.reference.opacity(0.13) : palette.well.opacity(0.58), in: shape)
-            .overlay { shape.strokeBorder(selected ? palette.reference.opacity(0.75) : palette.border).allowsHitTesting(false) }
+            .background(selected ? tint.opacity(scheme == .dark ? 0.15 : 0.10) : palette.well.opacity(0.58), in: shape)
+            .overlay { shape.strokeBorder(selected ? tint.opacity(0.75) : palette.border).allowsHitTesting(false) }
             .contentShape(Rectangle())
         }
         .buttonStyle(PanelPressStyle())
@@ -1178,19 +1178,20 @@ struct StudioScopeAppearancePicker: View {
     private func option<Glyph: View>(_ title: String, selected: Bool, id: String, action: @escaping () -> Void,
                                       @ViewBuilder glyph: () -> Glyph) -> some View {
         let palette = WorkbenchPalette(scheme: scheme)
+        let tint = applied.color?.foreground ?? palette.muted
         return Button(action: action) {
             HStack(spacing: 4) {
                 glyph().font(.caption).frame(width: 13).accessibilityHidden(true)
                 Text(title).font(.caption2).fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "checkmark").font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(palette.reference).opacity(selected ? 1 : 0).accessibilityHidden(true)
+                    .foregroundStyle(tint).opacity(selected ? 1 : 0).accessibilityHidden(true)
             }
             .padding(.horizontal, 6)
             .frame(minHeight: 27)
-            .background(selected ? palette.reference.opacity(0.13) : palette.well.opacity(0.7),
+            .background(selected ? tint.opacity(scheme == .dark ? 0.15 : 0.10) : palette.well.opacity(0.7),
                         in: RoundedRectangle(cornerRadius: 6))
             .overlay {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? palette.reference.opacity(0.8) : palette.border)
+                RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? tint.opacity(0.8) : palette.border)
                     .allowsHitTesting(false)
             }
             .contentShape(Rectangle())

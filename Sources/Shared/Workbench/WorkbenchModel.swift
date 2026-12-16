@@ -126,6 +126,7 @@ struct MenuDesktopLogSelection {
     let container: String
     let previous: Bool
     var range: PodLogRange? = nil
+    var uid: String? = nil
 }
 
 private struct KubernetesLookupError: LocalizedError {
@@ -269,23 +270,25 @@ struct QueryOutput {
 }
 
 enum WorkbenchPage: String, CaseIterable, Identifiable {
-    case quick, environment, commands
+    case health, alerts, commands, environment
 
     var id: Self { self }
 
     var title: String {
         switch self {
-        case .quick: studioText("快操作")
+        case .health: studioText("健康")
+        case .alerts: studioText("告警")
         case .environment: studioText("环境")
-        case .commands: studioText("全部操作")
+        case .commands: studioText("命令")
         }
     }
 
     var symbol: String {
         switch self {
-        case .quick: "bolt.circle"
+        case .health: "waveform.path.ecg"
+        case .alerts: "bell"
         case .environment: "slider.horizontal.3"
-        case .commands: "square.grid.2x2"
+        case .commands: "terminal"
         }
     }
 }
@@ -308,7 +311,7 @@ final class WorkbenchModel: ObservableObject {
     @Published private(set) var namespaceDiagnosis: CommandHistory.Diagnosis?
     @Published private(set) var storageIssue: String?
     @Published private(set) var output: QueryOutput?
-    @Published private(set) var page = WorkbenchPage.quick
+    @Published private(set) var page = WorkbenchPage.health
     @Published private(set) var panelVisible = false
     @Published private(set) var resultsExpanded = false
     @Published private(set) var terminalIssue: String?
@@ -326,12 +329,14 @@ final class WorkbenchModel: ObservableObject {
     private var activeKubeconfigTargets: [String: (url: URL, policyTarget: String)] = [:]
     private var discoveredKubeconfigTargets: [String: String] = [:]
 
+    let health: HealthMonitor
     let batchLogArchive: BatchLogArchive
 
     init(files: EnvironmentFiles = .applicationSupport, searchHistoryDefaults: UserDefaults = .standard) {
         self.files = files
         self.searchHistoryDefaults = searchHistoryDefaults
         snapshotStore = DesktopSnapshotStore(directory: files.directory)
+        health = HealthMonitor(directory: files.directory)
         batchLogArchive = BatchLogArchive(directory: files.directory)
         do {
             preferences = try files.load()

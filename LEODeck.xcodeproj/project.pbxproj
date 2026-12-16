@@ -126,6 +126,48 @@
         A885B4829E3B47EAA6000011 /* DesktopPulseLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A885B4829E3B47EAA6000012; };
         CD114D93236E44DA81420001 /* DesktopPVCs.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420002; };
         CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420004; };
+        5D535F152D03F199080AF874 /* DesktopInspectorBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DA0A49052E5A23F50403C95; };
+        EE4F1525C79E1C71EA758270 /* DesktopInspectorConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EBA63212247690385ADC51A; };
+        771DF71B8F13D51E94472A03 /* DesktopInspectorNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0817BC40D5B220B3614CB9D2; };
+        67901740B8047ED4C03213E4 /* DesktopInspectorPod.swift in Sources */ = {isa = PBXBuildFile; fileRef = 599CA09C538C21E309992920; };
+        DFF67BB65A1F6D7D65CEEBB7 /* DesktopInspectorRawOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 207B215DBCE6A209EA98F61D; };
+        30F8AC1C3D255B3C20141982 /* DesktopInspectorRelations.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA8DCA9BF8DAEEB9EC860F79; };
+        066EF586ECB4DD0B17D869E6 /* DesktopInspectorWorkload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 196D26F6D4154F7948623FD8; };
+        332E096679E1B2D8CBEA6BED /* DesktopCronControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF78D0DF6ED4A986ACDB90C0; };
+        21F0160F5F05DD61679DD19A /* DesktopPodGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD03E9176C3CF49345339165; };
+        76343C9C566E5EEAEBEC8F6F /* DesktopPodList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 004928D74AC1B04428029BA3; };
+        605F4CD0531F4D684C7B359A /* DesktopResourceActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95BCD0F1FE7CF4FF210C704; };
+        03E999EB4AB7C21EA790645E /* DesktopResourceFilters.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCB5F4EA40B744493B64FBB2; };
+        DD5893EAE3F694B39FDADEE3 /* DesktopResourceReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9072DC8039B072C1B4B2959; };
+        5E2960F36C9B8E8D04B78120 /* DesktopResourceRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D99E266775F73E29C6680EDC; };
+        F2E8591EB9D55C905A177595 /* DesktopResourceScrollTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F164D75F9ADAAB4A32146BB; };
+        5B2B906BEF346ACC2C640BFE /* DesktopResourceTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFBD0F9E85C0143430C45EE7; };
+        A0BD7F8310CD9645773D7395 /* DesktopWorkloadModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46A9281360F50F5447EF8D4D; };
+        6EED96B9DDCF8B5EFF7EB152 /* DesktopForwardSessionList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 424CE15C190415D0CB77B550; };
+        580072F4D3348F640AA0249A /* DesktopMaintenanceActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F53C542922FF3764F260B04; };
+        8F3E43F85EBBAC4F928327DD /* DesktopSessionPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25C1C8EB2052575E07341420; };
+        EA648E8CD0B6CEEF49CEDB44 /* StudioConnectionSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D7DC13937D9F0BE8C221146; };
+        14506742EB8532407E145BC8 /* StudioSettingsNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3CE9DFD340BA6885160FE16; };
+        311E95617AE1D34C816143D0 /* DesktopLogPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2EDC193DE44D91D5E41B791F; };
+        66F1B3F37C7DFF6E989278CD /* DesktopResourceSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B17CB0723B0C72497297AF0; };
+        DA493B887E38E87C013C19A1 /* DesktopSplitLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8AF92AFD767DD5CC9F2B310; };
+        4F7DE3D0715238470EE77768 /* DesktopWindowStatusBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47D1BE0A8CAF8E857916A593; };
+        98B3861235D8A8E2AE499A19 /* DesktopWorkspace+Actions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D76C8AF1795AAC7FF3E74FA9; };
+        92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D527C11EF6137D45101654DF; };
+        C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B4FB1228F944CE5B66C319; };
+        292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74AF171E4B3AF9D188B09401; };
+        EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 048FC411916FF40C0D84084B; };
+        75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */ = {isa = PBXBuildFile; fileRef = C86EBB2262E733DC8803DBA3; };
+        419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B134E58202A2C1C1E0AE5BD1; };
+        2C7FF1AF553D7BE2DCF3A17B /* DesktopWorkspaceRightPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A9385AEB10B20006ACF5362; };
+        77A1BCEDC73128AFC38FFBE9 /* HealthAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CBF7F22578908DA9403DD29; };
+        E14A9DCCFD1BA906AB8BB51D /* HealthFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67902A3AC4856895C23D525C; };
+        C8CE09E4A96994645D9D1320 /* HealthHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AF4943AC5FD5C752F68AF70; };
+        080A69F6F6956D3A5D7D543B /* HealthModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EAFAE5977C96B8895142202; };
+        499DEEF9155894EAC5D9B7DD /* HealthMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D1A1EFB5D227D1BB7725448; };
+        D58A5382A97A36FA7F07315F /* HealthNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E5B1137C4B2A5AE0CCB7360; };
+        5FE2417E6CEB128379EF527C /* MenuBarHealthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED1A2171CF8D286A998237CE; };
+        63EB2403A09B11F495A2F732 /* MonitoringSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81A5E972A6316DC0B8027E30; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -251,6 +293,48 @@
         A885B4829E3B47EAA6000012 /* DesktopPulseLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseLayout.swift; sourceTree = "<group>"; };
         CD114D93236E44DA81420002 /* DesktopPVCs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCs.swift; sourceTree = "<group>"; };
         CD114D93236E44DA81420004 /* DesktopPVCViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCViews.swift; sourceTree = "<group>"; };
+        1DA0A49052E5A23F50403C95 /* DesktopInspectorBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorBatch.swift"; sourceTree = "<group>"; };
+        0EBA63212247690385ADC51A /* DesktopInspectorConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorConfiguration.swift"; sourceTree = "<group>"; };
+        0817BC40D5B220B3614CB9D2 /* DesktopInspectorNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorNetwork.swift"; sourceTree = "<group>"; };
+        599CA09C538C21E309992920 /* DesktopInspectorPod.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorPod.swift"; sourceTree = "<group>"; };
+        207B215DBCE6A209EA98F61D /* DesktopInspectorRawOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorRawOutput.swift"; sourceTree = "<group>"; };
+        AA8DCA9BF8DAEEB9EC860F79 /* DesktopInspectorRelations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorRelations.swift"; sourceTree = "<group>"; };
+        196D26F6D4154F7948623FD8 /* DesktopInspectorWorkload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorWorkload.swift"; sourceTree = "<group>"; };
+        DF78D0DF6ED4A986ACDB90C0 /* DesktopCronControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopCronControls.swift"; sourceTree = "<group>"; };
+        BD03E9176C3CF49345339165 /* DesktopPodGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopPodGroup.swift"; sourceTree = "<group>"; };
+        004928D74AC1B04428029BA3 /* DesktopPodList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopPodList.swift"; sourceTree = "<group>"; };
+        F95BCD0F1FE7CF4FF210C704 /* DesktopResourceActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceActions.swift"; sourceTree = "<group>"; };
+        CCB5F4EA40B744493B64FBB2 /* DesktopResourceFilters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceFilters.swift"; sourceTree = "<group>"; };
+        F9072DC8039B072C1B4B2959 /* DesktopResourceReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceReader.swift"; sourceTree = "<group>"; };
+        D99E266775F73E29C6680EDC /* DesktopResourceRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceRow.swift"; sourceTree = "<group>"; };
+        8F164D75F9ADAAB4A32146BB /* DesktopResourceScrollTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceScrollTracker.swift"; sourceTree = "<group>"; };
+        AFBD0F9E85C0143430C45EE7 /* DesktopResourceTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceTable.swift"; sourceTree = "<group>"; };
+        46A9281360F50F5447EF8D4D /* DesktopWorkloadModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkloadModels.swift"; sourceTree = "<group>"; };
+        424CE15C190415D0CB77B550 /* DesktopForwardSessionList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopForwardSessionList.swift"; sourceTree = "<group>"; };
+        9F53C542922FF3764F260B04 /* DesktopMaintenanceActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopMaintenanceActivity.swift"; sourceTree = "<group>"; };
+        25C1C8EB2052575E07341420 /* DesktopSessionPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopSessionPane.swift"; sourceTree = "<group>"; };
+        3D7DC13937D9F0BE8C221146 /* StudioConnectionSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StudioConnectionSettings.swift"; sourceTree = "<group>"; };
+        C3CE9DFD340BA6885160FE16 /* StudioSettingsNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StudioSettingsNavigation.swift"; sourceTree = "<group>"; };
+        2EDC193DE44D91D5E41B791F /* DesktopLogPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopLogPane.swift"; sourceTree = "<group>"; };
+        4B17CB0723B0C72497297AF0 /* DesktopResourceSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopResourceSidebar.swift"; sourceTree = "<group>"; };
+        B8AF92AFD767DD5CC9F2B310 /* DesktopSplitLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopSplitLayout.swift"; sourceTree = "<group>"; };
+        47D1BE0A8CAF8E857916A593 /* DesktopWindowStatusBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWindowStatusBar.swift"; sourceTree = "<group>"; };
+        D76C8AF1795AAC7FF3E74FA9 /* DesktopWorkspace+Actions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Actions.swift"; sourceTree = "<group>"; };
+        D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Inventory.swift"; sourceTree = "<group>"; };
+        A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Lists.swift"; sourceTree = "<group>"; };
+        74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Navigation.swift"; sourceTree = "<group>"; };
+        048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Sessions.swift"; sourceTree = "<group>"; };
+        C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Watch.swift"; sourceTree = "<group>"; };
+        B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspaceModels.swift"; sourceTree = "<group>"; };
+        5A9385AEB10B20006ACF5362 /* DesktopWorkspaceRightPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspaceRightPane.swift"; sourceTree = "<group>"; };
+        3CBF7F22578908DA9403DD29 /* HealthAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthAnalysis.swift; sourceTree = "<group>"; };
+        67902A3AC4856895C23D525C /* HealthFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthFeed.swift; sourceTree = "<group>"; };
+        1AF4943AC5FD5C752F68AF70 /* HealthHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthHistory.swift; sourceTree = "<group>"; };
+        7EAFAE5977C96B8895142202 /* HealthModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthModels.swift; sourceTree = "<group>"; };
+        9D1A1EFB5D227D1BB7725448 /* HealthMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthMonitor.swift; sourceTree = "<group>"; };
+        3E5B1137C4B2A5AE0CCB7360 /* HealthNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthNotifications.swift; sourceTree = "<group>"; };
+        ED1A2171CF8D286A998237CE /* MenuBarHealthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarHealthView.swift; sourceTree = "<group>"; };
+        81A5E972A6316DC0B8027E30 /* MonitoringSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringSettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -312,6 +396,18 @@
         000000000000000000000206 /* Workspace */ = {
             isa = PBXGroup;
             children = (
+                2EDC193DE44D91D5E41B791F /* DesktopLogPane.swift */,
+                4B17CB0723B0C72497297AF0 /* DesktopResourceSidebar.swift */,
+                B8AF92AFD767DD5CC9F2B310 /* DesktopSplitLayout.swift */,
+                47D1BE0A8CAF8E857916A593 /* DesktopWindowStatusBar.swift */,
+                D76C8AF1795AAC7FF3E74FA9 /* DesktopWorkspace+Actions.swift */,
+                D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */,
+                A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */,
+                74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */,
+                048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */,
+                C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */,
+                B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */,
+                5A9385AEB10B20006ACF5362 /* DesktopWorkspaceRightPane.swift */,
                 000000000000000000000115 /* DesktopSearchShortcut.swift */,
                 0000000000000000000000AA /* DesktopWindowController.swift */,
                 0000000000000000000000A6 /* DesktopWorkspace.swift */,
@@ -351,6 +447,16 @@
                 0000000000000000000000F6 /* DesktopResourceDiscovery.swift */,
                 000000000000000000000176 /* DesktopResourceFinder.swift */,
                 0000000000000000000000A5 /* DesktopResources.swift */,
+                DF78D0DF6ED4A986ACDB90C0 /* DesktopCronControls.swift */,
+                BD03E9176C3CF49345339165 /* DesktopPodGroup.swift */,
+                004928D74AC1B04428029BA3 /* DesktopPodList.swift */,
+                F95BCD0F1FE7CF4FF210C704 /* DesktopResourceActions.swift */,
+                CCB5F4EA40B744493B64FBB2 /* DesktopResourceFilters.swift */,
+                F9072DC8039B072C1B4B2959 /* DesktopResourceReader.swift */,
+                D99E266775F73E29C6680EDC /* DesktopResourceRow.swift */,
+                8F164D75F9ADAAB4A32146BB /* DesktopResourceScrollTracker.swift */,
+                AFBD0F9E85C0143430C45EE7 /* DesktopResourceTable.swift */,
+                46A9281360F50F5447EF8D4D /* DesktopWorkloadModels.swift */,
                 6B28AC007AF44E10BC490002 /* DesktopClusterInventory.swift */,
                 6B28AC007AF44E10BC490004 /* DesktopClusterWorkbench.swift */,
                 000000000000000000000202 /* DesktopResourceSearchModels.swift */,
@@ -363,6 +469,13 @@
         000000000000000000000208 /* Inspector */ = {
             isa = PBXGroup;
             children = (
+                1DA0A49052E5A23F50403C95 /* DesktopInspectorBatch.swift */,
+                0EBA63212247690385ADC51A /* DesktopInspectorConfiguration.swift */,
+                0817BC40D5B220B3614CB9D2 /* DesktopInspectorNetwork.swift */,
+                599CA09C538C21E309992920 /* DesktopInspectorPod.swift */,
+                207B215DBCE6A209EA98F61D /* DesktopInspectorRawOutput.swift */,
+                AA8DCA9BF8DAEEB9EC860F79 /* DesktopInspectorRelations.swift */,
+                196D26F6D4154F7948623FD8 /* DesktopInspectorWorkload.swift */,
                 000000000000000000000172 /* DesktopCronSchedule.swift */,
                 A928AC007AF44E10BC4900F1 /* DesktopInspectorGuidance.swift */,
                 000000000000000000000345 /* DesktopCustomResourceInspector.swift */,
@@ -399,6 +512,9 @@
                 000000000000000000000135 /* DesktopContainerTerminal.swift */,
                 000000000000000000000174 /* DesktopLocalTerminal.swift */,
                 0000000000000000000000A7 /* DesktopLogs.swift */,
+                424CE15C190415D0CB77B550 /* DesktopForwardSessionList.swift */,
+                9F53C542922FF3764F260B04 /* DesktopMaintenanceActivity.swift */,
+                25C1C8EB2052575E07341420 /* DesktopSessionPane.swift */,
                 000000000000000000000B94 /* DesktopBatchLogs.swift */,
                 000000000000000000000222 /* DesktopLogSession.swift */,
                 000000000000000000000134 /* DesktopPTY.swift */,
@@ -425,8 +541,11 @@
         00000000000000000000020C /* Settings */ = {
             isa = PBXGroup;
             children = (
+                3D7DC13937D9F0BE8C221146 /* StudioConnectionSettings.swift */,
+                C3CE9DFD340BA6885160FE16 /* StudioSettingsNavigation.swift */,
                 0000000000000000000000F3 /* QuickActionSettings.swift */,
                 000000000000000000000181 /* StudioEnvironmentSettings.swift */,
+                81A5E972A6316DC0B8027E30 /* MonitoringSettingsView.swift */,
                 000000000000000000000028 /* StudioSettingsView.swift */,
             );
             path = Settings;
@@ -447,6 +566,7 @@
             children = (
                 000000000000000000000027 /* MenuBarPresentation.swift */,
                 0000000000000000000000F4 /* QuickActionGrid.swift */,
+                ED1A2171CF8D286A998237CE /* MenuBarHealthView.swift */,
                 000000000000000000000022 /* WorkbenchView.swift */,
             );
             path = Workbench;
@@ -523,6 +643,7 @@
             children = (
                 000000000000000000000213 /* Commands */,
                 000000000000000000000214 /* Environment */,
+                1DC83F605EDF0AE29B9E25C0 /* Monitoring */,
                 000000000000000000000215 /* Workbench */,
                 000000000000000000000216 /* Presentation */,
                 000000000000000000000217 /* Text */,
@@ -548,6 +669,19 @@
                 000000000000000000000218 /* KubeconfigSecurity.swift */,
             );
             path = Environment;
+            sourceTree = "<group>";
+        };
+        1DC83F605EDF0AE29B9E25C0 /* Monitoring */ = {
+            isa = PBXGroup;
+            children = (
+                3E5B1137C4B2A5AE0CCB7360 /* HealthNotifications.swift */,
+                9D1A1EFB5D227D1BB7725448 /* HealthMonitor.swift */,
+                7EAFAE5977C96B8895142202 /* HealthModels.swift */,
+                1AF4943AC5FD5C752F68AF70 /* HealthHistory.swift */,
+                67902A3AC4856895C23D525C /* HealthFeed.swift */,
+                3CBF7F22578908DA9403DD29 /* HealthAnalysis.swift */,
+            );
+            path = Monitoring;
             sourceTree = "<group>";
         };
         000000000000000000000215 /* Workbench */ = {
@@ -657,6 +791,14 @@
             buildActionMask = 2147483647;
             files = (
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
+                63EB2403A09B11F495A2F732 /* MonitoringSettingsView.swift in Sources */,
+                5FE2417E6CEB128379EF527C /* MenuBarHealthView.swift in Sources */,
+                D58A5382A97A36FA7F07315F /* HealthNotifications.swift in Sources */,
+                499DEEF9155894EAC5D9B7DD /* HealthMonitor.swift in Sources */,
+                080A69F6F6956D3A5D7D543B /* HealthModels.swift in Sources */,
+                C8CE09E4A96994645D9D1320 /* HealthHistory.swift in Sources */,
+                E14A9DCCFD1BA906AB8BB51D /* HealthFeed.swift in Sources */,
+                77A1BCEDC73128AFC38FFBE9 /* HealthAnalysis.swift in Sources */,
                 A928AC007AF44E10BC4900F4 /* DesktopGUIRegression.swift in Sources */,
                 000000000000000000000169 /* StudioAboutWindow.swift in Sources */,
                 000000000000000000000171 /* StudioUpdates.swift in Sources */,
@@ -761,6 +903,40 @@
                 000000000000000000000102 /* DesktopBatchAndNodeMaintenance.swift in Sources */,
                 000000000000000000000103 /* BatchResourceOperations.swift in Sources */,
                 000000000000000000000104 /* NodeMaintenance.swift in Sources */,
+                5D535F152D03F199080AF874 /* DesktopInspectorBatch.swift in Sources */,
+                EE4F1525C79E1C71EA758270 /* DesktopInspectorConfiguration.swift in Sources */,
+                771DF71B8F13D51E94472A03 /* DesktopInspectorNetwork.swift in Sources */,
+                67901740B8047ED4C03213E4 /* DesktopInspectorPod.swift in Sources */,
+                DFF67BB65A1F6D7D65CEEBB7 /* DesktopInspectorRawOutput.swift in Sources */,
+                30F8AC1C3D255B3C20141982 /* DesktopInspectorRelations.swift in Sources */,
+                066EF586ECB4DD0B17D869E6 /* DesktopInspectorWorkload.swift in Sources */,
+                332E096679E1B2D8CBEA6BED /* DesktopCronControls.swift in Sources */,
+                21F0160F5F05DD61679DD19A /* DesktopPodGroup.swift in Sources */,
+                76343C9C566E5EEAEBEC8F6F /* DesktopPodList.swift in Sources */,
+                605F4CD0531F4D684C7B359A /* DesktopResourceActions.swift in Sources */,
+                03E999EB4AB7C21EA790645E /* DesktopResourceFilters.swift in Sources */,
+                DD5893EAE3F694B39FDADEE3 /* DesktopResourceReader.swift in Sources */,
+                5E2960F36C9B8E8D04B78120 /* DesktopResourceRow.swift in Sources */,
+                F2E8591EB9D55C905A177595 /* DesktopResourceScrollTracker.swift in Sources */,
+                5B2B906BEF346ACC2C640BFE /* DesktopResourceTable.swift in Sources */,
+                A0BD7F8310CD9645773D7395 /* DesktopWorkloadModels.swift in Sources */,
+                6EED96B9DDCF8B5EFF7EB152 /* DesktopForwardSessionList.swift in Sources */,
+                580072F4D3348F640AA0249A /* DesktopMaintenanceActivity.swift in Sources */,
+                8F3E43F85EBBAC4F928327DD /* DesktopSessionPane.swift in Sources */,
+                EA648E8CD0B6CEEF49CEDB44 /* StudioConnectionSettings.swift in Sources */,
+                14506742EB8532407E145BC8 /* StudioSettingsNavigation.swift in Sources */,
+                311E95617AE1D34C816143D0 /* DesktopLogPane.swift in Sources */,
+                66F1B3F37C7DFF6E989278CD /* DesktopResourceSidebar.swift in Sources */,
+                DA493B887E38E87C013C19A1 /* DesktopSplitLayout.swift in Sources */,
+                4F7DE3D0715238470EE77768 /* DesktopWindowStatusBar.swift in Sources */,
+                98B3861235D8A8E2AE499A19 /* DesktopWorkspace+Actions.swift in Sources */,
+                92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */,
+                C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */,
+                292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */,
+                EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */,
+                75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */,
+                419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */,
+                2C7FF1AF553D7BE2DCF3A17B /* DesktopWorkspaceRightPane.swift in Sources */,
                 758F37F9DAA5449BAABA7B62 /* PodMaintenance.swift in Sources */,
             );
             runOnlyForDeploymentPostprocessing = 0;
@@ -801,12 +977,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 19;
+                CURRENT_PROJECT_VERSION = 20;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.17;
+                MARKETING_VERSION = 0.2.18;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -818,12 +994,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 19;
+                CURRENT_PROJECT_VERSION = 20;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.17;
+                MARKETING_VERSION = 0.2.18;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

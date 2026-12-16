@@ -91,7 +91,7 @@ struct DesktopContainerSheet: View {
 
     private func validateScope() throws {
         guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
-        guard workspace.containerRequest?.id == request.id, request.namespace == workspace.namespace,
+        guard workspace.dialogs.containerRequest?.id == request.id, request.namespace == workspace.namespace,
               workspace.matches(target.connection, workbench: workbench) else { throw ResourceMutationFailure.changedScope }
     }
 
@@ -268,7 +268,7 @@ struct DesktopContainerPane: View {
     @ViewBuilder private var terminalContent: some View {
         if let session = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
             DesktopContainerConsole(session: session,
-                                     isVisible: workspace.sessionsVisible,
+                                     isVisible: workspace.panes.sessionsVisible,
                                      retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
                                      revealsIssue: workspace.sessionIssueDetail == .container(session.id),
                                      dismissIssue: workspace.dismissSessionIssue,
@@ -335,7 +335,7 @@ struct DesktopLocalTerminalPane: View {
 
     var body: some View {
         if let session = workspace.localTerminal {
-            DesktopLocalTerminalConsole(session: session, isVisible: workspace.sessionsVisible,
+            DesktopLocalTerminalConsole(session: session, isVisible: workspace.panes.sessionsVisible,
                                         revealedIssue: workspace.sessionIssueDetail, dismissIssue: workspace.dismissSessionIssue,
                                         start: workspace.startLocalTerminal, restart: workspace.restartLocalTerminal)
         } else {

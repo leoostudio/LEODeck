@@ -9,6 +9,9 @@ enum WorkspaceP2Regression {
     }
 
     static func run(in root: URL) async throws {
+        if ProcessInfo.processInfo.environment["LEODECK_BENCHMARK_LISTS"] == "1" {
+            try await benchmarkLists(in: root)
+        }
         try await verifyPulseHome(in: root)
         let fixture = try Fixture(in: root)
         defer { fixture.close() }
@@ -77,6 +80,27 @@ enum WorkspaceP2Regression {
         try check(MenuBarCommandSearch.matches("Docker   容器", in: ["docker ps", "运行中的容器"])
                   && !MenuBarCommandSearch.matches("Docker AWS", in: ["docker ps", "运行中的容器"]), "search across aliases with all tokens required")
         print("PASS menu bar command search, Beta gating, warning handoff and scoped maintenance target validation")
+
+        try fixture.writePulseNodes(["one", "two"].map { ["metadata": ["name": $0, "uid": $0]] })
+        desktop.setKind(.nodes)
+        let nodeRequest = try require(desktop.request, "cluster filter request")
+        await desktop.load(nodeRequest, revision: desktop.revision)
+        try check(Set(desktop.rows.map(\.id)) == ["one", "two"], "load both test nodes")
+        let wrongScope = DesktopResourceReference(kind: .pods, name: "api", namespace: "ops", uid: "old")
+        try check(!desktop.openMenuBarResources(.init(kind: .pods, selecting: wrongScope), scope: qa),
+                  "reject health detail captured for a different namespace")
+        let replaced = DesktopResourceReference(kind: .nodes, name: "one", namespace: "", uid: "old")
+        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: replaced), scope: qa)
+                  && desktop.selection == nil && desktop.navigationIssue != nil, "never select a replacement with the same name")
+        let current = DesktopResourceReference(kind: .nodes, name: "one", namespace: "", uid: "one")
+        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: current), scope: qa)
+                  && desktop.selection == "one" && desktop.navigationIssue == nil, "open current node by UID")
+        desktop.reconcileClusterSelection(["one"])
+        try check(desktop.selection == "one", "preserve a matching Node")
+        desktop.reconcileClusterSelection(["two"])
+        try check(desktop.selection == nil && desktop.clusterListHasMatches == true,
+                  "filtering out a Node must not switch the inspector to a different Node")
+        print("PASS cluster filters preserve matching targets and never move actions to another row")
     }
 
     private static func verifyInspectorCacheObservation(in root: URL) async throws {
@@ -214,6 +238,10 @@ enum WorkspaceP2Regression {
                   "consumer pods retain their declared mount paths")
         try check(workspace.pvcOverview.covered == 2 && workspace.pvcOverview.bound == 4 && workspace.pvcOverview.needsAttention == 2,
                   "denied and stale samples do not affect usage coverage, while real zero usage counts as measured")
+        let overview = workspace.pvcOverview
+        try check(overview.isCurrent(at: .now) && !overview.isCurrent(at: now.addingTimeInterval(301))
+                  && !overview.isCurrent(at: now.addingTimeInterval(-60)),
+                  "cached PVC counts cannot survive metric expiry or a backwards clock jump")
         func issues(_ name: String) throws -> [DesktopPVCMetricIssue] {
             workspace.pvcEntry(for: try require(workspace.rows.first { $0.name == name }, "PVC " + name)).metricIssues
         }
@@ -223,7 +251,9 @@ enum WorkspaceP2Regression {
         try check(denied == [.nodeAccessDenied] && stale == [.staleSample] && lost == [.notBound] && entry.metricIssues.isEmpty,
                   "missing volume data preserves permission, freshness and binding reasons without affecting valid metrics")
         try check(workspace.visibleRows.prefix(2).map(\.name) == ["lost", "shared"], "lost and near-full claims lead the default view")
+        workspace.selection = shared.id
         workspace.togglePVCFilter(.missingMetrics)
+        try check(workspace.selection == nil, "a hidden PVC is cleared without selecting a different volume")
         try check(Set(workspace.visibleRows.map(\.name)) == ["denied", "stale"], "missing metrics filter excludes unbound and truly empty disks")
         workspace.togglePVCFilter(.missingMetrics)
         workspace.pvcSort = .available
@@ -622,12 +652,12 @@ enum WorkspaceP2Regression {
                   && workspace.showingListSnapshot, "hot return immediately restores the cached row, UID selection and viewport offset")
         let cached = try require(workspace.selectedRow, "restored Pod")
         workspace.presentResourceMutation(.delete, for: cached)
-        try check(workspace.resourceMutation?.target.resource == cached.reference && workspace.canOpenLog(cached),
+        try check(workspace.dialogs.resourceMutation?.target.resource == cached.reference && workspace.canOpenLog(cached),
                   "hot return immediately opens review and enables the UID-checked log path")
         workspace.presentTerminal(.shell, for: cached)
-        try check(workspace.terminalAction?.reference == cached.reference, "the terminal preview also opens with a UID to verify")
-        workspace.resourceMutation = nil
-        workspace.terminalAction = nil
+        try check(workspace.dialogs.terminalAction?.reference == cached.reference, "the terminal preview also opens with a UID to verify")
+        workspace.dialogs.resourceMutation = nil
+        workspace.dialogs.terminalAction = nil
         let beforeResume = try fixture.watchRequestVersions().count
         try fixture.setWatchError("error: connection refused")
         _ = await workspace.watch(source, revision: revision)
@@ -1178,6 +1208,17 @@ enum WorkspaceP2Regression {
         workspace.applyLabels("")
         _ = workspace.setNamespace(.named("qa"))
         let request = try require(workspace.request, "empty list request")
+        workspace.openCommandHistory()
+        try check(workspace.activeListRequest == nil && workspace.request == request,
+                  "history pauses list reads while preserving the workspace scope")
+        workspace.closeCommandHistory()
+        try check(workspace.activeListRequest == request, "closing history resumes the original list")
+        workspace.windowMinimized = true
+        try check(workspace.activeListRequest == nil, "minimized workbenches pause background list and metric reads")
+        workspace.windowMinimized = false
+        try check(workspace.activeListRequest == request && !workspace.autoRefresh,
+                  "restoring a window preserves manual refresh mode")
+        print("PASS hidden list refresh suspension, scope and manual refresh preference")
         try fixture.writePods([])
         await workspace.load(request, revision: workspace.revision)
         try fixture.delayNextList()
@@ -1296,7 +1337,7 @@ enum WorkspaceP2Regression {
         let oldRow = try require(workspace.rows.first, "owned Pod in the old connection")
         try check(workspace.inspectFoundResource(oldRow, in: oldConnection, workspaceNamespace: workspace.namespace),
                   "open a Finder detail on the old connection")
-        workspace.terminalAction = .init(preset: .shell, connection: oldConnection, namespace: "qa",
+        workspace.dialogs.terminalAction = .init(preset: .shell, connection: oldConnection, namespace: "qa",
                                          resource: .init(kind: .pod, name: "web"), containers: [])
         try fixture.delayNextList()
         let lateLoad = Task { await workspace.load(staleRequest, revision: staleRevision) }
@@ -1308,7 +1349,7 @@ enum WorkspaceP2Regression {
                   && newConnection.environmentScope.usesSameDefinitions(as: contextScope),
                   "an endpoint replacement preserves definition sources but has a distinct persistence scope")
         try check(workspace.relatedOwner == nil && workspace.request?.owner == nil && workspace.rows.isEmpty
-                  && workspace.foundInspection == nil && workspace.terminalAction == nil && workspace.revision != staleRevision,
+                  && workspace.foundInspection == nil && workspace.dialogs.terminalAction == nil && workspace.revision != staleRevision,
                   "an endpoint replacement clears old connection-derived state")
         try check(workspace.namespace == .named("qa") && workspace.namespaceSource == .manual
                   && workspace.kind == .pods && workspace.search == "web" && workspace.labelSelector == "tier=frontend",
@@ -1574,7 +1615,7 @@ enum WorkspaceP2Regression {
             workspace.search = type == "Opaque" && kind == .secrets ? name : "hides-created-resource"
             let previousSearch = workspace.search
             workspace.presentConfigurationCreation()
-            let edit = try require(workspace.configurationEdit, "desktop creation sheet")
+            let edit = try require(workspace.dialogs.configurationEdit, "desktop creation sheet")
             try check(edit.creationKind == kind && workspace.configurationIsCurrent(edit), "creation sheet is bound to the current resource kind")
             let scope = try require(model.lookupScope(for: context, namespace: namespace), "creation namespace")
             let resource = KubernetesResource(kind: try require(kind.configurationKind, "configuration kind"), name: name)
@@ -1589,14 +1630,14 @@ enum WorkspaceP2Regression {
             let revision = workspace.revision
             workspace.completeConfiguration(edit, reference: target, key: entries.first?.configurationKey,
                                             createdTLS: type == ConfigurationTLSMaterial.type)
-            try check(workspace.revision == revision + 1 && workspace.configurationEdit == nil && workspace.request == request,
+            try check(workspace.revision == revision + 1 && workspace.dialogs.configurationEdit == nil && workspace.request == request,
                       "creation triggers a refresh in the same namespace scope")
             await workspace.load(request, revision: workspace.revision)
             try check(workspace.selectedRow?.reference == target && workspace.inspectorTab == .data
                       && workspace.selectedRow?.configurationKeyCount == entries.count,
                       "fresh inventory automatically selects the created UID and shows its key count")
             try check(workspace.search == (previousSearch == name ? name : "")
-                      && workspace.configurationCreationMessage?.contains(name) == true,
+                      && workspace.dialogs.configurationCreationMessage?.contains(name) == true,
                       "creation preserves matching search and clears search hiding the new entry")
             if kind == .secrets { try check(workspace.selectedRow?.status == type, "preserve the created Secret type") }
         }
@@ -1635,13 +1676,13 @@ enum WorkspaceP2Regression {
                                                  context: KubernetesContext, directory: URL) async throws {
         let row = try require(workspace.selectedRow, "Opaque Secret row after creation")
         workspace.presentConfiguration(row, action: .addKey)
-        let edit = try require(workspace.configurationEdit, "Opaque Secret edit scope")
+        let edit = try require(workspace.dialogs.configurationEdit, "Opaque Secret edit scope")
         let scope = try require(model.lookupScope(for: context, namespace: row.namespace), "Opaque Secret namespace")
         let resource = KubernetesResource(kind: .secret, name: row.name)
         let isCurrent = { workspace.configurationIsCurrent(edit) }
         let control = directory.appendingPathComponent("p3-control.json")
         defer {
-            workspace.configurationEdit = nil
+            workspace.dialogs.configurationEdit = nil
             try? FileManager.default.removeItem(at: control)
         }
 
@@ -1756,12 +1797,14 @@ enum WorkspaceP2Regression {
         workspace.filterBatchStatus(.failed)
         try check(workspace.batchStatusCounts[.running] == 1 && workspace.visibleResourceCount == 1,
                   "status counts include other statuses after clearing search")
+        try check(workspace.selection == nil, "a Job status filter does not select a run")
+        workspace.selectBatchRow(workspace.firstBatchMatch?.id)
         let failed = try require(workspace.selectedRow, "selected failure")
         try check(DesktopBatchTroubleshooting.job(reason: failed.jobRun?.failureReason, message: failed.jobRun?.failureMessage) == .clusterAlreadyExists,
                   "a cluster conflict in the Job message takes precedence over the generic retry advice")
         try check(workspace.visibleRows.map(\.id) == ["qa-plan", "failed-run"] && workspace.visibleResourceCount == 1
                   && failed.jobRun?.failureReason == "BackoffLimitExceeded" && failed.jobRun?.finished != nil,
-                  "the failure filter expands the owning plan and selects the failed execution")
+                  "the failure filter expands the owning plan and Return selects the failed execution")
         workspace.setBatchMode(true)
         let parentRow = try require(workspace.visibleRows.first { $0.id == "qa-plan" }, "parent grouping row")
         workspace.mark(parentRow, enabled: true)
@@ -1773,17 +1816,17 @@ enum WorkspaceP2Regression {
         try check(workspace.batchMarks == [failed.id] && workspace.batchSelection.excludedParentCount == 1,
                   "mark visible targets the matched Job, not its CronJob heading")
         workspace.presentBatch(.delete)
-        let preview = try require(workspace.batchRequest, "failed Job batch preview")
+        let preview = try require(workspace.dialogs.batchRequest, "failed Job batch preview")
         try check(preview.resources == [failed.reference] && preview.excludedParentCount == 1,
                   "only the failed Job is offered for deletion")
         workspace.toggleBatchPlan("qa-plan")
-        try check(workspace.batchRequest?.resources == [failed.reference] && workspace.batchSelection.visibleCount == 0,
+        try check(workspace.dialogs.batchRequest?.resources == [failed.reference] && workspace.batchSelection.visibleCount == 0,
                   "the preview is frozen even when the visible selection changes")
-        workspace.batchRequest = nil
+        workspace.dialogs.batchRequest = nil
         workspace.clearBatchMarks()
         workspace.markVisibleBatchRows()
         workspace.presentBatch(.delete)
-        try check(workspace.batchMarks.isEmpty && workspace.batchRequest == nil,
+        try check(workspace.batchMarks.isEmpty && workspace.dialogs.batchRequest == nil,
                   "a collapsed matching Job never leaves its parent as the sole delete candidate")
         workspace.setBatchMode(false)
         await workspace.load(request, revision: workspace.revision)
@@ -1806,28 +1849,30 @@ enum WorkspaceP2Regression {
         try check(workspace.selection == run.id && workspace.batchStatusFilters.isEmpty,
                   "opening a filtered-out execution clears the status filter and reveals the Job")
         workspace.filterBatchStatus(.paused)
-        try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selectedRow?.batchStatus == .paused,
-                  "schedule filters select plans independently of Job execution state")
+        try check(workspace.visibleRows.map(\.id) == ["qa-plan"] && workspace.selection == nil,
+                  "a schedule filter clears the hidden Job without selecting its parent")
+        workspace.selectBatchRow(workspace.firstBatchMatch?.id)
+        try check(workspace.selectedRow?.batchStatus == .paused, "select the paused schedule explicitly")
         let pausedPlan = try require(workspace.selectedRow, "paused plan")
         workspace.setBatchMode(true)
         workspace.markVisibleBatchRows()
         workspace.presentBatch(.resume)
-        try check(workspace.batchRequest?.resources == [pausedPlan.reference],
+        try check(workspace.dialogs.batchRequest?.resources == [pausedPlan.reference],
                   "a matched CronJob remains eligible for an explicit schedule action")
-        workspace.batchRequest = nil
+        workspace.dialogs.batchRequest = nil
         workspace.setBatchMode(false)
         workspace.presentResourceMutation(.configureCronSchedule, for: pausedPlan)
-        try check(workspace.resourceMutation?.action == .configureCronSchedule
-                  && workspace.resourceMutation?.target.resource == pausedPlan.reference
-                  && workspace.resourceMutation?.target.connection == connection,
+        try check(workspace.dialogs.resourceMutation?.action == .configureCronSchedule
+                  && workspace.dialogs.resourceMutation?.target.resource == pausedPlan.reference
+                  && workspace.dialogs.resourceMutation?.target.connection == connection,
                   "the cadence editor opens for the selected CronJob even while scheduling is paused")
-        workspace.resourceMutation = nil
+        workspace.dialogs.resourceMutation = nil
         workspace.presentCronScheduleChange(pausedPlan, enabled: true, in: connection)
-        try check(workspace.resourceMutation?.action == .resumeCronJob
-                  && workspace.resourceMutation?.target.resource == pausedPlan.reference
+        try check(workspace.dialogs.resourceMutation?.action == .resumeCronJob
+                  && workspace.dialogs.resourceMutation?.target.resource == pausedPlan.reference
                   && workspace.cronScheduleChangeBlock(for: pausedPlan, in: connection) != nil,
                   "the schedule switches share one confirmation for the exact CronJob")
-        workspace.resourceMutation = nil
+        workspace.dialogs.resourceMutation = nil
         var resumedPlan = plan(["name": "nightly", "namespace": "qa", "uid": "qa-plan"])
         resumedPlan["spec"] = ["schedule": "0 2 * * *", "suspend": false]
         workspace.applyVerifiedCronSchedule(try require(DesktopResourceRow(kind: .cronjobs, object: resumedPlan), "resumed plan"),
@@ -1993,13 +2038,26 @@ enum WorkspaceP2Regression {
                   && revisions.history.map(\.name) == ["checkout-history"], "revision grouping uses controller UID and namespace")
         try check(revisions.history.first?.workloadStatus == .idle && revisions.history.first?.workloadProgress?.readiness == "0/0",
                   "observed zero replicas use the scaled-to-zero state")
+        workspace.searchMode = .regex
+        workspace.search = "^check"
+        try check(workspace.visibleRows.map(\.name) == ["checkout"] && workspace.workloadStatusCounts == [.rolling: 1],
+                  "the workload summary shares the visible search results")
+        workspace.invertSearch = true
+        try check(workspace.visibleResourceCount == 1 && workspace.visibleRows.map(\.name) == ["billing"],
+                  "inverting a search invalidates its compiled predicate and rows")
+        workspace.search = "["
+        try check(workspace.resourceSearch.isInvalid && workspace.visibleRows.isEmpty && workspace.workloadStatusCounts.isEmpty,
+                  "invalid regex cannot retain the previous list")
+        workspace.resetListFilters()
         workspace.filterWorkloadStatus(.failed)
-        try check(workspace.visibleRows.map(\.name) == ["billing"] && workspace.selectedRow?.name == "billing"
-                  && workspace.workloadStatusCounts[.rolling] == 1, "Deployment counts and selection only use parent rows")
+        try check(workspace.visibleRows.map(\.name) == ["billing"] && workspace.selection == nil
+                  && workspace.workloadStatusCounts[.rolling] == 1, "Deployment counts only use parents and filtering does not select")
+        workspace.selection = workspace.visibleRows.first?.id
         workspace.filterWorkloadStatus(.rolling)
         try check(Set(workspace.visibleRows.map(\.name)) == ["billing", "checkout"] && workspace.selectedRow?.name == "billing",
                   "multiple selected Deployment statuses combine and preserve a matching selection")
         workspace.filterWorkloadStatus(.failed)
+        try check(workspace.selection == nil, "filtering out a Deployment never redirects to another workload")
         let replica = try require(revisions.active.first, "active ReplicaSet")
         workspace.selection = deployment.id
         let deploymentState = workspace.workloadInspector(for: deployment.reference)
@@ -2023,7 +2081,7 @@ enum WorkspaceP2Regression {
         try await workspace.openWorkloadPodLog(pod.reference, from: related.reference, in: request.connection)
         try check(workspace.kind == .deployments && workspace.relationInspection?.target == related.reference
                   && workspace.logs.first?.target == pod.reference && workspace.logs.first?.container == "web"
-                  && workspace.sessionsVisible && workspace.sessionTab == .logs,
+                  && workspace.panes.sessionsVisible && workspace.sessionTab == .logs,
                   "opening logs directly for a related Pod keeps the originating inspector and opens the default container")
         workspace.inspectorTab = .relations
         let replicaState = workspace.workloadInspector(for: related.reference)
@@ -2038,7 +2096,7 @@ enum WorkspaceP2Regression {
         workspace.openLog(inspectedPod, container: "web", previous: true)
         let log = try require(workspace.logs.first(where: { $0.target == inspectedPod.reference }), "descendant logs")
         defer { workspace.closeLog(log) }
-        try check(workspace.sessionsVisible && workspace.sessionTab == .logs && workspace.activeLog == log.id
+        try check(workspace.panes.sessionsVisible && workspace.sessionTab == .logs && workspace.activeLog == log.id
                   && log.container == "web" && log.previous, "drill-down opens the requested container and instance in the bottom pane")
         workspace.saveWorkloadInspectorScroll(0, tab: .relations, state: replicaState)
         workspace.navigateBackInInspector()
@@ -2099,7 +2157,10 @@ enum WorkspaceP2Regression {
         await workspace.loadWorkloadRelations(inventory, revision: workspace.revision)
         workspace.filterReplicaOwnership(.independent)
         try check(workspace.visibleRows.map(\.name) == ["standalone"], "standalone ReplicaSets are independently discoverable")
+        workspace.selection = workspace.visibleRows.first?.id
         workspace.filterReplicaOwnership(.unavailable)
+        try check(workspace.selection == nil, "ownership filtering clears a hidden ReplicaSet")
+        workspace.selection = try require(workspace.visibleRows.first { $0.name == "unavailable" }, "unavailable parent").id
         workspace.filterWorkloadStatus(.unknown)
         try check(workspace.visibleRows.map(\.name) == ["unavailable"] && workspace.selectedRow?.workloadProgress?.readiness == "—/3",
                   "unavailable owners and unobserved replica counts remain visible through both filters")
@@ -2463,7 +2524,7 @@ enum WorkspaceP2Regression {
         try check(workspace.sessionIssues.contains { $0.target == logIssue && $0.severity == .attention },
                   "collapsed logs report an invalid regular expression")
         workspace.showSessionIssue(logIssue)
-        try check(workspace.sessionsVisible && workspace.activeLog == logSession.id && workspace.sessionIssueDetail == logIssue,
+        try check(workspace.panes.sessionsVisible && workspace.activeLog == logSession.id && workspace.sessionIssueDetail == logIssue,
                   "the log badge selects the corresponding session and detail")
         logSession.search = ""
         logSession.regularExpression = false
@@ -2638,7 +2699,7 @@ enum WorkspaceP2Regression {
         let highlighted = try require(logSession.citationRanges?.first, "highlighted log range")
         try check(highlighted.location == originalLine.location && original.substring(with: highlighted).hasSuffix("fixture-repeat"),
                   "citation highlights the original occurrence, including its hidden timestamp")
-        try check(workspace.isAssistantVisible && workspace.sessionsVisible && workspace.sessionTab == .logs
+        try check(workspace.isAssistantVisible && workspace.panes.sessionsVisible && workspace.sessionTab == .logs
                   && !logSession.followTail && logSession.search == "fixture-end" && logSession.timestampMode == .hideKubernetes,
                   "citation leaves AI and the logs visible and preserves the session's filters")
         workspace.updateSessionLayout(width: 640)
@@ -2668,7 +2729,7 @@ enum WorkspaceP2Regression {
         _ = secondary.setNamespace(.named(target.namespace))
         _ = secondary.inspectFoundResource(row, in: secondaryConnection, workspaceNamespace: secondary.namespace)
         secondary.showAssistant()
-        try check(secondary.isConsoleVisible && secondary.isSessionContentVisible && !secondary.sessionsVisible,
+        try check(secondary.isConsoleVisible && secondary.isSessionContentVisible && !secondary.panes.sessionsVisible,
                   "opening AI alone reveals the bottom console with logs beside it")
         secondary.hideAssistant()
         try check(!secondary.isConsoleVisible && secondary.isInspectorVisible,
@@ -3095,5 +3156,51 @@ enum WorkspaceP2Regression {
 
     private static func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
         guard condition() else { throw Failure(message: message) }
+    }
+}
+
+extension WorkspaceP2Regression {
+    // Time the same projection requested by the table, its status filters and the footer.
+    // Keep fixture creation, JSON parsing and kubectl out of the timed sections.
+    private static func benchmarkLists(in root: URL) async throws {
+        for count in [1_000, 5_000, 10_000] {
+            let fixture = try Fixture(in: root)
+            defer { fixture.close() }
+            let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+            defer { workspace.close() }
+            try await fixture.changeConnection(to: "list-benchmark", in: workspace)
+            let pods = count == 1_000
+            let names = (0..<count).map { "api-\(($0 * 193) % count)" }
+            if pods {
+                try fixture.writePods(names.map { pod($0, uid: $0, version: "1", phase: "Running") }, includeDetails: false)
+            } else {
+                workspace.setKind(.deployments)
+                try fixture.writeDeployments(names.map { name -> [String: Any] in
+                    ["metadata": ["name": name, "namespace": "qa", "uid": name, "generation": 1],
+                     "spec": ["replicas": 1], "status": ["observedGeneration": 1, "readyReplicas": 1, "updatedReplicas": 1]]
+                })
+            }
+            let request = try require(workspace.request, "list benchmark request")
+            await workspace.load(request, revision: workspace.revision)
+            try check(workspace.rows.count == count, "list benchmark fixture count")
+            workspace.searchMode = .regex
+            var cold = [Duration](), warm = [Duration]()
+            for suffix in 0..<5 {
+                for pass in 0...1 {
+                    let start = ContinuousClock.now
+                    if pass == 0 { workspace.search = "[\(suffix)\(suffix + 5)]$" }
+                    let result = workspace.visibleRows
+                    let total = pods ? workspace.podStatusCounts.values.reduce(0, +) : workspace.workloadStatusCounts.values.reduce(0, +)
+                    let visible = workspace.visibleResourceCount
+                    let elapsed = start.duration(to: .now)
+                    try check(result.count == count / 5 && total == result.count && visible == total &&
+                              result.first?.name == "api-\(suffix)" && result.last?.name == "api-\(count - 5 + suffix)",
+                              "list projection count and sort order after query change")
+                    if pass == 0 { cold.append(elapsed) } else { warm.append(elapsed) }
+                }
+            }
+            let ms = Duration.milliseconds(1)
+            print("BENCH \(count) \(workspace.kind.rawValue) median ms (5 samples): filter+sort+counts \(cold.sorted()[2] / ms), repeat \(warm.sorted()[2] / ms)")
+        }
     }
 }

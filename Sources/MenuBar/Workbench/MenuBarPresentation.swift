@@ -4,7 +4,10 @@ struct MenuBarResourceRoute: Equatable {
     let kind: DesktopResourceKind
     var warningsOnly = false
 
-    init(kind: DesktopResourceKind, warningsOnly: Bool = false) {
+    var selecting: DesktopResourceReference?
+
+    init(kind: DesktopResourceKind, warningsOnly: Bool = false, selecting: DesktopResourceReference? = nil) {
+        self.selecting = selecting
         self.kind = kind
         self.warningsOnly = warningsOnly
     }
@@ -89,22 +92,32 @@ struct MenuBarSettings: Codable, Sendable {
 struct MenuBarPresentation: Equatable {
     let title: String
     let details: String
+    let markerColor: DesktopScopeColor?
 
     init(preferences: Preferences, config: KubernetesConfig, kubeconfig: String? = nil,
          selection: MenuBarNamespaceSelection? = nil) {
         let settings = preferences.menuBar ?? MenuBarSettings()
         let context = config.selectedContext(for: preferences, kubeconfig: kubeconfig)
-        let environment = context.map {
-            preferences.contextAlias(for: config.preferenceScope(for: $0, kubeconfig: kubeconfig)) ?? $0.label
-        }
+        let scope = context.map { config.preferenceScope(for: $0, kubeconfig: kubeconfig) }
+        let environment = scope.flatMap { preferences.contextAlias(for: $0) } ?? context?.label
         let environmentDetails = context.flatMap { context in
             environment.map { $0 == context.name ? $0 : "\($0) (\(context.name))" }
         }
-        let namespace = context.map { context in
-            let scope = config.preferenceScope(for: context, kubeconfig: kubeconfig)
+        let namespace: NamespacePresentation?
+        if let context, let scope {
             let current = preferences.menuBarNamespace(for: context, scope: scope, selection: selection)
             let alias = preferences.namespaceAlias(for: current.name, in: scope)
-            return NamespacePresentation(name: current.name, alias: alias, source: current.source)
+            namespace = NamespacePresentation(name: current.name, alias: alias, source: current.source)
+        } else {
+            namespace = nil
+        }
+        // The dot belongs to the first visible scope, never to the AWS profile or brand icon.
+        if let scope, settings.fields.contains(.environment) {
+            markerColor = preferences.contextAppearance(in: scope).color
+        } else if let scope, let namespace, settings.fields.contains(.namespace) {
+            markerColor = preferences.namespaceAppearance(for: namespace.name, in: scope).color
+        } else {
+            markerColor = nil
         }
         let aws = context.flatMap {
             AWSIntegration.authentication(for: $0, config: config, preferences: preferences.awsSettings,
@@ -120,7 +133,8 @@ struct MenuBarPresentation: Equatable {
             return (Self.shortened(label), "\(field.label) · \(fullName)")
         }
         title = visible.map(\.0).joined(separator: "  ·  ")
-        details = ([DeckBrand.name] + visible.map(\.1)).joined(separator: "\n")
+        let colorDetail = markerColor.map { studioText("环境颜色：\($0.title)") }
+        details = ([DeckBrand.name] + visible.map(\.1) + [colorDetail].compactMap { $0 }).joined(separator: "\n")
     }
 
     private static func shortened(_ value: String) -> String {

@@ -267,7 +267,7 @@ struct PresetEditor: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .accessibilityLabel(studioText("资源类型，") + kind.title)
+                    .accessibilityLabel(studioText("资源类型，\(kind.title)"))
                 } else {
                     Text(kind.title).font(.system(size: 12, weight: .medium))
                 }
@@ -295,7 +295,7 @@ struct PresetEditor: View {
                 switch choices {
                 case .loading:
                     ProgressView().controlSize(.small)
-                        .accessibilityLabel(studioText("正在读取") + label + studioText("列表"))
+                        .accessibilityLabel(studioText("正在读取 \(label) 列表"))
                 case .loaded(let names):
                     let typed = value.wrappedValue.trimmed.split(separator: "/").last.map(String.init) ?? ""
                     let matching = typed.isEmpty || names.contains(typed) ? names : names.filter {

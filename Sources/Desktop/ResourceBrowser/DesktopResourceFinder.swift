@@ -5,7 +5,7 @@ struct DesktopResourceFinder: View {
     @ObservedObject var workbench: WorkbenchModel
     let scope: DesktopResourceFinderRequest
     let updateSearch: (DesktopResourceSearchHistory.Query) -> Void
-    let closeFinder: () -> Void
+    let closeFinder: (_ openedResult: Bool) -> Void
 
     @Environment(\.colorScheme) private var scheme
     @AppStorage(DesktopResourceSearchHistory.storageKey) private var historyData = Data()
@@ -92,7 +92,7 @@ struct DesktopResourceFinder: View {
     }
 
     init(workspace: DesktopWorkspace, workbench: WorkbenchModel, scope: DesktopResourceFinderRequest,
-         updateSearch: @escaping (DesktopResourceSearchHistory.Query) -> Void, close: @escaping () -> Void) {
+         updateSearch: @escaping (DesktopResourceSearchHistory.Query) -> Void, close: @escaping (_ openedResult: Bool) -> Void) {
         self.workspace = workspace
         self.workbench = workbench
         self.scope = scope
@@ -325,7 +325,7 @@ struct DesktopResourceFinder: View {
             .accessibilityLabel(studioText("刷新资源"))
             .accessibilityIdentifier("desktopResourceFinderRefresh")
             .help(studioText("刷新资源（⌘R）"))
-            Button(action: closeFinder) {
+            Button { closeFinder(false) } label: {
                 Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -693,6 +693,14 @@ struct DesktopResourceFinder: View {
             }
         }
         .padding(.top, 8)
+        #if DESKTOP_GUI_REGRESSION
+        .background {
+            if confirmed == total, !filtering, loaded?.refreshing == false, nameFocused,
+               let count = matches?.selection.exactMatchCount, count > 1 {
+                DesktopGUIRegression.probe(.finderDuplicates, message: openIssue == nil ? String(count) : "confirm")
+            }
+        }
+        #endif
     }
 
     private func resultRow(_ row: DesktopResourceRow, highlighted: Bool, query: DesktopResourceSearchHistory.Query) -> some View {
@@ -798,7 +806,7 @@ struct DesktopResourceFinder: View {
         if showingHistory { showingHistory = false; nameFocused = true }
         else if draftScope != nil { closeScopeEditor() }
         else if editingLabel { closeLabelEditor() }
-        else { closeFinder() }
+        else { closeFinder(false) }
     }
 
     private func toggleHistory() {
@@ -976,7 +984,7 @@ struct DesktopResourceFinder: View {
             let row = try await workspace.readFinderResource(target.resource, in: connection, source: target.access)
             guard isCurrent(target), !Task.isCancelled else { return }
             openingResource = nil
-            if workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspaceNamespace, source: target.access) { closeFinder() }
+            if workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspaceNamespace, source: target.access) { closeFinder(true) }
             else { openIssue = ResourceMutationFailure.changedScope.localizedDescription }
         } catch is CancellationError {
             if isCurrent(target), !Task.isCancelled { openingResource = nil }

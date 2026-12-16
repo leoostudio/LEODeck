@@ -97,7 +97,7 @@ struct DesktopInventorySnapshot<Value: Sendable>: Sendable {
         .init(value: transform(value), revision: revision, receivedAt: receivedAt, updatedAt: updatedAt)
     }
 
-    private init(value: Value, revision: Int, receivedAt: ContinuousClock.Instant, updatedAt: Date) {
+    init(value: Value, revision: Int, receivedAt: ContinuousClock.Instant, updatedAt: Date) {
         self.value = value
         self.revision = revision
         self.receivedAt = receivedAt

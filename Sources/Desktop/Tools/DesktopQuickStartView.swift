@@ -2,7 +2,7 @@ import SwiftUI
 
 struct DesktopQuickStartView: View {
     @ObservedObject var workbench: WorkbenchModel
-    let openToolsSettings: () -> Void
+    let openToolsSettings: (ConnectionFocus) -> Void
     let openAWSSettings: (String) -> Void
     let openAISettings: () -> Void
     let openTerminalSettings: () -> Void
@@ -112,7 +112,7 @@ struct DesktopQuickStartView: View {
 
 private struct QuickStartConnection: View {
     @ObservedObject var workbench: WorkbenchModel
-    let openToolsSettings: () -> Void
+    let openToolsSettings: (ConnectionFocus) -> Void
     let openAWSSettings: (String) -> Void
     let openPods: (DesktopConnection, String) -> Bool
 
@@ -173,7 +173,7 @@ private struct QuickStartConnection: View {
     private func contextActions(_ contexts: [KubernetesContext]) -> some View {
         VStack(spacing: 12) {
             DesktopSetupContextMenu(workbench: workbench, contexts: contexts, selectedContext: context?.name, select: chooseContext)
-            Button(studioText("配置 kubeconfig…"), action: openToolsSettings)
+            Button(studioText("配置 kubeconfig…")) { openToolsSettings(.addFile) }
                 .buttonStyle(.link)
             if let context, let selection {
                 LabeledContent(studioText("配置来源")) {
@@ -184,7 +184,7 @@ private struct QuickStartConnection: View {
                 if workbench.kubeconfigTrustRequest(for: context.name) != nil {
                     Label(studioText("请在集群连接中核对配置来源和凭据命令，再允许连接。"), systemImage: "lock.shield")
                         .font(.callout)
-                    Button(studioText("检查 kubeconfig 信任…"), action: openToolsSettings)
+                    Button(studioText("检查 kubeconfig 信任…")) { openToolsSettings(.trust(context.name)) }
                         .buttonStyle(.borderedProminent)
                         .accessibilityIdentifier("desktopReviewKubeconfigTrust")
                 } else if let connection {

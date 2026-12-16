@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
+        case finderDuplicates, compactBack
+        case podMetric, nodeMetric, dashboardChart, commandSearch, monitoringSettings, monitoringPages
         case aiComposer, aiEvidence, aiOverview, aiConversation
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
         case clusterQuotaTab, clusterQuotaEdit
@@ -81,10 +83,63 @@ enum DesktopGUIRegression {
             try await verifyHelmNamespaceSwitch(workspace: controller.workspace, model: model)
             try await verifySnapshotSelection(workspace: controller.workspace, model: model)
             try await verifyClusterEdits(window: window, workspace: controller.workspace, fixture: model.files.directory)
+            try await verifyMenuHealth(model)
             NSApp.terminate(nil)
         } catch {
             fail(error.localizedDescription)
         }
+    }
+
+    private static func verifyMenuHealth(_ model: WorkbenchModel) async throws {
+        guard let delegate = NSApp.delegate as? LEOStudioDelegate,
+              let context = model.contexts.first(where: { $0.name == "desktop-fixture" }) else {
+            throw DesktopReadError("Missing fixture for the status menu.")
+        }
+        model.selectContext(context)
+        model.selectNamespace("qa")
+        let health = model.health
+        try require(!health.settings.background && !health.settings.notify, "Background requests must be opt-in.")
+        delegate.togglePanel()
+        try await wait("health dashboard") {
+            model.panelVisible && model.page == .health && health.pods.total == 4 && health.nodes.ready == 1
+        }
+        guard let panel = NSApp.windows.first(where: { $0 is WorkbenchPanel && $0.isVisible }) else {
+            throw DesktopReadError("The status panel is missing.")
+        }
+        try await wait("health metric cards") { observations[.nodeMetric] != nil && observations[.podMetric] != nil }
+        try checkControls([.podMetric, .nodeMetric, .monitoringSettings], in: panel)
+        try clickButton(.podMetric, in: panel)
+        try await wait("Pod chart") { observations[.dashboardChart] != nil }
+        try checkControls([.dashboardChart], in: panel)
+        let nodeReads = try auditCount("list", resource: "nodes", in: model.files.directory)
+        model.navigate(to: .alerts)
+        model.selectNamespace("ops")
+        try await wait("alert scope") { health.scope?.namespace == "ops" && health.pods.total == 1 }
+        try require(try health.nodes.ready == 1 && auditCount("list", resource: "nodes", in: model.files.directory) == nodeReads,
+                    "Changing namespaces reloaded cluster nodes.")
+        model.navigate(to: .commands)
+        try await wait("on-demand monitor stop") { !health.pods.available && !health.nodes.available }
+        try await wait("command search") { observations[.commandSearch] != nil }
+        try checkControls([.commandSearch], in: panel)
+        health.settings.economy = true
+        health.settings.background = true
+        delegate.togglePanel()
+        try await wait("background health") { !model.panelVisible && health.pods.total == 1 && health.nodes.ready == 1 }
+        health.settings.background = false
+        try await wait("background monitor stop") { !health.pods.available && !health.nodes.available }
+        delegate.togglePanel()
+        try await wait("monitoring settings gear") { model.panelVisible && panel.isVisible && panel.isKeyWindow }
+        try clickButton(.monitoringSettings, in: panel)
+        try await wait("monitoring settings") { observations[.monitoringPages]?.message == "background" && !model.panelVisible }
+        guard let settings = NSApp.keyWindow else { throw DesktopReadError("Missing settings window.") }
+        try checkControls([.monitoringPages], in: settings)
+        let picker = try bounds(of: .monitoringPages)
+        for (offset, name) in ["history", "notifications", "rules"].enumerated() {
+            let center = picker.minX + (Double(offset) + 1.5) * picker.width / 4
+            try click(NSPoint(x: center, y: picker.midY), in: settings)
+            try await wait("monitoring page " + name) { observations[.monitoringPages]?.message == name }
+        }
+        print("PASS menu dashboard, trend, alert namespace, shared nodes, commands, background monitoring and settings")
     }
 
     private static func verifyYAMLPreviewReturn() async throws {
@@ -196,7 +251,16 @@ enum DesktopGUIRegression {
         try verifyKeyReplacement()
 
         let navigation = StudioSettingsNavigation()
+        navigation.request(.section(.tools, focus: .addFile))
+        try require(navigation.connectionFocus == .addFile, "Missing kubeconfig did not target Add Files")
+        navigation.updateDraftStatus(true, in: .tools)
+        try require(!navigation.canClose() && navigation.pendingDeparture == .close, "An unsaved connection allowed closing")
+        navigation.pendingDeparture = nil
         navigation.request(.section(.aws))
+        try require(navigation.section == .tools && navigation.pendingDeparture == .section(.aws), "Unsaved connection was bypassed")
+        navigation.confirmDeparture(to: .section(.aws))
+        try require(navigation.canClose(), "Approved departure did not clear the connection draft")
+        print("PASS cluster connection focus and draft navigation protection")
         navigation.updateDraftStatus(true, in: .aws)
         navigation.request(.menuBarFields)
         try require(navigation.pendingDeparture == .menuBarFields && navigation.section == .aws,
@@ -204,6 +268,12 @@ enum DesktopGUIRegression {
         navigation.confirmDeparture(to: .menuBarFields)
         try require(navigation.section == .workbench && navigation.menuBarFocusRequest != nil,
                     "Status fields did not open the Workbench section.")
+        navigation.updateDraftStatus(true, in: .workbench)
+        navigation.request(.section(.monitoring))
+        try require(navigation.pendingDeparture == .section(.monitoring) && navigation.section == .workbench,
+                    "Monitoring settings bypassed the current draft.")
+        navigation.confirmDeparture(to: .section(.monitoring))
+        try require(navigation.section == .monitoring && navigation.canClose(), "Cannot open monitoring settings.")
         print("PASS YAML recovery, replacement UID, configuration drafts, simulated API key removal and status field navigation")
     }
 
@@ -313,7 +383,7 @@ enum DesktopGUIRegression {
         workspace.synchronize(with: model)
         workspace.setNamespace(.named("qa"), source: .fromMenuBar)
         workspace.autoRefresh = false
-        workspace.sessionsVisible = false
+        workspace.panes.sessionsVisible = false
         try await wait("fixture connection") { workspace.connection?.context.name == context.name }
 
         var frame = window.frame
@@ -321,8 +391,112 @@ enum DesktopGUIRegression {
         window.setFrame(frame, display: true)
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
-        try await wait("690-point window") { window.frame.size == frame.size && workspace.compactResourceLayout }
+        try await wait("690-point window") { window.frame.size == frame.size && workspace.panes.compactResourceLayout }
+    }
 
+    private static func verifyKeyboard(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        guard let controller = window.windowController as? DesktopWindowController, let context = model.activeContext else {
+            throw DesktopReadError("Missing window or keyboard fixture")
+        }
+        func keyEvent(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else {
+                throw DesktopReadError("Could not synthesize a key press")
+            }
+            return event
+        }
+        func key(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = []) throws {
+            NSApp.sendEvent(try keyEvent(code, characters, flags))
+        }
+        func table(in view: NSView?) -> NSTableView? {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let list = view as? NSTableView, list.numberOfRows == 4 && list.numberOfColumns > 1 { return list }
+            for child in view.subviews {
+                if let list = table(in: child) { return list }
+            }
+            return nil
+        }
+        workspace.setBatchMode(true)
+        let rows = workspace.visibleRows
+        try require(rows.count == 4 && workspace.batchMode, "Expected four Pods in batch mode")
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        try await wait("batch table focus") {
+            guard let list = table(in: window.contentView) else { return false }
+            return window.makeFirstResponder(list) && window.isKeyWindow && !workspace.resourceSearchActive
+        }
+        workspace.selection = rows[0].id
+        try key(49, " ")
+        try await wait("Space marks selected Pod") { workspace.batchMarks == [rows[0].id] }
+        workspace.selection = rows[1].id
+        try key(49, " ", .shift)
+        try await wait("Shift Space marks a range") { workspace.batchMarks == Set(rows.prefix(2).map(\.id)) }
+        try key(0, "a", [.command, .shift])
+        try await wait("mark all visible Pods") { workspace.batchMarks == Set(rows.map(\.id)) }
+        try key(53, "\u{1b}")
+        try await wait("Escape clears batch marks") { workspace.batchMarks.isEmpty }
+        controller.findInWorkspace()
+        try await wait("filter field focus") { workspace.resourceSearchActive && window.firstResponder is NSTextView }
+        try key(49, " ")
+        try await wait("Space typed into filter") { workspace.search == " " }
+        try require(workspace.batchMarks.isEmpty, "Typing in the filter marked a Pod")
+        workspace.search = ""
+        workspace.setBatchMode(false)
+        print("PASS native batch marking, range, mark all, Escape and filter focus")
+
+        let scope = model.contextScope(for: context)
+        try require(model.saveContextSettings(displayName: nil, readOnly: nil, namespaceChanges: [
+            "ops": .init(includeInSettings: true), "qa": .init(includeInSettings: true)
+        ], for: scope), "Could not configure Finder namespaces")
+        workspace.synchronize(with: model)
+        try require(workspace.setNamespace(.all), "Cannot open all configured namespaces")
+        try await wait("five Pods across two namespaces") { workspace.rows.count == 5 && !workspace.loading }
+        observations[.compactBack] = nil
+        observations[.finderDuplicates] = nil
+        try await wait("filter focus before Finder") { workspace.resourceSearchActive && window.firstResponder is NSTextView }
+        let shortcut = try keyEvent(40, "k", .control)
+        let previousShortcut = model.desktopSearchShortcut
+        guard let binding = DesktopSearchShortcut.Key(event: shortcut), model.setDesktopSearchShortcut(.key(binding)) else {
+            throw DesktopReadError("Could not register Control-K")
+        }
+        defer { model.setDesktopSearchShortcut(previousShortcut) }
+        func openFinder() async throws {
+            try key(40, "k", .control)
+            try await wait("Control-K opens Finder and focuses name field") {
+                workspace.resourceFinder != nil && !workspace.resourceSearchActive && window.firstResponder is NSTextView
+            }
+        }
+        try await openFinder()
+        try key(53, "\u{1b}")
+        try await wait("Escape restores filter focus") {
+            workspace.resourceFinder == nil && workspace.resourceSearchActive && window.firstResponder is NSTextView
+        }
+        try await openFinder()
+        guard let editor = window.firstResponder as? NSTextView else { throw DesktopReadError("No Finder field editor") }
+        editor.insertText("api-02", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await wait("identical Pod names across verified namespaces") {
+            observations[.finderDuplicates]?.message == "2"
+        }
+        try key(36, "\r")
+        try await wait("confirmation for duplicate names") {
+            observations[.finderDuplicates]?.message == "confirm"
+        }
+        try require(workspace.resourceFinder != nil && workspace.foundResource == nil, "Return opened an ambiguous Pod")
+        try key(125, "\u{f701}", [.function, .numericPad])
+        try key(36, "\r")
+        try await wait("explicit Finder target") { workspace.resourceFinder == nil && workspace.foundResource != nil }
+        try require(workspace.foundResource?.reference.uid == "desktop-qa-Pod-api-02" && workspace.namespace.isAggregate,
+                    "Finder opened the wrong same-name Pod or changed the workspace scope")
+        try await wait("focused back action") {
+            observations[.compactBack]?.message == "focused" && !(window.firstResponder is NSTextView)
+        }
+        try key(53, "\u{1b}")
+        try await wait("Escape returns to the resource list") { !workspace.isInspectorVisible }
+        workspace.dismissFoundResource()
+        try require(workspace.setNamespace(.named("qa")), "Failed to return to QA")
+        try await wait("QA Pod inventory") { workspace.rows.count == 4 && !workspace.loading }
+        print("PASS Control-K, Finder keyboard disambiguation, scoped Pod identity and compact inspector return")
     }
 
     private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
@@ -347,14 +521,14 @@ enum DesktopGUIRegression {
             }
             var wide = frame
             wide.size.width = 1024
-            workspace.showingInspector = true
+            workspace.panes.showingInspector = true
             window.setFrame(wide, display: true)
             try await wait("wide sidebar label width") {
                 workspace.showsSidebarLabels && railWidth(in: window.contentView) == DesktopResourceSidebar.expandedWidth
             }
             window.setFrame(frame, display: true)
             try await wait("return to 690 points with inspector") {
-                window.frame.width == 690 && workspace.compactResourceLayout && !workspace.showsSidebarLabels
+                window.frame.width == 690 && workspace.panes.compactResourceLayout && !workspace.showsSidebarLabels
                     && railWidth(in: window.contentView) == DesktopResourceSidebar.width
             }
             print("PASS measured the expanded sidebar and returned to the 690-point icon rail")
@@ -389,6 +563,9 @@ enum DesktopGUIRegression {
         try require(expandedFilter.maxY < 385 && !workspace.rows.isEmpty && workspace.visibleRows.isEmpty,
                     "The filtered guide should leave space for the list and distinguish it from an empty inventory.")
         print("PASS 690-point filtered inventory guide starts collapsed on the next page")
+
+        workspace.resetListFilters()
+        try await verifyKeyboard(window: window, workspace: workspace, model: model)
 
         let fixture = model.files.directory
         let failureMarker = fixture.appendingPathComponent("crd-list-unavailable")
@@ -488,7 +665,7 @@ enum DesktopGUIRegression {
         ]
         try await previewAndContinue(labelDiffs, field: .mutationField("labels"), in: labelsSheet)
         try clickButton(.mutationCancel, in: labelsSheet)
-        try await wait("cancel node label editor") { window.attachedSheet == nil && workspace.resourceMutation == nil }
+        try await wait("cancel node label editor") { window.attachedSheet == nil && workspace.dialogs.resourceMutation == nil }
         try require(try auditCount("cluster-dry-run", resource: "nodes", in: fixture) == 2
                     && auditCount("cluster-patch", resource: "nodes", in: fixture) == 0,
                     "Node label preview should run twice and cancel without saving.")
@@ -501,7 +678,7 @@ enum DesktopGUIRegression {
         let quotaDiffs = [ClusterEditDifference(id: "pods", before: "40", after: "24")]
         try await previewAndContinue(quotaDiffs, field: pods, in: quotaSheet, checkQuotaWarning: true)
         try clickButton(.mutationCancel, in: quotaSheet)
-        try await wait("cancel quota editor") { window.attachedSheet == nil && workspace.resourceMutation == nil }
+        try await wait("cancel quota editor") { window.attachedSheet == nil && workspace.dialogs.resourceMutation == nil }
         try require(try auditCount("cluster-dry-run", resource: "resourcequotas", in: fixture) == 2
                     && auditCount("cluster-patch", resource: "resourcequotas", in: fixture) == 0,
                     "Quota preview should run twice and cancel without saving.")
@@ -528,7 +705,7 @@ enum DesktopGUIRegression {
         ]
         try await previewAndContinue(policyDiffs, field: minimum, in: hpaSheet)
         try clickButton(.mutationConfirm, in: hpaSheet)
-        try await wait("HPA confirmation closes the sheet") { window.attachedSheet == nil && workspace.resourceMutation == nil }
+        try await wait("HPA confirmation closes the sheet") { window.attachedSheet == nil && workspace.dialogs.resourceMutation == nil }
         guard let connection = workspace.connection else { throw DesktopReadError("Lost the fixture connection.") }
         let updated = try await DesktopResourceReader.row(hpa.reference, in: connection)
         try require(updated.autoscaler?.maximum == 12 && updated.autoscaler?.stabilization == 90
@@ -654,7 +831,7 @@ enum DesktopGUIRegression {
             if minimum == 3 { try updateCluster(minimum: 4, maximum: 15) }
             try clickButton(.mutationConfirm, in: sheet)
         }
-        try await wait("merged manifest saved") { window.attachedSheet == nil && workspace.resourceMutation == nil }
+        try await wait("merged manifest saved") { window.attachedSheet == nil && workspace.dialogs.resourceMutation == nil }
         let result = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         let saved = result["spec"] as! [String: Any]
         try require(saved["minReplicas"] as? Int == 4 && saved["maxReplicas"] as? Int == 14 &&
@@ -773,9 +950,16 @@ enum DesktopGUIRegression {
     }
 
     private static func verifyInlineGuide(_ state: DesktopInspectorGuidanceState, in window: NSWindow) async throws -> CGRect {
+        // Wait for two consecutive layouts at the same position before clicking the disclosure arrow.
+        var previousFrame: CGRect?
         try await wait("collapsed inline guide for \(state)") {
-            guard let guide = observations[.inlineDisclosure] else { return false }
-            return guide.state == state && guide.frame.height < 45
+            guard let guide = observations[.inlineDisclosure], guide.state == state,
+                  !guide.frame.isEmpty, guide.frame.height < 45 else {
+                previousFrame = nil
+                return false
+            }
+            defer { previousFrame = guide.frame }
+            return previousFrame == guide.frame
         }
         let collapsed = try bounds(of: .inlineDisclosure)
         try require(collapsed.minY < 230 && collapsed.maxX <= window.frame.width,

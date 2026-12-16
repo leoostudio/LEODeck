@@ -11,7 +11,7 @@ struct DesktopSnapshotSheet: View {
     @State private var saving = false
 
     private var current: Bool {
-        workspace.snapshotRequest?.id == request.id && workspace.matches(request.connection, workbench: workbench)
+        workspace.dialogs.snapshotRequest?.id == request.id && workspace.matches(request.connection, workbench: workbench)
             && workspace.namespace == request.namespace
     }
 

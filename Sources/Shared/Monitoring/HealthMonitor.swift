@@ -1,0 +1,315 @@
+import Combine
+import Foundation
+
+@MainActor
+final class HealthMonitor: ObservableObject {
+    let feed = HealthFeed()
+    let notifications = HealthNotifications()
+    @Published var settings: HealthSettings {
+        didSet {
+            guard settings != oldValue else { return }
+            store.save(settings, named: "Settings.plist")
+            if settings.history != oldValue.history || settings.retentionHours != oldValue.retentionHours {
+                prune(at: .now)
+                lastPruned = .distantPast
+                persist()
+            }
+            configure(scope: scope, visible: visible, sleeping: sleeping)
+            evaluate(at: .now)
+        }
+    }
+
+    @Published private(set) var scope: KubernetesLookupScope?
+    @Published private(set) var badge = Badge()
+    private(set) var pods = HealthSummary()
+    private(set) var nodes = HealthSummary()
+    private(set) var issues: [HealthAlert] = []
+    private(set) var alerts: [HealthAlert] = []
+    private(set) var muted: [HealthAlert] = []
+    private(set) var recovered: [HealthAlert] = []
+    var podHistory: [HealthSample] { pods.available || (mode == .stopped && scope != nil && podHistoryAllowed) ? history.samples(for: podKey) : [] }
+    private var podHistoryAllowed = false
+    var nodeHistory: [HealthSample] { nodes.available ? history.samples(for: nodeKey) : [] }
+
+    struct Badge: Equatable {
+        var count = 0
+        var critical = false
+        var incomplete = false
+    }
+
+    private let store: HealthStore
+    private var history: HealthHistory
+    private var podKey = ""
+    private var nodeKey = ""
+    private var podState = HealthTracker()
+    private var nodeState = HealthTracker()
+    private var mode = HealthFeed.Mode.stopped
+    private var visible = false
+    private var sleeping = false
+    private var timer: Task<Void, Never>?
+    private var processing: [DesktopResourceKind: Task<Void, Never>] = [:]
+    private var notified: [String: [String: Date]] = [:]
+    private var lastPruned = Date.distantPast
+    private var lastSaved = Date.distantPast
+    private var dirty = false
+    private var lostSent = false
+    var deliver: (String, String, String) -> Void
+
+    init(directory: URL) {
+        let storage = HealthStore(directory: directory)
+        store = storage
+        settings = storage.load(HealthSettings.self, named: "Settings.plist") ?? HealthSettings()
+        history = storage.load(HealthHistory.self, named: "History.plist") ?? HealthHistory()
+        deliver = { [weak notifications] in notifications?.send(title: $0, body: $1, identifier: $2) }
+        prune(at: .now)
+        feed.receive = { [weak self] in self?.receive($0, namespace: $1, kind: $2, result: $3, at: $4) }
+    }
+
+    deinit { timer?.cancel(); for task in processing.values { task.cancel() } }
+
+    func configure(scope next: KubernetesLookupScope?, visible: Bool, sleeping: Bool = false) {
+        self.visible = visible
+        self.sleeping = sleeping
+        let nextMode: HealthFeed.Mode = if sleeping || next == nil { .stopped }
+            else if settings.background { settings.economy ? .economy : .standard }
+            else { visible ? .visible : .stopped }
+        guard next != scope || nextMode != mode else { return }
+        let changed = scope != next
+        let newCluster = scope?.connection != next?.connection
+        if changed || nextMode == .stopped {
+            processing.removeValue(forKey: .pods)?.cancel()
+            podState = HealthTracker()
+            if newCluster || nextMode == .stopped {
+                processing.removeValue(forKey: .nodes)?.cancel()
+                nodeState = HealthTracker()
+            }
+            lostSent = false
+        }
+        if changed {
+            podHistoryAllowed = false
+            scope = next
+            podKey = next.map { HealthHistory.key(for: $0, nodes: false) } ?? ""
+            nodeKey = next.map { HealthHistory.key(for: $0, nodes: true) } ?? ""
+        }
+        mode = nextMode
+        timer?.cancel()
+        timer = nil
+        evaluate(at: .now)
+        feed.configure(scope: next, mode: nextMode)
+        if mode != .stopped {
+            timer = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    guard let self else { return }
+                    self.evaluate(at: .now)
+                }
+            }
+        } else if dirty { persist() }
+    }
+
+    func shutdown() {
+        configure(scope: nil, visible: false)
+        store.flush()
+    }
+
+    func refresh(_ kind: DesktopResourceKind? = nil) { feed.refresh(kind) }
+
+    private func receive(_ connection: KubernetesConnection, namespace: DesktopNamespace, kind: DesktopResourceKind,
+                         result: Result<[DesktopResourceRow], Error>, at date: Date) {
+        guard let scope, scope.connection == connection, mode != .stopped,
+              namespace == kind.inventoryNamespace(.named(scope.namespace)) else { return }
+        processing[kind]?.cancel()
+        switch result {
+        case .failure(let error):
+            let denial: DesktopAccessDenial?
+            if case .accessDenied(let value, _) = error as? DesktopWatchFailure { denial = value }
+            else { denial = (error as? DesktopReadError)?.accessDenial }
+            // Do not surface raw kubectl diagnostics in the menu or the notification center.
+            let message = switch denial {
+            case .unauthorized: studioText("身份验证失败")
+            case .forbidden: studioText("权限不足")
+            case nil: studioText("无法更新，请检查集群连接")
+            }
+            if kind == .pods { podHistoryAllowed = false; podState.invalidate(message, at: date, connectionLost: denial == nil) }
+            else { nodeState.invalidate(message, at: date, connectionLost: denial == nil) }
+            evaluate(at: date)
+        case .success(let rows):
+            let reduction = Task.detached(priority: .utility) { HealthAnalysis(rows: rows, kind: kind, date: date) }
+            processing[kind] = Task { [weak self] in
+                let next = await withTaskCancellationHandler { await reduction.value } onCancel: { reduction.cancel() }
+                guard !Task.isCancelled, let self, self.scope?.connection == connection,
+                      kind == .nodes || self.scope == scope else { return }
+                self.accept(next, kind: kind, at: date)
+            }
+        }
+    }
+
+    func accept(_ analysis: HealthAnalysis, kind: DesktopResourceKind, at date: Date) {
+        let node = kind == .nodes
+        if node { nodeState.accept(analysis, at: date) }
+        else { podHistoryAllowed = true; podState.accept(analysis, at: date) }
+        if settings.history, scope != nil {
+            let updated = history.append(analysis.summary, in: node ? nodeKey : podKey,
+                                         restarts: node ? 0 : podState.restartDelta, at: date)
+            dirty = dirty || updated
+        }
+        evaluate(at: date)
+    }
+
+    private func key(_ alert: HealthAlert) -> String { alert.resource.kind == .nodes ? nodeKey : podKey }
+
+    func mute(_ alert: HealthAlert, until date: Date) {
+        guard issues.contains(where: { $0.id == alert.id && $0.resource == alert.resource }) else { return }
+        history.silence(alert.id, in: key(alert), until: date)
+        persist()
+        evaluate(at: .now)
+    }
+
+    func unmute(_ alert: HealthAlert) {
+        history.silence(alert.id, in: key(alert), until: nil)
+        persist()
+        evaluate(at: .now)
+    }
+
+    func clearHistory() {
+        var disabled = settings
+        disabled.history = false
+        history.prune(at: .now, settings: disabled)
+        persist()
+        recovered = []
+        objectWillChange.send()
+    }
+
+    private func prune(at date: Date) {
+        history.prune(at: date, settings: settings)
+        lastPruned = date
+    }
+
+    private func persist() {
+        store.save(history, named: "History.plist")
+        lastSaved = .now
+        dirty = false
+    }
+
+    func evaluate(at now: Date) {
+        let age: TimeInterval = mode == .economy ? 165 : 85
+        if let date = podState.analysis.summary.updatedAt, now.timeIntervalSince(date) > age {
+            podState.invalidate(studioText("数据已过期"), at: now)
+        }
+        if let date = nodeState.analysis.summary.updatedAt, now.timeIntervalSince(date) > age {
+            nodeState.invalidate(studioText("数据已过期"), at: now)
+        }
+        let resolvedPods = podState.evaluate(settings, at: now)
+        let resolvedNodes = nodeState.evaluate(settings, at: now)
+        let resolved = resolvedPods + resolvedNodes
+        if settings.history, !resolved.isEmpty {
+            history.record(resolvedPods, in: podKey, at: now)
+            history.record(resolvedNodes, in: nodeKey, at: now)
+            dirty = true
+        }
+        let trimmed = now.timeIntervalSince(lastPruned) >= 60
+        if trimmed { prune(at: now) }
+        let newPods = podState.analysis.summary
+        var newNodes = nodeState.analysis.summary
+        var current: [HealthAlert] = []
+        for finding in podState.issues.values {
+            current.append(finding.alert)
+        }
+        for finding in nodeState.issues.values {
+            var alert = finding.alert
+            alert.relatedPods = podState.analysis.podsByNode[alert.resource.name] ?? []
+            newNodes.affectedPods += alert.relatedPods.count
+            current.append(alert)
+        }
+        for i in current.indices {
+            let alert = current[i]
+            current[i].mutedUntil = history.silence(for: key(alert), id: alert.id, at: now)
+        }
+        current.sort {
+            if $0.severity != $1.severity { return $0.severity.rawValue > $1.severity.rawValue }
+            if $0.since != $1.since { return $0.since < $1.since }
+            return $0.id < $1.id
+        }
+        let fired = current.filter { podState.fired.contains($0.id) || nodeState.fired.contains($0.id) }
+        let live = fired.filter { $0.mutedUntil == nil }
+        let quiet = fired.filter { $0.mutedUntil != nil }
+        let changed = newPods != pods || newNodes != nodes || issues != current || alerts != live || muted != quiet
+        if changed || trimmed || !resolved.isEmpty {
+            objectWillChange.send()
+            pods = newPods
+            nodes = newNodes
+            issues = current
+            alerts = live
+            muted = quiet
+            let previousPods = pods.available ? history.resolutions(for: podKey, namespace: scope?.namespace ?? "") : []
+            let previousNodes = nodes.available ? history.resolutions(for: nodeKey, namespace: "") : []
+            recovered = (previousPods + previousNodes).sorted { ($0.recoveredAt ?? .distantPast) > ($1.recoveredAt ?? .distantPast) }
+        }
+        let next = mode != .stopped && settings.background && settings.showBadge
+            ? Badge(count: live.count, critical: live.contains { $0.severity == .failure },
+                    incomplete: pods.error != nil || nodes.error != nil) : Badge()
+        if badge != next { badge = next }
+        updateNotifications(resolved: resolved, now: now)
+        if dirty && (now.timeIntervalSince(lastSaved) >= 60 || !resolved.isEmpty) { persist() }
+    }
+
+    func matchesNotification(_ identifier: String) -> Bool {
+        guard scope != nil else { return false }
+        return identifier == "LEODeck.health.test" || identifier.hasPrefix(podKey + ".") || identifier.hasPrefix(nodeKey + ".")
+    }
+
+    private func updateNotifications(resolved: [HealthAlert], now: Date) {
+        guard let scope else { return }
+        let enabled = settings.notify && settings.background && mode != .stopped
+        func identifier(_ item: HealthAlert) -> String {
+            key(item) + "." + KubeconfigSnapshotStore.digest(Data(item.id.utf8))
+        }
+        func send(_ title: String, alert: HealthAlert?, id: String) {
+            let detail: String
+            if settings.hideDetails { detail = studioText("打开告警中心查看详情。") }
+            else if let alert {
+                let area = alert.resource.kind == .nodes ? studioText("全集群") : scope.namespace
+                let extra = alert.members.count > 1 ? " × \(alert.members.count)" : ""
+                detail = "\(scope.context.name) · \(area)\n\(alert.resource.name)\(extra) · \(alert.reason)"
+            } else { detail = "\(scope.context.name) · \(scope.namespace)" }
+            deliver(title, detail, id)
+        }
+        for item in resolved {
+            let id = identifier(item)
+            if notified[key(item)]?[item.id] != nil, enabled, settings.recovery,
+               history.silence(for: key(item), id: item.id, at: now) == nil {
+                send(studioText("故障已恢复"), alert: item, id: id)
+            }
+        }
+        func reconcile(_ tracker: HealthTracker, in key: String) {
+            guard tracker.analysis.summary.available else { return }
+            if history.reconcileSilences(in: key, issues: tracker.issues, at: now) { dirty = true }
+            if let sent = notified[key] {
+                let remaining = sent.filter { tracker.issues[$0.key] != nil }
+                notified[key] = remaining.isEmpty ? nil : remaining
+            }
+        }
+        reconcile(podState, in: podKey)
+        reconcile(nodeState, in: nodeKey)
+        guard enabled else { return }
+        let lost = [podState.unavailableSince, nodeState.unavailableSince].compactMap { $0 }.min()
+        if let lost {
+            if settings.disconnected && !lostSent && now.timeIntervalSince(lost) >= 60 {
+                send(studioText("监控连接中断"), alert: nil, id: podKey + ".disconnected")
+                lostSent = true
+            }
+        } else { lostSent = false }
+        for item in alerts {
+            guard item.severity == .failure ? settings.critical : settings.warning else { continue }
+            let area = key(item)
+            if let sent = notified[area]?[item.id],
+               settings.repeatMinutes <= 0 || now.timeIntervalSince(sent) < Double(settings.repeatMinutes) * 60 { continue }
+            if notified.count >= 16, notified[area] == nil,
+               let oldest = notified.min(by: { ($0.value.values.max() ?? .distantPast) < ($1.value.values.max() ?? .distantPast) }) {
+                notified[oldest.key] = nil
+            }
+            notified[area, default: [:]][item.id] = now
+            send(item.severity == .failure ? studioText("严重故障") : studioText("一般警告"), alert: item, id: identifier(item))
+        }
+    }
+}

@@ -22,49 +22,21 @@ fi
 test_app="$run_directory/LanguageFixture.app"
 mkdir -p "$test_app/Contents/MacOS" "$test_app/Contents/Resources"
 translations="$project_root/Sources/Resources/StudioEnglish.json"
-"$python_executable" - "$translations" <<'PY'
-import json
-import sys
-
-
-def unique_keys(pairs):
-    translations = {}
-    for key, value in pairs:
-        if key in translations:
-            sys.exit(f"Duplicate English translation key: {key!r}")
-        translations[key] = value
-    return translations
-
-
-with open(sys.argv[1], encoding="utf-8") as translations:
-    json.load(translations, object_pairs_hook=unique_keys)
-PY
+"$python_executable" "$project_root/scripts/check-translations.py"
+"$python_executable" -B "$project_root/Tests/test_maintenance_scripts.py"
 cp "$translations" "$test_app/Contents/Resources/"
-xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
+xcrun swiftc -j 5 -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     -module-cache-path "$run_directory/Modules" -o "$test_app/Contents/MacOS/maintenance-smoke" \
-    "$project_root/Tests/MaintenanceSmoke.swift" \
-    "$project_root/Tests/"{YAMLMergeRegression,YAMLEditorRegression,YAMLRecoveryRegression}.swift \
-    "$project_root/Tests/KindE2E.swift" \
-    "$project_root/Tests/"{AIAssistantRegression,AIEvidencePrivacyRegression,AIPodDiagnosisRegression,AIDiagnosisFlowRegression}.swift \
-    "$project_root/Tests/CommandRunnerRegression.swift" \
-    "$project_root/Tests/CommandHistoryRegression.swift" \
-    "$project_root/Tests/BatchSelectionRegression.swift" \
-    "$project_root/Tests/BatchLogArchiveRegression.swift" \
-    "$project_root/Tests/KubeconfigRegression.swift" \
-    "$project_root/Tests/OperationsP2Regression.swift" \
-    "$project_root/Tests/ProductP2Regression.swift" \
-    "$project_root/Tests/WorkspaceP2Regression.swift" \
-    "$project_root/Tests/CustomResourceWorkspaceRegression.swift" \
-    "$project_root/Tests/CustomResourceMutationRegression.swift" \
-    "$project_root/Tests/ClusterWorkbenchRegression.swift" \
-    "$project_root/Tests/DescribeLabelRegression.swift" \
+    "$project_root/Tests/"*.swift \
     "$project_root/Sources/App/StudioUpdates.swift" \
     "$project_root/Sources/App/StudioGitHubAuthorization.swift" \
     "$project_root/Sources/Shared/Environment/"{AWSIntegration,DesktopContextPreferences,Environment,KubeconfigSecurity}.swift \
     "$project_root/Sources/Shared/Commands/"{CommandRunner,CommandHistory}.swift \
     "$project_root/Sources/Shared/Presentation/"{DeckBrand,StudioLanguage,StudioStatus,PodLogPresentation}.swift \
+    "$project_root/Sources/Shared/Monitoring/"*.swift \
     "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
-    "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceRequests}.swift \
+    "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceModels,DesktopWorkspaceRequests}.swift \
+    "$project_root/Sources/Desktop/Workspace/"DesktopWorkspace+*.swift \
     "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AIProviderCatalog,DesktopAIAssistant,AIEvidencePrivacy,AIPodDiagnosis,AIRequestBuilder,AIResourceDiagnosis}.swift \
     "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery}.swift \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
@@ -72,7 +44,7 @@ xcrun swiftc -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \
     "$project_root/Sources/Kubernetes/KubernetesConnection.swift" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
-    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
+    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopWorkloadModels,DesktopResourceRow,DesktopPodGroup,DesktopResourceReader,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics,DesktopPodTroubleshooting}.swift \
     "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \

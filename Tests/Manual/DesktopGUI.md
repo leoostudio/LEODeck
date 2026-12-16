@@ -1,14 +1,16 @@
 # Offline desktop interaction checks
 
-## Automated narrow-window inspector regression
+## Automated desktop regression
 
-Run this from a logged-in macOS desktop session:
+Run the suite from an unlocked macOS session. Keep the test window in front while it sends keyboard events. You can also start the **Offline macOS desktop checks** workflow manually in GitHub Actions.
 
 ```sh
 ./scripts/test-desktop-ui.command
 ```
 
 The script builds a separate test app and uses a fresh offline Kubernetes fixture for each language. At 690 × 520 points it checks the empty and filtered list guides, clicks to expand the HTTP 503 diagnostic, verifies both recovery buttons remain visible, and clicks Retry. The fixture audit must show a new successful CRD read.
+
+The keyboard checks exercise Space, Shift–Space, Shift–Command–A and Escape in the batch table. A space typed into the filter must leave the marks unchanged. The test temporarily binds Control–K to Finder and checks that cancelling restores filter focus. It reopens Finder and searches for `api-02` across `ops` and `qa`. Return alone must keep Finder open. Down and Return must open the QA Pod by UID, preserve the workspace scope and focus the compact back button. Escape must return to the list.
 
 The same window opens the node label, namespace quota, and HPA policy forms through the workbench's edit requests. The test enters values in the native fields, verifies the server dry-run differences and footer bounds, and checks that Continue Editing preserves the draft. It cancels the label and quota previews, checks the below-usage quota warning and invalid HPA replica range, and confirms one HPA update in the offline fixture before reading it back.
 
@@ -17,6 +19,17 @@ The suite checks YAML selection, scroll position, and undo across preview. It op
 Also drag the divider in the conflict view and the YAML preview. Confirm both panes stay readable and the footer remains accessible. Try the same window resize with a ConfigMap YAML key and the full configuration editor.
 
 The test also switches between namespaces with the Helm browser open and verifies that saving a resource snapshot opens its YAML.
+
+## Menu bar health and alerts
+
+The native suite opens the status panel in each language. It checks the four QA Pods and one ready node, switches to Alerts and the single Ops Pod, and verifies that the node LIST count is unchanged. Opening Commands stops on-demand monitoring. The suite also enables background polling, closes the panel and checks for a fresh result before turning monitoring off. It never requests notification permission.
+
+For a separate manual check in an isolated test account, use a test environment and synthetic resource names.
+
+1. Check Health in both appearances. Inspect both charts at one and 24 hours and hover over observations. Verify that collection gaps remain blank. Check the command search, pinned actions, and return from a command result.
+2. Enable background monitoring and test notifications. Deny permission first and verify the settings guidance. Allow notifications in System Settings, send a test, and check that hidden previews omit resource names. Click the notification to open Alerts.
+3. Check an ongoing issue, timed mute, mute until recovery, and a confirmed recovery. Verify that an older notification cannot switch the selected context. Sleep and wake the Mac and confirm that the panel waits for fresh data.
+4. Disable history and confirm deletion, reopen the application, and verify that old samples and resolved alerts stay cleared. Restore the test account's notification settings.
 
 ## AI diagnosis
 
@@ -38,7 +51,7 @@ Use a development app with a separate bundle identifier. In its development entr
 
 1. Open the `desktopResourceFinderButton` toolbar control. Verify focus moves to `desktopResourceFinderName`.
 2. Enter `api-02`. Verify that `desktopResourceFinderResult-pods/qa/api-02` is selected ahead of `desktopResourceFinderResult-pods/qa/api-02-worker`. Press Return and expect the inspector to show `api-02` in `qa`. Reopen Finder and search `02-w` to verify partial matching opens `api-02-worker`.
-3. Open `desktopResourceFinderScope`, add `ops` with `desktopResourceFinderNamespace-ops`, and apply using `desktopResourceFinderApplyNamespaces`. Search exactly `api-02` and verify `desktopResourceFinderSameNameResults` reports two same-name resources. The selected result changes between `ops` and `qa` with the arrow keys. Press Return and verify the inspector displays the selected namespace and keeps the main workspace namespace until you choose Locate in Resource List.
+3. Open `desktopResourceFinderScope`, add `ops` with `desktopResourceFinderNamespace-ops`, and apply using `desktopResourceFinderApplyNamespaces`. Search exactly `api-02` and verify `desktopResourceFinderSameNameResults` reports two same-name resources. Press Return before choosing a row and confirm Finder asks for a choice. Use the arrow keys to choose between `ops` and `qa`. Press Return and verify the inspector displays the selected namespace and keeps the main workspace namespace until you choose Locate in Resource List.
 4. When the inspected result belongs to `ops` and the window remains in `qa`, verify `desktopInspectorLocateFoundResource` is available. Activate it and verify the main resource table selects the `ops` Pod. Reopen Finder and use `desktopResourceFinderHistory` to restore the previous search.
 
 With `api-02` open, the last matching `detail` record in the fixture's `gui-audit.jsonl` identifies the namespace and UID read by kubectl. QA and ops use `desktop-qa-Pod-api-02` and `desktop-ops-Pod-api-02`, respectively. The resource table independently supports non-contiguous matching. Set the list's search mode to Fuzzy and enter `a02` to find `api-02` and `api-02-worker`.

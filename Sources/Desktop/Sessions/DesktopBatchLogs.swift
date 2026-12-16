@@ -102,7 +102,7 @@ struct DesktopBatchArchiveBrowser: View {
     }
 
     private var hasDockedInspector: Bool {
-        workspace.isWorkspaceInspectorVisible && !workspace.compactResourceLayout
+        workspace.isWorkspaceInspectorVisible && !workspace.panes.compactResourceLayout
     }
 
     private var guidanceState: DesktopInspectorGuidanceState {

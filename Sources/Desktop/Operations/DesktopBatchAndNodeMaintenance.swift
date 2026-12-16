@@ -209,7 +209,7 @@ struct DesktopBatchSheet: View {
     }
 
     private var sameScope: Bool {
-        workspace.batchRequest?.id == request.id && workspace.namespace == request.namespace
+        workspace.dialogs.batchRequest?.id == request.id && workspace.namespace == request.namespace
             && workspace.matches(request.connection, workbench: workbench)
     }
 
@@ -374,7 +374,7 @@ struct DesktopNodeMaintenanceSheet: View {
 
     private func validate() throws {
         guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
-        guard workspace.nodeMaintenance?.id == request.id, workspace.matches(target.connection, workbench: workbench) else {
+        guard workspace.dialogs.nodeMaintenance?.id == request.id, workspace.matches(target.connection, workbench: workbench) else {
             throw ResourceMutationFailure.changedScope
         }
     }

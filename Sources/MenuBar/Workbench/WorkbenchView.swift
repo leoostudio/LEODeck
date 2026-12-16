@@ -12,6 +12,8 @@ struct WorkbenchView: View {
     let openToolsSettings: () -> Void
     let openMenuBarSettings: () -> Void
     let openEnvironmentSettings: () -> Void
+    let health: HealthMonitor
+    let openMonitoringSettings: () -> Void
     var openDesktop: (() -> Void)? = nil
     var openResource: ((MenuBarResourceRoute, KubernetesLookupScope) -> Void)? = nil
     var chooseMaintenanceTarget: ((MenuBarMaintenanceChoice) -> Void)? = nil
@@ -29,6 +31,7 @@ struct WorkbenchView: View {
     @State private var pendingNavigation: (() -> Void)?
     @State private var namespace = ""
     @State private var quickDraft: QuickActionLayout?
+    @State private var quickBaseline: QuickActionLayout?
     @State private var commandGroup = CommandGroup.kubernetes
     @State private var commandSearch = ""
     @FocusState private var searchFocused: Bool
@@ -122,7 +125,11 @@ struct WorkbenchView: View {
             quickDraft = nil
         }
         .onChange(of: model.panelVisible) { _, visible in
-            if !visible { quickDraft = nil; pendingNavigation = nil }
+            if !visible {
+                quickDraft = nil
+                pendingNavigation = nil
+                commandSearch = ""
+            }
         }
         .onChange(of: model.kubernetesLookupScope) {
             pendingNavigation = nil
@@ -145,9 +152,11 @@ struct WorkbenchView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     switch model.page {
-                    case .quick: quickPage
+                    case .health, .alerts: healthPage
                     case .environment: environmentPage
-                    case .commands: commandsPage
+                    case .commands:
+                        if let quickDraft { inlineQuickEditor(quickDraft) }
+                        else { commandsPage }
                     }
                     if let issue = model.storageIssue {
                         message(studioText("保存失败"), detail: issue, icon: "exclamationmark.triangle")
@@ -168,35 +177,54 @@ struct WorkbenchView: View {
                     .accessibilityHidden(true)
                 Text(verbatim: DeckBrand.name).font(.system(size: 17, weight: .semibold))
                 Spacer()
+                if model.panelVisible, let scope = model.kubernetesLookupScope {
+                    MenuBarMonitoringStatus(health: health, scope: scope, settings: openMonitoringSettings)
+                }
                 if model.refreshing {
                     ProgressView().controlSize(.small).frame(width: 30, height: 28)
                         .accessibilityLabel(studioText("正在重新检测"))
                 } else {
-                    iconButton("arrow.clockwise", label: studioText("重新检测本机环境")) {
-                        Task { await model.refresh() }
+                    iconButton("arrow.clockwise", label: studioText("刷新环境和健康状态")) {
+                        Task {
+                            let scope = model.kubernetesLookupScope
+                            await model.refresh()
+                            if model.kubernetesLookupScope == scope, health.scope == scope {
+                                health.refresh()
+                            }
+                        }
                     }
                 }
-                iconButton("gearshape", label: studioText("设置…"), action: openSettings)
+                iconButton("gearshape", label: studioText("监控与通知"), action: openMonitoringSettings)
                     .accessibilityIdentifier("quickOpenSettings")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.monitoringSettings) }
+                    #endif
             }
             HStack(spacing: 6) {
                 contextControl
                 namespaceControl
             }
-            scopeStatus
-            PanelTabs(items: [WorkbenchPage.quick, .commands], active: model.page,
-                      title: { $0 == .quick ? studioText("快捷") : studioText("命令") },
-                      icon: { $0 == .quick ? "bolt" : "terminal" }, prominent: false, select: selectPage)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(studioText("快操作导航"))
-                .accessibilityIdentifier("quickNavigation")
+            if model.kubernetesLookupScope == nil || model.activeAWSAuthentication != nil ||
+                model.isReadOnly(model.activeContext?.name) || model.namespaceDiagnosis == .authentication {
+                scopeStatus
+            }
+            if model.panelVisible {
+                MenuBarHealthTabs(health: health, scope: model.kubernetesLookupScope, page: model.page, select: selectPage)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(studioText("菜单栏导航"))
+                    .accessibilityIdentifier("quickNavigation")
+            }
         }
         .padding(.horizontal, 13)
         .padding(.top, 9).padding(.bottom, 8)
     }
 
     private var contextControl: some View {
-        NativeMenuButton(makeMenu: {
+        let current = model.activeContext
+        let appearance = current.map { model.preferences.contextAppearance(in: model.contextScope(for: $0)) }
+        let value = current.map { model.contextAlias(for: $0) ?? $0.label } ?? studioText("选择 Context")
+        return scopeControl("Context", value: value, appearance: appearance ?? .init(), defaultIcon: .server,
+                            id: "quickContext", help: current?.name) {
             let menu = NSMenu()
             menu.autoenablesItems = false
             menu.addItem(NativeMenuActionItem(studioText("跟随 kubeconfig"), checked: model.preferences.contextName == nil) {
@@ -209,30 +237,33 @@ struct WorkbenchView: View {
             for context in model.contexts {
                 let alias = model.contextAlias(for: context)
                 let title = alias.map { $0 == context.name ? $0 : $0 + " · " + context.name } ?? context.name
-                menu.addItem(NativeMenuActionItem(title, checked: model.activeContext == context && model.preferences.contextName != nil) {
+                let checked = model.activeContext == context && model.preferences.contextName != nil
+                let item = NativeMenuActionItem(title, checked: checked) {
                     guard context != model.activeContext || model.preferences.contextName == nil else { return }
                     requestNavigation {
                         model.selectContext(context)
                         namespace = ""
                     }
-                })
+                }
+                item.setScopeAppearance(model.preferences.contextAppearance(in: model.contextScope(for: context)), defaultIcon: .server)
+                menu.addItem(item)
             }
             menu.addItem(.separator())
             menu.addItem(NativeMenuActionItem(studioText("环境详情…")) { selectPage(.environment) })
             menu.addItem(NativeMenuActionItem(studioText("环境设置…"), perform: openEnvironmentSettings))
             menu.addItem(NativeMenuActionItem(studioText("集群连接…"), perform: openToolsSettings))
             return menu
-        }, accessibilityLabel: "Context", accessibilityIdentifier: "quickContext", help: model.activeContext?.name) {
-            scopeControlLabel("Context", value: contextTitle ?? studioText("选择 Context"), icon: "server.rack")
         }
-        .padding(.trailing, 8)
-        .background(palette.well, in: .rect(cornerRadius: 7))
     }
 
     private var namespaceControl: some View {
         let current = model.menuBarNamespacePresentation
         let value = current?.title ?? studioText("请先选择 Context")
-        return NativeMenuButton(makeMenu: {
+        let appearance = model.activeContext.map {
+            model.preferences.namespaceAppearance(for: current?.name, in: model.contextScope(for: $0))
+        }
+        return scopeControl("Namespace", value: value, appearance: appearance ?? .init(), defaultIcon: .grid,
+                            id: "quickNamespace", help: current?.help) {
             let menu = model.makeMenuBarNamespaceMenu { name in
                 guard name != model.activeNamespace else { return }
                 requestNavigation {
@@ -249,24 +280,33 @@ struct WorkbenchView: View {
                 namespaceFocused = true
             })
             return menu
-        }, accessibilityLabel: "Namespace", accessibilityIdentifier: "quickNamespace", help: current?.help) {
-            scopeControlLabel("Namespace", value: value, icon: "square.stack.3d.up")
         }
         .disabled(model.activeContext == nil)
-        .padding(.trailing, 8)
-        .background(palette.well, in: .rect(cornerRadius: 7))
     }
 
-    private func scopeControlLabel(_ title: String, value: String, icon: String) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: icon).foregroundStyle(muted).font(.system(size: 13))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.caption2).foregroundStyle(muted)
-                Text(value).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+    private func scopeControl(_ title: String, value: String, appearance: DesktopScopeAppearance,
+                              defaultIcon: DesktopScopeIcon, id: String, help: String?, makeMenu: @escaping () -> NSMenu) -> some View {
+        let tint = appearance.color?.foreground
+        let detail = appearance.color.map { (help ?? value) + "\n" + studioText("环境颜色：\($0.title)") } ?? help
+        let shape = RoundedRectangle(cornerRadius: 7)
+        return NativeMenuButton(makeMenu: makeMenu, accessibilityLabel: title, accessibilityIdentifier: id, help: detail) {
+            HStack(spacing: 7) {
+                Image(systemName: (appearance.icon ?? defaultIcon).rawValue)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(tint ?? muted).font(.system(size: 13))
+                Text(value).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(.leading, 8).frame(height: 36)
         }
-        .padding(.leading, 8).padding(.vertical, 5)
+        .padding(.trailing, 8)
+        .background {
+            shape.fill(palette.well)
+            if let tint {
+                shape.fill(tint.opacity(scheme == .dark ? 0.15 : 0.10))
+                shape.strokeBorder(tint.opacity(scheme == .dark ? 0.40 : 0.34))
+            }
+        }
     }
 
     private var scopeStatus: some View {
@@ -306,7 +346,12 @@ struct WorkbenchView: View {
 
     private func requestNavigation(_ action: @escaping () -> Void) {
         guard !configurationActivity.busy else { return }
-        if configurationActivity.hasChanges { pendingNavigation = action }
+        if configurationActivity.hasChanges || (quickDraft != nil && quickDraft != quickBaseline) {
+            pendingNavigation = {
+                quickDraft = nil
+                action()
+            }
+        }
         else { action() }
     }
 
@@ -319,15 +364,32 @@ struct WorkbenchView: View {
         }
     }
 
-    private var contextTitle: String? {
-        model.activeContext.map { model.contextAlias(for: $0) ?? $0.label }
-    }
-
-    @ViewBuilder private var quickPage: some View {
-        if let quickDraft {
-            inlineQuickEditor(quickDraft)
-        } else {
-            quickGrid
+    @ViewBuilder private var healthPage: some View {
+        if model.panelVisible {
+            if let scope = model.kubernetesLookupScope {
+                MenuBarHealthView(health: health, scope: scope, page: model.page, select: selectPage,
+                                  openSettings: openMonitoringSettings, openResource: openResource,
+                                  clusterEnabled: clusterRoutesAvailable, openLog: openDesktopLog) {
+                    let items = Array(model.quickActions.groups.flatMap(\.items).prefix(4))
+                    HStack {
+                        sectionTitle(studioText("常用操作"))
+                        Spacer()
+                        Button(studioText("全部命令")) { selectPage(.commands) }.buttonStyle(.link)
+                    }
+                    if !items.isEmpty {
+                        QuickActionGrid(layout: QuickActionLayout(columns: model.quickActions.columns,
+                            groups: [QuickActionGroup(items: items)]), showsGroupTitles: false, tile: actionTile)
+                    }
+                }
+                .id(scope)
+            } else if model.refreshing {
+                ProgressView().controlSize(.small)
+            } else {
+                environmentPage
+                if model.kubeconfigTrustRequest(for: model.activeContext?.name) == nil {
+                    Button(studioText("打开集群连接"), action: openToolsSettings).buttonStyle(.bordered)
+                }
+            }
         }
     }
 
@@ -338,19 +400,15 @@ struct WorkbenchView: View {
             HStack {
                 sectionTitle(studioText("固定操作"))
                 Spacer()
-                Button(studioText("编辑")) { quickDraft = model.quickActions }
-                    .buttonStyle(.link).accessibilityIdentifier("quickEditLayout")
+                Button(studioText("编辑")) {
+                    quickBaseline = model.quickActions
+                    quickDraft = model.quickActions
+                }
+                .buttonStyle(.link).accessibilityIdentifier("quickEditLayout")
             }
-            if groups.isEmpty {
-                Text(studioText("快操作首页还没有项目。"))
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            QuickActionGrid(layout: model.quickActions, showsGroupTitles: !usesDefaultHeading) { item in
-                actionTile(item)
-            }
-            if clusterRoutesAvailable {
-                commandSection(studioText("集群资源")) {
-                    ForEach(clusterResources) { kind in resourceTile(kind) }
+            if !groups.isEmpty {
+                QuickActionGrid(layout: model.quickActions, showsGroupTitles: !usesDefaultHeading) { item in
+                    actionTile(item)
                 }
             }
         }
@@ -360,6 +418,18 @@ struct WorkbenchView: View {
     private func inlineQuickEditor(_ layout: QuickActionLayout) -> some View {
         let pinned = Set(layout.groups.flatMap(\.items).map(\.action))
         return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                sectionTitle(studioText("固定操作"))
+                Spacer()
+                if let editQuickActions {
+                    Button(studioText("编辑完整布局…")) { requestNavigation(editQuickActions) }
+                        .buttonStyle(.link)
+                }
+            }
+            if quickBaseline != model.quickActions {
+                Text(studioText("布局已在其他位置更新。取消当前修改后可载入最新布局。"))
+                    .font(.caption).foregroundStyle(palette.warning)
+            }
             ForEach(layout.groups) { group in
                 sectionTitle(group.title)
                 ForEach(Array(group.items.enumerated()), id: \.element.id) { index, item in
@@ -448,8 +518,6 @@ struct WorkbenchView: View {
         }
     }
 
-    private var clusterResources: [DesktopResourceKind] { [.nodes, .namespaces, .events, .horizontalpodautoscalers] }
-
     private var clusterRoutesAvailable: Bool { openResource != nil && betaPreferences.enabled.contains(.cluster) }
 
     private func desktopRoute(for query: Query) -> MenuBarResourceRoute? {
@@ -527,9 +595,9 @@ struct WorkbenchView: View {
                     message(studioText("读取 kubeconfig"), detail: issue, icon: "exclamationmark.triangle")
                 } else if model.kubeconfigTrustRequest(for: model.activeContext?.name) != nil {
                     message(studioText("需要确认 kubeconfig 信任"),
-                            detail: studioText("在工具设置中核对配置来源，再允许此 Context 连接。"),
+                            detail: studioText("请在集群连接中核对配置来源和凭据命令，再允许连接。"),
                             icon: "exclamationmark.triangle")
-                    Button(studioText("打开工具设置"), action: openToolsSettings)
+                    Button(studioText("打开集群连接"), action: openToolsSettings)
                         .buttonStyle(.bordered).controlSize(.small)
                 } else if model.contexts.isEmpty && !model.refreshing {
                     Text(studioText("kubeconfig 中还没有 context。可在设置中指定配置文件。"))
@@ -568,8 +636,7 @@ struct WorkbenchView: View {
     private var categories: [QuickActionCategory] { [.resources, .troubleshooting, .maintenance, .local, .aws, .favorites] }
 
     private func categoryActions(_ category: QuickActionCategory) -> [QuickAction] {
-        let actions = category == .favorites ? model.preferences.favorites.map { QuickAction.favorite($0.id) } : category.builtIns
-        return actions.filter { $0 != .sessions }
+        category == .favorites ? model.preferences.favorites.map { QuickAction.favorite($0.id) } : category.builtIns
     }
 
     private var searchResults: [QuickAction] {
@@ -624,10 +691,13 @@ struct WorkbenchView: View {
                     .onAppear { searchFocused = true }
                     .onSubmit {
                         guard searching else { return }
-                        if let first = searchResults.first(where: shortcutAvailable) { openShortcut(.init(action: first)) }
+                        if let first = searchResults.first(where: shortcutAvailable) { runCommand(first) }
                         else if matchesNamespaces { openResourceKind(.namespaces) }
                     }
                     .accessibilityIdentifier("quickCommandSearch")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.commandSearch) }
+                    #endif
                 if searching {
                     Button { commandSearch = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(muted)
@@ -641,28 +711,24 @@ struct WorkbenchView: View {
                     Text(studioText("无匹配命令")).font(.caption).foregroundStyle(muted)
                 } else {
                     let count = results.count + (matchesNamespaces ? 1 : 0)
-                    commandSection(studioText("搜索结果") + " · " + count.formatted(), columns: count == 1 ? 1 : 2) {
-                        ForEach(results, id: \.self) { actionTile(.init(action: $0)) }
-                        if matchesNamespaces { resourceTile(.namespaces) }
-                    }
+                    sectionTitle(studioText("搜索结果") + " · " + count.formatted())
+                    commandRows(results, namespaces: matchesNamespaces)
                 }
             } else {
+                quickGrid
                 PanelTabs(items: CommandGroup.allCases, active: commandGroup, title: \.title, icon: nil, prominent: false) {
                     commandGroup = $0
                 }
                 switch commandGroup {
                 case .kubernetes:
                     ForEach([QuickActionCategory.resources, .troubleshooting, .maintenance]) { category in
-                        commandSection(category.title) {
-                            ForEach(categoryActions(category), id: \.self) { actionTile(.init(action: $0)) }
-                            if category == .resources, clusterRoutesAvailable { resourceTile(.namespaces) }
-                        }
+                        sectionTitle(category.title)
+                        commandRows(categoryActions(category), namespaces: category == .resources && clusterRoutesAvailable)
                     }
                 case .local:
                     ForEach([QuickActionCategory.local, .aws]) { category in
-                        commandSection(category.title) {
-                            ForEach(categoryActions(category), id: \.self) { actionTile(.init(action: $0)) }
-                        }
+                        sectionTitle(category.title)
+                        commandRows(categoryActions(category))
                     }
                 case .favorites:
                     HStack {
@@ -676,20 +742,67 @@ struct WorkbenchView: View {
                         Text(studioText("添加常用脚本或命令，随时复制到终端。"))
                             .font(.caption).foregroundStyle(muted)
                     } else {
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                            ForEach(categoryActions(.favorites), id: \.self) { actionTile(.init(action: $0)) }
-                        }
+                        commandRows(categoryActions(.favorites))
                     }
                 }
             }
         }
     }
 
-    private func commandSection<Content: View>(_ title: String, columns: Int = 2, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            sectionTitle(title)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: columns), spacing: 6, content: content)
+    private func pinnedItem(_ action: QuickAction) -> QuickActionItem? {
+        model.quickActions.groups.lazy.flatMap(\.items).first { $0.action == action }
+    }
+
+    private func runCommand(_ action: QuickAction) {
+        // Search, Return, the catalog and the pinned tile must use the same destination and parameters.
+        openShortcut(pinnedItem(action) ?? QuickActionItem(action: action))
+    }
+
+    private func togglePin(_ action: QuickAction) {
+        var layout = model.quickActions
+        if let existing = pinnedItem(action) {
+            for index in layout.groups.indices {
+                layout.groups[index].items.removeAll { $0.id == existing.id }
+            }
+        } else {
+            if layout.groups.isEmpty { layout.groups = [QuickActionGroup(defaultTitle: "排障")] }
+            layout.groups[0].items.append(QuickActionItem(action: action))
         }
+        _ = model.saveQuickActions(layout)
+    }
+
+    private func commandRows(_ actions: [QuickAction], namespaces: Bool = false) -> some View {
+        let pinned = Set(model.quickActions.groups.flatMap(\.items).map(\.action))
+        return LazyVStack(spacing: 0) {
+            ForEach(actions, id: \.self) { action in
+                let title = action.title(in: model)
+                let isPinned = pinned.contains(action)
+                let pinLabel = isPinned ? studioText("取消固定") : studioText("固定")
+                if action != actions.first { Divider().padding(.leading, 32) }
+                HStack(spacing: 4) {
+                    Button { runCommand(action) } label: {
+                        HStack {
+                            Image(systemName: action.decoration.icon).foregroundStyle(muted).frame(width: 16)
+                            Text(title).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.leading, 10).frame(height: 36).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PanelPressStyle())
+                    .disabled(!shortcutAvailable(action)).help(actionHelp(action))
+                    Button { togglePin(action) } label: {
+                        Image(systemName: isPinned ? "pin.fill" : "pin")
+                            .foregroundStyle(isPinned ? Color.accentColor : muted)
+                            .frame(width: 34, height: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PanelPressStyle()).accessibilityLabel(pinLabel + " " + title).help(pinLabel)
+                }
+            }
+            if namespaces { resourceTile(.namespaces) }
+        }
+        .font(.system(size: 12))
+        .background(palette.surface, in: .rect(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border).allowsHitTesting(false) }
     }
 
     @ViewBuilder
@@ -725,11 +838,12 @@ struct WorkbenchView: View {
                     .accessibilityIdentifier("quickOpenDesktop")
             }
             Spacer(minLength: 4)
-            if quickDraft != nil, model.page == .quick, model.output == nil, editor == nil {
+            if quickDraft != nil, model.page == .commands, model.output == nil, editor == nil {
                 Button(studioText("取消")) { quickDraft = nil }.buttonStyle(.borderless)
                 Button(studioText("应用")) {
-                    if let quickDraft, model.saveQuickActions(quickDraft) { self.quickDraft = nil }
+                    if let quickDraft, quickBaseline == model.quickActions, model.saveQuickActions(quickDraft) { self.quickDraft = nil }
                 }
+                .disabled(quickBaseline != model.quickActions || quickDraft == quickBaseline)
                 .buttonStyle(.borderedProminent).accessibilityIdentifier("quickInlineApply")
             } else if let openSessions {
                 let scope = model.kubernetesLookupScope
@@ -741,6 +855,9 @@ struct WorkbenchView: View {
                     .buttonStyle(.borderless).accessibilityIdentifier("quickOpenSessions")
             }
             Menu {
+                Button(studioText("设置…"), action: openSettings)
+                Button(studioText("监控与通知"), action: openMonitoringSettings)
+                Divider()
                 if let openCommandHistory { Button(studioText("命令记录"), action: openCommandHistory) }
                 if let editQuickActions { Button(studioText("编辑完整布局…"), action: editQuickActions) }
                 Button(studioText("状态栏显示字段…"), action: openMenuBarSettings)
@@ -866,25 +983,24 @@ extension WorkbenchModel {
         guard let context = activeContext, let current = menuBarNamespacePresentation else { return menu }
         menu.addNamespaceHeader(current)
         let scope = contextScope(for: context)
+        let aliases = namespaceDisplayNames(in: scope)
         let defaultName = menuBarDefaultNamespace
         let target = defaultName.flatMap { name in
-            let alias = preferences.namespaceAlias(for: name, in: scope)
-            return name == current.name ? nil : NamespacePresentation(name: name, alias: alias, source: nil).title
+            name == current.name ? nil : NamespacePresentation(name: name, alias: aliases[name], source: nil).title
         }
         let reset = NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
             select(nil)
         }
-        let defaultIcon = preferences.namespaceAppearance(for: defaultName, in: scope).icon
-        reset.setScopeAppearance(.init(icon: defaultIcon), defaultIcon: .grid)
+        reset.setScopeAppearance(preferences.namespaceAppearance(for: defaultName, in: scope), defaultIcon: .grid)
         menu.addItem(reset)
         menu.addItem(.separator())
         let choices = Set(namespaceChoices).union(preferences.styledNamespaceNames(in: scope))
         for name in choices.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
-            let item = NativeMenuActionItem(name, checked: current.name == name) {
+            let title = NamespacePresentation(name: name, alias: aliases[name], source: nil).title
+            let item = NativeMenuActionItem(title, checked: current.name == name) {
                 select(name)
             }
-            let icon = preferences.namespaceAppearance(for: name, in: scope).icon
-            item.setScopeAppearance(.init(icon: icon), defaultIcon: .grid)
+            item.setScopeAppearance(preferences.namespaceAppearance(for: name, in: scope), defaultIcon: .grid)
             menu.addItem(item)
         }
         return menu

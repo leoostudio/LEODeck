@@ -196,7 +196,7 @@ struct DesktopCustomResourceBrowser: View {
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            let drawerWidth = workspace.catalogInspectorCompactLayout && workspace.isCatalogInspectorVisible
+            let drawerWidth = workspace.panes.catalogInspectorCompactLayout && workspace.isCatalogInspectorVisible
                 ? DesktopCatalogInspectorLayout.drawerWidth(in: width) : 0
             let sidebarWidth: CGFloat = width >= 745 ? 198 : 175
             let inlineTypes = width >= DesktopCatalogInspectorLayout.browserMinimum && width - drawerWidth - sidebarWidth >= 250
@@ -660,7 +660,7 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     private var compactGuidance: DesktopInspectorGuidance? {
-        guard workspace.catalogInspectorCompactLayout, !workspace.isCatalogInspectorVisible,
+        guard workspace.panes.catalogInspectorCompactLayout, !workspace.isCatalogInspectorVisible,
               workspace.catalogInspection == nil else { return nil }
         switch inspectorGuide {
         case .catalog(let scope, .ready):

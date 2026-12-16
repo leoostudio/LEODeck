@@ -509,6 +509,7 @@ struct PanelTabs<Item: Identifiable & Equatable>: View {
     let title: (Item) -> String
     let icon: ((Item) -> String)?
     var prominent = true
+    var badge: ((Item) -> Int)? = nil
     let select: (Item) -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -527,6 +528,13 @@ struct PanelTabs<Item: Identifiable & Equatable>: View {
                     HStack(spacing: 6) {
                         if let icon { Image(systemName: icon(item)) }
                         Text(title(item))
+                        if let count = badge?(item), count > 0 {
+                            Text(count.formatted())
+                                .font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                                .foregroundStyle(.white).padding(.horizontal, 4)
+                                .frame(minWidth: 15, minHeight: 15)
+                                .background(.red, in: Capsule())
+                        }
                     }
                     .font(.system(size: prominent ? 12 : 11, weight: .medium))
                     .foregroundStyle(selected ? (prominent ? palette.filledText : palette.ink) : palette.muted)

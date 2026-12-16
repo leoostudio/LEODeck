@@ -36,6 +36,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var filePicker: NSSavePanel?
     private var statusItem: NSStatusItem?
     private var statusUpdates: AnyCancellable?
+    private var monitoring = Set<AnyCancellable>()
+    private var sleeping = false
     private var appearanceUpdates: AnyCancellable?
     private var sizeUpdates: AnyCancellable?
     private var languageUpdates: AnyCancellable?
@@ -65,6 +67,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .removeDuplicates()
             .sink { NSApp.appearance = $0.appearance }
         installMainMenu()
+        installMonitoring()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
         if let button = item.button {
@@ -91,6 +94,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 guard let self else { return }
                 self.presentSettings(.environment, environment: self.model.activeContext.map(self.model.contextScope(for:)))
             },
+            health: model.health,
+            openMonitoringSettings: { [weak self] in self?.presentSettings(.monitoring) },
             openDesktop: { [weak self] in _ = self?.openDesktopFromMenu() },
             openResource: { [weak self] route, scope in self?.openMenuBarResource(route, scope: scope) },
             chooseMaintenanceTarget: { [weak self] choice in self?.openMenuBarMaintenance(choice) },
@@ -156,13 +161,15 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let drafts = desktopWindows.count { $0.workspace.editorSession.hasDraft } + (menuEditor.hasDraft ? 1 : 0)
+        let drafts = desktopWindows.count { $0.workspace.dialogs.editorSession.hasDraft } + (menuEditor.hasDraft ? 1 : 0)
         guard StudioEditorSession.confirmDiscard(count: drafts, quitting: true) else { return .terminateCancel }
         let sessions = desktopWindows.flatMap { $0.workspace.runningTerminalTitles }
         return DesktopTerminalInteraction.confirmClose(sessions, quitting: true) ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        monitoring.removeAll()
+        model.health.shutdown()
         desktopWindows.forEach { $0.workspace.close() }
         maintenance.stopAll()
         model.removeKubeconfigSnapshots()
@@ -178,7 +185,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc func showSettings() { presentSettings() }
 
-    private func presentSettings(_ section: StudioSettingsSection? = nil, focusKubectlPath: Bool = false,
+    private func presentSettings(_ section: StudioSettingsSection? = nil, connectionFocus: ConnectionFocus? = nil,
                                  environment: DesktopContextKey? = nil, awsContext: String? = nil, focusMenuBar: Bool = false) {
         closePanel()
         if settingsWindow == nil {
@@ -197,7 +204,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         } else if let awsContext {
             settingsWindow.navigation.request(.aws(awsContext))
         } else if let section {
-            settingsWindow.navigation.request(.section(section, focusKubectl: focusKubectlPath))
+            settingsWindow.navigation.request(.section(section, focus: connectionFocus))
         }
         settingsWindow.updateLocalizedLabels()
         NSApp.activate()
@@ -250,10 +257,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             openQuickCommands: { [weak self] workspace in
                 self?.showQuickCommands(from: workspace)
             },
-            openToolsSettings: { [weak self] in
-                guard let self else { return }
-                self.presentSettings(.tools, focusKubectlPath: self.model.tools.kubectl == nil)
-            },
+            openToolsSettings: { [weak self] in self?.presentSettings(.tools, connectionFocus: $0) },
             openAISettings: { [weak self] in self?.presentSettings(.aiAssistant) },
             openAWSSettings: { [weak self] context in self?.presentSettings(.aws, awsContext: context) },
             openTerminalSettings: { [weak self] in self?.presentSettings(.terminal) },
@@ -265,6 +269,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         } else if let lastWindow, lastWindow.windowController is DesktopWindowController {
             controller.window?.cascadeTopLeft(from: NSPoint(x: lastWindow.frame.minX, y: lastWindow.frame.maxY))
         }
+        controller.workspace.healthFeed = model.health.feed
         desktopWindows.append(controller)
         showDesktop(controller)
         return controller
@@ -306,7 +311,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let connection = scope.connection
         let reference = DesktopResourceReference(kind: kind, name: resource.name, namespace: scope.namespace, uid: nil)
         let workspace = openDesktopFromMenu().workspace
-        workspace.maintenanceRequest = MaintenanceRequest(action: action, target: .init(connection: connection, resource: reference),
+        workspace.dialogs.maintenanceRequest = MaintenanceRequest(action: action, target: .init(connection: connection, resource: reference),
                                                            input: input,
                                                            workspaceNamespace: action == .forward ? .named(scope.namespace) : nil)
     }
@@ -322,13 +327,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
               let kind = choice.kinds.first, choice.action != nil else { return }
         let workspace = openDesktopFromMenu().workspace
         guard workspace.openMenuBarResources(.init(kind: kind), scope: choice.scope) else { return }
-        workspace.menuBarMaintenanceChoice = choice
+        workspace.dialogs.menuBarMaintenanceChoice = choice
     }
 
     private func showQuickCommands(from workspace: DesktopWorkspace) {
         guard workspace.shows(.tools) else { return }
         guard let connection = workspace.connection, workspace.matches(connection, workbench: model) else {
-            model.navigate(to: .quick)
+            model.navigate(to: .commands)
             showPanel()
             return
         }
@@ -381,7 +386,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if let window = activeDesktop?.window { alert.beginSheetModal(for: window) }
             return
         }
-        model.navigate(to: .quick)
+        model.navigate(to: .commands)
         showPanel()
     }
 
@@ -407,7 +412,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if panel.isVisible {
             closePanel()
         } else {
-            model.navigate(to: .quick)
+            model.navigate(to: .health)
             showPanel()
         }
     }
@@ -490,12 +495,85 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
+    private func installMonitoring() {
+        let health = model.health
+        health.notifications.openAlerts = { [weak self] identifier in
+            guard let self, !menuEditor.hasDraft, model.health.scope == model.kubernetesLookupScope,
+                  model.health.matchesNotification(identifier) else { return }
+            model.navigate(to: .alerts)
+            showPanel()
+        }
+        health.notifications.install()
+        // Observe only inputs affecting the active connection. Waiting for the run loop
+        // coalesces the preference, context and namespace changes made in a single selection.
+        Publishers.MergeMany([
+            model.$config.map { _ in () }.eraseToAnyPublisher(),
+            model.$preferences.map { _ in () }.eraseToAnyPublisher(),
+            model.$menuBarNamespaceSelection.map { _ in () }.eraseToAnyPublisher(),
+            model.$refreshing.map { _ in () }.eraseToAnyPublisher(),
+            model.$panelVisible.map { _ in () }.eraseToAnyPublisher(),
+            model.$page.map { _ in () }.eraseToAnyPublisher()
+        ]).debounce(for: .milliseconds(30), scheduler: RunLoop.main)
+            .sink { [weak self] in self?.syncMonitoring() }.store(in: &monitoring)
+        health.$badge.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            updateStatusItem(model.menuBarPresentation)
+        }.store(in: &monitoring)
+        let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.willSleepNotification).sink { [weak self] _ in
+            self?.sleeping = true
+            self?.syncMonitoring()
+        }.store(in: &monitoring)
+        center.publisher(for: NSWorkspace.didWakeNotification).sink { [weak self] _ in
+            guard let self else { return }
+            Task {
+                if self.model.health.settings.background || self.model.panelVisible { await self.model.refresh() }
+                self.sleeping = false
+                self.syncMonitoring()
+            }
+        }.store(in: &monitoring)
+    }
+
+    private func syncMonitoring() {
+        let visible = model.panelVisible && (model.page == .health || model.page == .alerts)
+        let changed = model.health.scope != model.kubernetesLookupScope
+        model.health.configure(scope: model.kubernetesLookupScope, visible: visible, sleeping: sleeping)
+        if changed { updateStatusItem(model.menuBarPresentation) }
+    }
+
     private func updateStatusItem(_ presentation: MenuBarPresentation) {
         guard let button = statusItem?.button else { return }
-        button.title = presentation.title
-        button.imagePosition = presentation.title.isEmpty ? .imageOnly : .imageLeft
-        button.toolTip = presentation.details
-        button.setAccessibilityLabel(presentation.details.replacingOccurrences(of: "\n", with: "，"))
+        if let color = presentation.markerColor {
+            let title = NSMutableAttributedString(string: "●", attributes: [
+                .font: NSFont.systemFont(ofSize: 10), .foregroundColor: color.tint, .baselineOffset: 1
+            ])
+            title.append(NSAttributedString(string: " " + presentation.title, attributes: [
+                .font: button.font ?? NSFont.menuBarFont(ofSize: 0)
+            ]))
+            button.attributedTitle = title
+        } else {
+            button.title = presentation.title
+        }
+        let badge = model.health.scope == model.kubernetesLookupScope ? model.health.badge : HealthMonitor.Badge()
+        var details = presentation.details
+        if badge.count > 0 || badge.incomplete {
+            let title = NSMutableAttributedString(attributedString: button.attributedTitle)
+            if badge.count > 0 {
+                title.append(NSAttributedString(string: "  ⚠ \(badge.count)", attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: badge.critical ? NSColor.systemRed : NSColor.systemOrange
+                ]))
+                details += "\n" + studioText("进行中告警 \(badge.count)")
+            }
+            if badge.incomplete {
+                title.append(NSAttributedString(string: "  ?"))
+                details += "\n" + studioText("监控数据不完整")
+            }
+            button.attributedTitle = title
+        }
+        button.imagePosition = button.title.isEmpty ? .imageOnly : .imageLeft
+        button.toolTip = details
+        button.setAccessibilityLabel(details.replacingOccurrences(of: "\n", with: "，"))
         if panel.isVisible {
             DispatchQueue.main.async { [weak self] in
                 if let self, self.panel.isVisible { self.positionPanel() }
@@ -617,7 +695,7 @@ extension LEOStudioDelegate: NSMenuItemValidation {
 
 @MainActor
 final class WorkbenchPanel: NSPanel {
-    private static let preferredSize = NSSize(width: 444, height: 546)
+    private static let preferredSize = NSSize(width: 450, height: 609)
     private static let expandedSize = NSSize(width: 656, height: 660)
 
     var onEscape: (() -> Void)?

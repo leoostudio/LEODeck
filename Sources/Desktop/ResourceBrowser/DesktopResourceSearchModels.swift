@@ -18,12 +18,14 @@ struct DesktopResourceSearch {
     let mode: DesktopSearchMode
     let inverted: Bool
     private let expression: NSRegularExpression?
+    private let fuzzyText: String
 
     init(_ text: String, mode: DesktopSearchMode, inverted: Bool) {
         self.text = text.trimmed
         self.mode = mode
         self.inverted = inverted
-        expression = mode == .regex && self.text.count <= 512 ? try? NSRegularExpression(pattern: self.text) : nil
+        fuzzyText = mode == .fuzzy ? self.text.lowercased() : ""
+        expression = mode == .regex && !self.text.isEmpty && self.text.count <= 512 ? try? NSRegularExpression(pattern: self.text) : nil
     }
 
     var isInvalid: Bool { !text.isEmpty && mode == .regex && expression == nil }
@@ -38,7 +40,7 @@ struct DesktopResourceSearch {
                 return expression?.firstMatch(in: field, range: NSRange(field.startIndex..., in: field)) != nil
             case .fuzzy:
                 var haystack = field.lowercased()[...]
-                for character in text.lowercased() {
+                for character in fuzzyText {
                     guard let index = haystack.firstIndex(of: character) else { return false }
                     haystack = haystack[haystack.index(after: index)...]
                 }
