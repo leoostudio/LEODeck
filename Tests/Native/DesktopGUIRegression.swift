@@ -5,8 +5,15 @@ import SwiftUI
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
+        case groupUsage(Int?), stopGroupUsage(UUID)
+        case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
         case finderDuplicates, compactBack
         case podMetric, nodeMetric, dashboardChart, commandSearch, monitoringSettings, monitoringPages
+        case dashboardRow(Int), dashboardActions, dashboardMute, dashboardEvents, dashboardLogs
+        case dashboardRecovery, dashboardUnavailable, dashboardDetails
+        case trendIncident, trendGroupFirst, incidentDetail
+        case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
+        case healthBack, healthTarget
         case aiComposer, aiEvidence, aiOverview, aiConversation
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
         case clusterQuotaTab, clusterQuotaEdit
@@ -66,6 +73,18 @@ enum DesktopGUIRegression {
             guard let controller, let window = controller.window else {
                 throw DesktopReadError("The app did not open a workbench window.")
             }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_GROUP_LOGS_ONLY"] == "1" {
+                try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
+                try await verifyGroupLogs(window: window, workspace: controller.workspace, fixture: model.files.directory)
+                NSApp.terminate(nil)
+                return
+            }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_HEALTH_ONLY"] == "1" {
+                try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
+                try await verifyMenuHealth(model)
+                NSApp.terminate(nil)
+                return
+            }
             if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_ONLY"] == "1" {
                 let workspace = controller.workspace
                 try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
@@ -97,6 +116,8 @@ enum DesktopGUIRegression {
         }
         model.selectContext(context)
         model.selectNamespace("qa")
+        // Exercise both menu appearances during the existing two language runs.
+        model.setTheme(StudioLanguage.preference.resolved() == .english ? .light : .dark)
         let health = model.health
         try require(!health.settings.background && !health.settings.notify, "Background requests must be opt-in.")
         delegate.togglePanel()
@@ -106,12 +127,24 @@ enum DesktopGUIRegression {
         guard let panel = NSApp.windows.first(where: { $0 is WorkbenchPanel && $0.isVisible }) else {
             throw DesktopReadError("The status panel is missing.")
         }
-        try await wait("health metric cards") { observations[.nodeMetric] != nil && observations[.podMetric] != nil }
-        try checkControls([.podMetric, .nodeMetric, .monitoringSettings], in: panel)
-        try clickButton(.podMetric, in: panel)
-        try await wait("Pod chart") { observations[.dashboardChart] != nil }
-        try checkControls([.dashboardChart], in: panel)
+        try await verifyHealthDashboard(model, in: panel)
         let nodeReads = try auditCount("list", resource: "nodes", in: model.files.directory)
+        let podReads = try auditCount("list", resource: "pods", in: model.files.directory)
+        let eventReads = try auditCount("list", resource: "events", in: model.files.directory)
+        try clickButton(.podMetric, in: panel)
+        try await wait("Pod chart with a recovered incident") {
+            observations[.dashboardChart] != nil && observations[.trendIncident]?.message != nil
+        }
+        try checkControls([.dashboardChart, .trendIncident, .healthCoverage], in: panel)
+        try require(health.recovered.contains { $0.id == observations[.trendIncident]?.message }, "Missing recovery behind the trend marker.")
+        try clickButton(.trendIncident, in: panel)
+        try await wait("open all incidents behind a merged marker") { observations[.trendGroupFirst]?.message != nil }
+        let selected = observations[.trendGroupFirst]?.message
+        try clickButton(.trendGroupFirst, in: panel)
+        try await wait("open the exact recovery selected from the chart") { observations[.incidentDetail]?.message == selected }
+        try require(try auditCount("list", resource: "pods", in: model.files.directory) == podReads
+                    && auditCount("list", resource: "events", in: model.files.directory) == eventReads,
+                    "Opening a trend or marker issued a Pod or event LIST.")
         model.navigate(to: .alerts)
         model.selectNamespace("ops")
         try await wait("alert scope") { health.scope?.namespace == "ops" && health.pods.total == 1 }
@@ -130,7 +163,10 @@ enum DesktopGUIRegression {
         delegate.togglePanel()
         try await wait("monitoring settings gear") { model.panelVisible && panel.isVisible && panel.isKeyWindow }
         try clickButton(.monitoringSettings, in: panel)
-        try await wait("monitoring settings") { observations[.monitoringPages]?.message == "background" && !model.panelVisible }
+        try await wait("monitoring settings") {
+            observations[.monitoringPages]?.message == "background" && !model.panelVisible
+                && NSApp.keyWindow?.windowController is StudioSettingsWindowController
+        }
         guard let settings = NSApp.keyWindow else { throw DesktopReadError("Missing settings window.") }
         try checkControls([.monitoringPages], in: settings)
         let picker = try bounds(of: .monitoringPages)
@@ -140,6 +176,253 @@ enum DesktopGUIRegression {
             try await wait("monitoring page " + name) { observations[.monitoringPages]?.message == name }
         }
         print("PASS menu dashboard, trend, alert namespace, shared nodes, commands, background monitoring and settings")
+        settings.close()
+        model.selectNamespace("qa")
+        try await verifyHealthHandoff(model, delegate: delegate, panel: panel)
+    }
+
+    private static func verifyHealthHandoff(_ model: WorkbenchModel, delegate: LEOStudioDelegate, panel: NSWindow) async throws {
+        let health = model.health
+        let directory = model.files.directory
+        for previous in [true, false] {
+            let name = previous ? "api-03" : "api-02-worker"
+            let uid = "desktop-qa-Pod-" + name
+            let target = DesktopResourceReference(kind: .pods, name: name, namespace: "qa", uid: uid)
+            let operation = previous ? "previous-log" : "pod-events"
+            let auditKey = previous ? "qa/pod/" + name + "/app" : uid
+            let reads = try auditCount(operation, resource: auditKey, in: directory)
+            delegate.togglePanel()
+            try await wait("fresh QA scope for triage") {
+                panel.isKeyWindow && model.panelVisible && health.pods.total == 4 && health.scope?.namespace == "qa"
+            }
+            let now = Date.now
+            var analysis = HealthAnalysis()
+            analysis.summary = .init(updatedAt: now, ready: 3, total: 4, failures: 1)
+            var alert = HealthAlert(id: uid, resource: target, reason: previous ? "CrashLoopBackOff" : "ImagePullBackOff",
+                                    severity: .failure, since: now.addingTimeInterval(-200), members: [target])
+            if previous { alert.logTargets[target] = .init(name: "app", hasPrevious: true) }
+            analysis.findings[uid] = .init(alert: alert, rule: previous ? .crash : .image)
+            health.accept(analysis, kind: .pods, at: now)
+            try await wait("triage target") { observations[.dashboardRow(0)]?.message == name }
+            let button: Element = previous ? .dashboardLogs : .dashboardEvents
+            observations[button] = nil
+            try clickButton(.dashboardRow(0), in: panel)
+            try await wait("suggested check") {
+                observations[button]?.message == (previous ? "previousLog" : "events")
+            }
+            try require(try auditCount(operation, resource: auditKey, in: directory) == reads,
+                        "The menu started a diagnosis before an explicit click.")
+            try clickButton(button, in: panel)
+            try await wait("explicit diagnostic request for " + auditKey) {
+                !model.panelVisible && (try? auditCount(operation, resource: auditKey, in: directory)) == reads + 1
+            }
+            try await wait("monitor suspended after handoff") { !health.pods.available }
+        }
+        print("PASS dashboard to previous logs for the chosen container and events for the exact Pod UID")
+    }
+
+    private static func verifyHealthDashboard(_ model: WorkbenchModel, in panel: NSWindow) async throws {
+        let health = model.health
+        try await wait("health metric cards") {
+            observations[.nodeMetric]?.message == "ready" && observations[.podMetric]?.message == "ready"
+        }
+        try checkControls([.podMetric, .nodeMetric, .monitoringSettings], in: panel)
+        let pods = try bounds(of: .podMetric)
+        let nodes = try bounds(of: .nodeMetric)
+        try require(abs(pods.minY - nodes.minY) < 2 && pods.maxX <= nodes.minX + 1 && abs(pods.width - nodes.width) < 2,
+                    "Pod and node metrics must occupy equal columns. Pods \(pods), nodes \(nodes).")
+
+        guard let scope = health.scope else { throw DesktopReadError("Missing dashboard scope.") }
+        func snapshot(_ kind: DesktopResourceKind) throws -> [DesktopResourceRow] {
+            let query = DesktopListRequest(connection: scope.connection, namespace: kind.inventoryNamespace(.named(scope.namespace)),
+                                           kind: kind, selector: "", owner: nil)
+            guard let rows = health.feed.latest(for: query, freshFor: .seconds(15))?.value else {
+                throw DesktopReadError("Missing fixture snapshot for \(kind).")
+            }
+            return rows
+        }
+        let qa = try snapshot(.pods)
+        let cluster = try snapshot(.nodes)
+        let fixture = model.files.directory
+        let podReads = try auditCount("list", resource: "pods", in: fixture)
+        let nodeReads = try auditCount("list", resource: "nodes", in: fixture)
+
+        // Age the observations, not the process. Use the real fixture identities so a
+        // later healthy snapshot can confirm recovery without a network request.
+        let now = Date.now
+        var failures = HealthAnalysis()
+        failures.summary = .init(updatedAt: now, total: qa.count, failures: qa.count)
+        for (index, row) in qa.enumerated() {
+            var alert = HealthAlert(id: row.id, resource: row.reference, reason: "CrashLoopBackOff", severity: .failure,
+                                    since: now.addingTimeInterval(-Double(90 - index)), members: [row.reference])
+            alert.logTargets[row.reference] = .init(name: "api", hasPrevious: true)
+            failures.findings[alert.id] = .init(alert: alert, rule: .crash)
+        }
+        health.accept(failures, kind: .pods, at: now)
+        let rows = (0..<4).map(Element.dashboardRow)
+        try await wait("four ordered dashboard issues") {
+            rows.compactMap { observations[$0]?.message } == health.alerts.map(\.displayName) && health.alerts.count == 4
+        }
+        try checkControls(rows, in: panel)
+        try verifyIncidentPositions(health.alerts, at: now)
+        let last = try bounds(of: .dashboardRow(3))
+        try require(last.maxY <= panel.frame.height - 32, "Fourth dashboard issue overlaps the footer: \(last).")
+
+        let first = qa[0].name
+        func openRow(_ index: Int) async throws {
+            let controls: [Element] = [.dashboardActions, .dashboardEvents, .dashboardLogs, .dashboardMute, .dashboardDetails]
+            for element in controls { observations[element] = nil }
+            try clickButton(.dashboardRow(index), in: panel)
+            var previous: CGRect?
+            try await wait("inline controls for \(first) at row \(index)") {
+                guard let actions = observations[.dashboardActions], actions.message == first,
+                      controls.allSatisfy({ observations[$0] != nil }) else { return false }
+                defer { previous = actions.frame }
+                return actions.frame.maxY <= panel.frame.height - 32 && actions.frame == previous
+            }
+            try checkControls(controls, in: panel)
+        }
+        try await openRow(0)
+        try require(observations[.dashboardLogs]?.message == "previousLog" && observations[.dashboardEvents]?.message == "events"
+                    && (try bounds(of: .dashboardLogs)).minX < (try bounds(of: .dashboardEvents)).minX,
+                    "A confirmed restart must prioritize previous logs before resource events.")
+        try clickButton(.dashboardMute, in: panel)
+        try await wait("muted issue moves below live alerts") {
+            health.muted.first?.resource.name == first && health.alerts.count == 3 && observations[.dashboardRow(3)]?.message == first
+        }
+        try await openRow(3)
+        try clickButton(.dashboardMute, in: panel)
+        try await wait("inline unmute") { health.muted.isEmpty && health.alerts.count == 4 }
+
+        func restore(_ kind: DesktopResourceKind, _ rows: [DesktopResourceRow]) {
+            let date = Date.now
+            health.accept(HealthAnalysis(rows: rows, kind: kind, date: date), kind: kind, at: date)
+        }
+        restore(.pods, qa)
+        try await wait("dashboard recovery") {
+            health.issues.isEmpty && health.recovered.count == 4 && observations[.dashboardRecovery] != nil
+        }
+        try checkControls([.dashboardRecovery], in: panel)
+        health.feed.receive?(scope.connection, .all, .nodes,
+                             .failure(DesktopWatchFailure.accessDenied(.forbidden, "fixture-only")), .now)
+        try await wait("node access failure with live Pod data") {
+            health.nodes.error != nil && observations[.nodeMetric]?.message == health.nodes.error
+                && observations[.podMetric]?.message == "ready"
+        }
+        try require(health.nodes.lastSuccessAt == nil, "Revoked access retained a node timestamp.")
+        let lastPodSample = health.pods.updatedAt
+        let offline = DesktopWatchFailure.disconnected("offline")
+        health.feed.receive?(scope.connection, .all, .nodes, .failure(offline), .now)
+        health.feed.receive?(scope.connection, .named(scope.namespace), .pods, .failure(offline), .now)
+        try await wait("unavailable dashboard") { observations[.dashboardUnavailable] != nil }
+        try checkControls([.dashboardUnavailable], in: panel)
+        try require(health.recovered.isEmpty, "Unavailable data exposed a recovery list.")
+        try require(health.pods.lastSuccessAt == lastPodSample && lastPodSample != nil && !health.pods.available,
+                    "Offline Pods must retain only their last confirmed timestamp.")
+        observations[.podMetric] = nil
+        restore(.pods, qa)
+        restore(.nodes, cluster)
+        try await wait("dashboard reconnected") {
+            observations[.podMetric]?.message == "ready" && observations[.nodeMetric]?.message == "ready"
+        }
+
+        // A rolling update can replace a Pod with an identically named instance.
+        // Never silently move the expanded actions to the replacement or a sibling.
+        var group = HealthAnalysis()
+        let members = qa.prefix(2).map(\.reference)
+        let alert = HealthAlert(id: "controller", resource: members[0], reason: "CrashLoopBackOff", severity: .failure,
+                                since: now.addingTimeInterval(-90), members: members, controllerName: "api-rs")
+        group.summary = .init(updatedAt: .now, total: 2, failures: 2)
+        group.findings[alert.id] = .init(alert: alert, rule: .crash)
+        health.accept(group, kind: .pods, at: .now)
+        try await wait("controller name") { observations[.dashboardRow(0)]?.message == "api-rs" }
+        try await openRow(0)
+        try require(observations[.dashboardLogs]?.message == "currentLog" && observations[.dashboardEvents]?.message == "events",
+                    "Do not offer previous logs without restart evidence.")
+        let replacement = DesktopResourceReference(kind: .pods, name: first, namespace: scope.namespace, uid: "new-uid")
+        let changed = HealthAlert(id: alert.id, resource: members[1], reason: alert.reason, severity: .failure,
+                                  since: .now, members: [members[1], replacement], controllerName: "api-rs")
+        group.findings[alert.id] = .init(alert: changed, rule: .crash)
+        group.summary.updatedAt = .now
+        health.accept(group, kind: .pods, at: .now)
+        try await wait("expanded actions require an explicit new selection") {
+            guard let actions = observations[.dashboardActions] else { return false }
+            return actions.message == nil
+        }
+        restore(.pods, qa)
+        try await wait("replaced group removed") {
+            observations[.dashboardRow(0)]?.message == health.recovered.first?.displayName && health.issues.isEmpty
+        }
+        try await verifyRelatedIssues(health, panel: panel, qa: qa, cluster: cluster)
+        try require(try auditCount("list", resource: "pods", in: fixture) == podReads
+                    && auditCount("list", resource: "nodes", in: fixture) == nodeReads,
+                    "Local dashboard interactions triggered a redundant LIST.")
+        print("PASS two health columns, four visible issues, first and last row actions, mute, recovery, partial access and Pod replacement without new LISTs")
+    }
+
+    private static func verifyRelatedIssues(_ health: HealthMonitor, panel: NSWindow, qa: [DesktopResourceRow],
+                                            cluster: [DesktopResourceRow]) async throws {
+        let now = Date.now
+        let node = cluster[0].reference
+        let replicas = qa.prefix(2).map(\.reference)
+        let group = HealthAlert(id: "api-controller", resource: replicas[0], reason: "CrashLoopBackOff", severity: .failure,
+                                since: now.addingTimeInterval(-680), members: replicas, controllerName: "api-rs")
+        let outage = HealthAlert(id: "node-offline", resource: node, reason: "NotReady", severity: .failure,
+                                 since: now.addingTimeInterval(-720), members: [node])
+        var pods = HealthAnalysis()
+        pods.summary = .init(updatedAt: now, ready: 2, total: 4, failures: 2)
+        pods.podsByNode[node.name] = qa.map(\.reference)
+        pods.findings[group.id] = .init(alert: group, rule: .crash)
+        var nodes = HealthAnalysis()
+        nodes.summary = .init(updatedAt: now, total: 1, failures: 1)
+        nodes.findings[outage.id] = .init(alert: outage, rule: .node)
+        health.accept(pods, kind: .pods, at: now)
+        health.accept(nodes, kind: .nodes, at: now)
+        try await wait("node correlation link") { observations[.healthRelations] != nil }
+        try clickButton(.healthRelations, in: panel)
+        let target = Element.relatedIssue(replicas[1].name)
+        try await wait("correlated replicas") { observations[target]?.message == group.id }
+        try require(observations[.relatedIssue(qa[2].name)] == nil, "Healthy Pod surfaced as a correlated failure.")
+        try clickButton(target, in: panel)
+        try await wait("inspect the second replica") {
+            observations[.healthTarget]?.message == replicas[1].uid && observations[.healthTimeline]?.message == "detected,triggered"
+        }
+        health.mute(group, until: now.addingTimeInterval(1800))
+        health.unmute(group)
+        try await wait("live silence history") { observations[.healthTimeline]?.message == "detected,triggered,muted,unmuted" }
+        let date = Date.now
+        health.accept(HealthAnalysis(rows: qa, kind: .pods, date: date), kind: .pods, at: date)
+        health.accept(HealthAnalysis(rows: cluster, kind: .nodes, date: date), kind: .nodes, at: date)
+        try await wait("follow the selected episode through recovery") {
+            observations[.healthTimeline]?.message == "detected,triggered,muted,unmuted,recovered"
+                && observations[.healthTarget]?.message == replicas[1].uid
+        }
+        try checkControls([.healthTimeline], in: panel)
+        try clickButton(.healthBack, in: panel)
+        try await wait("back to relations") { observations[.healthBack]?.message == studioText("节点关联分析") }
+        observations[.podMetric] = nil
+        try clickButton(.healthBack, in: panel)
+        try await wait("dashboard after recovery") { observations[.podMetric]?.message == "ready" }
+        print("PASS scope-safe correlated replicas, live mute timeline and recovery handoff")
+    }
+
+    private static func verifyIncidentPositions(_ alerts: [HealthAlert], at now: Date) throws {
+        let start = now.addingTimeInterval(-3600)
+        var early = alerts[0], middle = alerts[1], late = alerts[2], outside = alerts[3]
+        early.since = start
+        middle.since = start.addingTimeInterval(1800)
+        late.since = now
+        outside.since = start.addingTimeInterval(-1)
+        var recovered = alerts[3]
+        recovered.since = middle.since
+        recovered.recoveredAt = now
+        let events = TrendIncidentMarkers([late, recovered, outside, middle, early], start: start, end: now, width: 408)
+        try require(events.total == 4 && events.markers.map(\.x) == [4, 204, 404]
+                    && events.nearest(to: 207)?.alert.id == middle.id && events.nearest(to: 204)?.count == 2
+                    && events.nearest(to: 260) == nil, "Unexpected trend bounds, severity order or grouping.")
+        middle.since = now
+        try require(events.matching(middle) == nil, "Do not reuse selection for another occurrence.")
+        print("PASS trend boundaries, simultaneous incidents, nearest marker and recurrence isolation")
     }
 
     private static func verifyYAMLPreviewReturn() async throws {
@@ -499,6 +782,403 @@ enum DesktopGUIRegression {
         print("PASS Control-K, Finder keyboard disambiguation, scoped Pod identity and compact inspector return")
     }
 
+    private static func verifyGroupLogs(window: NSWindow, workspace: DesktopWorkspace, fixture: URL) async throws {
+        let flag = fixture.appendingPathComponent("group-logs")
+        try Data().write(to: flag)
+        defer {
+            try? FileManager.default.removeItem(at: flag)
+            for session in workspace.logs { workspace.closeLog(session) }
+            workspace.hideSessions()
+            workspace.closeRightPane()
+            workspace.setKind(.pods)
+            workspace.refresh()
+        }
+        workspace.hideSessions()
+        workspace.closeRightPane()
+        workspace.setKind(.pods)
+        workspace.resetListFilters()
+        workspace.groupPodsByWorkload = true
+        workspace.refresh()
+        window.makeFirstResponder(nil)
+        window.makeKeyAndOrderFront(nil)
+        let deployment = "desktop-qa-Deployment-api"
+        let revision = "desktop-qa-ReplicaSet-api-green"
+        let pod = "desktop-qa-Pod-api-01"
+
+        func cell(_ id: String, in view: NSView?) -> CGRect? {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if (view as? DesktopGroupLogTarget.Marker)?.target?.owner.uid == id
+                || (view as? DesktopResourceRowIdentity.Marker)?.rowID == id {
+                let frame = view.convert(view.bounds.intersection(view.visibleRect), to: nil)
+                return frame.isEmpty ? nil : frame
+            }
+            for child in view.subviews {
+                if let frame = cell(id, in: child) { return frame }
+            }
+            return nil
+        }
+        func visible(_ id: String) -> Bool { cell(id, in: window.contentView) != nil }
+        func press(_ id: String, double: Bool = false, arrow: Bool = false) async throws {
+            var previous: CGRect?
+            try await wait("stable log target " + id) {
+                let current = cell(id, in: window.contentView)
+                defer { previous = current }
+                return current != nil && current == previous && window.isKeyWindow
+            }
+            guard let bounds = previous else { throw DesktopReadError("Missing target " + id) }
+            // The Deployment cell also has an icon between disclosure and title.
+            let disclosureX = bounds.minX - (workspace.kind == .deployments ? 47 : 13)
+            let point = NSPoint(x: arrow ? disclosureX : bounds.midX, y: window.frame.height - bounds.midY)
+            try click(point, in: window)
+            if double { try click(point, in: window, count: 2) }
+        }
+        func active(_ id: String) -> Bool {
+            workspace.logs.contains { $0.id == workspace.activeLog && $0.target.uid == id } &&
+                workspace.sessionTab == .logs && workspace.panes.sessionsVisible
+        }
+        func pressShortcut(_ id: String) async throws {
+            let selection = workspace.selection
+            let existing = workspace.logs.contains { $0.target.uid == id }
+            let count = workspace.logs.count + (existing ? 0 : 1)
+            var previous: CGRect?
+            try await wait("stable shortcut target " + id) {
+                let current = cell(id, in: window.contentView)
+                defer { previous = current }
+                return current != nil && current == previous && window.isKeyWindow
+            }
+            guard let bounds = previous, let content = window.contentView,
+                  let marker = DesktopGroupLogTarget.marker(in: content, at: NSPoint(x: bounds.midX, y: bounds.midY)),
+                  marker.target?.owner.uid == id
+            else { throw DesktopReadError("No shortcut marker for " + id) }
+            // Post native window events without moving the user's pointer.
+            func hover(_ entering: Bool) async throws {
+                guard let event = NSEvent.mouseEvent(with: .mouseMoved,
+                    location: NSPoint(x: entering ? bounds.midX : bounds.minX - 4, y: bounds.midY), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+                else { throw DesktopReadError("No hover event") }
+                NSApp.postEvent(event, atStart: false)
+                try await wait("native mouse hover \(entering) on " + id) { marker.shortcut.isHidden != entering }
+            }
+            try await hover(false)
+            try await hover(true)
+            try await hover(false)
+            try await hover(true)
+            let icon = marker.shortcut.convert(marker.shortcut.bounds, to: nil)
+            try require(!marker.shortcut.isHidden && marker.shortcut.image != nil && !icon.isEmpty &&
+                        bounds.contains(icon) && cell(id, in: content) == bounds,
+                        "Hover moved the group label or clipped its shortcut.")
+            try click(NSPoint(x: icon.midX, y: window.frame.height - icon.midY), in: window)
+            try await wait("single-click group shortcut " + id) {
+                active(id) && workspace.logs.contains { $0.target.uid == id && $0.output.contains("desktop fixture ready") }
+            }
+            try require(workspace.selection == selection && workspace.logs.count == count && !workspace.isInspectorVisible,
+                        "A shortcut changed selection, opened the inspector or duplicated logs.")
+            workspace.hideSessions()
+        }
+
+        try await wait("Pod deployment ownership") { workspace.podReplicaSets.count == 2 && visible(deployment) }
+        workspace.selection = nil
+        try await press(deployment, double: true)
+        try await wait("collapsed group logs") {
+            active(deployment) && workspace.logs.first?.output.contains("desktop fixture ready") == true
+        }
+        try require(workspace.logs.count == 1 && !visible(revision) && workspace.selection == nil,
+                    "Opening the collapsed group changed the disclosure or selection.")
+        workspace.hideSessions()
+        try await pressShortcut(deployment)
+        try require(!visible(revision), "A shortcut expanded the collapsed group.")
+        try await press(deployment, arrow: true)
+        try await wait("arrow expands group") { visible(revision) }
+        try await press(deployment)
+        try await wait("single-click collapses group") { !visible(revision) }
+        try await press(deployment)
+        try await wait("single-click expands group") { visible(revision) }
+        try require(!workspace.panes.sessionsVisible, "A single click unexpectedly opened logs.")
+        try await press(revision, double: true)
+        try await wait("revision logs") { active(revision) && workspace.logs.count == 2 }
+        workspace.hideSessions()
+        try await pressShortcut(revision)
+        try require(!visible(pod), "A shortcut expanded the revision.")
+        try await press(revision)
+        try await wait("revision expands") { visible(pod) }
+        try await press(pod)
+        try await wait("single Pod opens inspector") { workspace.isInspectorVisible && workspace.selection == pod }
+        try require(!workspace.panes.sessionsVisible, "Single-clicking a Pod also opened logs.")
+        workspace.closeRightPane()
+        try await press(pod, double: true)
+        try await wait("existing single Pod double click") { active(pod) && workspace.logs.count == 3 }
+        workspace.hideSessions()
+        try await press(deployment, double: true)
+        try await wait("reuse expanded group") { active(deployment) }
+        func sourceLink(in view: NSView?) -> (NSTextView, Any, Int)? {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let scroll = view as? NSScrollView, scroll.identifier?.rawValue == "desktopLogConsole",
+               let text = scroll.documentView as? NSTextView, let storage = text.textStorage {
+                let index = (text.string as NSString).range(of: "api-01").location
+                if index != NSNotFound, let link = storage.attribute(.link, at: index, effectiveRange: nil) {
+                    return (text, link, index)
+                }
+            }
+            for child in view.subviews {
+                if let link = sourceLink(in: child) { return link }
+            }
+            return nil
+        }
+        try await wait("clickable group log source") { sourceLink(in: window.contentView) != nil }
+        guard let (text, link, index) = sourceLink(in: window.contentView) else {
+            throw DesktopReadError("Missing Pod link")
+        }
+        text.clicked(onLink: link, at: index)
+        try await wait("source link reuses Pod tab") { active(pod) && workspace.logs.count == 3 }
+        workspace.hideSessions()
+        try await wait("preserved disclosure and selection") { visible(pod) && workspace.selection == pod }
+
+        workspace.setKind(.deployments)
+        try await wait("Deployment with revisions") { workspace.replicasByDeployment.values.first?.count == 2 }
+        try await press(deployment, double: true)
+        try await wait("reuse group from Deployments") { active(deployment) }
+        try require(workspace.expandedDeployments.isEmpty && !workspace.isInspectorVisible,
+                    "Double-click opened an inspector or expanded the Deployment.")
+        workspace.hideSessions()
+        try await pressShortcut(deployment)
+        try require(workspace.expandedDeployments.isEmpty, "A shortcut expanded the Deployment.")
+        guard let parent = workspace.rows.first?.reference else { throw DesktopReadError("Missing Deployment") }
+        try await press(deployment, arrow: true)
+        try await wait("Deployment disclosure opens revisions") { workspace.expandedDeployments.contains(parent) }
+        try await press(revision, double: true)
+        try await wait("reuse revision from Deployments") { active(revision) }
+        try require(workspace.logs.count == 3 && workspace.expandedDeployments.contains(parent),
+                    "Opening a ReplicaSet duplicated sessions or collapsed the parent.")
+        workspace.hideSessions()
+        if let tab = workspace.logs.first(where: { $0.target.uid == revision }) { workspace.closeLog(tab) }
+        try await pressShortcut(revision)
+        try require(workspace.expandedDeployments.contains(parent), "A shortcut collapsed the Deployment.")
+        workspace.setBatchMode(true)
+        try await wait("batch mode disables shortcuts") { workspace.batchMode && !visible(deployment) }
+        workspace.setBatchMode(false)
+        print("PASS group hover shortcuts preserve disclosure, selection and log tabs on both pages")
+        try await press(deployment)
+        try await wait("Deployment single click") { workspace.isInspectorVisible && workspace.selection == deployment }
+        print("PASS native disclosures, Pod and group double clicks, compact inspector and cross-page log reuse")
+        workspace.closeRightPane()
+        workspace.openGroupLog(parent)
+        try await verifyLiveLogUsage(window: window, workspace: workspace, owner: parent, fixture: fixture)
+    }
+
+    private static func verifyLiveLogUsage(window: NSWindow, workspace: DesktopWorkspace,
+                                           owner: DesktopResourceReference, fixture: URL) async throws {
+        let badge = Element.groupUsage(workspace.groupWindowNumber)
+        guard let local = workspace.logs.first(where: { $0.groupOwners == [owner] }),
+              let menu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: {
+                  $0.indexOfItem(withTitle: studioText("新建工作台窗口")) >= 0
+              }) else { throw DesktopReadError("Missing group or new workbench command.") }
+        try await wait("zero usage with snapshots") { observations[badge]?.message == "0" }
+        try checkControls([badge], in: window)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: studioText("新建工作台窗口")))
+        try await wait("second desktop") { NSApp.keyWindow !== window && NSApp.keyWindow?.windowController is DesktopWindowController }
+        guard let second = NSApp.keyWindow, let peer = (second.windowController as? DesktopWindowController)?.workspace else {
+            throw DesktopReadError("Missing peer workbench.")
+        }
+        defer { second.close(); window.makeKeyAndOrderFront(nil) }
+        try await wait("second workspace connection") { peer.connection != nil }
+        peer.setKind(.deployments)
+        peer.setNamespace(.named("qa"))
+        try await wait("second Deployment inventory") { peer.rows.contains { $0.reference == owner } }
+        peer.openGroupLog(owner)
+        guard let remote = peer.logs.first(where: { $0.groupOwners == [owner] }) else {
+            throw DesktopReadError("Missing same-name group.")
+        }
+        remote.setGroupLive(true)
+        try await wait("three streams in another window") {
+            remote.groupSnapshot?.succeeded == 3 && observations[badge]?.message == "3"
+        }
+        peer.hideSessions()
+        local.setGroupLive(true)
+        window.makeKeyAndOrderFront(nil)
+        try await wait("same-name groups use six streams") {
+            window.isKeyWindow && local.groupSnapshot?.succeeded == 3 && observations[badge]?.message == "6"
+        }
+        try require(local.groupWindowNumber != nil && local.groupWindowNumber != remote.groupWindowNumber,
+                    "Workbenches sharing a context have identical log window labels.")
+        let oldOutput = remote.output
+        let oldSelection = workspace.selection
+        let stop = Element.stopGroupUsage(remote.id)
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        try clickButton(badge, in: window)
+        func popover() -> NSWindow? {
+            NSApp.windows.first { $0.isVisible && !before.contains(ObjectIdentifier($0)) && $0.frame.width >= 350 }
+        }
+        try await wait("global usage list in the narrow workbench") {
+            popover() != nil && observations[stop] != nil && observations[.stopGroupUsage(local.id)] != nil
+        }
+        guard let panel = popover() else { throw DesktopReadError("Missing live usage popover.") }
+        try checkControls([stop, .stopGroupUsage(local.id)], in: panel)
+        let firstStop = try bounds(of: stop)
+        try clickButton(stop, in: panel)
+        try click(NSPoint(x: firstStop.midX, y: firstStop.midY), in: panel, count: 2)
+        try await wait("stop only the background group") {
+            remote.state == .stopped && observations[badge]?.message == "3"
+        }
+        try require(local.running && workspace.activeLog == local.id && workspace.selection == oldSelection
+                    && !oldOutput.isEmpty && remote.output == oldOutput && peer.activeLog == remote.id
+                    && !peer.panes.sessionsVisible && peer.logs.count == 1,
+                    "Stopping a hidden session changed the active tab, selection, visibility or retained logs.")
+        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.2))
+        try require(local.running, "Double-clicking a stop button also stopped the row that moved into its place.")
+        try clickButton(.stopGroupUsage(local.id), in: panel)
+        try await wait("stop last group and update badge") { local.state == .stopped && observations[badge]?.message == "0" }
+        try require(!local.output.isEmpty && workspace.logs.count == 3, "Stopping removed the tab or log output.")
+        try clickButton(badge, in: window)
+        try await wait("dismiss usage popover") { !panel.isVisible }
+        print("PASS native cross-window live usage and targeted stop for identical hidden and active groups")
+
+        // Six local container streams and three remote ones leave no room for
+        // the two sources of the revision, even though one slot is still free.
+        guard let revision = workspace.logs.first(where: { $0.target.kind == .replicasets }) else {
+            throw DesktopReadError("Missing revision for the capacity warning.")
+        }
+        let sidecars = fixture.appendingPathComponent("log-sidecars")
+        try Data().write(to: sidecars)
+        defer { try? FileManager.default.removeItem(at: sidecars) }
+        local.setGroupAllContainers(true)
+        remote.start()
+        try await wait("nine live container streams") {
+            local.groupSnapshot?.succeeded == 6 && remote.groupSnapshot?.succeeded == 3
+                && observations[badge]?.message == "9"
+        }
+        remote.selectGroupPod("api-01")
+        remote.search = "fixture ready"
+        let remoteBuffer = remote.outputID
+        local.search = "desktop"
+        let localBuffer = local.outputID
+        let usage = DesktopGroupLogUsage.shared
+        let reservations = usage.entries
+        workspace.activeLog = revision.id
+        let previous = revision.output
+        revision.setGroupLive(true)
+        let manage = Element.manageGroupUsage(revision.id)
+        let retry = Element.retryGroupLive(revision.id)
+        try await wait("capacity warning with manage and retry controls") {
+            revision.groupSnapshot?.liveCapacityExceeded == true && observations[manage] != nil && observations[retry] != nil
+        }
+        try checkControls([manage, retry], in: window)
+        try require(!previous.isEmpty && revision.output == previous && !revision.groupLive, "Lost the fallback snapshot.")
+        func openUsage(from button: Element, lookingFor target: Element) async throws -> NSWindow {
+            observations[target] = nil
+            var last: CGRect?
+            try await wait("stable layout for \(button)") {
+                let frame = observations[button]?.frame
+                defer { last = frame }
+                return window.isKeyWindow && frame != nil && frame == last
+            }
+            let visible = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+            try clickButton(button, in: window)
+            func openedPanel() -> NSWindow? {
+                NSApp.windows.first { $0.isVisible && !visible.contains(ObjectIdentifier($0)) && $0.frame.width >= 350 }
+            }
+            do {
+                try await wait("usage panel from \(button)") { openedPanel() != nil && observations[target] != nil }
+            } catch {
+                throw DesktopReadError("Missing \(target) after \(button), frame \(String(describing: last)) → \(String(describing: observations[button]?.frame)), panel \(String(describing: openedPanel()?.frame)), item \(String(describing: observations[target]?.frame)), active \(workspace.activeLog == revision.id), used \(usage.used)")
+            }
+            guard let list = openedPanel() else { throw DesktopReadError("Usage panel dismissed early.") }
+            return list
+        }
+        let jumpLocal = Element.jumpGroupUsage(local.id)
+        let list = try await openUsage(from: manage, lookingFor: jumpLocal)
+        try clickButton(jumpLocal, in: list)
+        try await wait("same-window live jump") {
+            !list.isVisible && workspace.activeLog == local.id && workspace.isSessionContentVisible && window.isKeyWindow
+        }
+        try require(local.outputID == localBuffer && local.search == "desktop" && workspace.selection == oldSelection
+                    && usage.entries == reservations, "Jumping to a local group reconnected or reset it.")
+
+        peer.openCommandHistory()
+        second.miniaturize(nil)
+        try await wait("minimized target window") { second.isMiniaturized && window.isKeyWindow }
+        let jumpPeer = Element.jumpGroupUsage(remote.id)
+        let otherList = try await openUsage(from: badge, lookingFor: jumpPeer)
+        try clickButton(jumpPeer, in: otherList)
+        try await wait("jump restores minimized workbench and hidden log pane") {
+            !otherList.isVisible && second.isKeyWindow && !second.isMiniaturized && peer.isSessionContentVisible
+                && peer.sessionTab == .logs && peer.activeLog == remote.id
+        }
+        try await Task.sleep(for: .milliseconds(350))
+        try require(second.isKeyWindow && remote.outputID == remoteBuffer && remote.groupPod == "api-01"
+                    && remote.search == "fixture ready" && local.running && workspace.activeLog == local.id
+                    && usage.entries == reservations, "Remote jump lost focus or changed a running log.")
+        print("PASS native same-window and minimized cross-window jumps preserve live streams, filters and focus")
+
+        observations[manage] = nil
+        observations[retry] = nil
+        window.makeKeyAndOrderFront(nil)
+        workspace.activeLog = revision.id
+        try await wait("return to the blocked revision") {
+            window.isKeyWindow && workspace.isSessionContentVisible && observations[manage] != nil && observations[retry] != nil
+        }
+        let manageList = try await openUsage(from: manage, lookingFor: stop)
+        try clickButton(stop, in: manageList)
+        try await wait("release streams from warning") { remote.state == .stopped && usage.used == 6 }
+        try clickButton(badge, in: window)
+        try await wait("dismiss manager for retry") { !manageList.isVisible }
+        try clickButton(retry, in: window)
+        try await wait("retry the revision after freeing capacity") {
+            revision.groupLive && revision.groupSnapshot?.succeeded == 2 && revision.connectionIssue == nil && usage.used == 8
+        }
+        try require(workspace.activeLog == revision.id && local.running && local.outputID == localBuffer
+                    && workspace.logs.count == 3, "Managing quota moved the selection or restarted another group.")
+        print("PASS native capacity shortcut, targeted release and retry without leaving the blocked revision")
+
+        // A live group can keep one healthy stream while another group claims
+        // the slot released by a failed source. Only the failed source may retry.
+        let deny = fixture.appendingPathComponent("deny-log-api-01")
+        try Data().write(to: deny)
+        defer { try? FileManager.default.removeItem(at: deny) }
+        observations[manage] = nil
+        revision.start()
+        try await wait("partial live denial") {
+            revision.groupSnapshot?.succeeded == 1 && revision.groupSnapshot?.failures.count == 1 && usage.used == 7
+        }
+        try require(observations[manage] == nil, "A permission error should not offer quota management.")
+        try FileManager.default.removeItem(at: deny)
+        remote.start()
+        try await wait("another group uses the released slot") { remote.groupSnapshot?.succeeded == 3 && usage.used == 10 }
+        let partialBuffer = revision.outputID
+        revision.retryFailed()
+        try await wait("capacity shortcut on failed-source retry") {
+            revision.groupSnapshot?.retryCapacityExceeded == true && observations[manage] != nil
+        }
+        try require(revision.running && revision.diagnostics?.contains("Forbidden") == true,
+                    "Retry discarded the original source failure.")
+        let retryPanel = try await openUsage(from: manage, lookingFor: stop)
+        try clickButton(stop, in: retryPanel)
+        try await wait("release capacity for one source") { usage.used == 7 }
+        try clickButton(badge, in: window)
+        try await wait("close partial retry manager") { !retryPanel.isVisible }
+        revision.retryFailed()
+        try await wait("recover only the failed stream") {
+            revision.groupSnapshot?.succeeded == 2 && revision.connectionIssue == nil && usage.used == 8
+        }
+        try require(revision.outputID == partialBuffer && local.outputID == localBuffer,
+                    "Retrying one source reconnected an unaffected log.")
+        print("PASS native quota management on partial retry retains other streams and original errors")
+
+        guard let localEntry = usage.entries.first(where: { $0.sessionID == local.id }) else {
+            throw DesktopReadError("Missing live group for sheet protection.")
+        }
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 120),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        window.beginSheet(sheet, completionHandler: nil)
+        try await wait("modal workbench sheet") { window.attachedSheet === sheet }
+        let blocked = !DesktopWindowController.revealGroupLog(localEntry)
+        window.endSheet(sheet)
+        try await wait("dismiss workbench sheet") { window.attachedSheet == nil }
+        try require(blocked && workspace.activeLog == revision.id && local.running && usage.used == 8,
+                    "A jump interrupted an open dialog or changed its selected log.")
+        print("PASS native log jumps respect an open workbench sheet")
+    }
+
     private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
         try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
         let frame = window.frame
@@ -566,6 +1246,7 @@ enum DesktopGUIRegression {
 
         workspace.resetListFilters()
         try await verifyKeyboard(window: window, workspace: workspace, model: model)
+        try await verifyGroupLogs(window: window, workspace: workspace, fixture: model.files.directory)
 
         let fixture = model.files.directory
         let failureMarker = fixture.appendingPathComponent("crd-list-unavailable")
@@ -978,13 +1659,13 @@ enum DesktopGUIRegression {
         try click(NSPoint(x: frame.minX + 6, y: frame.midY), in: window)
     }
 
-    private static func click(_ point: NSPoint, in window: NSWindow) throws {
+    private static func click(_ point: NSPoint, in window: NSWindow, count: Int = 1) throws {
         // SwiftUI supplies a top-origin window position. AppKit mouse events use a bottom origin.
         let location = NSPoint(x: point.x, y: window.frame.height - point.y)
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
+                context: nil, eventNumber: 0, clickCount: count, pressure: type == .leftMouseDown ? 1 : 0) else {
                 throw DesktopReadError("Could not send a native mouse event.")
             }
             if window.sheetParent != nil {

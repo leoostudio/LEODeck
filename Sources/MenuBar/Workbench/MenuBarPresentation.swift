@@ -1,12 +1,52 @@
 import Foundation
 
+/// The first two checks fit on a dashboard row. Details expose all relevant checks.
+enum MenuHealthCheck: String, Hashable {
+    case events, resource, currentLog, previousLog
+
+    var title: String {
+        switch self {
+        case .events: studioText("查看事件")
+        case .resource: studioText("查看资源")
+        case .currentLog: studioText("查看日志")
+        case .previousLog: studioText("上次日志")
+        }
+    }
+
+    static func checks(for alert: HealthAlert, member: DesktopResourceReference) -> [Self] {
+        guard alert.recoveredAt == nil, member.uid?.isEmpty == false, alert.members.contains(member) else { return [] }
+        if member.kind == .nodes {
+            return alert.triage == .pressure ? [.resource, .events] : [.events, .resource]
+        }
+        guard member.kind == .pods else { return [] }
+        let previous = alert.logContainer(for: member, previous: true) != nil
+        if alert.isMemoryFailure(for: member) {
+            return previous ? [.resource, .previousLog, .events, .currentLog] : [.resource, .events, .currentLog]
+        }
+        switch alert.triage {
+        case .image, .scheduling: return [.events, .resource]
+        case .crash, .restarts:
+            if ["CreateContainerConfigError", "CreateContainerError", "RunContainerError"].contains(alert.reason) {
+                return [.events, .resource]
+            }
+            return previous ? [.previousLog, .events, .resource, .currentLog] : [.events, .currentLog, .resource]
+        case .readiness:
+            return alert.reason == "Unknown" ? [.resource, .events, .currentLog] : [.currentLog, .events, .resource]
+        default: return [.resource, .events, .currentLog]
+        }
+    }
+}
+
 struct MenuBarResourceRoute: Equatable {
     let kind: DesktopResourceKind
     var warningsOnly = false
 
     var selecting: DesktopResourceReference?
+    var showEvents = false
 
-    init(kind: DesktopResourceKind, warningsOnly: Bool = false, selecting: DesktopResourceReference? = nil) {
+    init(kind: DesktopResourceKind, warningsOnly: Bool = false, selecting: DesktopResourceReference? = nil,
+         showEvents: Bool = false) {
+        self.showEvents = showEvents
         self.selecting = selecting
         self.kind = kind
         self.warningsOnly = warningsOnly

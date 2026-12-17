@@ -9,6 +9,7 @@ enum WorkspaceP2Regression {
     }
 
     static func run(in root: URL) async throws {
+        try await verifyGroupLogs(in: root)
         if ProcessInfo.processInfo.environment["LEODECK_BENCHMARK_LISTS"] == "1" {
             try await benchmarkLists(in: root)
         }
@@ -82,19 +83,29 @@ enum WorkspaceP2Regression {
         print("PASS menu bar command search, Beta gating, warning handoff and scoped maintenance target validation")
 
         try fixture.writePulseNodes(["one", "two"].map { ["metadata": ["name": $0, "uid": $0]] })
-        desktop.setKind(.nodes)
+        let current = DesktopResourceReference(kind: .nodes, name: "one", namespace: "", uid: "one")
+        try check(!desktop.openMenuBarResources(.init(kind: .nodes, showEvents: true), scope: qa),
+                  "an event route must target an exact resource")
+        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: current, showEvents: true), scope: qa)
+                  && desktop.pendingSelectionTab == .events, "queue the inspector destination until the node inventory loads")
         let nodeRequest = try require(desktop.request, "cluster filter request")
         await desktop.load(nodeRequest, revision: desktop.revision)
+        try check(desktop.selection == "one" && desktop.inspectorTab == .events && desktop.pendingSelectionTab == nil,
+                  "open the chosen node's events after resolving its UID")
+        desktop.inspectorTab = .overview
         try check(Set(desktop.rows.map(\.id)) == ["one", "two"], "load both test nodes")
         let wrongScope = DesktopResourceReference(kind: .pods, name: "api", namespace: "ops", uid: "old")
         try check(!desktop.openMenuBarResources(.init(kind: .pods, selecting: wrongScope), scope: qa),
                   "reject health detail captured for a different namespace")
         let replaced = DesktopResourceReference(kind: .nodes, name: "one", namespace: "", uid: "old")
-        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: replaced), scope: qa)
-                  && desktop.selection == nil && desktop.navigationIssue != nil, "never select a replacement with the same name")
-        let current = DesktopResourceReference(kind: .nodes, name: "one", namespace: "", uid: "one")
+        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: replaced, showEvents: true), scope: qa)
+                  && desktop.selection == nil && desktop.navigationIssue != nil && desktop.pendingSelectionTab == nil
+                  && desktop.inspectorTab == .overview, "never select a replacement with the same name")
+        try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: current, showEvents: true), scope: qa)
+                  && desktop.inspectorTab == .events, "open events immediately when the matching inventory is ready")
         try check(desktop.openMenuBarResources(.init(kind: .nodes, selecting: current), scope: qa)
-                  && desktop.selection == "one" && desktop.navigationIssue == nil, "open current node by UID")
+                  && desktop.selection == "one" && desktop.navigationIssue == nil && desktop.inspectorTab == .overview,
+                  "open current node by UID and leave event mode")
         desktop.reconcileClusterSelection(["one"])
         try check(desktop.selection == "one", "preserve a matching Node")
         desktop.reconcileClusterSelection(["two"])
@@ -2177,6 +2188,281 @@ enum WorkspaceP2Regression {
         print("PASS Deployment workbench filtering, revision history, ownership and Pod drill-down")
     }
 
+    private static func verifyGroupLogs(in root: URL) async throws {
+        let f = try Fixture(in: root)
+        defer { f.close() }
+        let w = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: DesktopBetaPreferences(defaults: f.defaults))
+        defer { w.close() }
+        try await f.changeConnection(to: "group-logs", in: w)
+        w.setKind(.pods)
+        _ = w.setNamespace(.named("qa"))
+        func make(_ kind: String, _ name: String, _ parent: String? = nil, _ version: Int = 1) -> [String: Any] {
+            let isPod = kind == "Pod"
+            var meta: [String: Any] = ["name": name, "uid": name + "-uid", "namespace": "qa",
+                                        "annotations": ["deployment.kubernetes.io/revision": String(version)]]
+            if let parent {
+                meta["ownerReferences"] = [["apiVersion": "apps/v1", "kind": isPod ? "ReplicaSet" : "Deployment",
+                                            "controller": true, "name": parent, "uid": parent + "-uid"]]
+            }
+            return ["apiVersion": isPod ? "v1" : "apps/v1", "kind": kind, "metadata": meta,
+                    "spec": ["containers": [["name": "app"], ["name": "proxy"]]], "status": ["phase": "Running"]]
+        }
+        let blue = make("Pod", "group-blue", "rs-blue")
+        let green = make("Pod", "group-green", "rs-green")
+        let frontend = make("Deployment", "frontend")
+        try f.writeDeployments([frontend, make("Deployment", "backend")])
+        try f.writeReplicaSets([make("ReplicaSet", "rs-blue", "frontend", 7), make("ReplicaSet", "rs-green", "frontend", 8),
+                                make("ReplicaSet", "rs-other", "backend")])
+        try f.writePods([blue, green, make("Pod", "group-other", "rs-other"), make("Pod", "unowned")])
+        let request = try require(w.request, "Pod list")
+        await w.load(request, revision: w.revision)
+        await w.loadPodReplicaSets(request, revision: w.revision)
+        let owner = try require(DesktopResourceRow(kind: .deployments, object: frontend), "Deployment").reference
+        let denied = f.directory.appendingPathComponent("deny-green")
+        try Data().write(to: denied)
+        w.search = "group-blue"
+        w.selection = "group-blue-uid"
+        w.openGroupLog(owner)
+        let group = try require(w.logs.first, "group from filtered Pods")
+        try await MaintenanceSmoke.wait { !group.running }
+        try check(group.groupSnapshot?.podNames == ["group-blue", "group-green"] && group.groupSnapshot?.failures.count == 1
+                  && group.output.contains("group-blue/app") && !group.output.contains("group-other")
+                  && group.connectionIssue != nil && w.selection == "group-blue-uid",
+                  "resolve both revisions outside list filters, isolate partial failures and preserve selection")
+        try FileManager.default.removeItem(at: denied)
+        group.retryFailed()
+        try await MaintenanceSmoke.wait { group.groupSnapshot?.succeeded == 2 && !group.running }
+        try check(group.output.hasPrefix("[#8 group-green/app]") && group.output.components(separatedBy: "group-blue/app").count == 2
+                  && group.connectionIssue == nil && !group.displayedOutput.contains("2026-01-01T"),
+                  "retry failed sources only and merge by timestamp without breaking timestamp display")
+        group.selectGroupRevision("#7")
+        try check(group.output.contains("group-blue") && !group.output.contains("group-green"), "revision filter")
+        group.selectGroupPod("group-green")
+        group.search = "ERROR"
+        try check(group.groupRevision == nil && group.presentation.hits.count == 1 && !w.canStartLogDiagnosis(group),
+                  "group search and per-Pod filter stay independent of AI Pod targets")
+        w.openGroupLogPod("group-green", in: group)
+        try await MaintenanceSmoke.wait { w.logs.count == 2 }
+        let single = try require(w.logs.last, "single Pod tab")
+        try check(!single.isGroup && single.target.name == "group-green" && w.activeLog == single.id, "open single Pod")
+        w.setKind(.deployments)
+        w.resetListFilters()
+        await w.load(try require(w.request, "Deployment list"), revision: w.revision)
+        w.openGroupLog(owner)
+        try check(w.logs.count == 2 && w.activeLog == group.id && group.search == "ERROR"
+                  && group.groupPod == "group-green", "reuse group state across both lists")
+        group.selectGroupPod(nil)
+        group.setGroupAllContainers(true)
+        try await MaintenanceSmoke.wait { !group.running }
+        try check(group.groupSnapshot?.succeeded == 4 && group.output.contains("group-blue/proxy"), "all regular containers")
+        w.requestAllGroupLogs(in: "qa")
+        let review = try require(w.dialogs.groupLogs, "review multiple workloads")
+        w.search = "frontend"
+        w.confirmGroupLogs(review)
+        try check(w.logs.count == 2, "ignore stale confirmation after inventory changes")
+        w.search = ""
+        w.requestAllGroupLogs(in: "qa")
+        w.confirmGroupLogs(try require(w.dialogs.groupLogs, "review refreshed scope"))
+        let combined = try require(w.logs.last, "combined workloads")
+        try await MaintenanceSmoke.wait { !combined.running }
+        try check(combined.groupOwners.count == 2 && combined.groupSnapshot?.succeeded == 3
+                  && combined.output.contains("group-other/app"), "multiple deployments read only owned Pods")
+        let usage = DesktopGroupLogUsage.shared
+        combined.setGroupLive(true)
+        try await MaintenanceSmoke.wait { combined.groupSnapshot?.succeeded == 3 && usage.used == 3 }
+        try check(usage.entries.count == 1 && usage.entries.first?.sessionID == combined.id
+                  && usage.entries.first?.owners == ["backend", "frontend"] && usage.entries.first?.title == combined.groupTitle,
+                  "a combined tab has one live entry listing every workload")
+        let entry = try require(usage.entries.first, "combined live log entry")
+        combined.selectGroupPod("group-green")
+        combined.search = "earlier"
+        let buffer = combined.outputID
+        let selected = w.selection
+        w.activeLog = single.id
+        w.hideSessions()
+        w.openCommandHistory()
+        try check(w.revealGroupLog(entry) && w.activeLog == combined.id && w.isSessionContentVisible
+                  && w.sessionTab == .logs && w.selection == selected && w.logs.count == 3
+                  && combined.outputID == buffer && combined.search == "earlier" && combined.groupPod == "group-green"
+                  && usage.entries == [entry], "revealing a combined group preserves the running stream and its filters")
+        combined.start()
+        try await MaintenanceSmoke.wait { combined.groupSnapshot?.succeeded == 3 && usage.used == 3 }
+        let current = try require(usage.entries.first, "reconnected group")
+        w.activeLog = single.id
+        w.hideSessions()
+        try check(!w.revealGroupLog(entry) && current.id != entry.id && w.activeLog == single.id && !w.isConsoleVisible,
+                  "a stale jump cannot select a replacement run or open the bottom pane")
+        let list = DesktopInventoryAccess.Scope.list(.deployments, namespace: .named("qa"))
+        w.rejectInventory(list, denial: .forbidden, issue: "test")
+        try check(!combined.isInScope && group.isInScope && usage.used == 0 && !w.revealGroupLog(current)
+                  && w.activeLog == single.id && !w.isConsoleVisible,
+                  "revoking list access stops the combined live entry and leaves other groups in scope")
+        print("PASS group jump preserves filters, console state and stream identity, rejecting replaced or revoked runs")
+        w.confirmInventoryAccess(list)
+        w.closeLog(combined)
+        try check(w.logs.count == 2 && w.logs.contains(where: { $0 === single }), "closing a group keeps Pod tabs")
+        let workers = (0..<9).map { make("Pod", "group-budget-\($0)", $0 < 5 ? "rs-blue" : "rs-other") }
+        try f.writePods(workers + [green])
+        try await verifyGroupLogLimits(f, single: single)
+        try f.writePods((0..<11).map { make("Pod", "group-\($0)", "rs-green") })
+        group.setGroupLive(true)
+        try await MaintenanceSmoke.wait { !group.running }
+        try check(group.groupSnapshot?.issue?.contains("10") == true, "excessive live fan-out is rejected explicitly")
+        try f.writePods([blue, green])
+        group.start()
+        try await MaintenanceSmoke.wait { group.groupSnapshot?.succeeded == 4 }
+        group.selectGroupPod("group-green")
+        var replaced = green
+        var metadata = try require(green["metadata"] as? [String: Any], "original Pod identity")
+        metadata["uid"] = "replacement-uid"
+        replaced["metadata"] = metadata
+        try Data().write(to: f.directory.appendingPathComponent("replaced-green"))
+        try f.writePods([blue, replaced])
+        let deadline = ContinuousClock.now + .seconds(25)
+        while !group.output.contains("new instance"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try check(group.truncated && group.output.contains("new instance") && !group.output.contains("earlier")
+                  && group.groupSnapshot?.pods.first(where: { $0.name == "group-green" })?.uid == "replacement-uid",
+                  "a replacement Pod cannot inherit the previous Pod's output under the same name")
+        group.selectGroupPod(nil)
+        try check(group.output.contains("group-blue/app"), "same-name replacement retains unrelated logs")
+        _ = w.setNamespace(.named("ops"))
+        try check(!group.isInScope && !group.running && group.state == .scopeChanged, "stop on namespace change")
+        w.closeLog(group)
+        try check(w.logs.count == 1 && w.logs.first === single, "single Pod log survives group close")
+        print("PASS grouped snapshots, partial retry, revisions, source filters, tab reuse, live limits and cancellation")
+    }
+
+    private static func verifyGroupLogLimits(_ fixture: Fixture, single: DesktopLogSession) async throws {
+        let usage = DesktopGroupLogUsage.shared
+        func session(_ kind: DesktopResourceKind, _ name: String, window: Int = 1) -> DesktopLogSession {
+            let target = DesktopResourceReference(kind: kind, name: name, namespace: "qa", uid: name + "-uid")
+            return DesktopLogSession(connection: single.connection, target: target, containers: [], container: nil,
+                                     previous: false, groupOwners: [target], groupWindowNumber: window)
+        }
+        let five = session(.replicasets, "rs-blue")
+        let four = session(.deployments, "backend")
+        let one = session(.replicasets, "rs-green")
+        let six = session(.deployments, "frontend")
+        defer { for log in [five, four, one, six] { log.stop() } }
+        let gates = (0..<5).map { "group-budget-\($0)" }
+        for gate in gates { try fixture.delay(gate) }
+        five.start()
+        for gate in gates { try await fixture.waitForGate(gate) }
+        four.start()
+        one.start()
+        try await MaintenanceSmoke.wait {
+            four.groupSnapshot?.waitingForSnapshot == true && one.groupSnapshot?.waitingForSnapshot == true
+        }
+        try check(four.running && four.connectionIssue == nil && four.output.isEmpty,
+                  "queued snapshots are pending, not failed or partially displayed")
+        try check(usage.entries.isEmpty && usage.used == 0, "snapshots and individual Pod logs never consume live quota")
+        four.stop()
+        for gate in gates { try fixture.release(gate) }
+        try await MaintenanceSmoke.wait { !five.running && !one.running }
+        let audit = try String(contentsOf: fixture.directory.appendingPathComponent("snapshot-budget"), encoding: .utf8)
+        try check(five.groupSnapshot?.succeeded == 5 && one.groupSnapshot?.succeeded == 1
+                  && four.state == .stopped && audit.split(separator: "\n").count == 5,
+                  "five shared snapshot slots, queue resumes and cancelled work never reads a log")
+        let previous = one.output
+        six.setGroupLive(true)
+        four.setGroupLive(true)
+        try await MaintenanceSmoke.wait { six.groupSnapshot?.succeeded == 6 && four.groupSnapshot?.succeeded == 4 }
+        let oldFour = try require(usage.entries.first { $0.sessionID == four.id }, "live usage for backend")
+        try check(usage.used == 10 && usage.entries.count == 2 && oldFour.count == 4 && oldFour.windowNumber == 1
+                  && oldFour.owners == ["backend"] && oldFour.context == single.connection.context.name
+                  && oldFour.namespace == "qa", "live totals and scope metadata must match actual reservations")
+        one.setGroupLive(true)
+        try await MaintenanceSmoke.wait { !one.running }
+        try check(one.groupSnapshot?.liveCapacityExceeded == true && one.groupSnapshot?.supportsLive == true
+                  && one.connectionIssue?.severity == .attention && !one.groupLive && one.output == previous
+                  && six.running && four.running, "6 + 4 streams preserve the last snapshot on a rejected live switch")
+        five.setGroupLive(true)
+        try await MaintenanceSmoke.wait { !five.running }
+        try check(five.groupSnapshot?.liveCapacityExceeded == true, "reject a whole group while full")
+        five.start()
+        single.start()
+        try await MaintenanceSmoke.wait {
+            five.groupSnapshot?.succeeded == 5 && !five.running && five.connectionIssue == nil && single.state == .following
+        }
+        let refreshed = try String(contentsOf: fixture.directory.appendingPathComponent("snapshot-budget"), encoding: .utf8)
+        try check(refreshed.split(separator: "\n").count == 10 && usage.entries.count == 2 && usage.used == 10,
+                  "rejected live starts, individual Pod logs and snapshots have no live reservation")
+        four.change(range: .fiveMinutes)
+        try await MaintenanceSmoke.wait { four.groupSnapshot?.succeeded == 4 }
+        usage.stop(oldFour)
+        try check(usage.used == 10 && four.running && !usage.entries.contains(where: { $0.id == oldFour.id }),
+                  "a stale stop action cannot interrupt a restarted session")
+        let events = try String(contentsOf: fixture.directory.appendingPathComponent("live-budget"), encoding: .utf8)
+        var active = 0
+        for event in events.split(separator: "\n") {
+            active += event == "+" ? 1 : -1
+            // The sixth frontend stream is group-green, outside this audit.
+            try check(active <= 9, "new streams must wait for previous kubectl processes to exit")
+        }
+        try check(active == 9, "range change resumes all active streams")
+        four.setInScope(false)
+        try await MaintenanceSmoke.wait { usage.used == 6 && usage.entries.map(\.sessionID) == [six.id] }
+        five.setGroupLive(true)
+        try await MaintenanceSmoke.wait { !five.running }
+        try check(five.groupSnapshot?.liveCapacityExceeded == true && six.running,
+                  "four available slots cannot admit five streams")
+        one.setGroupLive(true)
+        try await MaintenanceSmoke.wait { one.groupSnapshot?.succeeded == 1 && one.running }
+        let savedOutput = six.output
+        usage.stop(try require(usage.entries.first { $0.sessionID == six.id }, "live usage for frontend"))
+        try check(six.state == .stopped && !savedOutput.isEmpty && six.output == savedOutput && one.running,
+                  "stop retains the old logs and only stops the selected live session")
+        five.setGroupLive(true)
+        try await MaintenanceSmoke.wait { five.groupSnapshot?.succeeded == 5 && five.running }
+        try check(one.running && single.running && five.connectionIssue == nil,
+                  "stopping a group frees capacity for manual retry without affecting other sessions")
+        five.stop()
+        one.stop()
+        let denied = fixture.directory.appendingPathComponent("deny-green")
+        try Data().write(to: denied)
+        six.start()
+        try await MaintenanceSmoke.wait {
+            six.groupSnapshot?.succeeded == 5 && six.groupSnapshot?.failures.count == 1
+        }
+        try check(usage.entries.count == 1 && usage.used == 5, "a denied source releases only its own quota")
+        five.start()
+        try await MaintenanceSmoke.wait { five.groupSnapshot?.succeeded == 5 }
+        six.retryFailed()
+        try await MaintenanceSmoke.wait { six.groupSnapshot?.retryCapacityExceeded == true }
+        try check(six.running && six.groupSnapshot?.succeeded == 5 && six.diagnostics?.contains("Forbidden") == true,
+                  "capacity denial keeps healthy streams and original per-source errors")
+        five.stop()
+        try FileManager.default.removeItem(at: denied)
+        six.retryFailed()
+        try await MaintenanceSmoke.wait { six.groupSnapshot?.succeeded == 6 && six.connectionIssue == nil }
+        try check(usage.used == 6 && usage.entries.first?.count == 6, "successful retries restore the live usage count")
+        six.stop()
+        try await MaintenanceSmoke.wait { usage.entries.isEmpty }
+        let quiet = session(.replicasets, "rs-green", window: 2)
+        defer { quiet.stop() }
+        try fixture.delay("quiet-live")
+        quiet.setGroupLive(true)
+        try await fixture.waitForGate("quiet-live")
+        try await MaintenanceSmoke.wait { usage.used == 1 }
+        try check(quiet.output.isEmpty && usage.entries.first?.sessionID == quiet.id,
+                  "a quiet container counts as soon as its stream is reserved")
+        try fixture.release("quiet-live")
+        one.start()
+        try await MaintenanceSmoke.wait { usage.used == 2 && quiet.state == .following && one.state == .following }
+        let other = try require(usage.entries.first { $0.windowNumber == 2 }, "second window")
+        usage.stop(other)
+        usage.stop(other)
+        try await MaintenanceSmoke.wait { usage.used == 1 }
+        try check(usage.entries.map(\.sessionID) == [one.id] && one.running && quiet.state == .stopped,
+                  "repeat stops cannot affect identically named sessions in other windows")
+        one.stop()
+        try await MaintenanceSmoke.wait { usage.used == 0 && usage.entries.isEmpty }
+        print("PASS live usage, quiet streams, targeted stop, stale actions and same-name windows")
+        print("PASS cross-tab snapshot queuing, cancellation, live limits, snapshot fallback and quota recovery")
+    }
+
     private static func verifyPodPage(_ workspace: DesktopWorkspace, fixture: Fixture) async throws {
         var terminating = pod("terminating", uid: "terminating-id", version: "1", phase: "Running")
         var metadata = terminating["metadata"] as? [String: Any] ?? [:]
@@ -2853,6 +3139,43 @@ enum WorkspaceP2Regression {
                         read_pods ;;
                     pod/*|pods/*)
                         if [ "$command" = 'logs' ]; then
+                            case "$*" in
+                                pod/group-budget-*--follow=true*)
+                                    exec python3 -c '
+                import signal, sys, time
+                def record(event):
+                    with open(sys.argv[1], "a") as audit:
+                        print(event, file=audit)
+                def stop(*args):
+                    time.sleep(0.35)
+                    record("-")
+                    sys.exit(0)
+                signal.signal(signal.SIGTERM, stop)
+                record("+")
+                print("2026-01-01T12:00:00.9Z INFO running", flush=True)
+                time.sleep(30)
+                ' "${0%/*}/live-budget" ;;
+                                pod/group-budget-*)
+                                    printf '%s\n' "$1" >> "${0%/*}/snapshot-budget"
+                                    wait_for_gate "${1#*/}" ;;
+                            esac
+                            case "$1" in
+                                pod/group-green)
+                                    case "$*" in *--follow=true*) wait_for_gate quiet-live ;; esac
+                                    if [ -e "$(dirname "$0")/deny-green" ]; then
+                                        printf '%s\n' 'Forbidden: test failure' >&2; exit 1
+                                    fi
+                                    if [ -e "$(dirname "$0")/replaced-green" ]; then
+                                        printf '%s\n' '2026-01-01T12:00:01Z INFO new instance'
+                                    else
+                                        printf '%s\n' '2026-01-01T12:00:00.01Z ERROR earlier'
+                                    fi ;;
+                                pod/group-*) printf '%s\n' '2026-01-01T12:00:00.9Z INFO later' ;;
+                            esac
+                            case "$*" in
+                                pod/group-*--follow=true*) exec /bin/sleep 20 ;;
+                                pod/group-*) exit 0 ;;
+                            esac
                             if [ -f "${0%/*}/log-reconnect" ]; then
                                 boundary='2026-01-01T12:00:01.123456789Z fixture-boundary'
                                 case "$*" in
@@ -2884,6 +3207,8 @@ enum WorkspaceP2Regression {
                             fi
                             exec /bin/cat "${0%/*}/${1#*/}.json"
                         fi ;;
+                    deployment/*|deployments/*|deployments.apps/*)
+                        exec python3 -c 'import json,sys; print(json.dumps(next(x for x in json.load(open(sys.argv[1]))["items"] if x["metadata"]["name"]==sys.argv[2])))' "$(dirname "$0")/deployments.json" "$(basename "$1")" ;;
                     deployments)
                         wait_for_gate deployments
                         if [ -f "${0%/*}/deny-deployments" ]; then

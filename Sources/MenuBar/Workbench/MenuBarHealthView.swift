@@ -47,7 +47,7 @@ struct MenuBarMonitoringStatus: View {
     }
 }
 
-struct MenuBarHealthView<Shortcuts: View>: View {
+struct MenuBarHealthView: View {
     @ObservedObject var health: HealthMonitor
     let scope: KubernetesLookupScope
     let page: WorkbenchPage
@@ -56,7 +56,7 @@ struct MenuBarHealthView<Shortcuts: View>: View {
     let openResource: ((MenuBarResourceRoute, KubernetesLookupScope) -> Void)?
     let clusterEnabled: Bool
     let openLog: ((MenuDesktopLogSelection) -> Void)?
-    @ViewBuilder let shortcuts: () -> Shortcuts
+    let scroll: ScrollViewProxy
 
     private enum Filter: CaseIterable, Identifiable {
         case active, recovered, muted
@@ -70,16 +70,20 @@ struct MenuBarHealthView<Shortcuts: View>: View {
         }
     }
 
-    private struct AlertSelection {
+    private struct AlertSelection: Equatable {
         let id: String
         let since: Date
         let restored: Bool
+        var episodeID: String?
     }
 
     @State private var filter = Filter.active
     @State private var hours = 1
     @State private var trend: DesktopResourceKind?
+    @State private var incidentSpan: ClosedRange<Date>?
+    @State private var showingRelations = false
     @State private var issue: AlertSelection?
+    @State private var expanded: AlertSelection?
     @State private var member: DesktopResourceReference?
     @Environment(\.colorScheme) private var scheme
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
@@ -93,14 +97,29 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             if health.scope != scope {
                 ProgressView().controlSize(.small)
             } else if let issue {
-                if let alert = (issue.restored ? health.recovered : health.issues).first(where: { $0.id == issue.id && $0.since == issue.since }) {
+                if let alert = selectedIssue(issue) {
                     alertDetails(alert)
                 } else {
                     back(studioText("告警详情")) { self.issue = nil }
                     note("arrow.clockwise", studioText("资源状态已变化，请返回列表查看。"))
                 }
+            } else if showingRelations {
+                back(studioText("节点关联分析")) { showingRelations = false }
+                if health.correlatedNodes.isEmpty {
+                    note("arrow.clockwise", studioText("资源状态已变化，请返回列表查看。"))
+                } else {
+                    HealthNodeRelations(nodes: health.correlatedNodes, issues: health.issues) { alert, target in
+                        guard let current = health.issues.first(where: { $0.id == alert.id && $0.since == alert.since }),
+                              current.members.contains(target) else { return }
+                        inspect(current, selecting: target)
+                    }
+                }
             } else if let trend {
-                trendDetails(trend)
+                if let incidentSpan {
+                    incidents(in: incidentSpan, kind: trend)
+                } else {
+                    trendDetails(trend)
+                }
             } else if page == .alerts {
                 alertCenter
             } else {
@@ -115,52 +134,198 @@ struct MenuBarHealthView<Shortcuts: View>: View {
 
     private func summary(_ kind: DesktopResourceKind) -> HealthSummary { kind == .pods ? pods : nodes }
 
+    private func inspect(_ alert: HealthAlert, selecting target: DesktopResourceReference) {
+        guard health.scope == scope else { return }
+        member = target
+        issue = .init(id: alert.id, since: alert.since, restored: alert.recoveredAt != nil, episodeID: alert.episodeID)
+    }
+
+    private func selectedIssue(_ selection: AlertSelection) -> HealthAlert? {
+        let entries = selection.restored ? health.recovered : health.issues
+        if let current = entries.first(where: { $0.id == selection.id && $0.since == selection.since }) { return current }
+        // Follow an open incident into recovery without following a replacement or recurrence.
+        guard !selection.restored, let episode = selection.episodeID else { return nil }
+        return health.recovered.first { $0.archivedEpisodeID == episode && $0.since == selection.since }
+    }
+
     private func samples(_ kind: DesktopResourceKind) -> [HealthSample] {
         kind == .pods ? health.podHistory : health.nodeHistory
     }
 
     private var dashboard: some View {
-        let incomplete = !pods.available || !nodes.available || pods.unknown + nodes.unknown > 0
-        let count = health.issues.count
-        let podCount = health.issues.count { $0.resource.kind == .pods }
-        let title = if count > 0 { studioText("\(count) 组异常") }
-            else if incomplete { studioText("状态待确认") }
-            else if pods.total == 0 { studioText("没有活跃 Pod") }
-            else { studioText("Pod 与节点未发现异常") }
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Image(systemName: count > 0 ? "exclamationmark.triangle" : incomplete ? "questionmark.circle" : "checkmark.circle")
-                    .foregroundStyle(count > 0 ? Color.orange : incomplete ? palette.muted : palette.positive)
-                Text(title).font(.system(size: 13, weight: .semibold))
-                if count > 0 {
-                    Text(studioText("Pod \(podCount) · 节点 \(count - podCount)"))
-                        .font(.caption).foregroundStyle(palette.muted)
-                }
-                Spacer(minLength: 2)
-                rangeControl
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 4) {
+                MenuBarHealthHeadline(pods: pods, nodes: nodes, active: health.alerts.count,
+                                      critical: health.alerts.first?.severity == .failure,
+                                      watching: health.observing.count, muted: health.muted.count)
+                Spacer(minLength: 0)
+                if pods.available || nodes.available { rangeControl }
             }
-            .lineLimit(1)
-            PanelCard {
-                metric(.pods)
-                Divider()
-                metric(.nodes)
-            }
-            if count > 0 {
-                HStack {
-                    Text(studioText("优先关注")).fontWeight(.semibold)
-                    Spacer()
-                    Button(studioText("告警中心")) { select(.alerts) }.buttonStyle(.link)
-                }
+            .frame(minHeight: 23)
+            if let podError = pods.error, let nodeError = nodes.error {
                 PanelCard {
-                    ForEach(health.issues.prefix(3)) { entry in
-                        if entry.id != health.issues.first?.id { Divider() }
-                        alertRow(entry, compact: true)
+                    VStack(spacing: 10) {
+                        if podError == nodeError {
+                            note("exclamationmark.circle", podError)
+                        } else {
+                            fact("Pods", podError)
+                            fact(studioText("集群节点"), nodeError)
+                        }
+                        if let date = pods.lastSuccessAt { updateTime("Pods", at: date) }
+                        if let date = nodes.lastSuccessAt { updateTime(studioText("集群节点"), at: date) }
+                        Button(studioText("重试")) { health.refresh() }.buttonStyle(.bordered)
                     }
+                    .padding(12)
                 }
-            } else if pods.available || nodes.available {
-                shortcuts()
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.dashboardUnavailable) }
+                #endif
+            } else {
+                MenuBarHealthMetrics(health: health, hours: period) {
+                    expanded = nil
+                    trend = $0
+                }
+                if !health.issues.isEmpty {
+                    dashboardList(health.issues, title: studioText("异常明细"))
+                } else if !health.recovered.isEmpty {
+                    dashboardList(health.recovered, title: studioText("最近恢复"))
+                } else if pods.available || nodes.available {
+                    activity
+                }
             }
         }
+    }
+
+    private var activity: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(studioText("运行概况")).fontWeight(.semibold)
+            PanelCard {
+                if pods.available {
+                    fact(studioText("已完成 · 不计入就绪率"), pods.completed.formatted())
+                    fact(studioText("终止中"), pods.terminating.formatted())
+                }
+                if let updated = pods.updatedAt { updateTime("Pods", at: updated) }
+                if let updated = nodes.updatedAt { updateTime(studioText("集群节点"), at: updated) }
+            }
+        }
+    }
+
+    private func updateTime(_ name: String, at date: Date) -> some View {
+        HStack {
+            Text(studioText("\(name) 更新于")).foregroundStyle(palette.muted)
+            Spacer()
+            Text(date, style: .time).monospacedDigit()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func dashboardList(_ entries: [HealthAlert], title: String) -> some View {
+        let visible = entries.prefix(4)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title).font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                if entries.count > visible.count {
+                    Text(studioText("共 \(entries.count) 组")).foregroundStyle(palette.muted)
+                }
+                Spacer()
+                if !health.correlatedNodes.isEmpty {
+                    Button {
+                        expanded = nil
+                        showingRelations = true
+                    } label: {
+                        Label(studioText("节点关联"), systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(.link)
+                    .help(studioText("查看与异常节点相关的异常 Pod"))
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.healthRelations) }
+                    #endif
+                }
+                Button(studioText("告警中心")) { select(.alerts) }.buttonStyle(.link)
+            }
+            .lineLimit(1).minimumScaleFactor(0.84)
+            PanelCard {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, alert in
+                    if index > 0 { Divider().padding(.leading, 43) }
+                    dashboardRow(alert, index: index)
+                }
+            }
+        }
+    }
+
+    private func dashboardRow(_ alert: HealthAlert, index: Int) -> some View {
+        let selection = AlertSelection(id: alert.id, since: alert.since, restored: alert.recoveredAt != nil)
+        let open = expanded == selection
+        return VStack(spacing: 0) {
+            Button {
+                if selection.restored {
+                    inspect(alert, selecting: alert.resource)
+                }
+                else {
+                    expanded = open ? nil : selection
+                    member = open ? nil : alert.resource
+                }
+            } label: {
+                MenuBarHealthRow(alert: alert, expanded: open, podsAvailable: pods.available)
+            }
+            .buttonStyle(PanelPressStyle())
+            .accessibilityIdentifier("menuIssue-" + alert.resource.name)
+            .accessibilityAddTraits(open ? .isSelected : [])
+            .help(alert.displayName + " · " + alert.reason)
+            #if DESKTOP_GUI_REGRESSION
+            .background {
+                DesktopGUIRegression.probe(.dashboardRow(index), message: alert.displayName)
+                    .id(index)
+                if index == 0 && selection.restored { DesktopGUIRegression.probe(.dashboardRecovery) }
+            }
+            #endif
+            if open {
+                inlineActions(alert)
+                    .padding(.horizontal, 11).padding(.bottom, 10)
+                    .onAppear { scroll.scrollTo(selection.id) }
+            }
+        }
+        .background(open ? palette.reference.opacity(0.08) : .clear, in: .rect(cornerRadius: 9))
+        .id(selection.id)
+    }
+
+    private func inlineActions(_ alert: HealthAlert) -> some View {
+        let selected = member ?? alert.resource
+        let valid = alert.members.contains(selected)
+        return VStack(alignment: .leading, spacing: 7) {
+            if alert.members.count > 1 || !valid {
+                memberPicker(alert, resource: valid ? selected : nil)
+            }
+            HStack(spacing: 9) {
+                if valid {
+                    resourceActions(selected, in: alert, compact: true)
+                } else {
+                    Text(studioText("资源已变化")).foregroundStyle(palette.muted)
+                }
+                Button(alert.relatedPods.isEmpty ? studioText("详情") : studioText("关联 Pod")) {
+                    inspect(alert, selecting: selected)
+                }
+                    .buttonStyle(.link)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.dashboardDetails) }
+                    #endif
+                Spacer(minLength: 1)
+                Button(alert.mutedUntil == nil ? studioText("静音 30 分钟") : studioText("取消静音")) {
+                    guard health.scope == scope else { return }
+                    expanded = nil
+                    member = nil
+                    if alert.mutedUntil == nil { health.mute(alert, until: Date.now.addingTimeInterval(1800)) }
+                    else { health.unmute(alert) }
+                }
+                .buttonStyle(.borderless)
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.dashboardMute) }
+                #endif
+            }
+        }
+        #if DESKTOP_GUI_REGRESSION
+        .background { DesktopGUIRegression.probe(.dashboardActions, message: valid ? selected.name : nil) }
+        #endif
     }
 
     @ViewBuilder private var rangeControl: some View {
@@ -177,51 +342,6 @@ struct MenuBarHealthView<Shortcuts: View>: View {
         }
     }
 
-    @ViewBuilder private func metric(_ kind: DesktopResourceKind) -> some View {
-        let value = summary(kind)
-        if value.available {
-            Button { trend = kind } label: {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Image(systemName: kind.symbol).foregroundStyle(palette.reference)
-                                Text(kind == .pods ? "Pods" : studioText("集群节点")).fontWeight(.semibold)
-                                Text(kind == .pods ? scope.namespace : studioText("全集群"))
-                                    .font(.caption).foregroundStyle(palette.muted)
-                                    .lineLimit(1).truncationMode(.middle)
-                            }
-                            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                Text(value.ready.formatted()).font(.system(size: 25, weight: .semibold))
-                                Text("/ " + value.total.formatted()).font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(palette.muted)
-                                Text(studioText("就绪")).font(.caption).foregroundStyle(palette.muted)
-                            }
-                            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                        Spacer(minLength: 3)
-                        if health.settings.history {
-                            HealthTrendChart(samples: samples(kind), hours: period, tint: kind == .pods ? .green : .blue,
-                                             compact: true, gap: gap)
-                                .frame(width: 112)
-                        }
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.muted)
-                    }
-                    HealthDistribution(summary: value, nodes: kind == .nodes, coverage: pods.available)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PanelPressStyle())
-            .accessibilityIdentifier("menuTrend-" + kind.rawValue)
-            #if DESKTOP_GUI_REGRESSION
-            .background { DesktopGUIRegression.probe(kind == .pods ? .podMetric : .nodeMetric) }
-            #endif
-        } else {
-            unavailable(kind)
-        }
-    }
-
     private func unavailable(_ kind: DesktopResourceKind) -> some View {
         let summary = summary(kind)
         return HStack(spacing: 9) {
@@ -231,6 +351,7 @@ struct MenuBarHealthView<Shortcuts: View>: View {
                     Text(kind == .pods ? "Pods" : studioText("集群节点")).fontWeight(.medium)
                     Text(error).font(.caption).foregroundStyle(palette.muted).lineLimit(3)
                         .textSelection(.enabled).help(error)
+                        if let date = summary.lastSuccessAt { HealthLastSample(date: date) }
                 }
                 Spacer()
                 Button(studioText("重试")) { health.refresh(kind) }
@@ -241,6 +362,31 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             }
         }
         .padding(12)
+    }
+
+    private func inspectIncident(_ marker: TrendIncidentMarkers.Marker) {
+        let alert = marker.alert
+        guard health.scope == scope, trend == alert.resource.kind,
+              health.incidents(for: alert.resource.kind).contains(where: {
+                  $0.id == alert.id && $0.since == alert.since && $0.resource == alert.resource
+              }) else { return }
+        if marker.count > 1 {
+            incidentSpan = marker.span
+            return
+        }
+        inspect(alert, selecting: alert.resource)
+    }
+
+    private func incidents(in span: ClosedRange<Date>, kind: DesktopResourceKind) -> some View {
+        let entries = health.incidents(for: kind).filter { span.contains($0.since) }
+        return VStack(alignment: .leading, spacing: 9) {
+            back(studioText("同一时段的异常")) { incidentSpan = nil }
+            if entries.isEmpty {
+                note("arrow.clockwise", studioText("资源状态已变化，请返回列表查看。"))
+            } else {
+                alertList(entries)
+            }
+        }
     }
 
     private func trendDetails(_ kind: DesktopResourceKind) -> some View {
@@ -259,13 +405,16 @@ struct MenuBarHealthView<Shortcuts: View>: View {
                             Text(studioText("当前就绪")).fontWeight(.medium)
                             Text("\(value.ready) / \(value.total)").monospacedDigit()
                             Spacer()
-                            if let date = value.updatedAt { Text(date, style: .time).font(.caption) }
+                            if let date = value.updatedAt { HealthLastSample(date: date) }
                         }
                         if health.settings.history {
-                            HealthTrendChart(samples: samples(kind), hours: period, tint: isPod ? .green : .blue, gap: gap)
+                            HealthTrendChart(samples: samples(kind), hours: period,
+                                             tint: isPod ? palette.network : palette.reference, gap: gap,
+                                             incidents: health.incidents(for: kind), onSelect: inspectIncident)
                                 #if DESKTOP_GUI_REGRESSION
                                 .background { DesktopGUIRegression.probe(.dashboardChart) }
                                 #endif
+                            HealthCoverageLine(samples: samples(kind), hours: period, gap: gap)
                         } else {
                             Button(studioText("启用健康趋势…"), action: openSettings).buttonStyle(.link)
                         }
@@ -303,6 +452,9 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             }
             .buttonStyle(PanelPressStyle())
             .accessibilityLabel(studioText("返回"))
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.healthBack, message: title) }
+            #endif
             Text(title).font(.system(size: 13, weight: .semibold))
             Spacer()
         }
@@ -327,14 +479,13 @@ struct MenuBarHealthView<Shortcuts: View>: View {
         switch filter {
         case .active: health.alerts
         case .recovered: health.recovered
-        case .muted: health.issues.filter { $0.mutedUntil != nil }
+        case .muted: health.muted
         }
     }
 
     private var alertCenter: some View {
         let rows = entries(filter)
-        let activeIDs = Set(health.alerts.map(\.id))
-        let pending = filter == .active ? health.issues.filter { $0.mutedUntil == nil && !activeIDs.contains($0.id) } : []
+        let pending = filter == .active ? health.observing : []
         return VStack(alignment: .leading, spacing: 10) {
             PanelTabs(items: Filter.allCases, active: filter, title: {
                 $0.title + " " + entries($0).count.formatted()
@@ -380,13 +531,20 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             ForEach(entries) { entry in
                 if entry.id != entries.first?.id { Divider() }
                 alertRow(entry)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background {
+                        if incidentSpan != nil && entry.id == entries.first?.id {
+                            DesktopGUIRegression.probe(.trendGroupFirst, message: entry.id)
+                        }
+                    }
+                    #endif
             }
         }
         .background(palette.surface, in: .rect(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(palette.border).allowsHitTesting(false) }
     }
 
-    private func alertRow(_ alert: HealthAlert, compact: Bool = false) -> some View {
+    private func alertRow(_ alert: HealthAlert) -> some View {
         let recovered = alert.recoveredAt != nil
         let muted = alert.mutedUntil != nil
         let color = recovered ? palette.positive : muted ? palette.muted : palette.color(for: alert.severity)
@@ -396,49 +554,45 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             else { "exclamationmark.triangle" }
         return HStack(spacing: 4) {
             Button {
-                member = nil
-                issue = AlertSelection(id: alert.id, since: alert.since, restored: recovered)
+                inspect(alert, selecting: alert.resource)
             } label: {
                 HStack(spacing: 8) {
-                    if compact {
-                        Image(systemName: icon).foregroundStyle(color)
-                    } else {
-                        DesktopResourceIdentityIcon(symbol: icon, tint: color)
-                    }
+                    DesktopResourceIdentityIcon(symbol: icon, tint: color)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
-                            Text(alert.resource.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            Text(alert.displayName).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
                             if alert.members.count > 1 { Text("×\(alert.members.count)").font(.caption).foregroundStyle(palette.muted) }
                         }
-                        if !compact {
+                        HStack(spacing: 5) {
+                            Text(alert.reason).foregroundStyle(color).lineLimit(1)
+                            Text("·")
+                            Text(alert.resource.kind == .pods ? "Pod" : studioText("节点"))
+                        }
+                        .font(.caption).foregroundStyle(palette.muted)
+                        if incidentSpan != nil {
                             HStack(spacing: 5) {
-                                Text(alert.reason).foregroundStyle(color).lineLimit(1)
-                                Text("·")
-                                Text(alert.resource.kind == .pods ? "Pod" : studioText("节点"))
+                                Text(studioText("首次发现"))
+                                Text(alert.since, format: .dateTime.hour().minute().second()).monospacedDigit()
+                                if recovered { Text(studioText("已恢复")) }
+                                else if muted { Text(studioText("已静音")) }
+                                else if !alert.firing { Text(studioText("观察中")) }
                             }
                             .font(.caption).foregroundStyle(palette.muted)
+                        } else {
                             timeLabel(alert)
                         }
                     }
                     Spacer(minLength: 3)
-                    if compact {
-                        Text(alert.reason).font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(color).padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(color.opacity(0.09), in: .rect(cornerRadius: 5))
-                            .lineLimit(1).frame(maxWidth: 150, alignment: .trailing)
-                        Text(alert.since, style: .relative).font(.caption).foregroundStyle(palette.muted)
-                            .frame(maxWidth: 60, alignment: .trailing).lineLimit(1)
-                    }
                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.muted)
                 }
-                .padding(.leading, 11).padding(.trailing, compact || recovered ? 10 : 5)
+                .padding(.leading, 11).padding(.trailing, recovered ? 10 : 5)
                 .padding(.vertical, 9)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PanelPressStyle())
             .help(alert.resource.name + " · " + alert.reason)
             .accessibilityIdentifier("menuIssue-" + alert.resource.name)
-            if !compact && !recovered {
+            if !recovered {
                 muteControl(alert, compact: true).padding(.trailing, 8)
             }
         }
@@ -483,8 +637,8 @@ struct MenuBarHealthView<Shortcuts: View>: View {
             .help(studioText("取消静音")).accessibilityLabel(studioText("取消静音"))
         } else {
             Menu {
-                ForEach([15, 60, 240], id: \.self) { minutes in
-                    Button(minutes == 15 ? studioText("15 分钟") : studioText("\(minutes / 60) 小时")) {
+                ForEach([15, 30, 60, 240], id: \.self) { minutes in
+                    Button(minutes < 60 ? studioText("\(minutes) 分钟") : studioText("\(minutes / 60) 小时")) {
                         guard health.scope == scope else { return }
                         health.mute(alert, until: Date.now.addingTimeInterval(Double(minutes) * 60))
                     }
@@ -505,7 +659,8 @@ struct MenuBarHealthView<Shortcuts: View>: View {
     private func alertDetails(_ alert: HealthAlert) -> some View {
         let node = alert.resource.kind == .nodes
         let recovered = alert.recoveredAt != nil
-        let resource = member.flatMap { alert.members.contains($0) ? $0 : nil } ?? alert.resource
+        let resource = member ?? alert.resource
+        let valid = alert.members.contains(resource)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 back(studioText("告警详情")) { issue = nil }
@@ -516,6 +671,9 @@ struct MenuBarHealthView<Shortcuts: View>: View {
                     DesktopResourceIdentityIcon(symbol: resource.kind.symbol, tint: palette.reference)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(resource.name).fontWeight(.semibold).textSelection(.enabled).lineLimit(2).truncationMode(.middle)
+                            #if DESKTOP_GUI_REGRESSION
+                            .background { DesktopGUIRegression.probe(.healthTarget, message: resource.uid) }
+                            #endif
                         Text(scope.context.name + " · " + (node ? studioText("全集群") : scope.namespace))
                             .font(.caption).foregroundStyle(palette.muted).lineLimit(1).truncationMode(.middle)
                     }
@@ -524,10 +682,10 @@ struct MenuBarHealthView<Shortcuts: View>: View {
                 .padding(12)
                 Divider()
                 fact(studioText("原因"), alert.reason)
-                fact(studioText("首次发现"), alert.since.formatted(date: .abbreviated, time: .standard))
-                if let date = alert.recoveredAt {
-                    fact(studioText("已恢复"), date.formatted(date: .abbreviated, time: .standard))
-                } else {
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.incidentDetail, message: alert.id) }
+                #endif
+                if !recovered {
                     if resource == alert.resource {
                         if let node = alert.node { fact(studioText("所在节点"), node) }
                         if !node { fact(studioText("重启次数"), alert.restarts.formatted()) }
@@ -536,218 +694,117 @@ struct MenuBarHealthView<Shortcuts: View>: View {
                 }
             }
             if !recovered {
-                if alert.members.count > 1 {
-                    Picker(studioText("同组资源"), selection: Binding(get: { resource }, set: { member = $0 })) {
-                        ForEach(alert.members, id: \.self) { Text($0.name).tag($0) }
+                if alert.members.count > 1 || !valid { memberPicker(alert, resource: valid ? resource : nil) }
+                if valid {
+                    if let hint = firstCheck(alert, member: resource) {
+                        Label(hint, systemImage: "lightbulb")
+                            .font(.callout).foregroundStyle(palette.muted).fixedSize(horizontal: false, vertical: true)
                     }
+                    resourceActions(resource, in: alert, compact: false)
                 }
-                if resource.uid != nil && (!node || clusterEnabled) {
-                    HStack {
-                        if openResource != nil {
-                            Button(studioText("查看资源")) { show(resource) }.buttonStyle(.borderedProminent)
-                        }
-                        if !node, let openLog {
-                            ForEach([false, true], id: \.self) { previous in
-                                Button(previous ? studioText("上次日志") : studioText("查看日志")) {
-                                    guard health.scope == scope, resource.namespace == scope.namespace else { return }
-                                    openLog(.init(scope: scope, target: .init(kind: .pod, name: resource.name),
-                                                  container: "", previous: previous, uid: resource.uid))
-                                }
-                            }
-                        }
-                    }
-                } else if node && !clusterEnabled {
-                    Text(studioText("在 Beta 功能中开启「集群」即可进入节点工作台。"))
-                        .font(.caption).foregroundStyle(palette.muted)
-                }
-                if node && pods.available {
-                    Text(studioText("此节点上的 Pod") + " · " + alert.relatedPods.count.formatted()).fontWeight(.semibold)
-                    LazyVStack(spacing: 2) {
-                        ForEach(alert.relatedPods, id: \.self) { pod in
-                            Button {
-                                show(pod)
-                            } label: {
-                                HStack {
-                                    Image(systemName: "cube")
-                                    Text(pod.name).lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                }
-                                .padding(7).contentShape(Rectangle())
-                            }
-                            .buttonStyle(PanelPressStyle())
-                            .disabled(pod.uid == nil || openResource == nil)
-                        }
-                    }
-                }
+            }
+            HealthAlertTimeline(alert: alert)
+            if node && !recovered && pods.available {
+                HealthNodePods(alert: alert, canOpen: openResource != nil) { show($0, in: alert) }
+                    .id(alert.id)
             }
         }
     }
 
-    private func show(_ resource: DesktopResourceReference) {
-        guard scope == health.scope, resource.uid != nil,
-              resource.kind == .nodes ? clusterEnabled : resource.namespace == scope.namespace else { return }
-        openResource?(.init(kind: resource.kind, selecting: resource), scope)
-    }
-}
-
-private struct HealthDistribution: View {
-    let summary: HealthSummary
-    let nodes: Bool
-    let coverage: Bool
-    @Environment(\.colorScheme) private var scheme
-
-    private struct Part: Identifiable {
-        let count: Int
-        let color: Color
-        let title: String
-        var id: String { title }
+    private func memberPicker(_ alert: HealthAlert, resource: DesktopResourceReference?) -> some View {
+        Picker(studioText("同组资源"), selection: Binding(get: { resource }, set: { member = $0 })) {
+            if resource == nil {
+                Text(studioText("资源已变化，请重新选择")).tag(nil as DesktopResourceReference?)
+            }
+            ForEach(alert.members, id: \.self) { Text($0.name).lineLimit(1).truncationMode(.middle).tag(Optional($0)) }
+        }
+        .pickerStyle(.menu)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    var body: some View {
-        let palette = WorkbenchPalette(scheme: scheme)
-        let parts = [
-            Part(count: summary.ready, color: .green, title: studioText("就绪")),
-            Part(count: summary.waiting, color: .orange, title: studioText("等待")),
-            Part(count: summary.failures, color: .red, title: nodes ? studioText("未就绪") : studioText("异常")),
-            Part(count: summary.unknown, color: palette.muted, title: studioText("未知"))
-        ].filter { $0.count > 0 }
-        VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { geometry in
-                let segmented = nodes && summary.total <= 32
-                let cells = segmented ? summary.total : parts.count
-                let spacing: CGFloat = segmented ? 3 : 2
-                let width = max(0, geometry.size.width - CGFloat(max(0, cells - 1)) * spacing)
-                let unit = width / CGFloat(max(1, summary.total))
-                if summary.total == 0 {
-                    Capsule().fill(palette.well)
-                } else {
-                    HStack(spacing: spacing) {
-                        ForEach(parts) { part in
-                            if segmented {
-                                ForEach(0..<part.count, id: \.self) { _ in
-                                    RoundedRectangle(cornerRadius: 2).fill(part.color).frame(width: unit)
-                                }
-                            } else {
-                                RoundedRectangle(cornerRadius: 2).fill(part.color).frame(width: unit * CGFloat(part.count))
-                            }
-                        }
-                    }
-                }
+    private func firstCheck(_ alert: HealthAlert, member: DesktopResourceReference) -> String? {
+        if alert.isMemoryFailure(for: member) {
+            return studioText("OOMKilled · 检查容器内存限制和上次退出记录。")
+        }
+        switch alert.triage {
+        case .image: return studioText("查看拉取事件，核对镜像地址、标签和仓库权限。")
+        case .scheduling: return studioText("查看 FailedScheduling 事件，检查资源余量、污点和亲和性。")
+        case .crash, .restarts:
+            if let name = alert.logContainer(for: member, previous: true),
+               MenuHealthCheck.checks(for: alert, member: member).first == .previousLog {
+                return studioText("先查看 \(name) 的上次日志，定位退出前的错误。")
             }
-            .frame(height: nodes ? 9 : 7).accessibilityHidden(true)
-            HStack(spacing: 10) {
-                ForEach(parts) { part in
-                    HStack(spacing: 4) {
-                        Circle().fill(part.color).frame(width: 7, height: 7)
-                        Text(part.count.formatted() + " " + part.title).fixedSize()
-                    }
-                }
-                Spacer(minLength: 0)
-                if nodes {
-                    if summary.affectedPods > 0 && coverage {
-                        Text(studioText("关联 \(summary.affectedPods) 个 Pod"))
-                    } else if summary.cordoned > 0 {
-                        Text(studioText("\(summary.cordoned) 个禁止调度"))
-                    } else if summary.total > 0 && summary.failures + summary.unknown == 0 {
-                        Text(studioText("全部允许调度"))
-                    }
-                } else if summary.completed > 0 {
-                    Text(studioText("已完成 \(summary.completed)"))
-                }
-            }
-            .lineLimit(1).minimumScaleFactor(0.85)
-            .font(.system(size: 11)).foregroundStyle(palette.muted)
+            return studioText("查看启动事件，检查容器配置和退出原因。")
+        case .readiness: return studioText("结合容器日志和事件检查就绪探针与依赖服务。")
+        case .network: return studioText("查看节点网络事件，检查网络插件和路由状态。")
+        case .pressure: return studioText("检查节点压力条件和关联 Pod，确认受限的资源。")
+        case .node: return studioText("检查节点就绪事件和当前命名空间内受影响的 Pod。")
+        case nil: return nil
         }
     }
-}
 
-extension HealthSettings {
-    var sampleGap: TimeInterval { background && economy ? 180 : 100 }
-}
-
-/// Charts use real observation times. A gap is left blank rather than drawing a recovery or a continuous line.
-struct HealthTrendChart: View {
-    let samples: [HealthSample]
-    let hours: Int
-    let tint: Color
-    var compact = false
-    let gap: TimeInterval
-    @State private var selected: HealthSample?
-
-    var body: some View {
-        let end = Date.now
-        let start = end.addingTimeInterval(-Double(hours) * 3600)
-        let points = samples.filter { $0.date >= start && $0.date <= end }
-        if let latest = points.last {
-            let minimum = points.lazy.map(\.ready).min() ?? 0
-            let maximum = points.lazy.map(\.ready).max() ?? 0
-            VStack(spacing: 4) {
-                Canvas { context, size in
-                    let width = max(1, size.width - 8)
-                    let height = max(1, size.height - 8)
-                    let minY = max(0, minimum - 1)
-                    let delta = CGFloat(max(1, maximum - minY))
-                    var line = Path()
-                    var fill = Path()
-                    var previous: CGPoint?
-                    var lastTime: Date?
-                    for sample in points {
-                        let x = 4 + width * CGFloat(sample.date.timeIntervalSince(start) / end.timeIntervalSince(start))
-                        let y = 4 + height * (1 - CGFloat(sample.ready - minY) / delta)
-                        let point = CGPoint(x: x, y: y)
-                        if let previous, let lastTime, sample.date.timeIntervalSince(lastTime) <= gap {
-                            line.addLine(to: CGPoint(x: x, y: previous.y))
-                            line.addLine(to: point)
-                            fill.addRect(CGRect(x: previous.x, y: previous.y, width: x - previous.x, height: size.height - previous.y))
-                        } else {
-                            line.move(to: point)
-                            context.fill(Path(ellipseIn: CGRect(x: x - 1.5, y: y - 1.5, width: 3, height: 3)), with: .color(tint))
-                        }
-                        if sample.date == (selected ?? latest).date {
-                            context.fill(Path(ellipseIn: CGRect(x: x - 3, y: y - 3, width: 6, height: 6)), with: .color(tint))
-                        }
-                        previous = point
-                        lastTime = sample.date
-                    }
-                    context.fill(fill, with: .linearGradient(Gradient(colors: [tint.opacity(0.23), tint.opacity(0.01)]),
-                                                             startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
-                    context.stroke(line, with: .color(tint), lineWidth: 1.7)
-                }
-                .frame(height: compact ? 34 : 110)
-                .overlay {
-                    if !compact {
-                        GeometryReader { geometry in
-                            Color.clear.contentShape(Rectangle()).onContinuousHover { phase in
-                                guard case let .active(location) = phase else { selected = nil; return }
-                                let f = (location.x - 4) / max(1, geometry.size.width - 8)
-                                let date = start.addingTimeInterval(Double(f) * end.timeIntervalSince(start))
-                                let closest = points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
-                                selected = closest.flatMap { abs($0.date.timeIntervalSince(date)) <= gap ? $0 : nil }
-                            }
-                        }
-                    }
-                }
-                .accessibilityLabel(studioText("就绪趋势，最低 \(minimum)，最高 \(maximum)"))
-                if !compact {
-                    HStack {
-                        Text(start, style: .time)
-                        Spacer()
-                        if let selected, selected.date >= start {
-                            Text(selected.date, style: .time)
-                            Text(studioText("就绪 \(selected.ready) / \(selected.total)"))
-                        } else {
-                            Text(studioText("最低 \(minimum) · 最高 \(maximum)"))
-                        }
-                        Spacer()
-                        Text(end, style: .time)
-                    }
-                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                }
+    @ViewBuilder private func resourceActions(_ resource: DesktopResourceReference, in alert: HealthAlert, compact: Bool) -> some View {
+        if resource.kind == .nodes && !clusterEnabled {
+            if !compact {
+                Text(studioText("在 Beta 功能中开启「集群」即可进入节点工作台。"))
+                    .font(.caption).foregroundStyle(palette.muted)
             }
         } else {
-            Text(studioText("暂无趋势")).font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: compact ? 34 : 110)
+            let checks = MenuHealthCheck.checks(for: alert, member: resource).filter {
+                switch $0 {
+                case .events, .resource: openResource != nil
+                case .currentLog, .previousLog: openLog != nil
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(checks.prefix(compact ? 2 : checks.count), id: \.self) { check in
+                    let button = checkButton(check, resource: resource, alert: alert, compact: compact)
+                    if check == checks.first { button.buttonStyle(.borderedProminent) }
+                    else { button.buttonStyle(.bordered) }
+                }
+            }
+            .lineLimit(1)
         }
+    }
+
+    private func checkButton(_ check: MenuHealthCheck, resource: DesktopResourceReference,
+                             alert: HealthAlert, compact: Bool) -> some View {
+        let previous = check == .previousLog
+        let container = alert.logContainer(for: resource, previous: previous)
+        let isLog = previous || check == .currentLog
+        let help = isLog ? check.title + " · " + (container ?? resource.name) : check.title + " · " + resource.name
+        return Button(check.title) {
+            guard let current = currentAlert(for: resource, in: alert),
+                  MenuHealthCheck.checks(for: current, member: resource).contains(check) else { return }
+            if isLog {
+                guard current.logContainer(for: resource, previous: previous) == container else { return }
+                openLog?(.init(scope: scope, target: .init(kind: .pod, name: resource.name),
+                               container: container ?? "", previous: previous, uid: resource.uid))
+            } else {
+                openResource?(.init(kind: resource.kind, selecting: resource, showEvents: check == .events), scope)
+            }
+        }
+        .help(help).accessibilityHint(help)
+        .accessibilityIdentifier("menuHealthCheck-" + check.rawValue)
+        #if DESKTOP_GUI_REGRESSION
+        .background {
+            if compact && check != .resource {
+                DesktopGUIRegression.probe(isLog ? .dashboardLogs : .dashboardEvents, message: check.rawValue)
+            }
+        }
+        #endif
+    }
+
+    private func currentAlert(for resource: DesktopResourceReference, in alert: HealthAlert) -> HealthAlert? {
+        guard scope == health.scope, resource.uid?.isEmpty == false,
+              resource.kind == .nodes ? clusterEnabled : resource.namespace == scope.namespace,
+              let current = health.issues.first(where: { $0.id == alert.id && $0.since == alert.since }),
+              current.members.contains(resource) || current.relatedPods.contains(resource) else { return nil }
+        return current
+    }
+
+    private func show(_ resource: DesktopResourceReference, in alert: HealthAlert) {
+        guard currentAlert(for: resource, in: alert) != nil else { return }
+        openResource?(.init(kind: resource.kind, selecting: resource), scope)
     }
 }

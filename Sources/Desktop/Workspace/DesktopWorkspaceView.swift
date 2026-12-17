@@ -208,6 +208,9 @@ struct DesktopWorkspaceView: View {
                     return workbench.saveDesktopColumns(layout) ? nil : workbench.storageIssue ?? studioText("保存失败")
                 }, draft: edit.columns)
         }
+        .sheet(item: $dialogs.groupLogs) { request in
+            DesktopGroupLogReview(workspace: workspace, request: request)
+        }
         .sheet(item: $dialogs.batchRequest) { request in
             DesktopBatchSheet(request: request, workspace: workspace, workbench: workbench)
         }
@@ -256,6 +259,47 @@ struct DesktopWorkspaceView: View {
         guard workspace.matches(request.target.connection, workbench: workbench),
               workspace.namespace == request.workspaceNamespace, !workbench.isReadOnly(request.target.connection) else { return }
         workspace.dialogs.maintenanceRequest = request
+    }
+
+    private struct DesktopGroupLogReview: View {
+        @ObservedObject var workspace: DesktopWorkspace
+        let request: DesktopGroupLogRequest
+        @State private var count: Int?
+        @State private var issue: String?
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(studioText("合并查看组日志")).font(.headline)
+                Text(request.connection.context.name + " / " + request.namespace).font(.callout.monospaced())
+                Text(studioText("当前列表匹配的 \(request.owners.count.formatted()) 个 Deployment"))
+                ScrollView {
+                    Text(request.owners.map(\.name).joined(separator: ", "))
+                        .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }.frame(maxHeight: 80)
+                if let issue {
+                    Text(issue).textSelection(.enabled)
+                } else if let count {
+                    Text(studioText("预计 \(count.formatted()) 个 Pod · \(count.formatted()) 路日志"))
+                    Text(studioText("包含组内未显示的 Pod。每个 Pod 读取默认容器最近 200 行。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ProgressView(studioText("正在读取…")).controlSize(.small)
+                }
+                HStack {
+                    Spacer()
+                    Button(studioText("取消")) { workspace.dialogs.groupLogs = nil }.keyboardShortcut(.cancelAction)
+                    Button(studioText("合并查看")) { workspace.confirmGroupLogs(request) }
+                        .disabled((count ?? 0) == 0).keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(20).frame(width: 430)
+            .task {
+                do {
+                    count = try await DesktopGroupLogCollector.resolvePods(owners: request.owners, in: request.connection).count
+                    if count == 0 { issue = studioText("暂无关联 Pod") }
+                } catch { issue = error.localizedDescription }
+            }
+        }
     }
 
     @ViewBuilder private var resourceArea: some View {

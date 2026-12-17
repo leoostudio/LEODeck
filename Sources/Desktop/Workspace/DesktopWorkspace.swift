@@ -73,6 +73,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var metricsIssue: String?
     @Published var loading = false
     @Published var logs: [DesktopLogSession] = []
+    let groupWindowNumber: Int?
     @Published var labelSelector = ""
     @Published var relatedOwner: DesktopResourceReference?
     @Published var relatedPodTarget: DesktopResourceReference?
@@ -368,7 +369,9 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     init(maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences, startsOnPulse: Bool = false,
+         groupWindowNumber: Int? = nil,
          inventoryNow: @escaping () -> ContinuousClock.Instant = { .now }) {
+        self.groupWindowNumber = groupWindowNumber
         self.inventoryNow = inventoryNow
         self.maintenance = maintenance
         showingPulse = startsOnPulse
@@ -393,6 +396,7 @@ final class DesktopWorkspace: ObservableObject {
         guard enabled != betaFeatures else { return }
         let disabled = betaFeatures.subtracting(enabled)
         betaFeatures = enabled
+        updateGroupLogAccess()
 
         aiAssistant.setEnabled(enabled.contains(.aiAssistant))
         if disabled.contains(.aiAssistant) { hideAssistant() }
@@ -898,7 +902,10 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func confirmInventoryAccess(_ scope: DesktopInventoryAccess.Scope) {
-        if !inventoryAccess.allows(scope) { inventoryAccess.confirm(scope) }
+        if !inventoryAccess.allows(scope) {
+            inventoryAccess.confirm(scope)
+            updateGroupLogAccess()
+        }
     }
 
     func readInspectionEvents(for resource: DesktopResourceReference, in connection: DesktopConnection, revision: Int)
@@ -930,6 +937,7 @@ final class DesktopWorkspace: ObservableObject {
     func rejectInventory(_ scope: DesktopInventoryAccess.Scope, denial: DesktopAccessDenial, issue: String) {
         if denial == .unauthorized && inventoryAccess.authenticationIssue != nil { return }
         inventoryAccess.reject(scope, denial: denial, issue: issue)
+        updateGroupLogAccess()
         if let connection { healthFeed?.denied(scope, in: connection, denial: denial, issue: issue) }
         if denial == .unauthorized {
             clearCatalogInspection()
@@ -1111,6 +1119,7 @@ final class DesktopWorkspace: ObservableObject {
         }
         displayedRequest = nil
         dialogs.configurationCreationMessage = nil
+        dialogs.groupLogs = nil
         relatedPodTarget = nil
         listScopeGeneration = UUID()
         activeWorkloadInspector = nil

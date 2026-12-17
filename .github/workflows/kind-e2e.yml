@@ -50,7 +50,7 @@ jobs:
           mkdir "$TMPDIR"
           log="$RUNNER_TEMP/kind-e2e.log"
           ./scripts/test-kind-e2e.command 2>&1 | tee "$log"
-          test "$(grep -c '^PASS kind E2E:' "$log")" -eq 5
+          test "$(grep -c '^PASS kind E2E:' "$log")" -eq 8
           grep '^PASS kind E2E:' "$log" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify cluster nodes and temporary credentials were removed

@@ -43,6 +43,15 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     let target: DesktopResourceReference
     let containers: [String]
     private let isJobLog: Bool
+    let groupOwners: [DesktopResourceReference]
+    let groupWindowNumber: Int?
+    private let collector: DesktopGroupLogCollector?
+    private var snapshotBeforeLive: DesktopGroupLogCollector.Snapshot?
+    @Published private(set) var groupSnapshot: DesktopGroupLogCollector.Snapshot?
+    @Published private(set) var groupPod: String?
+    @Published private(set) var groupRevision: String?
+    @Published private(set) var groupLive = false
+    @Published private(set) var groupAllContainers = false
     @Published private(set) var container: String
     @Published private(set) var previous: Bool
     @Published private(set) var range: PodLogRange
@@ -71,19 +80,59 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     private var displayBuffer = PodLogDisplayBuffer()
 
     init(connection: DesktopConnection, target: DesktopResourceReference, containers: [String],
-         container: String?, previous: Bool, range: PodLogRange = .tail, isJobLog: Bool = false) {
+         container: String?, previous: Bool, range: PodLogRange = .tail, isJobLog: Bool = false,
+         groupOwners: [DesktopResourceReference] = [], groupWindowNumber: Int? = nil) {
         self.connection = connection
         self.target = target
         self.containers = containers
         self.isJobLog = isJobLog
+        self.groupOwners = groupOwners
+        self.groupWindowNumber = groupWindowNumber
+        self.collector = groupOwners.isEmpty ? nil : DesktopGroupLogCollector(connection: connection, owners: groupOwners)
         self.container = container.flatMap { $0.isEmpty ? nil : $0 }
             ?? ((previous || containers.count == 1) ? containers.first ?? "" : "")
         self.previous = previous
         self.range = range
     }
 
+    var isGroup: Bool { collector != nil }
+    var groupTitle: String {
+        Self.groupTitle(name: target.name, namespace: target.namespace, count: groupOwners.count)
+    }
+
+    static func groupTitle(name: String, namespace: String, count: Int) -> String {
+        count > 1 ? studioText("全部组") + " · " + namespace + " (\(count))" : name
+    }
+    var groupRevisions: [String] {
+        guard groupOwners.count == 1, let groupSnapshot else { return [] }
+        return Set(groupSnapshot.revisions.values).sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+    }
+    var containerTitle: String {
+        if isGroup { return groupAllContainers ? studioText("全部常规容器") : studioText("默认容器") }
+        return container.isEmpty ? studioText("所有容器") : container
+    }
     var running: Bool { state.running }
-    var presentationStatus: StudioStatus { state.presentation }
+    var presentationStatus: StudioStatus {
+        if isGroup, state != .scopeChanged, state != .stopped, let snapshot = groupSnapshot {
+            if let issue = snapshot.issue {
+                let warning = snapshot.liveCapacityExceeded || snapshot.succeeded > 0
+                    || issue == studioText("暂无关联 Pod") || !snapshot.supportsLive && groupLive
+                return .init(title: issue, severity: warning ? .attention : .failure)
+            }
+            if snapshot.retryCapacityExceeded {
+                return .init(title: studioText("实时跟踪名额不足，停止其他组的实时跟踪后可重试失败项。"), severity: .attention)
+            }
+            if !snapshot.failures.isEmpty {
+                return .init(title: studioText("\(snapshot.failures.count.formatted()) 路日志读取失败"),
+                             severity: snapshot.succeeded > 0 ? .attention : .failure)
+            }
+            if snapshot.waitingForSnapshot {
+                return .init(title: studioText("快照排队中"), severity: .neutral)
+            }
+            if state == .finished { return .init(title: studioText("快照读取完毕"), severity: .healthy) }
+        }
+        return state.presentation
+    }
     var status: String { presentationStatus.title }
 
     var searchPattern: Result<NSRegularExpression, Error>? {
@@ -95,7 +144,8 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     var connectionIssue: StudioStatus? {
-        switch state {
+        if isGroup, state != .scopeChanged, state != .stopped, diagnostics != nil { return presentationStatus }
+        return switch state {
         case .readFailed, .permissionDenied, .interrupted: presentationStatus
         case .previousUnavailable, .scopeChanged: .init(title: status, severity: .attention)
         default: nil
@@ -120,6 +170,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     var issueUpdates: AnyPublisher<Void, Never> {
         Publishers.MergeMany(
             $state.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            $diagnostics.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $truncated.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $exportError.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher(),
             $search.combineLatest($regularExpression).dropFirst().map { _ in () }.eraseToAnyPublisher()
@@ -127,7 +178,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     var scopeTitle: String {
-        [connection.context.name, target.namespace, target.name, container.isEmpty ? studioText("所有容器") : container]
+        [connection.context.name, target.namespace, groupOwners.count > 1 ? studioText("全部组") : target.name, containerTitle]
             .joined(separator: " / ")
     }
 
@@ -174,6 +225,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     func aiEvidence(text: String, selectedLines: [Int]?) -> AILogEvidence? {
+        guard !isGroup else { return nil }
         if let selectedLines {
             return AILogRequest(source: aiSource, portion: .selection, shown: text, matchingLines: selectedLines,
                                 selection: (text, NSRange(text.startIndex..., in: text))).prepare()
@@ -184,7 +236,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
 
     func prepareAIEvidence(_ request: AILogRequest) async -> AILogEvidence? {
         func valid() -> Bool {
-            isInScope && request.source.sessionID == id && request.source.bufferID == outputID
+            !isGroup && isInScope && request.source.sessionID == id && request.source.bufferID == outputID
                 && request.source.container == container && request.source.previous == previous
         }
         guard valid(), !Task.isCancelled else { return nil }
@@ -194,6 +246,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     func change(container: String, previous: Bool, range: PodLogRange? = nil) {
+        guard !isGroup else { return }
         guard self.container != container || self.previous != previous || (range != nil && self.range != range) else { return }
         self.container = previous && container.isEmpty ? containers.first ?? "" : container
         self.previous = previous
@@ -212,19 +265,24 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         cancel()
         let identifier = UUID()
         generation = identifier
+        if let collector {
+            groupSnapshot = nil
+            resetOutput()
+            diagnostics = nil
+            state = .connecting
+            collector.start(session: self, range: range, allContainers: groupAllContainers, live: groupLive) { [weak self] snapshot in
+                guard let self, self.generation == identifier, self.isInScope else { return }
+                self.receiveGroup(snapshot)
+            }
+            return
+        }
         let previous = self.previous
         let saved = keepingOutput && !previous ? output : ""
         let complete = saved.utf8.lastIndex(of: 10).map { String(decoding: saved.utf8[...$0], as: UTF8.self) } ?? ""
         let resumeTime = Self.lastTimestamp(in: complete)
         let existing = resumeTime == nil ? "" : complete
         if resumeTime == nil {
-            clearCitation()
-            matchAnchor = nil
-            outputID = UUID()
-            consoleOrigin = nil
-            outputOffset = 0
-            output = ""
-            truncated = false
+            resetOutput()
         }
         let startOffset = outputOffset
         diagnostics = nil
@@ -287,10 +345,89 @@ final class DesktopLogSession: ObservableObject, Identifiable {
 
     private func cancel() {
         generation = UUID()
+        snapshotBeforeLive = nil
+        collector?.stop()
         task?.cancel()
         task = nil
         process?.stop()
         process = nil
+    }
+
+    private func resetOutput() {
+        clearCitation()
+        matchAnchor = nil
+        outputID = UUID()
+        consoleOrigin = nil
+        outputOffset = 0
+        output = ""
+        truncated = false
+    }
+
+    func setGroupAllContainers(_ enabled: Bool) {
+        guard isGroup, isInScope, groupAllContainers != enabled else { return }
+        groupAllContainers = enabled
+        start()
+    }
+
+    func setGroupLive(_ enabled: Bool) {
+        guard isGroup, isInScope, groupLive != enabled else { return }
+        let prior = enabled && state == .finished && groupSnapshot?.failures.isEmpty == true ? groupSnapshot : nil
+        groupLive = enabled
+        start()
+        snapshotBeforeLive = prior
+    }
+
+    func selectGroupPod(_ name: String?) {
+        guard isGroup, name == nil || groupSnapshot?.podNames.contains(where: { $0 == name }) == true else { return }
+        groupPod = name
+        groupRevision = nil
+        refreshGroupFilter()
+    }
+
+    func selectGroupRevision(_ revision: String?) {
+        guard isGroup, revision == nil || groupRevisions.contains(where: { $0 == revision }) else { return }
+        groupPod = nil
+        groupRevision = revision
+        refreshGroupFilter()
+    }
+
+    private func refreshGroupFilter() {
+        resetOutput()
+        guard let snapshot = groupSnapshot else { return }
+        truncated = snapshot.truncated
+        output = snapshot.output(pod: groupPod, revision: groupRevision)
+    }
+
+    func retryFailed() {
+        guard isGroup, isInScope, let snapshot = groupSnapshot, snapshot.issue == nil,
+              !snapshot.failures.isEmpty, (!running || groupLive), state != .stopped, state != .scopeChanged else { return }
+        if !groupLive { state = .connecting }
+        collector?.retryFailed()
+    }
+
+    private func receiveGroup(_ update: DesktopGroupLogCollector.Snapshot) {
+        var snapshot = update
+        // Keep a complete snapshot if the live request was refused. Never restore
+        // old output over a changed set of Pod identities or a later live update.
+        if update.liveCapacityExceeded, var prior = snapshotBeforeLive, prior.succeeded > 0,
+           prior.pods == update.pods, prior.revisions == update.revisions, prior.total == update.total {
+            groupLive = false
+            prior.liveCapacityExceeded = true
+            prior.issue = studioText("实时跟踪名额不足，仍显示上次快照。停止其他组的实时跟踪后可重试。")
+            snapshot = prior
+        }
+        snapshotBeforeLive = nil
+        groupSnapshot = snapshot
+        let merged = snapshot.output(pod: groupPod, revision: groupRevision)
+        if output != merged { output = merged }
+        if truncated != snapshot.truncated { truncated = snapshot.truncated }
+        let problems = [snapshot.issue].compactMap { $0 } + snapshot.failures
+        let detail = problems.isEmpty ? nil : problems.joined(separator: "\n")
+        if diagnostics != detail { diagnostics = detail }
+        let next: PodLogConnectionState = snapshot.running
+            ? (groupLive && snapshot.succeeded > 0 ? .following : .connecting)
+            : (snapshot.succeeded == 0 && detail != nil ? .readFailed : .finished)
+        if state != next { state = next }
     }
 
     private func receive(_ snapshot: CommandLogProcess.Snapshot, previousOutput: String, startOffset: Int) {

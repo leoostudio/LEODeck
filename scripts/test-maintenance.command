@@ -46,7 +46,7 @@ xcrun swiftc -j 5 -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
     "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopWorkloadModels,DesktopResourceRow,DesktopPodGroup,DesktopResourceReader,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics,DesktopPodTroubleshooting}.swift \
-    "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession}.swift \
+    "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession,DesktopGroupLogCollector}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \
     "$project_root/Sources/Desktop/Tools/"{DesktopResourceSnapshots,DesktopHelmReader}.swift
 PATH="$python_directory:/usr/bin:/bin" \

@@ -16,6 +16,7 @@
         00000000000000000000017B /* AWSIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000017A; };
         000000000000000000000219 /* KubeconfigSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000218; };
         000000000000000000000221 /* DesktopWorkspaceRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000220; };
+        68A81C6316C34021AEE2C848 /* DesktopGroupLogCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = A861C241041746E396EC72B1; };
         000000000000000000000223 /* DesktopLogSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000222; };
         000000000000000000000225 /* DesktopContainerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000224; };
         000000000000000000000228 /* AIModelClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000227; };
@@ -156,6 +157,7 @@
         92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D527C11EF6137D45101654DF; };
         C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B4FB1228F944CE5B66C319; };
         292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74AF171E4B3AF9D188B09401; };
+        459DEE3D57A34138A858B7D1 /* DesktopWorkspace+GroupLogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41BEE9D767BA41E192BBF913; };
         EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 048FC411916FF40C0D84084B; };
         75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */ = {isa = PBXBuildFile; fileRef = C86EBB2262E733DC8803DBA3; };
         419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B134E58202A2C1C1E0AE5BD1; };
@@ -167,6 +169,9 @@
         499DEEF9155894EAC5D9B7DD /* HealthMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D1A1EFB5D227D1BB7725448; };
         D58A5382A97A36FA7F07315F /* HealthNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E5B1137C4B2A5AE0CCB7360; };
         5FE2417E6CEB128379EF527C /* MenuBarHealthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED1A2171CF8D286A998237CE; };
+        491A8B524584B208CE72766D /* HealthTrendChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE0BDE4973CCE071B8C89372; };
+        E9530672D80D1882CAA6B9F5 /* MenuBarHealthDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C387E6E5AD21BDE9A0EFA32; };
+        2B830C8237C645C5B1E3C004 /* MenuBarHealthEvidence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6550C24C896847469B510B85; };
         63EB2403A09B11F495A2F732 /* MonitoringSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81A5E972A6316DC0B8027E30; };
 /* End PBXBuildFile section */
 
@@ -182,6 +187,7 @@
         00000000000000000000017A /* AWSIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AWSIntegration.swift; sourceTree = "<group>"; };
         000000000000000000000218 /* KubeconfigSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubeconfigSecurity.swift; sourceTree = "<group>"; };
         000000000000000000000220 /* DesktopWorkspaceRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWorkspaceRequests.swift; sourceTree = "<group>"; };
+        A861C241041746E396EC72B1 /* DesktopGroupLogCollector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopGroupLogCollector.swift; sourceTree = "<group>"; };
         000000000000000000000222 /* DesktopLogSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLogSession.swift; sourceTree = "<group>"; };
         000000000000000000000227 /* AIModelClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIModelClient.swift; sourceTree = "<group>"; };
         000000000000000000000580 /* AIEvidencePrivacy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIEvidencePrivacy.swift; sourceTree = "<group>"; };
@@ -323,6 +329,7 @@
         D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Inventory.swift"; sourceTree = "<group>"; };
         A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Lists.swift"; sourceTree = "<group>"; };
         74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Navigation.swift"; sourceTree = "<group>"; };
+        41BEE9D767BA41E192BBF913 /* DesktopWorkspace+GroupLogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+GroupLogs.swift"; sourceTree = "<group>"; };
         048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Sessions.swift"; sourceTree = "<group>"; };
         C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Watch.swift"; sourceTree = "<group>"; };
         B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspaceModels.swift"; sourceTree = "<group>"; };
@@ -334,6 +341,9 @@
         9D1A1EFB5D227D1BB7725448 /* HealthMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthMonitor.swift; sourceTree = "<group>"; };
         3E5B1137C4B2A5AE0CCB7360 /* HealthNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthNotifications.swift; sourceTree = "<group>"; };
         ED1A2171CF8D286A998237CE /* MenuBarHealthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarHealthView.swift; sourceTree = "<group>"; };
+        CE0BDE4973CCE071B8C89372 /* HealthTrendChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthTrendChart.swift; sourceTree = "<group>"; };
+        3C387E6E5AD21BDE9A0EFA32 /* MenuBarHealthDashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarHealthDashboard.swift; sourceTree = "<group>"; };
+        6550C24C896847469B510B85 /* MenuBarHealthEvidence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarHealthEvidence.swift; sourceTree = "<group>"; };
         81A5E972A6316DC0B8027E30 /* MonitoringSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringSettingsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -404,6 +414,7 @@
                 D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */,
                 A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */,
                 74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */,
+                41BEE9D767BA41E192BBF913 /* DesktopWorkspace+GroupLogs.swift */,
                 048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */,
                 C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */,
                 B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */,
@@ -516,6 +527,7 @@
                 9F53C542922FF3764F260B04 /* DesktopMaintenanceActivity.swift */,
                 25C1C8EB2052575E07341420 /* DesktopSessionPane.swift */,
                 000000000000000000000B94 /* DesktopBatchLogs.swift */,
+                A861C241041746E396EC72B1 /* DesktopGroupLogCollector.swift */,
                 000000000000000000000222 /* DesktopLogSession.swift */,
                 000000000000000000000134 /* DesktopPTY.swift */,
             );
@@ -567,6 +579,9 @@
                 000000000000000000000027 /* MenuBarPresentation.swift */,
                 0000000000000000000000F4 /* QuickActionGrid.swift */,
                 ED1A2171CF8D286A998237CE /* MenuBarHealthView.swift */,
+                CE0BDE4973CCE071B8C89372 /* HealthTrendChart.swift */,
+                3C387E6E5AD21BDE9A0EFA32 /* MenuBarHealthDashboard.swift */,
+                6550C24C896847469B510B85 /* MenuBarHealthEvidence.swift */,
                 000000000000000000000022 /* WorkbenchView.swift */,
             );
             path = Workbench;
@@ -793,6 +808,9 @@
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
                 63EB2403A09B11F495A2F732 /* MonitoringSettingsView.swift in Sources */,
                 5FE2417E6CEB128379EF527C /* MenuBarHealthView.swift in Sources */,
+                491A8B524584B208CE72766D /* HealthTrendChart.swift in Sources */,
+                E9530672D80D1882CAA6B9F5 /* MenuBarHealthDashboard.swift in Sources */,
+                2B830C8237C645C5B1E3C004 /* MenuBarHealthEvidence.swift in Sources */,
                 D58A5382A97A36FA7F07315F /* HealthNotifications.swift in Sources */,
                 499DEEF9155894EAC5D9B7DD /* HealthMonitor.swift in Sources */,
                 080A69F6F6956D3A5D7D543B /* HealthModels.swift in Sources */,
@@ -809,6 +827,7 @@
                 000000000000000000000221 /* DesktopWorkspaceRequests.swift in Sources */,
                 000000000000000000000B91 /* BatchLogArchive.swift in Sources */,
                 000000000000000000000B93 /* DesktopBatchLogs.swift in Sources */,
+                68A81C6316C34021AEE2C848 /* DesktopGroupLogCollector.swift in Sources */,
                 000000000000000000000223 /* DesktopLogSession.swift in Sources */,
                 000000000000000000000228 /* AIModelClient.swift in Sources */,
                 000000000000000000000581 /* AIEvidencePrivacy.swift in Sources */,
@@ -933,6 +952,7 @@
                 92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */,
                 C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */,
                 292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */,
+                459DEE3D57A34138A858B7D1 /* DesktopWorkspace+GroupLogs.swift in Sources */,
                 EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */,
                 75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */,
                 419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */,
@@ -977,12 +997,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 20;
+                CURRENT_PROJECT_VERSION = 21;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.18;
+                MARKETING_VERSION = 0.2.19;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -994,12 +1014,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 20;
+                CURRENT_PROJECT_VERSION = 21;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.18;
+                MARKETING_VERSION = 0.2.19;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

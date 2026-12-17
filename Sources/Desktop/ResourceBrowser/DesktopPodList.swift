@@ -682,6 +682,7 @@ extension DesktopResourceTable {
         let visible = members.pods.count.formatted()
         let restarts = members.pods.reduce(0) { $0 + $1.restarts }
         let indent = isRevision ? widths.hierarchyIndent : 0
+        let canOpenLogs = offersGroupLogs(disclosure.id)
         return Button { setPodGroupExpanded(!expanded, for: disclosure.id) } label: {
             podColumns(widths: widths) {
                 HStack(spacing: podNameSpacing) {
@@ -699,6 +700,14 @@ extension DesktopResourceTable {
                         }
                         .accessibilityHidden(true)
                     name()
+                        .padding(.trailing, canOpenLogs ? DesktopGroupLogTarget.shortcutWidth : 0)
+                        .background {
+                            if canOpenLogs {
+                                DesktopGroupLogTarget(owner: disclosure.id) {
+                                    setPodGroupExpanded(!expanded, for: disclosure.id)
+                                }
+                            }
+                        }
                 }
                 .padding(.leading, indent)
             } status: {
@@ -719,8 +728,13 @@ extension DesktopResourceTable {
         .buttonStyle(.plain)
         .padding(.top, spacingBefore)
         .listRowInsets(podRowInsets).selectionDisabled()
+        .contextMenu { groupLogActions(disclosure.id) }
+        .accessibilityActions {
+            if canOpenLogs { Button(studioText("查看组日志")) { workspace.openGroupLog(disclosure.id) } }
+        }
         .accessibilityValue(studioText(expanded ? "已展开" : "已折叠"))
-        .accessibilityHint(studioText(expanded ? "折叠 Pod 组" : "展开 Pod 组"))
+        .accessibilityHint(studioText(expanded ? "折叠 Pod 组" : "展开 Pod 组")
+                           + (canOpenLogs ? " · " + studioText("双击名称查看组日志") : ""))
     }
 
     private func podStatusSummary(_ counts: [DesktopPodState: Int], width: CGFloat) -> some View {

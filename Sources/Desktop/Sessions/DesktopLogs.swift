@@ -18,6 +18,25 @@ private struct DesktopLogFile: FileDocument {
     }
 }
 
+private extension DesktopLogSession {
+    var logModeTitle: String {
+        if isGroup { return groupLive ? studioText("实时跟踪") : studioText("日志快照") }
+        return previous ? studioText("上次日志") : studioText("当前日志")
+    }
+
+    var receiveActionTitle: String {
+        if running { return studioText("停止接收") }
+        if isGroup && !groupLive { return studioText("刷新快照") }
+        return previous ? studioText("重新读取") : studioText("重新连接")
+    }
+
+    var exportName: String {
+        guard isGroup else { return target.name + ".log" }
+        let name = groupOwners.count == 1 ? target.name : "deployments"
+        return String(("group-" + target.namespace + "-" + name).prefix(240)) + ".log"
+    }
+}
+
 struct DesktopLogConnectionMark: View {
     @ObservedObject var session: DesktopLogSession
     var compact = false
@@ -26,7 +45,7 @@ struct DesktopLogConnectionMark: View {
     var body: some View {
         let palette = WorkbenchPalette(scheme: scheme)
         let (symbol, tint) = appearance(in: palette)
-        let title = session.status
+        let title = session.connectionIssue?.title ?? session.status
         if compact {
             if session.running || session.connectionIssue != nil {
                 DesktopSessionStatusMark(title: title, tint: tint, symbol: symbol, compact: true)
@@ -42,7 +61,14 @@ struct DesktopLogConnectionMark: View {
     }
 
     private func appearance(in palette: WorkbenchPalette) -> (String, Color) {
-        switch session.state {
+        if session.isGroup {
+            if let issue = session.connectionIssue {
+                return (issue.severity == .failure ? "exclamationmark.octagon" : "exclamationmark.triangle",
+                        palette.color(for: issue.severity))
+            }
+            if session.state == .finished { return ("checkmark.circle", palette.positive) }
+        }
+        return switch session.state {
         case .waiting: ("clock", palette.muted)
         case .connecting, .readingPrevious: ("circle.dotted", palette.reference)
         case .following: ("waveform", palette.positive)
@@ -61,14 +87,31 @@ struct DesktopLogSessionTab: View {
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
 
+    private var groupDetail: String? {
+        guard session.isGroup else { return nil }
+        let kind = session.target.kind.title
+        let owners = session.groupOwners
+        guard owners.count > 1 else { return kind }
+        let names = owners.prefix(4).map(\.name).joined(separator: ", ")
+        return kind + " (\(owners.count)) · " + names + (owners.count > 4 ? "…" : "")
+    }
+
     var body: some View {
-        let mode = session.previous ? studioText("上次日志") : studioText("当前日志")
-        let detail = [session.scopeTitle, mode, session.status].joined(separator: " · ")
+        let count = session.groupSnapshot?.pods.count
+        let detail = [session.isGroup ? studioText("组日志") : nil, session.scopeTitle,
+                      groupDetail, count.map { studioText("\($0.formatted()) 个 Pod") }, session.logModeTitle, session.status]
+            .compactMap { $0 }.joined(separator: " · ")
         HStack(spacing: 4) {
             Button(action: select) {
                 HStack(spacing: 4) {
                     DesktopLogConnectionMark(session: session, compact: true)
-                    Text(session.target.name).fontWeight(selected ? .semibold : .regular).truncationMode(.middle)
+                    if session.isGroup {
+                        Label(count?.formatted() ?? "…", systemImage: "square.stack.3d.up")
+                            .labelStyle(.titleAndIcon).monospacedDigit().fixedSize()
+                            .foregroundStyle(WorkbenchPalette(scheme: scheme).reference)
+                    }
+                    Text(session.isGroup ? session.groupTitle : session.target.name)
+                        .fontWeight(selected ? .semibold : .regular).truncationMode(.middle)
                     if session.previous { Text(studioText("上次")).foregroundStyle(.secondary).fixedSize() }
                 }
                 .lineLimit(1)
@@ -78,7 +121,7 @@ struct DesktopLogSessionTab: View {
             .help(detail)
             .accessibilityLabel(detail)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityIdentifier("desktopLogSessionTab")
+            .accessibilityIdentifier(session.isGroup ? "desktopGroupLogSessionTab" : "desktopLogSessionTab")
 
             Button(action: close) {
                 Label(studioText("关闭日志会话"), systemImage: "xmark").labelStyle(.iconOnly).padding(3)
@@ -86,12 +129,70 @@ struct DesktopLogSessionTab: View {
             .foregroundStyle(.secondary)
             .help(studioText("关闭日志会话") + " · " + session.scopeTitle)
             .accessibilityLabel(studioText("关闭日志会话") + " · " + session.scopeTitle)
-            .accessibilityIdentifier("desktopLogSessionClose")
+            .accessibilityIdentifier(session.isGroup ? "desktopGroupLogSessionClose" : "desktopLogSessionClose")
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 5)
         .background(selected ? WorkbenchPalette(scheme: scheme).reference.opacity(0.14) : .clear,
                     in: .rect(cornerRadius: 5))
+    }
+}
+
+private struct DesktopGroupLogSourceMenu: View {
+    @ObservedObject var session: DesktopLogSession
+    let open: (String) -> Void
+
+    var body: some View {
+        let all = studioText("全部 Pod")
+        let current = session.groupPod ?? session.groupRevision
+        let pods = session.groupSnapshot?.podNames ?? []
+        let revisions = session.groupRevisions
+        let missing = session.groupSnapshot != nil && (session.groupPod.map { !pods.contains($0) }
+            ?? session.groupRevision.map { !revisions.contains($0) } ?? false)
+        let title = (current ?? all) + (missing ? " · " + studioText("不可用") : "")
+        Menu {
+            Button { session.selectGroupPod(nil) } label: {
+                sourceName(all, selected: current == nil)
+            }
+            if revisions.count > 1 || session.groupRevision != nil {
+                Section(studioText("修订版本")) {
+                    ForEach(revisions, id: \.self) { revision in
+                        Button { session.selectGroupRevision(revision) } label: {
+                            sourceName(revision, selected: session.groupRevision == revision)
+                        }
+                    }
+                }
+            }
+            Section("Pods") {
+                ForEach(pods, id: \.self) { name in
+                    Button { session.selectGroupPod(name) } label: {
+                        sourceName(name, selected: session.groupPod == name)
+                    }
+                }
+            }
+        } label: {
+            Text(title).lineLimit(1).truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(minWidth: 65, idealWidth: 112, maxWidth: 145)
+        .disabled(pods.isEmpty && current == nil)
+        .accessibilityLabel(studioText("日志来源"))
+        .accessibilityValue(title)
+        .accessibilityIdentifier("desktopGroupLogSource")
+        .help(studioText("当前来源：\(title)"))
+        if let pod = session.groupPod {
+            Button { open(pod) } label: {
+                Label(studioText("打开单 Pod 日志"), systemImage: "arrow.up.forward.square").labelStyle(.iconOnly)
+            }
+            .disabled(!session.isInScope || !pods.contains(pod))
+            .help(studioText("打开单 Pod 日志") + " · " + pod)
+            .accessibilityIdentifier("desktopGroupLogOpenPod")
+        }
+    }
+
+    @ViewBuilder private func sourceName(_ name: String, selected: Bool) -> some View {
+        if selected { Label(name, systemImage: "checkmark") }
+        else { Text(name) }
     }
 }
 
@@ -105,6 +206,8 @@ struct DesktopLogView<SessionTabs: View>: View {
     var strictPrivacy = false
     var issueToReveal: DesktopLogSession.Issue?
     var dismissIssue: (() -> Void)?
+    let manageGroupUsage: () -> Void
+    let openGroupPod: (String) -> Void
     @ViewBuilder let sessionTabs: () -> SessionTabs
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searchFocused: Bool
@@ -186,13 +289,13 @@ struct DesktopLogView<SessionTabs: View>: View {
                                 restoreScrollOrigin: session.consoleOrigin, saveScrollOrigin: { origin in
                     guard session.outputID == outputID, session.citation?.id == citationID else { return }
                     session.consoleOrigin = origin
-                }) {
+                }, openLogPod: session.isGroup ? openGroupPod : nil) {
                     session.followTail = false
                 }
                 .accessibilityIdentifier("desktopLogOutput")
                 .overlay(alignment: .topLeading) {
                     if display.isEmpty {
-                        Text(studioText("暂无日志输出")).font(.caption).foregroundStyle(palette.muted)
+                        Text(emptyLogTitle).font(.caption).foregroundStyle(palette.muted)
                             .padding(8).allowsHitTesting(false)
                     }
                 }
@@ -222,11 +325,24 @@ struct DesktopLogView<SessionTabs: View>: View {
         .onChange(of: strictPrivacy) { cancelAttachment() }
         .onDisappear { searchFocusChanged(false); cancelAttachment() }
         .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
-                      defaultFilename: session.target.name + ".log") { result in
+                      defaultFilename: session.exportName) { result in
             exportFile = nil
             if case .failure(let error) = result { session.exportError = error.localizedDescription }
             else { session.exportError = nil }
         }
+    }
+
+    private var emptyLogTitle: String {
+        if session.isGroup {
+            if session.running && session.groupSnapshot?.waitingForSnapshot == true {
+                return studioText("其他组正在读取快照，稍后将自动开始。")
+            }
+            if session.state == .connecting { return studioText("正在读取…") }
+            if session.connectionIssue == nil, session.groupSnapshot?.pods.isEmpty == true {
+                return studioText("暂无关联 Pod")
+            }
+        }
+        return studioText("暂无日志输出")
     }
 
     private var clusterAlreadyExistsNotice: some View {
@@ -244,6 +360,9 @@ struct DesktopLogView<SessionTabs: View>: View {
 
     private func searchBar(_ presentation: PodLogDisplayBuffer.Presentation, active: Int?, hasTerm: Bool) -> some View {
         HStack(spacing: 5) {
+            if session.isGroup {
+                DesktopGroupLogSourceMenu(session: session, open: openGroupPod)
+            }
             TextField(studioText("查找日志"), text: $session.search)
                 .textFieldStyle(.roundedBorder)
                 .frame(minWidth: 75)
@@ -335,7 +454,7 @@ struct DesktopLogView<SessionTabs: View>: View {
                 .accessibilityIdentifier("desktopLogTimestampMode")
             }
             Section {
-                Button(session.running ? studioText("停止接收") : session.previous ? studioText("重新读取") : studioText("重新连接")) {
+                Button(session.receiveActionTitle) {
                     if session.running { session.stop() } else { session.start(keepingOutput: true) }
                 }
                 .disabled(!session.isInScope)
@@ -399,20 +518,34 @@ struct DesktopLogView<SessionTabs: View>: View {
 
     private var logTargetControls: some View {
         Group {
-            Picker(studioText("容器"), selection: Binding(get: { session.container }, set: {
-                session.change(container: $0, previous: session.previous)
-            })) {
-                if !session.previous { Text(studioText("所有容器")).tag("") }
-                ForEach(session.containers, id: \.self) { Text($0).tag($0) }
+            if session.isGroup {
+                Picker(studioText("采集方式"), selection: Binding(get: { session.groupLive }, set: session.setGroupLive)) {
+                    Text(studioText("日志快照")).tag(false)
+                    Text(studioText("实时跟踪（所有组共 \(DesktopGroupLogCollector.liveLimit.formatted()) 路）"))
+                        .tag(true).disabled(session.groupSnapshot?.supportsLive == false)
+                }
+                .accessibilityIdentifier("desktopGroupLogMode")
+                Picker(studioText("容器"), selection: Binding(get: { session.groupAllContainers }, set: session.setGroupAllContainers)) {
+                    Text(studioText("默认容器")).tag(false)
+                    Text(studioText("全部常规容器")).tag(true)
+                }
+                .accessibilityIdentifier("desktopGroupLogContainers")
+            } else {
+                Picker(studioText("容器"), selection: Binding(get: { session.container }, set: {
+                    session.change(container: $0, previous: session.previous)
+                })) {
+                    if !session.previous { Text(studioText("所有容器")).tag("") }
+                    ForEach(session.containers, id: \.self) { Text($0).tag($0) }
+                }
+                .accessibilityLabel(studioText("日志容器"))
+                Picker(studioText("实例"), selection: Binding(get: { session.previous }, set: {
+                    session.change(container: session.container, previous: $0)
+                })) {
+                    Text(studioText("当前")).tag(false)
+                    Text(studioText("上次")).tag(true)
+                }
+                .accessibilityLabel(studioText("容器实例"))
             }
-            .accessibilityLabel(studioText("日志容器"))
-            Picker(studioText("实例"), selection: Binding(get: { session.previous }, set: {
-                session.change(container: session.container, previous: $0)
-            })) {
-                Text(studioText("当前")).tag(false)
-                Text(studioText("上次")).tag(true)
-            }
-            .accessibilityLabel(studioText("容器实例"))
             Picker(studioText("时间范围"), selection: Binding(get: { session.range }, set: { session.change(range: $0) })) {
                 ForEach(PodLogRange.allCases) { Text($0.title).tag($0) }
             }
@@ -433,7 +566,7 @@ struct DesktopLogView<SessionTabs: View>: View {
     }
 
     private var footer: some View {
-        let scope = session.scopeTitle + " · " + (session.previous ? studioText("上次日志") : studioText("当前日志"))
+        let scope = session.scopeTitle + " · " + session.logModeTitle
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Text(scope)
@@ -442,12 +575,28 @@ struct DesktopLogView<SessionTabs: View>: View {
                     .help(scope).accessibilityIdentifier("desktopLogScope")
                     .layoutPriority(1)
                 Spacer(minLength: 0)
+                if let snapshot = session.groupSnapshot, snapshot.total > 0 {
+                    Text(studioText("成功 \(snapshot.succeeded.formatted())/\(snapshot.total.formatted()) 路"))
+                        .monospacedDigit().fixedSize()
+                        .foregroundStyle(snapshot.failures.isEmpty ? palette.muted : palette.warning)
+                        .accessibilityIdentifier("desktopGroupLogProgress")
+                }
                 if session.connectionIssue == nil {
                     let status = session.state == .following && !session.followTail ? studioText("滚动已暂停") : session.status
                     Text(status).foregroundStyle(palette.color(for: session.presentationStatus.severity))
                         .lineLimit(1).help(status)
                 }
                 DesktopLogConnectionMark(session: session).accessibilityIdentifier("desktopLogStatus")
+                if session.isGroup, session.isInScope, session.running || session.connectionIssue == nil {
+                    Button {
+                        if session.running { session.stop() } else { session.start() }
+                    } label: {
+                        Label(session.receiveActionTitle, systemImage: session.running ? "stop.fill" : "arrow.clockwise")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help(session.receiveActionTitle)
+                    .accessibilityIdentifier("desktopGroupLogReceive")
+                }
                 if session.truncated {
                     DesktopSessionStatusNotice(title: studioText("较早输出已从缓冲区移除"), symbol: "exclamationmark.triangle",
                                                tint: palette.warning)
@@ -459,10 +608,22 @@ struct DesktopLogView<SessionTabs: View>: View {
             }
 
             if let connectionIssue = session.connectionIssue {
+                // Releasing other groups only helps with shared capacity, never
+                // when this group exceeds the per-session limit on its own.
+                let canManage = session.isInScope && session.state != .scopeChanged
+                    && (session.groupSnapshot?.liveCapacityExceeded == true || session.groupSnapshot?.retryCapacityExceeded == true)
                 HStack(spacing: 6) {
                     if issueToReveal == .connection {
                         DesktopSessionIssueDetails(title: connectionIssue.title, detail: session.diagnostics,
                                                    tint: palette.color(for: connectionIssue.severity), dismiss: dismissIssue)
+                    } else if session.isGroup {
+                        let reason = session.state == .scopeChanged ? nil : session.groupSnapshot?.failures.first
+                        let message = connectionIssue.title + (reason.map { " · " + $0 } ?? "")
+                        Text(message).foregroundStyle(palette.color(for: connectionIssue.severity))
+                            .lineLimit(canManage ? 3 : 1)
+                            .truncationMode(.middle).textSelection(.enabled)
+                            .help(message)
+                            .accessibilityIdentifier("desktopLogConnectionIssue")
                     } else {
                         Text(connectionIssue.title)
                             .foregroundStyle(palette.color(for: connectionIssue.severity))
@@ -470,10 +631,18 @@ struct DesktopLogView<SessionTabs: View>: View {
                             .accessibilityIdentifier("desktopLogConnectionIssue")
                     }
                     Spacer(minLength: 0)
-                    if session.isInScope {
-                        Button(studioText("重试")) { session.start(keepingOutput: true) }
-                            .fixedSize()
-                            .accessibilityIdentifier("desktopLogRetry")
+                    if session.isInScope && !canManage { retryControl.fixedSize() }
+                }
+                if canManage {
+                    HStack(spacing: 6) {
+                        Button(studioText("管理实时用量"), action: manageGroupUsage)
+                            .buttonStyle(.link)
+                            .accessibilityIdentifier("desktopGroupLogManageUsage")
+                            #if DESKTOP_GUI_REGRESSION
+                            .background { DesktopGUIRegression.probe(.manageGroupUsage(session.id)) }
+                            #endif
+                        Spacer(minLength: 0)
+                        retryControl.fixedSize()
                     }
                 }
             }
@@ -485,6 +654,33 @@ struct DesktopLogView<SessionTabs: View>: View {
             }
         }
         .font(.caption)
+    }
+
+    @ViewBuilder private var retryControl: some View {
+        if session.groupSnapshot?.liveCapacityExceeded == true, session.state != .stopped {
+            Button(session.groupLive ? studioText("日志快照") : studioText("刷新快照")) {
+                if session.groupLive { session.setGroupLive(false) } else { session.start() }
+            }
+            .accessibilityIdentifier("desktopGroupLogSwitchToSnapshot")
+            Button(studioText("重试实时跟踪")) {
+                if session.groupLive { session.start() } else { session.setGroupLive(true) }
+            }
+            .accessibilityIdentifier("desktopGroupLogRetryLive")
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.retryGroupLive(session.id)) }
+            #endif
+        } else if session.groupLive, session.groupSnapshot?.supportsLive == false {
+            Button(studioText("日志快照")) { session.setGroupLive(false) }
+                .accessibilityIdentifier("desktopGroupLogSwitchToSnapshot")
+        } else if let snapshot = session.groupSnapshot, snapshot.issue == nil, !snapshot.failures.isEmpty,
+           session.state != .scopeChanged, session.state != .stopped {
+            Button(studioText("重试失败项"), action: session.retryFailed)
+                .disabled(session.running && !session.groupLive)
+                .accessibilityIdentifier("desktopGroupLogRetry")
+        } else if !session.isGroup || !session.running {
+            Button(studioText("重试")) { session.start(keepingOutput: true) }
+                .accessibilityIdentifier("desktopLogRetry")
+        }
     }
 
     private func prepare(_ request: AILogRequest, _ attachLog: @escaping (AILogEvidence) -> Void) {

@@ -10,6 +10,10 @@ struct HealthHistory: Codable, Sendable {
         var since: Date
         var date: Date
         var critical: Bool
+        // Optional to decode records written before lifecycle tracking.
+        var triggeredAt: Date?
+        var silenceEvents: [HealthAlert.LifecycleEvent]?
+        var episodeID: String?
     }
 
     struct Series: Codable, Sendable {
@@ -33,13 +37,24 @@ struct HealthHistory: Codable, Sendable {
 
     func samples(for key: String) -> [HealthSample] { series[key]?.samples ?? [] }
 
+    // A rolling hour can intersect 61 minute buckets. Never bridge gaps with a
+    // difference of lifetime counters from two independent monitoring sessions.
+    func observedRestarts(in key: String, at now: Date) -> Int {
+        let cutoff = now.addingTimeInterval(-3600)
+        return samples(for: key).suffix(61).reduce(0) { total, sample in
+            total + (cutoff < sample.date && sample.date <= now ? sample.restarts : 0)
+        }
+    }
+
     func resolutions(for key: String, namespace: String) -> [HealthAlert] {
         (series[key]?.resolutions ?? []).map { record in
             let ref = DesktopResourceReference(kind: namespace.isEmpty ? .nodes : .pods,
                                                 name: record.name, namespace: namespace, uid: record.uid)
             return HealthAlert(id: "resolved/\(key)/\(record.name)/\(record.date.timeIntervalSince1970)",
                                resource: ref, reason: record.reason, severity: record.critical ? .failure : .attention,
-                               since: record.since, recoveredAt: record.date, members: [ref])
+                               since: record.since, recoveredAt: record.date, members: [ref],
+                               triggeredAt: record.triggeredAt, silenceEvents: record.silenceEvents ?? [],
+                               archivedEpisodeID: record.episodeID)
         }
     }
 
@@ -68,7 +83,9 @@ struct HealthHistory: Codable, Sendable {
         guard !resolutions.isEmpty else { return }
         series[key, default: Series(lastSeen: now)].resolutions.append(contentsOf: resolutions.map {
             Resolution(name: $0.resource.name, uid: $0.resource.uid, reason: $0.reason,
-                       since: $0.since, date: now, critical: $0.severity == .failure)
+                       since: $0.since, date: now, critical: $0.severity == .failure,
+                       triggeredAt: $0.triggeredAt, silenceEvents: $0.silenceEvents.isEmpty ? nil : $0.silenceEvents,
+                       episodeID: $0.archivedEpisodeID)
         })
         if let count = series[key]?.resolutions.count, count > 100 {
             series[key]?.resolutions.removeFirst(count - 100)
@@ -76,16 +93,20 @@ struct HealthHistory: Codable, Sendable {
     }
 
     /// At most one observation per minute. Never interpolate across sleep or lost connectivity.
-    mutating func append(_ summary: HealthSummary, in key: String, restarts: Int, at date: Date) -> Bool {
+    mutating func append(_ summary: HealthSummary, in key: String, restarts: Int, at date: Date, startsSegment: Bool) -> Bool {
         guard summary.available else { return false }
         let previous = series[key]?.samples.last
+        // A newly borrowed Watch baseline can predate the latest local observation.
+        if let previous, previous.date > date { return false }
         let sameMinute = previous.map { floor($0.date.timeIntervalSince1970 / 60) == floor(date.timeIntervalSince1970 / 60) } ?? false
+        let boundary = startsSegment || previous == nil ? true : (sameMinute ? previous?.startsSegment : false)
         if sameMinute, previous?.ready == summary.ready, previous?.total == summary.total,
-           previous?.failures == summary.failures, restarts == 0 { return false }
+           previous?.failures == summary.failures, previous?.startsSegment == boundary, restarts == 0 { return false }
         let count = restarts + (sameMinute ? previous?.restarts ?? 0 : 0)
         if sameMinute { series[key]?.samples.removeLast() }
         series[key, default: Series(lastSeen: date)].samples.append(.init(
-            date: date, ready: summary.ready, total: summary.total, failures: summary.failures, restarts: count))
+            date: date, ready: summary.ready, total: summary.total, failures: summary.failures,
+            restarts: count, startsSegment: boundary))
         series[key]?.lastSeen = date
         return true
     }

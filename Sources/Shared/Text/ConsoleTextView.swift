@@ -25,6 +25,7 @@ struct ConsoleTextView: NSViewRepresentable {
     var logPosition: PodLogBufferPosition? = nil
     var restoreScrollOrigin: CGPoint? = nil
     var saveScrollOrigin: ((CGPoint) -> Void)? = nil
+    var openLogPod: ((String) -> Void)? = nil
     var scrolledAway: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
 
@@ -69,6 +70,7 @@ struct ConsoleTextView: NSViewRepresentable {
         coordinator.scrolledAway = scrolledAway
         coordinator.selectionChanged = selectionChanged
         coordinator.saveScrollOrigin = saveScrollOrigin
+        coordinator.openLogPod = openLogPod
         let firstUpdate = !coordinator.initialized
         coordinator.initialized = true
         if coordinator.wraps != wraps {
@@ -118,7 +120,7 @@ struct ConsoleTextView: NSViewRepresentable {
                 } else if changed {
                     storage.setAttributedString(NSAttributedString(string: text, attributes: attributes))
                 }
-                if colorsChanged || colorMode != .plain {
+                if colorsChanged || colorMode != .plain || openLogPod != nil {
                     var boundary = 0
                     if !colorsChanged {
                         boundary = edit?.kept.length ?? 0
@@ -127,6 +129,14 @@ struct ConsoleTextView: NSViewRepresentable {
                         }
                     }
                     colorLogs(source, storage: storage, from: boundary)
+                    if openLogPod != nil {
+                        // Only link the collector's source prefix, never a substring in the message.
+                        let range = NSRange(location: boundary, length: source.length - boundary)
+                        Self.podPrefix.enumerateMatches(in: text, range: range) { match, _, _ in
+                            guard let pod = match?.range(at: 1) else { return }
+                            storage.addAttribute(.link, value: source.substring(with: pod), range: pod)
+                        }
+                    }
                 }
                 storage.endEditing()
             }
@@ -249,6 +259,9 @@ struct ConsoleTextView: NSViewRepresentable {
         scroll.reflectScrolledClipView(clip)
     }
 
+    private static let podPrefix = try! NSRegularExpression(
+        pattern: #"(?:\A|(?<=\n))\[(?:#[0-9]+ )?([a-z0-9.-]+)/[a-z0-9.-]+\] "#)
+
     private func colorLogs(_ source: NSString, storage: NSTextStorage, from start: Int) {
         let range = NSRange(location: start, length: source.length - start)
         guard range.length > 0 else { return }
@@ -338,7 +351,14 @@ struct ConsoleTextView: NSViewRepresentable {
         var saveScrollOrigin: ((CGPoint) -> Void)?
         var scrolledAway: (() -> Void)?
         var selectionChanged: ((Selection?) -> Void)?
+        var openLogPod: ((String) -> Void)?
         var observer: NSObjectProtocol?
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let openLogPod else { return false }
+            if let pod = link as? String { openLogPod(pod) }
+            return true
+        }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let view = notification.object as? NSTextView, let selectionChanged else { return }

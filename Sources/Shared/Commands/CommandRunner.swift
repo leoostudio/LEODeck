@@ -70,6 +70,14 @@ enum CommandRunner {
         }
     }
 
+    /// A finite log read keeps the newest complete lines and shares cancellation with other finite reads.
+    static func logSnapshot(_ command: Command) async throws -> CommandResult {
+        try await execute(nil) { invocation in
+            try runInMemoryBlocking(command, input: nil, timeout: 16, outputLimit: 512 * 1024,
+                                    invocation: invocation, keepTail: true)
+        }
+    }
+
     private static func execute(_ metadata: CommandHistory.Metadata?,
                                 _ work: @escaping @Sendable (ProcessLifetime) throws -> CommandResult) async throws -> CommandResult {
         let invocation = ProcessLifetime()
@@ -107,7 +115,7 @@ enum CommandRunner {
     }
 
     private static func runInMemoryBlocking(_ command: Command, input: Data?, timeout: TimeInterval,
-                                           outputLimit: Int, invocation: ProcessLifetime) throws -> CommandResult {
+                                           outputLimit: Int, invocation: ProcessLifetime, keepTail: Bool = false) throws -> CommandResult {
         let process = makeProcess(command)
         let stdout = Pipe()
         let stderr = Pipe()
@@ -123,7 +131,7 @@ enum CommandRunner {
         let errors = PipeCapture()
         group.enter()
         DispatchQueue.global().async {
-            output.read(from: stdout.fileHandleForReading, limit: outputLimit)
+            output.read(from: stdout.fileHandleForReading, limit: outputLimit, keepTail: keepTail)
             group.leave()
         }
         group.enter()
@@ -294,15 +302,21 @@ enum CommandRunner {
         private(set) var data = Data()
         private(set) var truncated = false
 
-        func read(from handle: FileHandle, limit: Int) {
+        func read(from handle: FileHandle, limit: Int, keepTail: Bool = false) {
+            var tail = CommandLogProcess.Buffer(limit: limit)
             do {
                 while let bytes = try handle.read(upToCount: 16 * 1024), !bytes.isEmpty {
+                    if keepTail { tail.append(bytes); continue }
                     let remaining = limit - data.count
                     data.append(contentsOf: bytes.prefix(remaining))
                     if bytes.count > remaining { truncated = true }
                 }
             } catch {
                 truncated = true
+            }
+            if keepTail {
+                data = tail.bytes
+                truncated = truncated || tail.truncated
             }
         }
     }
@@ -326,7 +340,7 @@ final class CommandLogProcess: @unchecked Sendable {
         var archiveError: String?
     }
 
-    private struct Buffer {
+    fileprivate struct Buffer {
         let limit: Int
         var bytes = Data()
         var truncated = false
@@ -399,6 +413,7 @@ final class CommandLogProcess: @unchecked Sendable {
 
     private let process: Process
     private let ownedGroup: pid_t?
+    private let completion = DispatchGroup()
     private let lock = NSLock()
     private var stdout = Buffer(limit: 512 * 1024)
     private var stdoutReplay: ReplayFilter?
@@ -443,7 +458,9 @@ final class CommandLogProcess: @unchecked Sendable {
             self.read(errors.fileHandleForReading, isError: true)
             readers.leave()
         }
+        completion.enter()
         readers.notify(queue: queue) {
+            defer { self.completion.leave() }
             self.process.waitUntilExit()
             let entry = self.lock.withLock { () -> CommandHistory.Entry? in
                 self.status = self.process.terminationStatus
@@ -489,6 +506,13 @@ final class CommandLogProcess: @unchecked Sendable {
             } else if self.process.isRunning {
                 kill(self.process.processIdentifier, SIGKILL)
             }
+        }
+    }
+
+    /// Reuse the reader's background wait. Sending TERM alone doesn't free a process slot.
+    func waitForExit() async {
+        await withCheckedContinuation { continuation in
+            completion.notify(queue: .global(qos: .utility)) { continuation.resume() }
         }
     }
 

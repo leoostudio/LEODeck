@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -353,9 +354,33 @@ def cluster_fixture_patch(root, context, args, namespace, operand):
 
 
 def rows(resource, namespace):
+    grouped = (Path(__file__).resolve().parent / "group-logs").exists()
+
+    def owner(kind, name):
+        return {"apiVersion": "apps/v1", "kind": kind, "name": name,
+                "uid": metadata(kind, name, "qa")["uid"], "controller": True}
+
     if resource == "pods":
-        return [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
-                for name in (QA_PODS if scope == "qa" else ("api-02",))]
+        items = [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
+                 for name in (QA_PODS if scope == "qa" else ("api-02",))]
+        if grouped:
+            for item in items:
+                meta = item["metadata"]
+                if meta["namespace"] == "qa" and meta["name"] in QA_PODS[:3]:
+                    replica = "api-green" if meta["name"] in QA_PODS[:2] else "api-blue"
+                    meta["ownerReferences"] = [owner("ReplicaSet", replica)]
+                    if (Path(__file__).resolve().parent / "log-sidecars").exists():
+                        item["spec"]["containers"].append({"name": "sidecar", "image": "fixture.invalid/sidecar"})
+                        item["status"]["containerStatuses"].append({
+                            "name": "sidecar", "ready": True, "restartCount": 0, "state": {"running": {}},
+                        })
+        return items
+    if grouped and resource == "replicasets" and namespace != "ops":
+        return [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                 "metadata": {**metadata("ReplicaSet", name, "qa"), "ownerReferences": [owner("Deployment", "api")],
+                              "annotations": {"deployment.kubernetes.io/revision": str(revision)}},
+                 "spec": {"replicas": revision}, "status": {"replicas": revision, "readyReplicas": revision}}
+                for name, revision in (("api-green", 2), ("api-blue", 1))]
     if resource == "deployments" and namespace != "ops":
         return [{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": metadata("Deployment", "api", "qa"),
                  "spec": {"replicas": 1}, "status": {"readyReplicas": 1}}]
@@ -422,6 +447,11 @@ def kubectl(args):
         emit(inventory([] if "metrics.k8s.io" in parts else rows(resource, scope) + cluster_edit_rows(root, resource, scope)))
     elif op == "get":
         resource, _, name = operand.partition("/")
+        if resource == "events" and flag("--field-selector").startswith(f"involvedObject.uid=desktop-{namespace}-Pod-"):
+            uid = flag("--field-selector").split("=", 1)[1]
+            record(root, "pod-events", namespace, resource=uid)
+            emit(inventory([]))
+            return
         if custom and resource == "events" and flag("--field-selector").startswith("involvedObject.uid=desktop-"):
             uid = flag("--field-selector").split("=", 1)[1]
             record(root, "certificate-events", namespace, uid=uid)
@@ -461,7 +491,13 @@ def kubectl(args):
             emit(row)
     elif op == "logs":
         record(root, "logs", namespace, resource=operand)
-        print("2026-12-03T00:00:00Z desktop fixture ready")
+        if (root / "deny-log-api-01").exists() and operand == "pod/api-01":
+            fail("Forbidden: fixture log access denied")
+        if "--previous=true" in args:
+            record(root, "previous-log", namespace, resource=f"{namespace}/{operand}/{flag('--container')}")
+        print("2026-12-03T00:00:00Z desktop fixture ready", flush=True)
+        if (root / "group-logs").exists() and "--follow=true" in args:
+            time.sleep(45)
     elif op == "top":
         print("fixture-node 50m 200Mi")
     elif op == "describe":

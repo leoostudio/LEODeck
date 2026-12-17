@@ -30,6 +30,7 @@ enum CommandRunnerRegression {
             try await verifyTimeout(capture, directory: directory)
         }
         try await verifySuccessWithOpenDescendantPipe()
+        try await verifyLogSnapshotTail()
         try await verifyCancellationWithOpenDescendantPipe(directory: directory)
         try await verifyWatchCancellationWithOpenDescendantPipe(directory: directory)
         try await verifyWatchEmitsWhileProcessRuns(directory: directory)
@@ -42,6 +43,20 @@ enum CommandRunnerRegression {
         try require(result.status == 7 && !result.succeeded && !result.timedOut && !result.truncated
                     && result.stdout == Data("out".utf8) && result.stderr == Data("err".utf8),
                     "\(capture) should preserve the ordinary exit status and both streams")
+    }
+
+    private static func verifyLogSnapshotTail() async throws {
+        let command = shell(#"""
+            /usr/bin/awk 'BEGIN {print "oldest"; for (i=0; i<60000; i++) print "sample line"; print "newest"}'
+            """#)
+        let snapshot = try await CommandRunner.logSnapshot(command)
+        let lines = String(decoding: snapshot.stdout, as: UTF8.self)
+        try require(snapshot.succeeded && snapshot.truncated && snapshot.stdout.count <= 512 * 1024
+                    && lines.hasPrefix("sample line\n") && lines.hasSuffix("newest\n"),
+                    "finite log reads retain a bounded tail of complete lines")
+        let ordinary = try await CommandRunner.runInMemory(command, outputLimit: 512 * 1024)
+        try require(ordinary.truncated && ordinary.stdout.starts(with: Data("oldest\n".utf8)),
+                    "ordinary memory capture still keeps the beginning of its output")
     }
 
     private static func verifyCancellationBeforeLaunch(_ capture: Capture, directory: URL) async throws {

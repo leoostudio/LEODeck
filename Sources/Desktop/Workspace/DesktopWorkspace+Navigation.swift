@@ -350,7 +350,8 @@ extension DesktopWorkspace {
         if relationInspection != nil { relationInspection = nil }
     }
 
-    func navigate(to resource: DesktopResourceReference, remember: Bool = false, awaitingRefresh: Bool = false) {
+    func navigate(to resource: DesktopResourceReference, remember: Bool = false, awaitingRefresh: Bool = false,
+                  tab: DesktopInspectorTab? = nil) {
         guard showsResource(resource.kind) else { return }
         guard canNavigate(toNamespace: resource.namespace) else {
             navigationIssue = studioText("此命名空间不在当前 Context 的配置中。")
@@ -365,6 +366,7 @@ extension DesktopWorkspace {
         }
         clearNavigationFilters()
         pendingSelection = resource
+        pendingSelectionTab = tab
         inspectSelection()
         selectPending(reportMissing: !awaitingRefresh && filledRequest == request)
     }
@@ -381,11 +383,12 @@ extension DesktopWorkspace {
     @discardableResult
     func openMenuBarResources(_ route: MenuBarResourceRoute, scope: KubernetesLookupScope) -> Bool {
         guard connection == scope.connection, namespace == .named(scope.namespace), showsResource(route.kind) else { return false }
+        if route.showEvents && route.selecting == nil { return false }
         if let target = route.selecting {
             guard target.kind == route.kind, target.uid?.isEmpty == false,
                   target.namespace == (route.kind.clusterScoped ? "" : scope.namespace) else { return false }
             setBatchMode(false)
-            navigate(to: target, remember: true)
+            navigate(to: target, remember: true, tab: route.showEvents ? .events : .overview)
             menuBarRouteRevision &+= 1
             return true
         }

@@ -160,8 +160,10 @@ struct MonitoringSettingsView: View {
             if health.settings.history {
                 Section {
                     HealthTrendChart(samples: health.podHistory, hours: min(trendHours, health.settings.retentionHours),
-                                     tint: .green, gap: health.settings.sampleGap)
+                                     tint: .green, gap: health.settings.sampleGap, incidents: health.incidents(for: .pods))
                         .padding(.vertical, 6)
+                    HealthCoverageLine(samples: health.podHistory, hours: min(trendHours, health.settings.retentionHours),
+                                       gap: health.settings.sampleGap)
                 } header: {
                     HStack {
                         Text(studioText("Pod 就绪数量"))

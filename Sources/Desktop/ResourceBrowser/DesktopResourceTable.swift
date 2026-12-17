@@ -1,6 +1,66 @@
 import AppKit
 import SwiftUI
 
+/// Mark only the group name, leaving disclosure controls and ordinary Pod cells
+/// to their original handlers. The window monitor reads the live cell identity.
+struct DesktopGroupLogTarget: NSViewRepresentable {
+    static let shortcutWidth: CGFloat = 24
+    let owner: DesktopResourceReference
+    let singleClick: () -> Void
+
+    final class Marker: NSView {
+        var target: DesktopGroupLogTarget?
+        let shortcut = NSImageView()
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { shortcut.isHidden = true }
+        }
+
+        override func layout() {
+            super.layout()
+            let size = DesktopGroupLogTarget.shortcutWidth
+            shortcut.frame = NSRect(x: bounds.maxX - size, y: bounds.midY - size / 2, width: size, height: size)
+        }
+
+        func containsName(at location: NSPoint) -> Bool {
+            !isHiddenOrHasHiddenAncestor && bounds.intersection(visibleRect).contains(convert(location, from: nil))
+        }
+
+        func hitsShortcut(at location: NSPoint) -> Bool {
+            !shortcut.isHidden && shortcut.frame.contains(convert(location, from: nil))
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker {
+        let view = Marker()
+        view.shortcut.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
+        view.shortcut.contentTintColor = .controlAccentColor
+        view.shortcut.isHidden = true
+        view.shortcut.setAccessibilityElement(false)
+        view.addSubview(view.shortcut)
+        return view
+    }
+
+    func updateNSView(_ view: Marker, context: Context) {
+        if view.target?.owner != owner {
+            view.shortcut.isHidden = true
+        }
+        view.target = self
+        view.shortcut.toolTip = studioText("查看组日志") + " · " + owner.name
+    }
+
+    static func marker(in view: NSView, at location: NSPoint) -> Marker? {
+        if let marker = view as? Marker, marker.containsName(at: location) { return marker }
+        for child in view.subviews {
+            if let marker = marker(in: child, at: location) { return marker }
+        }
+        return nil
+    }
+}
+
 struct DesktopResourceTable: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
@@ -191,7 +251,8 @@ struct DesktopResourceTable: View {
                 if workload {
                     let parent = row.deploymentController.flatMap { parents[$0] }
                     workloadNameCell(row, parent: parent, expandable: !(groups[row.reference] ?? []).isEmpty,
-                                     fallbackStatus: fallbackStatus, fallbackReadiness: fallbackReadiness, fallbackAge: fallbackAge)
+                                     fallbackStatus: fallbackStatus, fallbackReadiness: fallbackReadiness, fallbackAge: fallbackAge,
+                                     selection: selectedID)
                 } else if row.reference.kind.configurationKind != nil {
                     configurationResourceCell(row)
                 } else if row.reference.kind == .ingresses {
@@ -228,6 +289,7 @@ struct DesktopResourceTable: View {
             } else if let replica = displayRows.first(where: { ids.contains($0.id) }),
                       let parent = replica.deploymentController.flatMap({ parents[$0] }) {
                 Button(studioText("检查资源")) { workspace.inspectReplica(replica, in: parent) }
+                groupLogActions(replica.reference)
                 Button(studioText("复制名称")) { workbench.copy(replica.name) }
             }
         }
@@ -268,8 +330,10 @@ struct DesktopResourceTable: View {
     }
 
     private func workloadNameCell(_ row: DesktopResourceRow, parent: DesktopResourceRow?, expandable: Bool,
-                                  fallbackStatus: Bool, fallbackReadiness: Bool, fallbackAge: Bool) -> some View {
+                                  fallbackStatus: Bool, fallbackReadiness: Bool, fallbackAge: Bool,
+                                  selection: Binding<DesktopResourceRow.ID?>) -> some View {
         let kind = row.reference.kind
+        let canOpenLogs = offersGroupLogs(row.reference)
         let tint = kind == .deployments ? palette.configuration : palette.network
         let revision = row.workloadRevision.map { "#" + String($0) }
         let ownership: String? = if let parent { DesktopDeploymentRevisions.role(of: row, in: parent) }
@@ -311,12 +375,35 @@ struct DesktopResourceTable: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, canOpenLogs ? DesktopGroupLogTarget.shortcutWidth : 0)
+            .background {
+                if canOpenLogs {
+                    DesktopGroupLogTarget(owner: row.reference) { selection.wrappedValue = row.id }
+                }
+            }
+            .accessibilityActions {
+                if canOpenLogs { Button(studioText("查看组日志")) { workspace.openGroupLog(row.reference) } }
+            }
         }
         .padding(.vertical, parent == nil ? 5 : 3)
     }
 
+    func offersGroupLogs(_ owner: DesktopResourceReference) -> Bool {
+        !workspace.batchMode && workspace.showsResource(.pods) && owner.uid?.isEmpty == false && owner.kind.supportsGroupLogs
+    }
+
+    @ViewBuilder func groupLogActions(_ owner: DesktopResourceReference) -> some View {
+        if offersGroupLogs(owner) {
+            Button(studioText("查看组日志")) { workspace.openGroupLog(owner) }
+            if owner.kind.hasReplicaWorkbench, workspace.canOpenAllGroupLogs(in: owner.namespace) {
+                Button(studioText("全部组日志…")) { workspace.requestAllGroupLogs(in: owner.namespace) }
+            }
+        }
+    }
+
     @ViewBuilder func resourceContextActions(_ row: DesktopResourceRow) -> some View {
         Button(studioText("检查资源")) { workspace.selection = row.id; workspace.inspectSelection() }
+        if row.reference.kind.hasReplicaWorkbench { groupLogActions(row.reference) }
         if let connection = workspace.connection, workspace.canDiagnose(row) {
             Button(studioText(row.eventDetail == nil ? "AI 辅助诊断" : "诊断事件关联资源")) {
                 workspace.diagnose(row, in: connection)

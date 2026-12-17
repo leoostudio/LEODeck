@@ -149,37 +149,35 @@ struct WorkbenchView: View {
         } else if let editor, model.page != .environment || configurationActivity.protected {
             editorView(editor)
         } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    switch model.page {
-                    case .health, .alerts: healthPage
-                    case .environment: environmentPage
-                    case .commands:
-                        if let quickDraft { inlineQuickEditor(quickDraft) }
-                        else { commandsPage }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch model.page {
+                        case .health, .alerts: healthPage(proxy)
+                        case .environment: environmentPage
+                        case .commands:
+                            if let quickDraft { inlineQuickEditor(quickDraft) }
+                            else { commandsPage }
+                        }
+                        if let issue = model.storageIssue {
+                            message(studioText("保存失败"), detail: issue, icon: "exclamationmark.triangle")
+                        }
                     }
-                    if let issue = model.storageIssue {
-                        message(studioText("保存失败"), detail: issue, icon: "exclamationmark.triangle")
-                    }
+                    .padding(.horizontal, 13).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 13).padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollIndicators(model.page == .environment ? .never : .automatic)
             }
-            .scrollIndicators(model.page == .environment ? .never : .automatic)
         }
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
-                Image(nsImage: DeckBrand.statusIcon)
-                    .renderingMode(.template)
-                    .accessibilityHidden(true)
-                Text(verbatim: DeckBrand.name).font(.system(size: 17, weight: .semibold))
-                Spacer()
-                if model.panelVisible, let scope = model.kubernetesLookupScope {
-                    MenuBarMonitoringStatus(health: health, scope: scope, settings: openMonitoringSettings)
-                }
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                contextControl
+                Text("/").foregroundStyle(muted.opacity(0.6)).accessibilityHidden(true)
+                namespaceControl
+                Divider().frame(height: 15).padding(.horizontal, 2)
                 if model.refreshing {
                     ProgressView().controlSize(.small).frame(width: 30, height: 28)
                         .accessibilityLabel(studioText("正在重新检测"))
@@ -199,10 +197,6 @@ struct WorkbenchView: View {
                     #if DESKTOP_GUI_REGRESSION
                     .background { DesktopGUIRegression.probe(.monitoringSettings) }
                     #endif
-            }
-            HStack(spacing: 6) {
-                contextControl
-                namespaceControl
             }
             if model.kubernetesLookupScope == nil || model.activeAWSAuthentication != nil ||
                 model.isReadOnly(model.activeContext?.name) || model.namespaceDiagnosis == .authentication {
@@ -295,13 +289,12 @@ struct WorkbenchView: View {
                     .symbolRenderingMode(.monochrome)
                     .foregroundStyle(tint ?? muted).font(.system(size: 13))
                 Text(value).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
             }
-            .padding(.leading, 8).frame(height: 36)
+            .padding(.leading, 5).frame(height: 29)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.trailing, 8)
+        .padding(.trailing, 5)
         .background {
-            shape.fill(palette.well)
             if let tint {
                 shape.fill(tint.opacity(scheme == .dark ? 0.15 : 0.10))
                 shape.strokeBorder(tint.opacity(scheme == .dark ? 0.40 : 0.34))
@@ -364,23 +357,13 @@ struct WorkbenchView: View {
         }
     }
 
-    @ViewBuilder private var healthPage: some View {
+    @ViewBuilder private func healthPage(_ proxy: ScrollViewProxy) -> some View {
         if model.panelVisible {
             if let scope = model.kubernetesLookupScope {
                 MenuBarHealthView(health: health, scope: scope, page: model.page, select: selectPage,
                                   openSettings: openMonitoringSettings, openResource: openResource,
-                                  clusterEnabled: clusterRoutesAvailable, openLog: openDesktopLog) {
-                    let items = Array(model.quickActions.groups.flatMap(\.items).prefix(4))
-                    HStack {
-                        sectionTitle(studioText("常用操作"))
-                        Spacer()
-                        Button(studioText("全部命令")) { selectPage(.commands) }.buttonStyle(.link)
-                    }
-                    if !items.isEmpty {
-                        QuickActionGrid(layout: QuickActionLayout(columns: model.quickActions.columns,
-                            groups: [QuickActionGroup(items: items)]), showsGroupTitles: false, tile: actionTile)
-                    }
-                }
+                                  clusterEnabled: clusterRoutesAvailable, openLog: openDesktopLog,
+                                  scroll: proxy)
                 .id(scope)
             } else if model.refreshing {
                 ProgressView().controlSize(.small)
@@ -832,12 +815,16 @@ struct WorkbenchView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            if let openDesktop {
-                Button(studioText("打开工作台"), systemImage: "macwindow", action: openDesktop)
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("quickOpenDesktop")
+            if model.panelVisible, quickDraft == nil, let scope = model.kubernetesLookupScope {
+                MenuBarMonitoringStatus(health: health, scope: scope, settings: openMonitoringSettings)
+                    .layoutPriority(-1)
             }
             Spacer(minLength: 4)
+            if let openDesktop {
+                Button(studioText("打开工作台"), systemImage: "macwindow", action: openDesktop)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("quickOpenDesktop")
+            }
             if quickDraft != nil, model.page == .commands, model.output == nil, editor == nil {
                 Button(studioText("取消")) { quickDraft = nil }.buttonStyle(.borderless)
                 Button(studioText("应用")) {

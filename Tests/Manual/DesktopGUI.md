@@ -10,6 +10,16 @@ Run the suite from an unlocked macOS session. Keep the test window in front whil
 
 The script builds a separate test app and uses a fresh offline Kubernetes fixture for each language. At 690 × 520 points it checks the empty and filtered list guides, clicks to expand the HTTP 503 diagnostic, verifies both recovery buttons remain visible, and clicks Retry. The fixture audit must show a new successful CRD read.
 
+Run `LEODECK_TEST_GROUP_LOGS_ONLY=1 ./scripts/test-desktop-ui.command` for just the log gestures. Verify that double-clicking a collapsed or expanded group name preserves disclosure and selection. Check the arrows, single clicks, Pod double clicks, revision tabs and reuse across Pods and Deployments. Hover over each name, move to the icon and click it. Confirm that labels stay in place and that the same tab opens without changing selection. Scroll through a long list, then enter batch mode and check for stale icons.
+
+Across two windows, follow groups of six and four containers. Open another group in snapshot mode and try switching to live follow. Check that the previous snapshot remains visible with a capacity warning and both live groups continue. Close one live group and retry. Review a queued snapshot and stop it before it starts. Verify that an individual Pod tab works throughout.
+
+With nine streams occupied, switch a two-source revision to live follow. Use **Manage Live Streams** and click a group name. Check the active tab, search, source filter, and connection. Repeat with the destination window minimized and its log pane hidden. A modal dialog in the destination should block the jump and keep the original tab selected. Return to the blocked revision, stop a different session from the warning, dismiss the popover and retry. A group that alone needs over ten streams should offer a snapshot. If a failed-source retry is blocked by other groups, check that **Manage Live Streams** appears alongside **Retry Failed** and keeps the original error.
+
+Open the same Deployment in two workbench windows and enable live follow in each. Collapse the second pane. In the first window, click the waveform count and verify the window numbers, context, namespace, current tab, and counts. Double-click Stop for the second group. Its tab and output should remain, its pane should stay hidden, and the first group should still be following. Stop the last group and check the empty state. Reconnect, then check that closing the other window releases its streams. With several combined groups, hover over a truncated row to check the full owner list before stopping it.
+
+For a manual check, enter a search in a group tab, filter to one Pod, click its name in a log line, then return and verify the group search and filter. Use the arrow next to the selected Pod to return to the same Pod tab. Copy the filtered text and check its source prefixes. Try a partial failure and retry. Switch namespaces while following multiple sources and verify that the old tab stops. Confirm that a denied or replaced Pod never opens another Pod's logs.
+
 The keyboard checks exercise Space, Shift–Space, Shift–Command–A and Escape in the batch table. A space typed into the filter must leave the marks unchanged. The test temporarily binds Control–K to Finder and checks that cancelling restores filter focus. It reopens Finder and searches for `api-02` across `ops` and `qa`. Return alone must keep Finder open. Down and Return must open the QA Pod by UID, preserve the workspace scope and focus the compact back button. Escape must return to the list.
 
 The same window opens the node label, namespace quota, and HPA policy forms through the workbench's edit requests. The test enters values in the native fields, verifies the server dry-run differences and footer bounds, and checks that Continue Editing preserves the draft. It cancels the label and quota previews, checks the below-usage quota warning and invalid HPA replica range, and confirms one HPA update in the offline fixture before reading it back.
@@ -22,7 +32,13 @@ The test also switches between namespaces with the Helm browser open and verifie
 
 ## Menu bar health and alerts
 
-The native suite opens the status panel in each language. It checks the four QA Pods and one ready node, switches to Alerts and the single Ops Pod, and verifies that the node LIST count is unchanged. Opening Commands stops on-demand monitoring. The suite also enables background polling, closes the panel and checks for a fresh result before turning monitoring off. It never requests notification permission.
+Run `LEODECK_TEST_HEALTH_ONLY=1 ./scripts/test-desktop-ui.command` to limit the native suite to the menu, monitoring and settings. Keep the test window in focus during the run. Clicking outside the menu dismisses it.
+
+The native suite opens the status panel in Chinese dark mode and English light mode. It checks equal columns for four QA Pods and one ready node, injects four issues into the monitor, then tests the first and last row controls, mute, recovery, partial access, disconnection and a same-name Pod replacement. It checks the fixture audit log for redundant LISTs during these interactions and when opening the trend. Switching to Alerts and the single Ops Pod must leave the node LIST count unchanged. Opening Commands stops on-demand monitoring. The suite also enables background polling, closes the panel and checks for a fresh result before turning monitoring off. It never requests notification permission.
+
+The suite also checks the first and last trend markers, simultaneous incidents, recovery selection and stale targets. It opens previous logs and Pod events through the actual menu buttons and checks the mock request audit for the container, namespace and Pod UID.
+
+The correlation fixture places two failing replicas and two healthy Pods on one unhealthy node. It follows the second replica into its timeline, verifies its UID, checks mute and unmute transitions, and waits for the open detail to show the matching recovery. It also checks the coverage row, last successful sample during disconnection and timestamp removal after access denial.
 
 For a separate manual check in an isolated test account, use a test environment and synthetic resource names.
 

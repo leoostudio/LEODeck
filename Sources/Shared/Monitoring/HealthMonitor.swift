@@ -25,8 +25,20 @@ final class HealthMonitor: ObservableObject {
     private(set) var nodes = HealthSummary()
     private(set) var issues: [HealthAlert] = []
     private(set) var alerts: [HealthAlert] = []
+    private(set) var observing: [HealthAlert] = []
     private(set) var muted: [HealthAlert] = []
     private(set) var recovered: [HealthAlert] = []
+    private(set) var correlatedNodes: [HealthAlert] = []
+    private var incidentCache: [DesktopResourceKind: [HealthAlert]] = [:]
+
+    // Build only for visible charts, once per change to the authorized alert set.
+    func incidents(for kind: DesktopResourceKind) -> [HealthAlert] {
+        guard settings.history, kind == .pods ? pods.available : nodes.available else { return [] }
+        if let cached = incidentCache[kind] { return cached }
+        let items = issues.filter { $0.resource.kind == kind } + recovered.filter { $0.resource.kind == kind }
+        incidentCache[kind] = items
+        return items
+    }
     var podHistory: [HealthSample] { pods.available || (mode == .stopped && scope != nil && podHistoryAllowed) ? history.samples(for: podKey) : [] }
     private var podHistoryAllowed = false
     var nodeHistory: [HealthSample] { nodes.available ? history.samples(for: nodeKey) : [] }
@@ -43,7 +55,13 @@ final class HealthMonitor: ObservableObject {
     private var nodeKey = ""
     private var podState = HealthTracker()
     private var nodeState = HealthTracker()
+    private struct Correlations {
+        var restartMembers: [String: [DesktopResourceReference]] = [:]
+        var byNode: [DesktopResourceReference: [DesktopResourceReference]] = [:]
+    }
+    private var correlations: Correlations?
     private var mode = HealthFeed.Mode.stopped
+    private var maximumSampleAge: TimeInterval { mode == .economy ? 165 : 85 }
     private var visible = false
     private var sleeping = false
     private var timer: Task<Void, Never>?
@@ -139,36 +157,55 @@ final class HealthMonitor: ObservableObject {
                 let next = await withTaskCancellationHandler { await reduction.value } onCancel: { reduction.cancel() }
                 guard !Task.isCancelled, let self, self.scope?.connection == connection,
                       kind == .nodes || self.scope == scope else { return }
-                self.accept(next, kind: kind, at: date)
+                self.accept(next, kind: kind, at: date, evaluatedAt: .now)
             }
         }
     }
 
-    func accept(_ analysis: HealthAnalysis, kind: DesktopResourceKind, at date: Date) {
+    func accept(_ analysis: HealthAnalysis, kind: DesktopResourceKind, at date: Date, evaluatedAt: Date? = nil) {
         let node = kind == .nodes
+        let previous = node ? nodeState.analysis.summary.updatedAt : podState.analysis.summary.updatedAt
+        // A borrowed desktop Watch may be older than the last successful LIST.
+        // It must not roll back readiness, restart counters or an active episode.
+        if let previous, date < previous { return }
+        correlations = nil
+        let startsSegment = previous.map { date.timeIntervalSince($0) > maximumSampleAge } ?? true
+        // A fresh observation may arrive before a delayed expiry tick. Never
+        // infer recovery, elapsed fault duration or restart deltas across that gap.
+        if startsSegment && previous != nil {
+            if node { nodeState.invalidate(nil, at: date) }
+            else { podState.invalidate(nil, at: date) }
+        }
         if node { nodeState.accept(analysis, at: date) }
         else { podHistoryAllowed = true; podState.accept(analysis, at: date) }
         if settings.history, scope != nil {
             let updated = history.append(analysis.summary, in: node ? nodeKey : podKey,
-                                         restarts: node ? 0 : podState.restartDelta, at: date)
+                                         restarts: node ? 0 : podState.restartDelta, at: date, startsSegment: startsSegment)
             dirty = dirty || updated
         }
-        evaluate(at: date)
+        // Keep the observation's timestamp, but evaluate mute deadlines and
+        // freshness for both channels at the time the snapshot was applied.
+        evaluate(at: evaluatedAt ?? date)
     }
 
     private func key(_ alert: HealthAlert) -> String { alert.resource.kind == .nodes ? nodeKey : podKey }
 
     func mute(_ alert: HealthAlert, until date: Date) {
-        guard issues.contains(where: { $0.id == alert.id && $0.resource == alert.resource }) else { return }
+        guard isCurrent(alert) else { return }
         history.silence(alert.id, in: key(alert), until: date)
         persist()
         evaluate(at: .now)
     }
 
     func unmute(_ alert: HealthAlert) {
+        guard isCurrent(alert) else { return }
         history.silence(alert.id, in: key(alert), until: nil)
         persist()
         evaluate(at: .now)
+    }
+
+    private func isCurrent(_ alert: HealthAlert) -> Bool {
+        issues.contains { $0.id == alert.id && $0.since == alert.since && $0.resource == alert.resource }
     }
 
     func clearHistory() {
@@ -176,8 +213,10 @@ final class HealthMonitor: ObservableObject {
         disabled.history = false
         history.prune(at: .now, settings: disabled)
         persist()
-        recovered = []
         objectWillChange.send()
+        recovered = []
+        incidentCache.removeAll()
+        pods.restarts = podState.analysis.summary.restarts
     }
 
     private func prune(at date: Date) {
@@ -191,16 +230,37 @@ final class HealthMonitor: ObservableObject {
         dirty = false
     }
 
+    private func correlate(in namespace: String) -> Correlations {
+        // Grouped replicas may run on different nodes. Join each member's exact
+        // identity with its placement instead of using the first member's node.
+        var result = Correlations()
+        var affected = Set<DesktopResourceReference>()
+        for issue in podState.issues.values {
+            if issue.rule == .restarts { result.restartMembers[issue.alert.id] = issue.alert.members }
+            for pod in issue.alert.members where pod.kind == .pods && pod.namespace == namespace && pod.uid?.isEmpty == false {
+                affected.insert(pod)
+            }
+        }
+        for issue in nodeState.issues.values {
+            if affected.isEmpty { break }
+            let node = issue.alert.resource
+            guard node.uid?.isEmpty == false, let pods = podState.analysis.podsByNode[node.name] else { continue }
+            // A Pod has one binding. Consume each exact identity at most once.
+            let matched = pods.filter { affected.remove($0) != nil }
+            if !matched.isEmpty { result.byNode[node] = matched }
+        }
+        return result
+    }
+
     func evaluate(at now: Date) {
-        let age: TimeInterval = mode == .economy ? 165 : 85
-        if let date = podState.analysis.summary.updatedAt, now.timeIntervalSince(date) > age {
+        if let date = podState.analysis.summary.updatedAt, now.timeIntervalSince(date) > maximumSampleAge {
             podState.invalidate(studioText("数据已过期"), at: now)
         }
-        if let date = nodeState.analysis.summary.updatedAt, now.timeIntervalSince(date) > age {
+        if let date = nodeState.analysis.summary.updatedAt, now.timeIntervalSince(date) > maximumSampleAge {
             nodeState.invalidate(studioText("数据已过期"), at: now)
         }
-        let resolvedPods = podState.evaluate(settings, at: now)
-        let resolvedNodes = nodeState.evaluate(settings, at: now)
+        let resolvedPods = podState.evaluate(settings, at: now) { history.silence(for: podKey, id: $0, at: now) }
+        let resolvedNodes = nodeState.evaluate(settings, at: now) { history.silence(for: nodeKey, id: $0, at: now) }
         let resolved = resolvedPods + resolvedNodes
         if settings.history, !resolved.isEmpty {
             history.record(resolvedPods, in: podKey, at: now)
@@ -209,44 +269,64 @@ final class HealthMonitor: ObservableObject {
         }
         let trimmed = now.timeIntervalSince(lastPruned) >= 60
         if trimmed { prune(at: now) }
-        let newPods = podState.analysis.summary
+        var newPods = podState.analysis.summary
+        if newPods.available && settings.history {
+            newPods.restarts = max(newPods.restarts, history.observedRestarts(in: podKey, at: now))
+        }
         var newNodes = nodeState.analysis.summary
         var current: [HealthAlert] = []
+        // Only rolling restart groups can change membership between snapshots.
+        // Ordinary timer ticks, mute changes and threshold crossings reuse the join.
+        let canCorrelate = newPods.available && newNodes.available && !podState.issues.isEmpty && !nodeState.issues.isEmpty
+        if !canCorrelate { correlations = nil }
+        var restartGroups = 0
         for finding in podState.issues.values {
             current.append(finding.alert)
+            if finding.rule == .restarts, let cached = correlations {
+                restartGroups += 1
+                if cached.restartMembers[finding.alert.id] != finding.alert.members { correlations = nil }
+            }
         }
+        if let cached = correlations, restartGroups != cached.restartMembers.count { correlations = nil }
         for finding in nodeState.issues.values {
             var alert = finding.alert
             alert.relatedPods = podState.analysis.podsByNode[alert.resource.name] ?? []
             newNodes.affectedPods += alert.relatedPods.count
+            if canCorrelate, !alert.relatedPods.isEmpty, let namespace = scope?.namespace {
+                if correlations == nil { correlations = correlate(in: namespace) }
+                alert.affectedPods = correlations?.byNode[alert.resource] ?? []
+            }
             current.append(alert)
         }
-        for i in current.indices {
-            let alert = current[i]
-            current[i].mutedUntil = history.silence(for: key(alert), id: alert.id, at: now)
-        }
+        // Keep one ordering for the dashboard, alert center and notification badge.
         current.sort {
+            if $0.stage != $1.stage { return $0.stage.rawValue < $1.stage.rawValue }
             if $0.severity != $1.severity { return $0.severity.rawValue > $1.severity.rawValue }
             if $0.since != $1.since { return $0.since < $1.since }
             return $0.id < $1.id
         }
-        let fired = current.filter { podState.fired.contains($0.id) || nodeState.fired.contains($0.id) }
-        let live = fired.filter { $0.mutedUntil == nil }
-        let quiet = fired.filter { $0.mutedUntil != nil }
-        let changed = newPods != pods || newNodes != nodes || issues != current || alerts != live || muted != quiet
-        if changed || trimmed || !resolved.isEmpty {
+        let issuesChanged = issues != current
+        let updateHistory = trimmed || !resolved.isEmpty || pods.available != newPods.available || nodes.available != newNodes.available
+        if issuesChanged || updateHistory { incidentCache.removeAll(keepingCapacity: true) }
+        if newPods != pods || newNodes != nodes || issuesChanged || updateHistory {
             objectWillChange.send()
             pods = newPods
             nodes = newNodes
+        }
+        if issuesChanged {
             issues = current
-            alerts = live
-            muted = quiet
+            alerts = current.filter { $0.stage == .active }
+            observing = current.filter { $0.stage == .observing }
+            muted = current.filter { $0.stage == .muted }
+            correlatedNodes = current.filter { !$0.affectedPods.isEmpty }
+        }
+        if updateHistory {
             let previousPods = pods.available ? history.resolutions(for: podKey, namespace: scope?.namespace ?? "") : []
             let previousNodes = nodes.available ? history.resolutions(for: nodeKey, namespace: "") : []
             recovered = (previousPods + previousNodes).sorted { ($0.recoveredAt ?? .distantPast) > ($1.recoveredAt ?? .distantPast) }
         }
         let next = mode != .stopped && settings.background && settings.showBadge
-            ? Badge(count: live.count, critical: live.contains { $0.severity == .failure },
+            ? Badge(count: alerts.count, critical: alerts.first?.severity == .failure,
                     incomplete: pods.error != nil || nodes.error != nil) : Badge()
         if badge != next { badge = next }
         updateNotifications(resolved: resolved, now: now)

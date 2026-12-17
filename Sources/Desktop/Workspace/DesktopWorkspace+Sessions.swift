@@ -12,10 +12,10 @@ extension DesktopWorkspace {
         for log in logs.reversed() {
             for kind in DesktopLogSession.Issue.allCases {
                 if let issue = log.issue(kind) {
-                    let container = log.container.isEmpty ? studioText("所有容器") : log.container
-                    let instance = log.previous ? studioText("上次") : studioText("当前")
+                    let container = log.containerTitle
+                    let instance = log.isGroup ? studioText("组日志") : log.previous ? studioText("上次") : studioText("当前")
                     let scope = [log.connection.context.name, log.target.namespace, container, instance].joined(separator: " / ")
-                    issues.append(.init(target: .log(log.id, kind), title: log.target.name, scope: scope,
+                    issues.append(.init(target: .log(log.id, kind), title: log.groupTitle, scope: scope,
                                         reason: issue.status.title, severity: issue.status.severity))
                 }
             }
@@ -125,7 +125,7 @@ extension DesktopWorkspace {
     }
 
     func canAttachLogToAssistant(_ session: DesktopLogSession, scope assistantScope: AIPodScope?, expired: Bool) -> Bool {
-        guard isAssistantOpen, let scope = aiScope(for: session.target, connection: session.connection) else { return false }
+        guard !session.isGroup, isAssistantOpen, let scope = aiScope(for: session.target, connection: session.connection) else { return false }
         return !expired && (assistantScope == nil || assistantScope == scope)
     }
 
@@ -511,10 +511,10 @@ extension DesktopWorkspace {
         startLog(connection: connection, row: row, pod: pod, container: container, previous: previous, range: range)
     }
 
-    private func startLog(connection: DesktopConnection, row: DesktopResourceRow, pod: PodResult,
+    func startLog(connection: DesktopConnection, row: DesktopResourceRow, pod: PodResult,
                           container: String?, previous: Bool, range: PodLogRange?) {
         let session: DesktopLogSession
-        if let existing = logs.first(where: { $0.connection == connection && $0.target == row.reference }) {
+        if let existing = logs.first(where: { !$0.isGroup && $0.connection == connection && $0.target == row.reference }) {
             session = existing
             session.change(container: container ?? session.container, previous: previous, range: range)
             if !session.running { session.start(keepingOutput: true) }
@@ -539,13 +539,15 @@ extension DesktopWorkspace {
     }
 
     func closeLog(_ session: DesktopLogSession) {
+        if case .log(let id, _)? = sessionIssueDetail, id == session.id { dismissSessionIssue() }
         session.stop()
         logs.removeAll { $0.id == session.id }
         if activeLog == session.id { activeLog = logs.last?.id }
     }
 
     func updateLogScopes() {
-        for log in logs {
+        updateGroupLogAccess()
+        for log in logs where !log.isGroup {
             log.setInScope(connection == log.connection && namespace.contains(log.target.namespace))
         }
         for session in containerSessions where connection != session.request.target.connection || namespace != session.request.namespace {
@@ -559,6 +561,11 @@ extension DesktopWorkspace {
         let item = pending.item
         pendingMenuLog = nil
         guard row.reference.kind == .pods, item.uid == nil || item.uid == row.reference.uid else { return }
+        if item.uid != nil, !item.container.isEmpty,
+           row.pod?.containers.contains(where: { $0.name == item.container }) != true {
+            navigationIssue = studioText("资源已变化，请重新选择")
+            return
+        }
         let container = item.container.isEmpty ? row.pod?.defaultContainer : item.container
         openLog(row, container: container, previous: item.previous, range: item.range)
     }

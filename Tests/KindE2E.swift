@@ -57,6 +57,7 @@ enum KindE2E {
         try await verifySecretWrites(workspace, connection: connection, model: model, admin: admin, in: directory)
         try await verifyPodLogs(workspace, reader: reader)
         try await verifyCronJob(workspace, connection: connection, model: model, admin: admin, reader: reader)
+        try await verifyGroupLogs(workspace, admin: admin)
         try await verifyClusterWorkbenchWrites(admin: admin, executable: wrapper.path, in: directory)
     }
 
@@ -250,6 +251,83 @@ enum KindE2E {
         try await wait("The previous container log was not returned.") { !log.running && log.output.contains("qa-previous") }
         try check(!log.output.contains("qa-current"), "Current log output leaked into the previous instance.")
         print("PASS kind E2E: inclusive Pod log replay, new records after reconnect, and previous-instance logs")
+    }
+
+    private static func verifyGroupLogs(_ workspace: DesktopWorkspace, admin: Kubectl) async throws {
+        let image = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+        try await admin.call(["-n", qa, "create", "deployment", "log-check", "--replicas=2", "--image=" + image,
+                              "--", "sh", "-c", "while true; do echo group-record-$HOSTNAME; sleep 1; done"])
+        try await admin.call(["-n", qa, "rollout", "status", "deployment/log-check", "--timeout=60s"], timeout: 65)
+        _ = workspace.setNamespace(.named(qa))
+        workspace.setKind(.deployments)
+        try await load(workspace)
+        guard let owner = workspace.rows.first(where: { $0.name == "log-check" })?.reference else {
+            throw DesktopReadError("Missing Deployment log-check.")
+        }
+        workspace.openGroupLog(owner)
+        guard let log = workspace.logs.first(where: { $0.groupOwners == [owner] }) else {
+            throw DesktopReadError("Missing group log session.")
+        }
+        defer { workspace.closeLog(log) }
+        try await wait("Group snapshot did not complete.") { !log.running }
+        let names = log.groupSnapshot?.podNames ?? []
+        try check(names.count == 2 && names.allSatisfy { log.output.contains("group-record-" + $0) }
+                  && !log.output.contains("qa-current"), log.diagnostics ?? "Incomplete or unrelated Deployment logs.")
+        let usage = DesktopGroupLogUsage.shared
+        try check(usage.used == 0, "Snapshots should not appear in live usage.")
+        log.setGroupLive(true)
+        try await wait("Did not receive both streams.") { log.groupSnapshot?.succeeded == 2 }
+        try check(usage.used == 2 && usage.entries.map(\.sessionID) == [log.id], "Missing live usage for the Deployment.")
+        try await admin.call(["-n", qa, "scale", "deployment/log-check", "--replicas=3"])
+        try await wait("Group follow missed the new replica.") {
+            log.groupSnapshot?.succeeded == 3 && log.groupSnapshot?.podNames.allSatisfy {
+                log.output.contains("group-record-" + $0)
+            } == true
+        }
+        try check(usage.used == 3 && usage.entries.first?.count == 3, "Usage missed scale-up.")
+        guard let live = usage.entries.first else { throw DesktopReadError("Missing active group.") }
+        log.search = "group-record"
+        let buffer = log.outputID
+        workspace.hideSessions()
+        try check(workspace.revealGroupLog(live) && workspace.isSessionContentVisible && workspace.activeLog == log.id
+                  && log.search == "group-record" && log.outputID == buffer && usage.entries == [live],
+                  "Jumping to a running group reset its search, buffer or connection.")
+        print("PASS kind E2E: restricted Deployment snapshots, live logs and scale-up")
+
+        // Independent windows can open the same Deployment. Nine streams leave
+        // room for one more stream, but not for another three-replica group.
+        let others = (0..<3).map { _ in
+            DesktopLogSession(connection: log.connection, target: owner, containers: [], container: nil,
+                              previous: false, groupOwners: [owner])
+        }
+        defer { others.forEach { $0.stop() } }
+        let admitted = others.prefix(2)
+        admitted.forEach { $0.setGroupLive(true) }
+        try await wait("Did not receive nine live streams.") {
+            admitted.allSatisfy { $0.groupSnapshot?.succeeded == 3 && $0.running }
+        }
+        let next = others[2]
+        next.setGroupLive(true)
+        try await wait("Concurrent group exceeded the shared stream limit.") { !next.running }
+        try check(next.groupSnapshot?.liveCapacityExceeded == true && next.output.isEmpty
+                  && log.running && admitted.allSatisfy(\.running), "Capacity denial interrupted another group.")
+        next.setGroupLive(false)
+        try await wait("Snapshot blocked by live streams.") { !next.running && next.groupSnapshot?.succeeded == 3 }
+        guard usage.used == 9 && usage.entries.count == 3,
+              let item = usage.entries.first(where: { $0.sessionID == others[0].id }) else {
+            throw DesktopReadError("Incorrect live usage after requesting a fourth group.")
+        }
+        try check(!workspace.revealGroupLog(item) && workspace.activeLog == log.id,
+                  "A matching Deployment name cannot redirect a jump to another session.")
+        usage.stop(item)
+        try check(usage.used == 6 && !others[0].running && !others[0].output.isEmpty && log.running && others[1].running,
+                  "Stopping one entry did not release just its three streams.")
+        next.setGroupLive(true)
+        try await wait("Could not reuse released streams.") { next.groupSnapshot?.succeeded == 3 && next.running }
+        try check(usage.used == 9 && usage.entries.contains(where: { $0.sessionID == next.id }),
+                  "Usage missed the retried live group.")
+        print("PASS kind E2E: live usage after scale-up and stopping one of three identical groups")
+        print("PASS kind E2E: shared group limits, snapshot fallback and manual retry after stop")
     }
 
     private static func verifyCronJob(_ workspace: DesktopWorkspace, connection: DesktopConnection, model: WorkbenchModel,

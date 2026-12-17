@@ -18,6 +18,20 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 
 In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI or Claude Code installation and select **Test and Enable**. The test sends synthetic data using the CLI's existing sign-in. Codex requires a valid file-based sign-in in `~/.codex/auth.json`. Renew an expired sign-in in Terminal before testing. **Model API** offers presets for DeepSeek, OpenAI, Google Gemini, OpenRouter, Z.ai, Zhipu BigModel, and SiliconFlow. **Offline CLI** runs a local model in a network-disabled sandbox.
 
+### View logs across replicas
+
+Hover over a workload or revision name in Pods, or a Deployment or ReplicaSet name in Deployments. Click the log icon that appears to open a group tab in the bottom log pane. You can also double-click the name or right-click and choose **View Group Logs**. Single-click a Pod group name to expand or collapse it, or use the arrow for an immediate response. Double-click an individual Pod to open its own log tab.
+
+- Groups include replicas hidden by list filters. A Deployment includes both old and new replicas during a rollout. A revision covers only its ReplicaSet. Choose **All Group Logs…** to review and combine matching Deployments in the same namespace.
+- Snapshots merge the last 200 lines from each Pod's default container by timestamp. In log settings, change the time range, include all regular containers, or switch to live follow.
+- All windows share up to 5 concurrent snapshot reads and 10 live streams for group logs. Each container uses one slot. Extra snapshot reads queue automatically. Individual Pod tabs run independently. Collapsing the pane keeps live streams open. Stop receiving logs or close the tab to free slots.
+- Click the waveform and usage count (for example, **6/10**) in the bottom log tab bar to see which groups are using live streams across all windows. Reserved streams count even before they emit a line. Identify a session by window number, context, namespace and resource name. Hover for full names and combined group members.
+- Click a session name or the adjacent arrow to return to its existing log tab. This restores a minimized window or collapsed pane and keeps the search, source filters and live connection. If the destination shows a dialog or Quick Start, return to the workbench in that window first.
+- Click **Stop** on a row to release all live streams for that session. Its tab and existing output remain available. Reconnect from the original tab to resume.
+- Live groups check for replica changes about every 15 seconds. When shared capacity runs low, click **Manage Live Streams** below the warning, stop a group you no longer need, dismiss the list and click **Retry Live Follow** or **Retry Failed**. If one group alone needs more than 10 streams, use a snapshot or select fewer containers.
+- Click the Pod name at the start of a line to open or reuse its tab for previous-instance logs or AI diagnosis. You can also use **All Pods** to filter the display by Pod or revision and click the arrow beside a selected Pod to open its tab. Failed sources can be retried independently.
+- Older records are discarded when the buffer fills. Copies and exports include only retained logs.
+
 ### AI-assisted diagnosis
 
 Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, node, or namespace and choose **AI-assisted diagnosis**. You can also start from a cluster overview issue or a log selection. Opening the panel reads resource status, related summaries and warnings. Pod diagnostics can include recent cached metrics. Model requests require a send action.
@@ -28,17 +42,28 @@ Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, no
 
 ### Menu bar monitoring and notifications
 
-Health follows the context and namespace selected in the menu bar. The Pod readiness count excludes successfully completed and terminating Pods. Nodes cover the entire cluster. Related Pods come from the selected namespace. Click a card for trends and issues. If your account cannot list nodes, you can still see authorized Pod data.
+Health shows Pods in the selected context and namespace on the left and cluster-wide nodes on the right. Pod readiness excludes successfully completed and terminating Pods. Related Pods come from the selected namespace. Click either column for trends and issues. If your account cannot list nodes, you can still see authorized Pod data.
+
+The dashboard shows up to four issue groups, with active alerts ahead of watched and muted groups. Expand a row for suggested checks, details or a 30-minute mute. You can select a Pod within a group. If that Pod is replaced, select a new target before continuing. Open Alerts to see all groups and recoveries.
+
+- Triangles mark when monitoring first detected each issue. The failure may have begun earlier. Hover over a marker in the detailed chart to see its time and cause. Click the marker or its caption to inspect an issue or browse overlapping groups. The chart uses current issues and locally retained recoveries. Monitoring gaps remain blank.
+- Check Pod events first for image pull and scheduling failures. For confirmed container restarts, open the affected container’s previous logs. For OOMKilled, check memory limits and exit details. Events and logs load through the workbench on demand.
+
+Each column shows its last successful sample time. Open a trend for the sample count, estimated coverage and gaps in the selected period. Coverage adds the time between consecutive minute samples. Gaps require observations on both sides. A short observation period can show zero gaps.
+
+**By node** appears when a Pod with an issue in the selected namespace runs on an unhealthy node. Select a node or a specific replica to inspect it. Node details can show just the Pods with issues or all related Pods. Use events and logs to check whether the issues share a cause.
+
+The issue timeline shows first detection, the first confirmed alert threshold crossing, up to eight recent mute changes and confirmed recovery. Notification delivery is separate. Older records show only the timestamps they contain. With history enabled, open details follow the same incident into recovery.
 
 By default, data collection runs while Health or Alerts is open. To keep monitoring with the panel closed, open **Settings → Monitoring & Notifications**. Standard mode reuses a matching desktop Watch when available and can fall back to polling. Energy saving mode checks every two minutes. Monitoring pauses during Mac sleep and stops when you quit the app.
 
 - Issues appear immediately on the dashboard. Alerts count after the configured duration and group by controller identity and reason. Frequent restarts count increases across containers of the same Pod over ten minutes. Disconnections, access failures and missing resources do not establish recovery.
 - System notifications are off by default and require background monitoring and macOS permission. Details are hidden by default. Mute a group for a fixed interval or until the current issue ends.
-- Local history defaults to 24 hours. You can shorten it to one hour or turn it off. Each series stores at most one aggregate per minute. Resolved alerts include the resource name, UID, reason and timestamps. Clearing history in Trends preserves mute preferences.
+- Local history defaults to 24 hours. You can shorten it to one hour or turn it off. Each series stores at most one aggregate per minute. The hourly restart count only includes observed increases and skips collection gaps. Resolved alerts include the resource name, UID, reason and timestamps. Clearing history in Trends preserves mute preferences.
 
 ## Install
 
-LEO Deck 0.2.18 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.18/LEO-Deck-0.2.18-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.18) · [Build from source](#build-and-launch)
+LEO Deck 0.2.19 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.19/LEO-Deck-0.2.19-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.19) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 

@@ -196,6 +196,7 @@ struct DesktopSessionIssue: Identifiable, Equatable {
 
 @MainActor @Observable
 final class DesktopDialogs {
+    var groupLogs: DesktopGroupLogRequest?
     var batchRequest: BatchResourceRequest?
     var nodeMaintenance: NodeMaintenanceRequest?
     var podRebuild: PodRebuildRequest?

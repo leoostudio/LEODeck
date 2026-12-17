@@ -20,6 +20,8 @@ private extension DesktopWorkspace {
 
 @MainActor
 final class DesktopWindowController: NSWindowController, NSWindowDelegate {
+    // Display only. Window ordering changes with focus, and identical contexts can be open twice.
+    private static var nextLogWindowNumber = 1
     let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
@@ -46,6 +48,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private var inputMonitor: Any?
     private var doubleShift = DesktopDoubleShift()
     private var lastResourceClick: (request: DesktopListRequest, row: DesktopResourceRow.ID)?
+    private var lastGroupClick: (request: DesktopListRequest, owner: DesktopResourceReference)?
+    private weak var hoveredGroup: DesktopGroupLogTarget.Marker?
     private var inspectorClick: Task<Void, Never>?
 
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
@@ -64,7 +68,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         self.openAWSSettings = openAWSSettings
         self.openAISettings = openAISettings
         self.openTerminalSettings = openTerminalSettings
-        let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences, startsOnPulse: true)
+        let workspace = DesktopWorkspace(maintenance: maintenance, betaPreferences: betaPreferences, startsOnPulse: true,
+                                         groupWindowNumber: Self.nextLogWindowNumber)
+        Self.nextLogWindowNumber += 1
         self.workspace = workspace
         let visibleFrame = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 820)
         let minimum = Self.minimumWindowSize(in: visibleFrame)
@@ -128,7 +134,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             }
         window.delegate = self
         inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-            .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown
+            .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+            .mouseMoved, .mouseExited, .scrollWheel
         ]) { [weak self] event in
             self?.handleInput(event) == true ? nil : event
         }
@@ -148,6 +155,21 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    static func revealGroupLog(_ entry: DesktopGroupLogUsage.Entry) -> Bool {
+        // A workbench number locates the candidate window. The workspace then checks
+        // the live reservation and exact session before changing any visible state.
+        guard let number = entry.windowNumber, NSApp.modalWindow == nil,
+              let controller = NSApp.windows.lazy.compactMap({ $0.windowController as? DesktopWindowController })
+                .first(where: { $0.workspace.groupWindowNumber == number }),
+              let window = controller.window, window.attachedSheet == nil, !controller.isShowingQuickStart,
+              controller.workspace.revealGroupLog(entry) else { return false }
+        controller.closeResourceFinder()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
 
     func showQuickStart() {
         guard let window, quickStartContent == nil else { return }
@@ -299,13 +321,19 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        clearGroupHover()
         doubleShift.reset()
         lastResourceClick = nil
+        lastGroupClick = nil
         inspectorClick?.cancel()
         closeResourceFinder()
     }
 
     private func handleInput(_ event: NSEvent) -> Bool {
+        if event.type == .mouseMoved || event.type == .mouseExited || event.type == .scrollWheel {
+            trackGroupHover(event)
+            return false
+        }
         guard !isShowingQuickStart, let window, window.isKeyWindow, event.window == nil || event.window === window,
               window.attachedSheet == nil else {
             doubleShift.reset()
@@ -320,7 +348,10 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         }
         switch event.type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            handleResourceClick(event)
+            if handleResourceClick(event) {
+                doubleShift.reset()
+                return true
+            }
         default: break
         }
 
@@ -341,17 +372,82 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         return event.type == .keyDown && handleBatchKey(event)
     }
 
-    private func handleResourceClick(_ event: NSEvent) {
+    private func clearGroupHover() {
+        hoveredGroup?.shortcut.isHidden = true
+        hoveredGroup = nil
+    }
+
+    private func trackGroupHover(_ event: NSEvent) {
+        let point = event.locationInWindow
+        // AppKit sends exits for individual tracking areas when rows relayout.
+        // Only an exit from the content view ends hover without a new mouse move.
+        if event.type == .mouseExited {
+            guard let window, event.window === window, let content = window.contentView else { return }
+            if !content.bounds.contains(content.convert(point, from: nil)) { clearGroupHover() }
+            return
+        }
+        guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil,
+              event.type != .scrollWheel, !isShowingQuickStart, finderOverlay == nil,
+              !workspace.batchMode, workspace.usesPodList && workspace.groupPodsByWorkload || workspace.kind.hasReplicaWorkbench,
+              workspace.hasResourceBrowser else { clearGroupHover(); return }
+        // Avoid re-traversing the native row while moving from the label to its shortcut.
+        if let hoveredGroup, hoveredGroup.window === window, !hoveredGroup.shortcut.isHidden,
+           hoveredGroup.containsName(at: point) { return }
+        clearGroupHover()
+        guard event.type == .mouseMoved, let hit = layout?.resourceRow(at: point),
+              let row = hit.table.rowView(atRow: hit.index, makeIfNecessary: false),
+              let marker = DesktopGroupLogTarget.marker(in: row, at: point) else { return }
+        hoveredGroup = marker
+        marker.shortcut.isHidden = false
+    }
+
+    private func handleResourceClick(_ event: NSEvent) -> Bool {
         let previousClick = lastResourceClick
+        let previousGroup = lastGroupClick
         lastResourceClick = nil
+        lastGroupClick = nil
         inspectorClick?.cancel()
         guard event.type == .leftMouseDown, event.clickCount <= 2,
               event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers).isEmpty,
               workspace.hasResourceBrowser,
               !(workspace.panes.compactResourceLayout && workspace.isInspectorVisible),
               let request = workspace.request,
-              let hit = layout?.resourceRow(at: event.locationInWindow) else { return }
+              let hit = layout?.resourceRow(at: event.locationInWindow) else { return false }
+        if !workspace.batchMode, workspace.usesPodList || workspace.kind.hasReplicaWorkbench,
+           let row = hit.table.rowView(atRow: hit.index, makeIfNecessary: false),
+           let marker = DesktopGroupLogTarget.marker(in: row, at: event.locationInWindow),
+           let owner = marker.target?.owner {
+            // Consume only the name hit. Otherwise the first click would toggle the
+            // group or replace a compact table with its inspector before click two.
+            let opensLog = marker.hitsShortcut(at: event.locationInWindow)
+                || (event.clickCount == 2 && previousGroup?.request == request && previousGroup?.owner == owner)
+            lastGroupClick = (request, owner)
+            inspectorClick = Task { @MainActor [weak self, weak marker, weak table = hit.table] in
+                if !opensLog {
+                    do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+                }
+                guard !Task.isCancelled, let self, let marker, marker.window === window, !marker.isHiddenOrHasHiddenAncestor,
+                      let target = marker.target, target.owner == owner, window?.isKeyWindow == true,
+                      window?.attachedSheet == nil, workspace.request == request, workspace.hasResourceBrowser,
+                      workspace.resourceFinder == nil, !workspace.batchMode else { return }
+                if opensLog {
+                    workspace.openGroupLog(owner)
+                } else {
+                    // A name click bypassed native table selection. Restore keyboard
+                    // navigation on workload pages before presenting the inspector.
+                    if workspace.kind.hasReplicaWorkbench, let table { window?.makeFirstResponder(table) }
+                    target.singleClick()
+                }
+            }
+            return true
+        }
         let previousRow = previousClick?.request == request ? previousClick?.row : nil
+        handleRowClick(event, hit: hit, request: request, previousRow: previousRow)
+        return false
+    }
+
+    private func handleRowClick(_ event: NSEvent, hit: (index: Int, table: NSTableView), request: DesktopListRequest,
+                                previousRow: DesktopResourceRow.ID?) {
         if workspace.usesPodList {
             handlePodListClick(event, hit: hit, request: request, previousRow: previousRow)
             return
@@ -497,6 +593,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         }
         guard overlay.position(in: window, content: content) else { return }
         lastResourceClick = nil
+        lastGroupClick = nil
         inspectorClick?.cancel()
         if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
             finderPreviousResponder = editor.delegate as? NSView
