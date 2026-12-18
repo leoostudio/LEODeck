@@ -98,9 +98,11 @@ struct PodResult: Sendable {
         let image: String
         let state: String
         let restarts: Int
+        var observedRestarts = false
         var termination: String? = nil
         var terminationReason: String? = nil
         var terminationExitCode: Int? = nil
+        var terminatedAt: String? = nil
         var isRunning = false
         var stdin = false
         var tty = false
@@ -380,8 +382,10 @@ enum RenderedCommandResult: Sendable {
                 }
                 let imageID = (entry["imageID"] as? String).flatMap { $0.trimmed.isEmpty ? nil : $0 }
                 containers.append(.init(name: container, role: role, image: definition["image"] as? String ?? "–",
-                                        state: health.presentationStatus.title, restarts: restarts, termination: termination,
+                                        state: health.presentationStatus.title, restarts: restarts,
+                                        observedRestarts: entry["restartCount"] as? Int != nil, termination: termination,
                                         terminationReason: exited?["reason"] as? String, terminationExitCode: exited?["exitCode"] as? Int,
+                                        terminatedAt: exited?["finishedAt"] as? String,
                                         isRunning: state["running"] != nil, stdin: definition["stdin"] as? Bool == true,
                                         tty: definition["tty"] as? Bool == true, health: health, imageID: imageID))
             }

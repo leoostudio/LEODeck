@@ -2274,6 +2274,12 @@ enum WorkspaceP2Regression {
                   && usage.entries.first?.owners == ["backend", "frontend"] && usage.entries.first?.title == combined.groupTitle,
                   "a combined tab has one live entry listing every workload")
         let entry = try require(usage.entries.first, "combined live log entry")
+        try check(entry.elapsedText(at: entry.started - .seconds(1)) == "00:00:00"
+                  && entry.elapsedText(at: entry.started + .milliseconds(999)) == "00:00:00"
+                  && entry.elapsedText(at: entry.started + .seconds(60)) == "00:01:00"
+                  && entry.elapsedText(at: entry.started + .seconds(90_061)) == "25:01:01"
+                  && entry.elapsedText(at: entry.started + .seconds(360_000)) == "100:00:00",
+                  "live duration clamps to zero, counts whole seconds and never wraps at 24 or 100 hours")
         combined.selectGroupPod("group-green")
         combined.search = "earlier"
         let buffer = combined.outputID
@@ -2288,6 +2294,7 @@ enum WorkspaceP2Regression {
         combined.start()
         try await MaintenanceSmoke.wait { combined.groupSnapshot?.succeeded == 3 && usage.used == 3 }
         let current = try require(usage.entries.first, "reconnected group")
+        try check(current.started > entry.started, "starting a new run must reset elapsed time")
         w.activeLog = single.id
         w.hideSessions()
         try check(!w.revealGroupLog(entry) && current.id != entry.id && w.activeLog == single.id && !w.isConsoleVisible,
@@ -2307,7 +2314,8 @@ enum WorkspaceP2Regression {
         try f.writePods((0..<11).map { make("Pod", "group-\($0)", "rs-green") })
         group.setGroupLive(true)
         try await MaintenanceSmoke.wait { !group.running }
-        try check(group.groupSnapshot?.issue?.contains("10") == true, "excessive live fan-out is rejected explicitly")
+        try check(group.groupSnapshot?.issue?.contains("10") == true && group.liveCapacityHint(used: usage.used) == nil,
+                  "never suggest freeing other groups when one group alone exceeds the limit")
         try f.writePods([blue, green])
         group.start()
         try await MaintenanceSmoke.wait { group.groupSnapshot?.succeeded == 4 }
@@ -2378,6 +2386,10 @@ enum WorkspaceP2Regression {
         try check(one.groupSnapshot?.liveCapacityExceeded == true && one.groupSnapshot?.supportsLive == true
                   && one.connectionIssue?.severity == .attention && !one.groupLive && one.output == previous
                   && six.running && four.running, "6 + 4 streams preserve the last snapshot on a rejected live switch")
+        let blocked = try require(one.liveCapacityHint(used: usage.used), "one-source deficit")
+        try check(blocked.limit == 10 && blocked.used == 10 && blocked.needed == 1 && blocked.shortfall == 1
+                  && single.liveCapacityHint(used: usage.used) == nil && six.liveCapacityHint(used: usage.used) == nil,
+                  "only a quota-blocked group displays a shortfall")
         five.setGroupLive(true)
         try await MaintenanceSmoke.wait { !five.running }
         try check(five.groupSnapshot?.liveCapacityExceeded == true, "reject a whole group while full")
@@ -2404,12 +2416,18 @@ enum WorkspaceP2Regression {
         try check(active == 9, "range change resumes all active streams")
         four.setInScope(false)
         try await MaintenanceSmoke.wait { usage.used == 6 && usage.entries.map(\.sessionID) == [six.id] }
+        let freed = try require(one.liveCapacityHint(used: usage.used), "manual retry after a peer leaves scope")
+        try check(freed.shortfall == 0 && freed.needed == 1 && freed.text != blocked.text && !one.running
+                  && one.output == previous, "released capacity preserves the prior snapshot until explicit retry")
         five.setGroupLive(true)
         try await MaintenanceSmoke.wait { !five.running }
         try check(five.groupSnapshot?.liveCapacityExceeded == true && six.running,
                   "four available slots cannot admit five streams")
+        try check(five.liveCapacityHint(used: usage.used)?.shortfall == 1, "report the deficit, not the total requested")
         one.setGroupLive(true)
         try await MaintenanceSmoke.wait { one.groupSnapshot?.succeeded == 1 && one.running }
+        try check(five.liveCapacityHint(used: usage.used)?.shortfall == 2 && one.liveCapacityHint(used: usage.used) == nil,
+                  "another admission increases the pending shortfall without leaving stale warnings")
         let savedOutput = six.output
         usage.stop(try require(usage.entries.first { $0.sessionID == six.id }, "live usage for frontend"))
         try check(six.state == .stopped && !savedOutput.isEmpty && six.output == savedOutput && one.running,
@@ -2427,17 +2445,27 @@ enum WorkspaceP2Regression {
             six.groupSnapshot?.succeeded == 5 && six.groupSnapshot?.failures.count == 1
         }
         try check(usage.entries.count == 1 && usage.used == 5, "a denied source releases only its own quota")
+        let partial = try require(usage.entries.first, "partially successful live group")
+        try check(six.liveCapacityHint(used: usage.used) == nil, "permission failures alone are not a quota issue")
         five.start()
         try await MaintenanceSmoke.wait { five.groupSnapshot?.succeeded == 5 }
         six.retryFailed()
         try await MaintenanceSmoke.wait { six.groupSnapshot?.retryCapacityExceeded == true }
         try check(six.running && six.groupSnapshot?.succeeded == 5 && six.diagnostics?.contains("Forbidden") == true,
                   "capacity denial keeps healthy streams and original per-source errors")
+        let retry = try require(six.liveCapacityHint(used: usage.used), "failed sources retry")
+        try check(retry.used == 10 && retry.needed == 1 && retry.shortfall == 1,
+                  "five healthy streams already in use must not be counted twice")
         five.stop()
+        try check(six.liveCapacityHint(used: usage.used)?.shortfall == 0 && six.diagnostics?.contains("Forbidden") == true,
+                  "capacity recovery must not discard source diagnostics")
         try FileManager.default.removeItem(at: denied)
         six.retryFailed()
         try await MaintenanceSmoke.wait { six.groupSnapshot?.succeeded == 6 && six.connectionIssue == nil }
         try check(usage.used == 6 && usage.entries.first?.count == 6, "successful retries restore the live usage count")
+        try check(usage.entries.first?.started == partial.started && six.liveCapacityHint(used: usage.used) == nil,
+                  "source retries preserve the run duration and clear the deficit")
+        print("PASS whole-group and failed-source quota hints, manual recovery and monotonic live duration")
         six.stop()
         try await MaintenanceSmoke.wait { usage.entries.isEmpty }
         let quiet = session(.replicasets, "rs-green", window: 2)

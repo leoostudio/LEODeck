@@ -21,6 +21,23 @@ struct MaintenanceSmoke {
             }
             return
         }
+        if let path = ProcessInfo.processInfo.environment["LEODECK_TEST_REAL_CODEX"], !path.isEmpty {
+            do {
+                try await AIAssistantRegression.verifyRealCodex(in: root, path: path)
+            } catch {
+                print("FAIL real Codex: \(error.localizedDescription)")
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
+        if let path = ProcessInfo.processInfo.environment["LEODECK_INSPECT_CLAUDE"], !path.isEmpty {
+            do {
+                try await ClaudeCLIRegression.inspectInstallation(in: root, path: path)
+            } catch {
+                print("FAIL Claude Code inspection: \(error.localizedDescription)")
+                exit(EXIT_FAILURE)
+            }
+        }
         try await CommandRunnerRegression.run(in: root)
         try await CommandHistoryRegression.run(in: root)
         try HealthMonitorRegression.run(in: root)
@@ -47,8 +64,15 @@ struct MaintenanceSmoke {
         try await verifyUpdateChecks()
         try await verifyGitHubAuthorization()
         try await AIAssistantRegression.verifyTransport()
+        try await AIProviderAPIRegression.run()
+        try await OfflineCLIRegression.run(in: root)
+        try await ClaudeCLIRegression.run(in: root)
         try await AIEvidencePrivacyRegression.run()
         try await AIPodDiagnosisRegression.run()
+        try CrashLoopEvidenceRegression.run()
+        try CrashLoopTimelineRegression.run()
+        try CrashLoopCrossCheckRegression.run()
+        try await CrashLoopRegression.run()
         try await AIDiagnosisFlowRegression.run()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         try await AIAssistantRegression.verifyAgentCLI(in: root)

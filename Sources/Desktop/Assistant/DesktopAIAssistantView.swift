@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct AIDiagnosisReport: FileDocument {
+struct AIDiagnosisReport: FileDocument {
     static let contentType = UTType(filenameExtension: "md", conformingTo: .plainText) ?? .plainText
     static let readableContentTypes = [contentType]
     let text: String
@@ -15,6 +15,44 @@ private struct AIDiagnosisReport: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+struct EvidenceExpiryView<Content: View>: View {
+    let turn: AIDiagnosisTurn
+    @ViewBuilder let content: (Date) -> Content
+    @State private var elapsedThrough = Date.distantPast
+
+    var body: some View {
+        content(max(Date(), elapsedThrough))
+            .task(id: turn.id) {
+                // R1 is time-stamped to the second and can expire before the Pod snapshot.
+                var deadlines = [turn.input.capturedAt.addingTimeInterval(30)]
+                if let revision = turn.revisionCapturedAt {
+                    deadlines.append(Date(timeIntervalSince1970: floor(revision.timeIntervalSince1970) + 30))
+                }
+                for deadline in deadlines.sorted() where deadline > elapsedThrough {
+                    let delay = deadline.timeIntervalSinceNow
+                    if delay > 0 {
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    elapsedThrough = deadline
+                }
+            }
+    }
+}
+
+private struct InvestigationAnswer<Content: View>: View {
+    @ObservedObject var session: CrashLoopCase
+    @ObservedObject var assistant: DesktopAIAssistant
+    let turn: AIDiagnosisTurn
+    let content: (CrashLoopCrossCheck?) -> Content
+
+    var body: some View {
+        EvidenceExpiryView(turn: turn) { now in
+            content(session.crossCheck(turn, assistant: assistant, now: now))
+        }
     }
 }
 
@@ -189,7 +227,9 @@ struct DesktopAIAssistantPane: View {
                 .id("aiContent")
             }
             .onChange(of: assistant.page, initial: true) {
-                if assistant.page == .conversation { scroll.scrollTo("aiConversationEnd", anchor: .bottom) }
+                if assistant.page == .conversation, let latest, latest.failure?.status == "CrashLoopBackOff" {
+                    scroll.scrollTo(latest.id, anchor: .top)
+                } else if assistant.page == .conversation { scroll.scrollTo("aiConversationEnd", anchor: .bottom) }
                 else { scroll.scrollTo("aiContent", anchor: .top) }
             }
             .onChange(of: latest?.id) {
@@ -278,7 +318,12 @@ struct DesktopAIAssistantPane: View {
                     steps("与上次采集相比", symbol: "arrow.left.arrow.right", values: assistant.changes)
                         .accessibilityIdentifier("aiSnapshotChanges")
                 }
-                if let guide = snapshot.guide, isPod { localGuide(guide) }
+                if let guide = snapshot.guide, isPod {
+                    localGuide(guide)
+                }
+                if latest?.input.capturedAt != snapshot.capturedAt, snapshot.guide != nil {
+                    podChecks(snapshot)
+                }
                 if let latest, latest.input.capturedAt == snapshot.capturedAt {
                     answer(latest)
                 } else if latest != nil {
@@ -327,22 +372,6 @@ struct DesktopAIAssistantPane: View {
                 .font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
             Text(instructions.meaning).fontWeight(.medium)
             Text(instructions.firstCheck)
-            if let scope = assistant.scope, workspace.canRevealAIScope(scope) {
-                HStack {
-                    switch guide.check {
-                    case .events:
-                        Button(studioText("打开 Pod 事件")) { navigate(scope, tab: .events) }
-                    case .containers:
-                        Button(studioText("打开 Pod 概览")) { navigate(scope, tab: .overview) }
-                    case .previousLog(let container):
-                        Button(studioText("查看 \(container) 的上次日志")) { navigate(scope, previousLog: container) }
-                    }
-                    if sourceTask != nil { ProgressView().controlSize(.small) }
-                }
-                .buttonStyle(.link)
-                .disabled(sourceTask != nil)
-                .accessibilityIdentifier("aiLocalCheck")
-            }
             steps("怎么确认恢复", symbol: "checkmark.circle", values: [instructions.recovery])
         }
         .font(.callout)
@@ -353,16 +382,120 @@ struct DesktopAIAssistantPane: View {
         .accessibilityIdentifier("aiLocalDiagnosis")
     }
 
-    private func navigate(_ scope: AIPodScope, tab: DesktopInspectorTab = .overview, previousLog: String? = nil) {
+    // The model may suggest check IDs only. The snapshot supplies the Pod, container and exit.
+    private func suggestedChecks(_ snapshot: AIPodSnapshot, turn: AIDiagnosisTurn?) -> [PodCheck] {
+        var checks: [PodCheck] = []
+        for name in turn?.diagnosis.checks ?? [] {
+            guard let check = PodCheck(rawValue: name), !checks.contains(check) else { continue }
+            if check == .previousLog && snapshot.failure?.previous == nil { continue }
+            if check == .compare && (!workspace.hasResourceBrowser || !snapshot.supportsInvestigation) { continue }
+            checks.append(check)
+            if checks.count == 2 { break }
+        }
+        if !checks.isEmpty { return checks }
+        switch snapshot.guide?.check {
+        case .containers: return [.resources]
+        case .previousLog: return snapshot.failure?.previous == nil ? [.events] : [.previousLog]
+        case .events: return [.events]
+        case nil: return []
+        }
+    }
+
+    private func canCheck(_ scope: AIPodScope, snapshot: AIPodSnapshot, turn: AIDiagnosisTurn?) -> Bool {
+        guard scope.isPod, workspace.canRevealAIScope(scope), !workspace.changingContext, !workspace.batchMode,
+              assistant.snapshot?.capturedAt == snapshot.capturedAt, !assistant.needsReview else { return false }
+        if let turn {
+            guard latest?.id == turn.id, !turn.historical, turn.input.capturedAt == snapshot.capturedAt else { return false }
+            if let log = turn.log, log.previous {
+                guard let exit = log.exit, exit == snapshot.failure?.previous else { return false }
+            }
+        }
+        if let session = workspace.crashLoop {
+            guard session.scope == scope, session.exit == snapshot.failure, session.step == .diagnose,
+                  !session.busy, session.operation == nil else { return false }
+        }
+        return true
+    }
+
+    @ViewBuilder private func podChecks(_ snapshot: AIPodSnapshot, turn: AIDiagnosisTurn? = nil) -> some View {
+        if let scope = assistant.scope, scope.isPod {
+            let checks = suggestedChecks(snapshot, turn: turn)
+            TimelineView(.periodic(from: .now, by: 5)) { _ in
+                if assistant.isStale && assistant.page == .conversation && !assistant.expired {
+                    Button(studioText("更新证据"), action: assistant.refresh)
+                        .disabled(assistant.phase != .idle)
+                } else if !assistant.isStale, canCheck(scope, snapshot: snapshot, turn: turn) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if snapshot.supportsInvestigation && workspace.hasResourceBrowser && !workspace.showingCrashLoop && !checks.contains(.compare) {
+                            Button(workspace.crashLoop == nil ? studioText("开始排查") : studioText("继续排查 \(scope.pod.name)")) {
+                                runPodCheck(nil, scope: scope, snapshot: snapshot, turn: turn)
+                            }
+                            .accessibilityIdentifier("aiCheck.investigate")
+                        }
+                        ForEach(checks, id: \.rawValue) { check in
+                            let title = check == .previousLog ? studioText("查看 \(snapshot.failure?.container ?? "") 的上次日志") : check.title
+                            Button(title) { runPodCheck(check, scope: scope, snapshot: snapshot, turn: turn) }
+                                .buttonStyle(.link)
+                                .accessibilityIdentifier("aiCheck.\(check.rawValue)")
+                                #if DESKTOP_GUI_REGRESSION
+                                .background {
+                                    DesktopGUIRegression.probe(.aiCheck(check.rawValue)) {
+                                        runPodCheck(check, scope: scope, snapshot: snapshot, turn: turn)
+                                    }
+                                }
+                                #endif
+                        }
+                        if sourceTask != nil { ProgressView().controlSize(.small) }
+                    }
+                    .disabled(sourceTask != nil || assistant.phase != .idle)
+                    .accessibilityIdentifier("aiLocalCheck")
+                }
+            }
+        }
+    }
+
+    private func runPodCheck(_ check: PodCheck?, scope: AIPodScope, snapshot: AIPodSnapshot, turn: AIDiagnosisTurn?) {
+        guard sourceTask == nil, assistant.phase == .idle, !assistant.isStale,
+              canCheck(scope, snapshot: snapshot, turn: turn) else { return }
+        let session = workspace.crashLoop
+        sourceIssue = false
+        sourceTask = Task {
+            defer { if !Task.isCancelled { sourceTask = nil } }
+            let row = try? await DesktopResourceReader.row(scope.pod, in: scope.connection)
+            guard !Task.isCancelled else { return }
+            guard let row, let pod = row.pod, !snapshot.differs(from: row), !assistant.isStale,
+                  assistant.phase == .idle, workspace.crashLoop === session,
+                  canCheck(scope, snapshot: snapshot, turn: turn) else { sourceIssue = true; return }
+            switch check {
+            case .previousLog:
+                guard let bound = snapshot.failure?.previous, PreviousExit(row, container: bound.container) == bound else {
+                    sourceIssue = true
+                    return
+                }
+                workspace.startLog(connection: scope.connection, row: row, pod: pod, container: bound.container, previous: true, range: nil)
+            case .compare, nil:
+                guard workspace.hasResourceBrowser, let failure = snapshot.failure, CrashExit(row) == failure else {
+                    sourceIssue = true
+                    return
+                }
+                workspace.startCrashLoop(row, in: scope.connection, check: check)
+            case .resources, .events:
+                guard workspace.inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.workspaceNamespace) else {
+                    sourceIssue = true
+                    return
+                }
+                workspace.inspectorTab = check == .events ? .events : .overview
+                workspace.foundInspection?.focusPodResources = check == .resources
+                workspace.showingCrashLoop = false
+            }
+        }
+    }
+
+    private func navigate(_ scope: AIPodScope, tab: DesktopInspectorTab) {
         guard sourceTask == nil else { return }
         sourceIssue = false
         sourceTask = Task {
-            let opened: Bool
-            if let previousLog {
-                opened = await workspace.revealAIPreviousLog(scope, container: previousLog)
-            } else {
-                opened = await workspace.revealAIPod(scope, tab: tab)
-            }
+            let opened = await workspace.revealAIPod(scope, tab: tab)
             guard !Task.isCancelled else { return }
             sourceTask = nil
             if opened { citation = nil } else { sourceIssue = true }
@@ -468,7 +601,11 @@ struct DesktopAIAssistantPane: View {
         ForEach(AIEvidence.Kind.allCases, id: \.self) { kind in
             attachment(kind)
         }
-        if let log = assistant.log {
+        if !assistant.excluded.contains(.log), let log = assistant.log {
+            ForEach(assistant.snapshot?.logNotices ?? [], id: \.self) { notice in
+                Label(notice, systemImage: "clock.badge.exclamationmark")
+                    .font(.caption).foregroundStyle(palette.warning)
+            }
             Label(studioText("日志采集于 \(evidenceTime(log.capturedAt))，刷新时保留原片段。"), systemImage: "clock")
                 .font(.caption).foregroundStyle(.secondary).help(log.capturedAt.formatted())
         }
@@ -587,7 +724,21 @@ struct DesktopAIAssistantPane: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private func answer(_ turn: AIDiagnosisTurn) -> some View {
+    @ViewBuilder private func answer(_ turn: AIDiagnosisTurn) -> some View {
+        if let session = workspace.crashLoop, session.scope == assistant.scope, turn.input.capturedAt >= session.started {
+            InvestigationAnswer(session: session, assistant: assistant, turn: turn) { check in
+                answer(turn, check: check)
+            }
+        } else if turn.failure?.status == "CrashLoopBackOff" {
+            EvidenceExpiryView(turn: turn) { now in
+                answer(turn, check: assistant.crossCheck(turn, now: now))
+            }
+        } else {
+            answer(turn, check: nil)
+        }
+    }
+
+    private func answer(_ turn: AIDiagnosisTurn, check: CrashLoopCrossCheck?) -> some View {
         let diagnosis = turn.diagnosis
         return VStack(alignment: .leading, spacing: 7) {
             HStack {
@@ -596,19 +747,24 @@ struct DesktopAIAssistantPane: View {
                 Text(evidenceTime(turn.input.capturedAt)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .help(turn.input.capturedAt.formatted())
             }
-            if turn.historical || turn.input.capturedAt != assistant.snapshot?.capturedAt || assistant.isStale {
+            if check == nil && (turn.historical || turn.input.capturedAt != assistant.snapshot?.capturedAt || assistant.isStale) {
                 Label(studioText("结论来自较早的证据"), systemImage: "clock")
                     .font(.caption).foregroundStyle(palette.warning)
             }
             Text(verbatim: diagnosis.summary).font(.callout.weight(.semibold))
                 .accessibilityIdentifier("aiDiagnosisSummary")
+            if let item = check?.items.first(where: { $0.kind == .summary }) { verdict(item) }
             references(turn)
-            findings("AI 观察", symbol: "eye", entries: diagnosis.observations, turn: turn)
-            findings("可能原因", symbol: "questionmark.circle", entries: diagnosis.hypotheses, turn: turn)
+            findings("AI 观察", symbol: "eye", entries: diagnosis.observations, turn: turn, check: check, kind: .observation)
+            findings("可能原因", symbol: "questionmark.circle", entries: diagnosis.hypotheses, turn: turn, check: check, kind: .hypothesis)
             if let missing = diagnosis.missingInformation, !missing.isEmpty {
                 Label(missing, systemImage: "info.circle").foregroundStyle(palette.warning)
             }
             steps("下一步", symbol: "arrow.turn.down.right", values: diagnosis.nextSteps)
+            if latest?.id == turn.id, let snapshot = assistant.snapshot,
+               check?.items.contains(where: { $0.verdict == .conflict || $0.verdict == .stale }) != true {
+                podChecks(snapshot, turn: turn)
+            }
             steps("怎么确认恢复", symbol: "checkmark.circle", values: diagnosis.recoveryChecks ?? [])
         }
         .textSelection(.enabled)
@@ -618,14 +774,37 @@ struct DesktopAIAssistantPane: View {
         .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border) }
     }
 
+    private func verdict(_ item: CrashLoopCrossCheck.Item) -> some View {
+        let style: (String, Color) = switch item.verdict {
+        case .supported: ("checkmark.circle", palette.reference)
+        case .conflict: ("exclamationmark.triangle.fill", palette.critical)
+        case .insufficient: ("questionmark.circle", palette.warning)
+        case .stale: ("clock", palette.muted)
+        }
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Label(item.verdict.label, systemImage: style.0)
+                .fontWeight(.semibold).foregroundStyle(style.1).layoutPriority(1)
+            Text(verbatim: item.reason).foregroundStyle(.secondary)
+        }
+        .font(.caption).fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("aiCheck.\(item.id)")
+        #if DESKTOP_GUI_REGRESSION
+        .background { DesktopGUIRegression.probe(.aiCheck(item.id), message: String(describing: item.verdict)) }
+        #endif
+    }
+
     @ViewBuilder private func findings(_ title: StudioMessage, symbol: String, entries: [AIDiagnosis.Finding]?,
-                                        turn: AIDiagnosisTurn) -> some View {
+                                        turn: AIDiagnosisTurn, check: CrashLoopCrossCheck?, kind: CrashLoopCrossCheck.Kind) -> some View {
         if let entries, !entries.isEmpty {
             Divider().accessibilityHidden(true)
             Label(studioText(title), systemImage: symbol)
                 .font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
             ForEach(Array(entries.enumerated()), id: \.offset) { finding in
                 Text(verbatim: finding.element.text).font(.callout)
+                if let item = check?.items.first(where: { $0.kind == kind && $0.index == finding.offset }) {
+                    verdict(item)
+                }
                 references(turn, ids: finding.element.evidenceIDs)
             }
         }
@@ -648,12 +827,14 @@ struct DesktopAIAssistantPane: View {
 
     private func references(_ turn: AIDiagnosisTurn, ids: [String]? = nil) -> some View {
         let sources = (ids ?? turn.diagnosis.evidenceIDs).compactMap { id in turn.input.evidence.first { $0.id == id } }
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 5, alignment: .leading)], alignment: .leading, spacing: 5) {
+        // Keep the small set of citations mounted when the conversation scrolls to a new answer.
+        return WorkloadFilterLayout {
             ForEach(sources) { item in
                 Button { openCitation(item, log: turn.log) } label: {
                     HStack(spacing: 4) {
                         sourceIcon(item.kind)
-                        Text((item.kind == .status && !isPod ? item.title : item.kind.title) + " " + item.id)
+                        Text((item.id == "R1" && isPod ? studioText("修订") : (item.kind == .status && !isPod ? item.title : item.kind.title)) + " " + item.id)
+                            .frame(maxWidth: 160, alignment: .leading)
                     }
                     .font(.caption).lineLimit(1).minimumScaleFactor(0.7)
                     .padding(.horizontal, 5).padding(.vertical, 4)
@@ -663,6 +844,11 @@ struct DesktopAIAssistantPane: View {
                 .foregroundStyle(sourceTint(item.kind))
                 .help(item.title)
                 .accessibilityIdentifier("aiCitation.\(item.id)")
+                #if DESKTOP_GUI_REGRESSION
+                .background {
+                    DesktopGUIRegression.probe(.aiCitation(turn.id, item.id)) { openCitation(item, log: turn.log) }
+                }
+                #endif
             }
         }
     }
@@ -778,6 +964,7 @@ struct DesktopAIAssistantPane: View {
         if let draft, draft.input.evidence.count < assistant.evidence.count {
             return studioText("已精简请求，请核对完整预览。")
         }
+        if !assistant.excluded.contains(.log), let warning = assistant.snapshot?.logNotices.first { return warning }
         if let draft, let notice = draft.notices.last,
            (draft.input.logCapturedAt != nil || draft.historyCount < assistant.turns.count) {
             return notice
@@ -961,7 +1148,7 @@ struct DesktopAIAssistantPane: View {
         if source.kind == .log, let scope = assistant.scope, let log, workspace.revealAILog(log, scope: scope) {
             citation = nil
         } else {
-            citation = .init(source: source, unavailable: source.kind == .log)
+            citation = .init(source: source, unavailable: source.kind == .log && log?.exit == nil)
         }
     }
 
@@ -984,7 +1171,7 @@ struct DesktopAIAssistantPane: View {
                         if workspace.revealAILog(log, scope: scope) { self.citation = nil }
                         else { sourceIssue = true }
                     }
-                } else if scope.isPod && source.kind != .log && workspace.canRevealAIScope(scope) {
+                } else if scope.isPod && source.kind != .log && source.id != "R1" && workspace.canRevealAIScope(scope) {
                     Button(studioText(source.kind == .event ? "打开 Pod 事件" : "打开 Pod 概览")) {
                         navigate(scope, tab: source.kind == .event ? .events : .overview)
                     }
@@ -993,6 +1180,9 @@ struct DesktopAIAssistantPane: View {
                 }
                 Spacer()
                 Button(studioText("完成")) { self.citation = nil }
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.aiCitationDetail, message: source.id) { self.citation = nil } }
+                #endif
             }
         }
         .padding(12)

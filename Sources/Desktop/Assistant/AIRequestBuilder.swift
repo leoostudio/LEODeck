@@ -91,7 +91,7 @@ struct AIRequestBuilder {
             let count: Int
             switch configuration {
             case .api(let api):
-                count = try AIChatCompletionsClient.requestData(model: api.model, messages: messages).count
+                count = try AIChatCompletionsClient.requestData(model: api.model, messages: messages, configuration: api).count
             case .agentCLI, .cli:
                 count = Self.cliData(messages).count
             }

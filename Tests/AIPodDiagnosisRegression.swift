@@ -139,6 +139,10 @@ enum AIPodDiagnosisRegression {
             let reply = String(decoding: try JSONEncoder().encode(answer), as: UTF8.self)
             return try AIDiagnosis.decode(reply, allowedIDs: ["S1", "E1"], evidence: [status, event])
         }
+        var suggested = answer
+        suggested.checks = ["events", "kubectl delete", "resources", "other"]
+        let checked = try decode(suggested)
+        MaintenanceSmoke.check(checked.checks == ["events", "resources"], "only native, read-only checks are accepted")
         let result = try decode(answer)
         MaintenanceSmoke.check(result.observations?.first?.evidenceIDs == ["S1"] && result.hypotheses?.count == 1
             && result.recoveryChecks?.first?.contains("private-value") == false, "structured claims retain references and mask secrets")

@@ -49,6 +49,7 @@ struct DesktopResourceMutationSheet: View {
     private var readOnly: Bool { workbench.isReadOnly(target.connection) }
     private var current: Bool {
         workspace.isCurrent(request) && workbench.connection(for: target.connection.context) == target.connection
+            && (!request.fromCrashLoop || workspace.canSubmitCrashLoop(request.id))
     }
 
     var body: some View {
@@ -678,8 +679,16 @@ struct DesktopResourceMutationSheet: View {
             } else if editsMetadata {
                 metadataForm = .init(try ResourceMutations.editableMetadata(in: result))
             }
+            if let session = workspace.crashLoop, session.matches(request.id), previous == nil,
+               let prepared = try await session.draft(result) {
+                try Task.checkCancellation()
+                try validate()
+                draft = prepared
+                notice = studioText("已按选择补入一条引用。请核对容器、来源及差异后再提交。")
+            } else {
+                draft = result.yaml ?? ""
+            }
             preview = result
-            draft = result.yaml ?? ""
         } catch is CancellationError {
             return
         } catch ResourceMutationFailure.noChanges where action.scheduleSuspended != nil {
@@ -773,18 +782,28 @@ struct DesktopResourceMutationSheet: View {
         Task {
             defer { working = false }
             do {
+                if request.fromCrashLoop {
+                    try validate()
+                    guard let session = workspace.crashLoop else { throw ResourceMutationFailure.changedScope }
+                    try await session.revalidate(request.id)
+                    try validate()
+                }
                 let detail = try await ResourceMutations.execute(request, preview: preview, review: review, scheduleExpression: expression,
                     onVerifiedSchedule: { row in
                         if current { workspace.applyVerifiedCronSchedule(row, in: target.connection) }
                     }, onCreatedJob: { job, source in
                         workbench.batchLogArchive.registerManualJob(job, cron: source.resource, connection: source.connection)
                     }, validate: validate)
+                workspace.crashLoop?.submitted(id: request.id, action: request.title, manifest: review?.editedJSON, uncertain: false)
                 workspace.maintenance.record(request.title, target: target, detail: detail,
                                              outcome: action == .delete ? .submitted : .succeeded)
                 workspace.maintenance.workloadChanged.send(target)
                 if !action.changesCronSchedule, request.clusterEditMode == nil, request.customResourceEditMode == nil { workspace.showSessions(.activity) }
                 dismiss()
             } catch {
+                if (error as? ResourceMutationFailure) == .manifestUnverified {
+                    workspace.crashLoop?.submitted(id: request.id, action: request.title, manifest: review?.editedJSON, uncertain: true)
+                }
                 if action.changesCronSchedule {
                     if case ResourceMutationFailure.scheduleUnverified = error { workspace.cronScheduleChangeUnverified(target) }
                     else { workspace.resourceDidChange(target) }

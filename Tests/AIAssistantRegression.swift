@@ -2,6 +2,46 @@ import Foundation
 import Synchronization
 
 enum AIAssistantRegression {
+    // Explicit opt-in. The only external requests are synthetic, and all writes are to the test directory.
+    @MainActor
+    static func verifyRealCodex(in root: URL, path: String) async throws {
+        guard let installation = AIAgentCLIInstallation(tool: .codex, path: path) else { throw AIModelError.agentCLIUnsupported }
+        let files = EnvironmentFiles(directory: root.appendingPathComponent("real-codex-settings"))
+        let workbench = WorkbenchModel(files: files)
+        let probe = AIConnectionTest()
+        probe.start(installation) { workbench.saveAIProvider(.agentCLI($0)) }
+        let deadline = ContinuousClock.now + .seconds(160)
+        while probe.busy {
+            guard .now < deadline else { probe.cancel(); throw AIModelError.agentTimeout(160) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if case .failed(let stage, let error) = probe.state {
+            print("Failed step: \(stage.title)")
+            throw error
+        }
+        guard probe.state == .enabled, case .agentCLI(let saved) = try files.load().aiProvider,
+              saved.tool == .codex, saved.executable == installation.executable,
+              let client = try workbench.preferences.aiProvider?.makeClient() else { throw AIModelError.saveFailed }
+        print("PASS real Codex \(probe.version ?? ""): native sign-in, simulated Pod, citations and isolated settings round trip (\(probe.elapsed)s)")
+        for (symptom, context) in [
+            ("CrashLoopBackOff", "Waiting CrashLoopBackOff, 6 restarts. Last exit: Error, exit code 1. No previous logs supplied."),
+            ("OOMKilled", "Waiting CrashLoopBackOff, last exit OOMKilled, exit code 137. Memory limit 128Mi. No peak sample."),
+            ("ImagePullBackOff", "Waiting ImagePullBackOff. Warning: Failed to pull image, manifest unknown. No prior container.")
+        ] {
+            let evidence = AIEvidence(id: "S1", kind: .status, title: "Container status", text: context)
+            let input = AIDiagnosisInput(question: "What is observed? Suggest one native read-only check and how to verify recovery.",
+                                         namespace: "example", pod: "sample-pod", capturedAt: Date(), logCapturedAt: nil,
+                                         evidence: [evidence], notices: [])
+            let messages = try input.messages(history: [], language: .simplifiedChinese)
+            let response = try await client.complete(messages)
+            let diagnosis = try AIDiagnosis.decode(response, allowedIDs: ["S1"], evidence: [evidence])
+            guard diagnosis.evidenceIDs == ["S1"], diagnosis.observations?.isEmpty == false, !diagnosis.nextSteps.isEmpty,
+                  diagnosis.recoveryChecks?.isEmpty == false, let checks = diagnosis.checks, !checks.isEmpty,
+                  checks.allSatisfy({ PodCheck(rawValue: $0) != nil }) else { throw AIModelError.invalidDiagnosis }
+            print("PASS real Codex: \(symptom), cited observations, checks \(checks) and recovery criteria")
+        }
+    }
+
     actor ModelFixture: AIModelClient {
         private(set) var requests: [[AIModelMessage]] = []
         private let reply: String
@@ -196,6 +236,32 @@ enum AIAssistantRegression {
         MaintenanceSmoke.check(discovered.map(\.tool) == [.codex, .claude] && discovered.allSatisfy(\.canConnect),
                                "Finder-style PATH finds bundled Codex and user-local Claude, deduplicating aliases")
         let configurations = try discovered.map(AIAgentCLIConfiguration.init(installation:))
+        MaintenanceSmoke.check(AIConnectionTest.choice(discovered, selection: nil, saved: nil) == discovered[0]
+            && AIConnectionTest.choice(discovered, selection: discovered[1], saved: nil) == discovered[1]
+            && AIConnectionTest.choice(discovered, selection: nil, saved: configurations[1]) == discovered[1]
+            && AIConnectionTest.choice([discovered[0]], selection: nil, saved: configurations[1]) == nil,
+            "one native Codex is preselected without replacing an explicit or saved choice")
+        for (message, expected) in [("401 Unauthorized", AIModelError.agentCLILogin(.codex)),
+                                    ("429 Too Many Requests", .rateLimited), ("403 Forbidden", .agentAccess),
+                                    ("invalid peer certificate", .agentTLS), ("dns error", .connectionFailed),
+                                    ("503 Service Unavailable", .serverUnavailable),
+                                    ("unexpected argument '--output-schema'", .agentSchemaUnavailable)] {
+            let result = CommandResult(status: 1, stdout: Data(), stderr: Data((message + " private-marker").utf8),
+                                       timedOut: false, truncated: false)
+            let issue = AIAgentCLIClient.failure(result, tool: .codex)
+            MaintenanceSmoke.check(issue == expected && !issue.localizedDescription.contains("private-marker"),
+                                   "safe CLI error classification")
+        }
+        let incomplete = Data(#"{"type":"item.completed","item":{"type":"agent_message","text":"untrusted"}}"#.utf8)
+        do {
+            _ = try AIAgentCLIClient.decode(incomplete, tool: .codex)
+            throw DesktopReadError("Incomplete Codex output accepted")
+        } catch AIModelError.agentInterrupted {}
+        let schema = try JSONSerialization.jsonObject(with: AIDiagnosis.diagnosisSchema) as? [String: Any]
+        let properties = schema?["properties"] as? [String: Any]
+        MaintenanceSmoke.check(schema?["additionalProperties"] as? Bool == false &&
+            Set(schema?["required"] as? [String] ?? []) == Set(properties?.keys.map { $0 } ?? []) &&
+            properties?.count == 8, "Codex contract restricts the complete diagnosis structure")
         MaintenanceSmoke.check(configurations.allSatisfy { !$0.hasOfficialSignature }, "unsigned CLIs cannot receive a real login or evidence")
         let environment = EnvironmentFiles(directory: root.appendingPathComponent("agent-settings"))
         let workbench = WorkbenchModel(files: environment)
@@ -231,6 +297,45 @@ enum AIAssistantRegression {
                 let output = try await client.complete([.init(role: "user", content: prompt)])
                 let diagnosis = try AIDiagnosis.decode(output, allowedIDs: ["S1"])
                 MaintenanceSmoke.check(diagnosis.evidenceIDs == ["S1"], "sandboxed provider receives stdin and returns validated diagnosis")
+                if configuration.tool == .codex {
+                    let test = AIConnectionTest()
+                    var saves = 0
+                    func attempt(_ mode: String, save: Bool = false) throws {
+                        try Data(mode.utf8).write(to: credential)
+                        test.run(client) { _ in saves += 1; return save }
+                    }
+                    for (mode, stage, issue) in [
+                        ("expired", AIConnectionTest.Stage.login, AIModelError.agentCLILogin(.codex)),
+                        ("malformed", .diagnosis, .agentProtocolError), ("invalid", .diagnosis, .invalidDiagnosis),
+                        ("limited", .response, .rateLimited)
+                    ] {
+                        try attempt(mode)
+                        try await MaintenanceSmoke.wait { !test.busy }
+                        MaintenanceSmoke.check(test.state == .failed(stage, issue) && saves == 0 &&
+                            test.version == "1.0.0", "failed \(mode) probe never saves")
+                    }
+                    try attempt("slow")
+                    try await MaintenanceSmoke.wait { test.state == .running(.response) }
+                    test.cancel()
+                    MaintenanceSmoke.check(test.state == .cancelled && saves == 0, "cancel during inference")
+                    try attempt("valid")
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    MaintenanceSmoke.check(test.state == .failed(.save, .agentSave) && saves == 1, "isolated save failure")
+                    // Sending this response to the validator would fail. A save retry must not call the model again.
+                    try attempt("invalid", save: true)
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    MaintenanceSmoke.check(test.state == .enabled && saves == 2, "save retry reuses only a verified configuration")
+                    try attempt("invalid")
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    MaintenanceSmoke.check(test.state == .failed(.diagnosis, .invalidDiagnosis) && saves == 2,
+                                           "retest checks fresh evidence and keeps the last successful provider")
+                    try attempt("valid")
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    test.run(AIAgentCLIClient(configuration: configurations[1], home: home)) { _ in saves += 1; return true }
+                    MaintenanceSmoke.check(test.state == .failed(.installation, .agentCLIChanged) && saves == 3,
+                                           "a changed installation cannot reuse a passed test or silently resend")
+                    print("PASS Codex schema isolation, timed stages, safe errors, rejected citations, cancellation and save-only retry")
+                }
                 if probeHTTPS {
                     MaintenanceSmoke.check(diagnosis.summary == "DNS and HTTPS passed", "Codex model request completes the live HTTPS probe")
                     print("PASS Codex model-request DNS and certificate-verified HTTPS without login")

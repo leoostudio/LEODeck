@@ -65,6 +65,16 @@ enum AIDiagnosisFlowRegression {
             && full.historyCount == 0 && full.input.evidence.count < evidence.count && full.input.evidence.last == evidence.last
             && full.input.evidence.first == evidence.first && full.notices.count >= 2,
             "actual encoded budget drops old turns then low-priority warnings while keeping selected logs and state")
+        let preset = AIAPIPreset.openAI
+        let strict = try AIModelConfiguration(address: preset.endpoint, model: preset.model, credentialID: UUID())
+        let preview = try builder.build(configuration: .api(strict), question: String(repeating: "q", count: 2048),
+                                        evidence: evidence, notices: [], logTime: Date(), history: [turn, turn],
+                                        changes: [], language: .simplifiedChinese)
+        let encoded = try AIChatCompletionsClient.requestData(model: strict.model, messages: preview.messages, configuration: strict)
+        let generic = try AIChatCompletionsClient.requestData(model: strict.model, messages: preview.messages)
+        MaintenanceSmoke.check(preview.canSend && preview.byteCount == encoded.count && encoded.count > generic.count
+            && preview.historyCount == 0 && preview.input.evidence.last == evidence.last && preview.input.evidence.first == evidence.first,
+            "preview includes the schema in the wire budget before trimming events")
         let escaped = AIEvidence(id: "L1", kind: .log, title: "Selection", text: String(repeating: "\"", count: 8192))
         let oversized = try builder.build(configuration: .api(configuration), question: "Check", evidence: [escaped],
                                            notices: [], logTime: Date(), history: [], changes: [], language: .english)

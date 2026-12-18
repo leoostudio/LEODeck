@@ -353,8 +353,17 @@ def cluster_fixture_patch(root, context, args, namespace, operand):
     return True
 
 
+def investigation(root):
+    try:
+        return (root / "crash-loop").read_text().strip() or "crash"
+    except FileNotFoundError:
+        return None
+
+
 def rows(resource, namespace):
-    grouped = (Path(__file__).resolve().parent / "group-logs").exists()
+    root = Path(__file__).resolve().parent
+    grouped = (root / "group-logs").exists()
+    failure = investigation(root)
 
     def owner(kind, name):
         return {"apiVersion": "apps/v1", "kind": kind, "name": name,
@@ -363,6 +372,25 @@ def rows(resource, namespace):
     if resource == "pods":
         items = [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
                  for name in (QA_PODS if scope == "qa" else ("api-02",))]
+        if failure:
+            for item in items:
+                if item["metadata"]["name"] == "api-01":
+                    item["metadata"]["ownerReferences"] = [owner("ReplicaSet", "api-2")]
+                    if failure == "image":
+                        item["status"] = {"phase": "Pending", "containerStatuses": [{
+                            "name": "app", "ready": False, "restartCount": 0,
+                            "state": {"waiting": {"reason": "ImagePullBackOff"}},
+                        }]}
+                        continue
+                    oom = failure == "memory"
+                    if oom:
+                        item["spec"]["containers"][0]["resources"] = {"limits": {"memory": "256Mi"}}
+                    item["status"]["containerStatuses"] = [{
+                        "name": "app", "ready": False, "restartCount": 5 if oom else 4,
+                        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                        "lastState": {"terminated": {"exitCode": 137 if oom else 1, "reason": "OOMKilled" if oom else "Error",
+                                                     "finishedAt": "2026-12-01T00:01:00Z" if oom else "2026-12-01T00:00:00Z"}},
+                    }]
         if grouped:
             for item in items:
                 meta = item["metadata"]
@@ -375,6 +403,23 @@ def rows(resource, namespace):
                             "name": "sidecar", "ready": True, "restartCount": 0, "state": {"running": {}},
                         })
         return items
+    if failure and namespace != "ops" and resource in ("deployments", "replicasets"):
+        def revision(number, deployment=False):
+            kind, name = ("Deployment", "api") if deployment else ("ReplicaSet", f"api-{number}")
+            meta = {**metadata(kind, name, "qa"), "generation": number,
+                    "annotations": {"deployment.kubernetes.io/revision": str(number)}}
+            if not deployment:
+                meta["ownerReferences"] = [owner("Deployment", "api")]
+            container = {"name": "app", "image": "fixture.invalid/api"}
+            if failure == "memory" and number == 2:
+                container["resources"] = {"limits": {"memory": "256Mi"}}
+            if number == 1:
+                container["env"] = [{"name": "REDIS_URL", "valueFrom": {"secretKeyRef": {"name": "redis", "key": "url"}}}]
+            template = {"metadata": {"labels": {"app": "api"}}, "spec": {"containers": [container]}}
+            return {"apiVersion": "apps/v1", "kind": kind, "metadata": meta,
+                    "spec": {"replicas": 1, "template": template, "selector": {"matchLabels": {"app": "api"}}},
+                    "status": {"replicas": 1, "observedGeneration": number}}
+        return [revision(2, True)] if resource == "deployments" else [revision(2), revision(1)]
     if grouped and resource == "replicasets" and namespace != "ops":
         return [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
                  "metadata": {**metadata("ReplicaSet", name, "qa"), "ownerReferences": [owner("Deployment", "api")],
@@ -450,6 +495,15 @@ def kubectl(args):
         if resource == "events" and flag("--field-selector").startswith(f"involvedObject.uid=desktop-{namespace}-Pod-"):
             uid = flag("--field-selector").split("=", 1)[1]
             record(root, "pod-events", namespace, resource=uid)
+            if investigation(root) == "image" and uid == "desktop-qa-Pod-api-01":
+                emit(inventory([{
+                    "apiVersion": "v1", "kind": "Event", "metadata": metadata("Event", "pull-failed", namespace),
+                    "involvedObject": {"kind": "Pod", "uid": uid, "namespace": namespace, "name": "api-01",
+                                       "fieldPath": "spec.containers{app}"},
+                    "type": "Warning", "reason": "Failed", "message": "Failed to pull image fixture.invalid/api: unauthorized",
+                    "lastTimestamp": "2026-12-01T00:02:00Z", "count": 2,
+                }]))
+                return
             emit(inventory([]))
             return
         if custom and resource == "events" and flag("--field-selector").startswith("involvedObject.uid=desktop-"):
@@ -495,6 +549,10 @@ def kubectl(args):
             fail("Forbidden: fixture log access denied")
         if "--previous=true" in args:
             record(root, "previous-log", namespace, resource=f"{namespace}/{operand}/{flag('--container')}")
+            if investigation(root) == "crash" and operand in ("api-01", "pod/api-01"):
+                print("2026-12-01T00:00:00Z token=private-fixture")
+                print("2026-12-01T00:00:00Z Missing required environment variable REDIS_URL", flush=True)
+                return
         print("2026-12-03T00:00:00Z desktop fixture ready", flush=True)
         if (root / "group-logs").exists() and "--follow=true" in args:
             time.sleep(45)

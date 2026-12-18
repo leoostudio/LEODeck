@@ -243,6 +243,18 @@ struct DesktopResourceRelations: Sendable {
         return .init(serviceEndpoints(in: associated, namespace: service.namespace))
     }
 
+    // Keep readiness and target UID on the same endpoint even when a rollout reuses an address.
+    static func readyEndpointPods(for service: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> Set<DesktopResourceReference> {
+        let associated = try await slices(for: service, in: connection)
+        return Set(associated.flatMap(\.endpoints).compactMap { endpoint in
+            guard endpoint.conditions?.ready == true, endpoint.conditions?.terminating != true,
+                  endpoint.addresses?.contains(where: { !$0.isEmpty }) == true,
+                  let pod = endpoint.pod(in: service.namespace), pod.uid?.isEmpty == false else { return nil }
+            return pod
+        })
+    }
+
     static func readServiceEndpoints(for service: DesktopResourceReference, in connection: DesktopConnection) async throws -> [ServiceEndpoint] {
         let associated = try await slices(for: service, in: connection)
         return serviceEndpoints(in: associated, namespace: service.namespace)
@@ -421,7 +433,7 @@ struct DesktopResourceRelations: Sendable {
         return try await matchingServices(for: row, among: list(.services, namespace: .named(row.namespace), in: connection, inventory: inventory))
     }
 
-    private static func matchingServices(for row: DesktopResourceRow, among rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
+    static func matchingServices(for row: DesktopResourceRow, among rows: [DesktopResourceRow]) -> [DesktopResourceReference] {
         rows.filter { service in
             service.namespace == row.namespace && !service.serviceSelector.isEmpty
                 && service.serviceSelector.allSatisfy { row.labels[$0.key] == $0.value }
@@ -516,7 +528,10 @@ struct DesktopResourceRelations: Sendable {
             let ownerReferences: [Owner]?
         }
         struct Endpoint: Decodable, Sendable {
-            struct Conditions: Decodable, Sendable { let ready: Bool? }
+            struct Conditions: Decodable, Sendable {
+                let ready: Bool?
+                let terminating: Bool?
+            }
             struct Target: Decodable, Sendable {
                 let kind: String?
                 let namespace: String?

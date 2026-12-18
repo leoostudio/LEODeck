@@ -65,7 +65,8 @@ struct DesktopLogPane: View {
             .help(launchIssue ?? studioText("打开日志会话"))
             .accessibilityIdentifier("desktopLogSessionAdd")
             Spacer(minLength: 0)
-            DesktopGroupLogUsageButton(windowNumber: workspace.groupWindowNumber, activeID: workspace.activeLog,
+            DesktopGroupLogUsageButton(windowNumber: workspace.groupWindowNumber,
+                                       active: workspace.logs.first { $0.id == workspace.activeLog },
                                        hasGroupTabs: workspace.logs.contains(where: \.isGroup), presented: $presentingUsage)
         }
         .font(.caption)
@@ -101,7 +102,7 @@ struct DesktopLogPane: View {
 /// owns all the live streams and this window has no log tabs.
 private struct DesktopGroupLogUsageButton: View {
     let windowNumber: Int?
-    let activeID: UUID?
+    let active: DesktopLogSession?
     let hasGroupTabs: Bool
     @ObservedObject private var usage = DesktopGroupLogUsage.shared
     @Binding var presented: Bool
@@ -133,8 +134,33 @@ private struct DesktopGroupLogUsageButton: View {
             .background { DesktopGUIRegression.probe(.groupUsage(windowNumber), message: String(usage.used)) }
             #endif
             .popover(isPresented: $presented) {
-                DesktopGroupLogUsagePanel(usage: usage, windowNumber: windowNumber, activeID: activeID)
+                DesktopGroupLogUsagePanel(usage: usage, windowNumber: windowNumber, active: active)
             }
+        }
+    }
+}
+
+/// Show the impact of releasing streams without having to dismiss the list.
+private struct DesktopPendingGroupUsage: View {
+    @ObservedObject var session: DesktopLogSession
+    let used: Int
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let hint = session.liveCapacityHint(used: used) {
+            let ready = hint.shortfall == 0
+            let palette = WorkbenchPalette(scheme: scheme)
+            let message = ready
+                ? studioText("本次需 \(hint.needed) 路，额度已足够。关闭列表后可手动重试。")
+                : studioText("本次需 \(hint.needed) 路，还需从其他会话释放 \(hint.shortfall) 路。")
+            Label(message, systemImage: ready ? "checkmark.circle" : "exclamationmark.triangle")
+                .foregroundStyle(ready ? palette.positive : palette.warning)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12).padding(.bottom, 8)
+                .accessibilityIdentifier("desktopGroupPendingUsage")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.panelShortfall(session.id), message: message) }
+                #endif
         }
     }
 }
@@ -142,10 +168,10 @@ private struct DesktopGroupLogUsageButton: View {
 private struct DesktopGroupLogUsagePanel: View {
     @ObservedObject var usage: DesktopGroupLogUsage
     let windowNumber: Int?
-    let activeID: UUID?
+    let active: DesktopLogSession?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
-    @State private var pausingStops = false
+    @State private var stopPause: UUID?
     @State private var unavailableRun: UUID?
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
@@ -164,16 +190,24 @@ private struct DesktopGroupLogUsagePanel: View {
                     .monospacedDigit().foregroundStyle(usage.used >= limit ? palette.warning : palette.reference)
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
+            if let active, active.isGroup {
+                DesktopPendingGroupUsage(session: active, used: usage.used)
+            }
             Divider()
             if usage.entries.isEmpty {
                 Text(studioText("当前没有组日志占用实时额度"))
                     .frame(maxWidth: .infinity).padding(.vertical, 20)
             } else {
                 ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(usage.entries) { entry in
-                            row(entry)
-                            Divider()
+                    // One tick for the visible list. The usage ledger and log
+                    // readers never need to publish updates just to advance time.
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        let now = ContinuousClock.now
+                        VStack(spacing: 0) {
+                            ForEach(usage.entries) { entry in
+                                row(entry, now: now)
+                                Divider()
+                            }
                         }
                     }
                 }
@@ -192,19 +226,20 @@ private struct DesktopGroupLogUsagePanel: View {
         .background(palette.surface)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopGroupLogUsagePanel")
-        // A disappearing row may move another stop button under the pointer.
+        // Removing a row or restoring an older group in the middle of the
+        // list can move another stop button under the pointer.
         .onChange(of: usage.entries.map(\.id)) { old, new in
-            if !Set(old).isSubset(of: new) { pausingStops = true }
+            if !new.starts(with: old) { stopPause = UUID() }
             if let unavailableRun, !new.contains(unavailableRun) { self.unavailableRun = nil }
         }
-        .task(id: pausingStops) {
-            guard pausingStops else { return }
+        .task(id: stopPause) {
+            guard let pause = stopPause else { return }
             do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
-            pausingStops = false
+            if stopPause == pause { stopPause = nil }
         }
     }
 
-    private func row(_ entry: DesktopGroupLogUsage.Entry) -> some View {
+    private func row(_ entry: DesktopGroupLogUsage.Entry, now: ContinuousClock.Instant) -> some View {
         let window = entry.windowNumber.map { studioText("窗口 #\($0)") }
         let scope = entry.context + " / " + entry.namespace
         let owners = entry.owners.count > 1 ? entry.owners.joined(separator: ", ") : nil
@@ -232,7 +267,7 @@ private struct DesktopGroupLogUsagePanel: View {
                     #if DESKTOP_GUI_REGRESSION
                     .background { DesktopGUIRegression.probe(.jumpGroupUsage(entry.sessionID)) }
                     #endif
-                    if entry.sessionID == activeID {
+                    if entry.sessionID == active?.id {
                         Text(studioText("当前标签")).fixedSize().foregroundStyle(palette.reference)
                     }
                 }
@@ -246,15 +281,32 @@ private struct DesktopGroupLogUsagePanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .help(detail)
             .accessibilityElement(children: .contain)
-            Text(streams).monospacedDigit().fixedSize()
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(streams)
+                let text = entry.elapsedText(at: now)
+                let duration = studioText("已跟踪 \(text)")
+                HStack(spacing: 3) {
+                    Image(systemName: "timer")
+                    Text(text)
+                }
+                .foregroundStyle(palette.muted)
+                .help(duration)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(duration)
+                .accessibilityIdentifier("desktopGroupLogElapsed.\(entry.sessionID.uuidString)")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.groupElapsed(entry.sessionID), message: text) }
+                #endif
+            }
+            .monospacedDigit().fixedSize()
             Button(studioText("停止跟踪")) {
-                guard !pausingStops else { return }
-                pausingStops = true
+                guard stopPause == nil else { return }
+                stopPause = UUID()
                 unavailableRun = nil
                 usage.stop(entry)
             }
             .buttonStyle(.bordered).controlSize(.small).fixedSize()
-            .disabled(pausingStops)
+            .disabled(stopPause != nil)
             .help(studioText("停止跟踪") + " · " + detail)
             .accessibilityLabel([studioText("停止跟踪"), detail, streams].joined(separator: " · "))
             .accessibilityIdentifier("desktopGroupLogUsageStop.\(entry.sessionID.uuidString)")

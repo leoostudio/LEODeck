@@ -59,6 +59,7 @@ enum CustomResourceEditMode: Equatable, Sendable {
 }
 
 struct ResourceMutationRequest: Identifiable, Sendable {
+    var fromCrashLoop = false
     let id = UUID()
     let action: ResourceMutation
     let target: MaintenanceTarget

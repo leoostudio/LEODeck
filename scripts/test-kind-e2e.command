@@ -2,6 +2,15 @@
 set -euo pipefail
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --crashloop ) ]]; then
+    printf 'Usage: %s [--crashloop]\n' "$0" >&2
+    exit 2
+fi
+export LEODECK_CRASHLOOP_KIND_ONLY=0
+if [[ "${1:-}" == --crashloop ]]; then
+    export LEODECK_CRASHLOOP_KIND_ONLY=1
+fi
+unset LEODECK_ARCHIVE_KIND_CONFIG
 kind_version=v0.30.0
 node_image='kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a'
 
@@ -53,8 +62,8 @@ else
     artifact=kind-darwin-amd64
 fi
 release="https://github.com/kubernetes-sigs/kind/releases/download/$kind_version"
-curl --fail --silent --show-error --location --retry 2 --max-time 120 "$release/$artifact" -o "$kind"
-curl --fail --silent --show-error --location --retry 2 --max-time 30 "$release/$artifact.sha256sum" -o "$run_directory/kind.sha256"
+curl -q --fail --silent --show-error --location --retry 2 --max-time 120 "$release/$artifact" -o "$kind"
+curl -q --fail --silent --show-error --location --retry 2 --max-time 30 "$release/$artifact.sha256sum" -o "$run_directory/kind.sha256"
 expected="$(awk 'NR == 1 { print $1 }' "$run_directory/kind.sha256")"
 actual="$(shasum -a 256 "$kind" | awk '{ print $1 }')"
 if [[ "$actual" != "$expected" ]]; then
@@ -67,11 +76,36 @@ kubectl_admin() {
     "$kubectl_path" --kubeconfig "$admin_config" --context "$context" --cache-dir "$run_directory/admin-cache" "$@"
 }
 
+# Only claim an unused name. Never remove nodes that preceded this run.
+existing=$(docker ps -aq --filter "label=io.x-k8s.kind.cluster=$cluster")
+[[ -z "$existing" ]] || { echo 'Temporary cluster name already in use.' >&2; exit 1; }
 cluster_attempted=true
 "$kind" create cluster --name "$cluster" --kubeconfig "$admin_config" --image "$node_image" --wait 150s
-kubectl_admin apply -f "$project_root/Tests/Fixtures/kind-e2e.yaml"
-kubectl_admin -n e2e-qa wait --for=condition=Ready pod/audit-pod --timeout=120s
-kubectl_admin -n e2e-ops wait --for=condition=Ready pod/audit-pod --timeout=120s
+if [[ "$LEODECK_CRASHLOOP_KIND_ONLY" == 1 ]]; then
+    # No unrelated workloads or Secret access. The scenario grants one named patch permission later.
+    kubectl_admin create namespace e2e-qa
+    kubectl_admin create namespace e2e-ops
+    kubectl_admin -n e2e-qa create serviceaccount deck-reader
+    kubectl_admin -n e2e-qa create role read --verb=get,list,watch --resource=pods,pods/log,deployments.apps,replicasets.apps
+    kubectl_admin -n e2e-qa create rolebinding read --role=read --serviceaccount=e2e-qa:deck-reader
+    # Preload the pinned test image when cached, without retagging the host's image.
+    expected_image='sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec'
+    if [[ "$(docker image inspect busybox:1.37.0 --format '{{.Id}}' 2>/dev/null || true)" == "$expected_image" ]]; then
+        # Docker Desktop may cache only the native layers under a multi-platform index.
+        # Import just that platform on this run's single node, never all manifest entries.
+        arch=$(docker image inspect busybox:1.37.0 --format '{{.Architecture}}')
+        docker image save busybox:1.37.0 |
+            docker exec -i "$cluster-control-plane" ctr --namespace=k8s.io images import --platform "linux/$arch" -
+        docker exec "$cluster-control-plane" crictl inspecti docker.io/library/busybox:1.37.0 >/dev/null
+        export LEODECK_CRASHLOOP_TEST_IMAGE=docker.io/library/busybox:1.37.0
+    else
+        unset LEODECK_CRASHLOOP_TEST_IMAGE
+    fi
+else
+    kubectl_admin apply -f "$project_root/Tests/Fixtures/kind-e2e.yaml"
+    kubectl_admin -n e2e-qa wait --for=condition=Ready pod/audit-pod --timeout=120s
+    kubectl_admin -n e2e-ops wait --for=condition=Ready pod/audit-pod --timeout=120s
+fi
 
 kubectl_admin config view --minify --flatten --raw -o json > "$run_directory/cluster.json"
 kubectl_admin -n e2e-qa create token deck-reader --duration=1h |

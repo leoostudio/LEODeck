@@ -182,6 +182,7 @@ extension DesktopWorkspace {
             guard inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.workspaceNamespace) else { return false }
         }
         inspectorTab = tab
+        showingCrashLoop = false
         showResourceInspector()
         return true
     }

@@ -38,6 +38,9 @@ struct AIDiagnosisTurn: Identifiable, Sendable {
     var historical = false
     var privacy = AIPrivacyPolicy()
     var customKeys = ""
+    var failure: CrashExit?
+    var revisionCapturedAt: Date?
+    var excluded: Set<AIEvidence.Kind> = []
 }
 
 @MainActor
@@ -65,6 +68,10 @@ final class DesktopAIAssistant: ObservableObject {
     @Published private(set) var progressText = ""
     @Published private(set) var changes: [String] = []
     @Published private(set) var savedReports: [AILocalReport] = []
+    private var revisionEvidence: AIEvidence?
+    private var revisionCapturedAt: Date?
+    var didDiagnose: ((AIDiagnosisTurn) -> Void)?
+    var activeInvestigation: (() -> CrashLoopCase?)?
     private var priorSnapshot: AIPodSnapshot?
     private let defaults: UserDefaults
     private var privacyObserver: AnyCancellable?
@@ -150,22 +157,35 @@ final class DesktopAIAssistant: ObservableObject {
     var questionPreview: String { questionTooLong ? "" : AIEvidenceText.redact(question).trimmed }
     var evidence: [AIEvidence] { snapshot?.evidence.filter { !excluded.contains($0.kind) } ?? [] }
 
-    func open(_ scope: AIPodScope, log: AILogEvidence? = nil) {
+    func open(_ scope: AIPodScope, log: AILogEvidence? = nil, comparison: CrashComparison? = nil) {
         guard isEnabled, scope.pod.kind.aiResourceTitle != nil, scope.isPod || log == nil else { return }
+        if let exit = log?.exit, exit.pod != scope.pod || exit.container != log?.container || log?.previous != true { return }
+        let aggregate: AIEvidence?
+        if let comparison, comparison.target.connection == scope.connection,
+           comparison.target.resource.namespace == scope.pod.namespace, comparison.pod == scope.pod {
+            let date = comparison.capturedAt.ISO8601Format()
+            aggregate = AIEvidence(id: "R1", kind: .status, title: studioText("修订快照 · \(date)"),
+                                   text: comparison.summary)
+        } else { aggregate = nil }
+        let revisionDate = aggregate == nil ? nil : comparison?.capturedAt
         if self.scope == scope, !expired {
-            if self.log?.capturedAt != log?.capturedAt {
+            if self.log?.capturedAt != log?.capturedAt || revisionEvidence != aggregate || revisionCapturedAt != revisionDate {
                 cancel()
                 if question.trimmed.isEmpty || question == defaultQuestion(for: self.log) {
                     question = defaultQuestion(for: log)
                 }
                 self.log = log
-                excluded.remove(.log)
+                revisionEvidence = aggregate
+                revisionCapturedAt = revisionDate
+                if log != nil { excluded.remove(.log) }
                 refresh()
             } else if snapshot == nil && phase == .idle { refresh() }
             return
         }
         close()
         self.scope = scope
+        revisionEvidence = aggregate
+        revisionCapturedAt = revisionDate
         self.log = log
         question = defaultQuestion(for: log)
         refresh()
@@ -174,6 +194,9 @@ final class DesktopAIAssistant: ObservableObject {
     private func defaultQuestion(for log: AILogEvidence?) -> String {
         if let scope, !scope.isPod {
             return studioText("这个 \(scope.resourceTitle) 存在哪些异常？请根据证据给出优先检查项。")
+        }
+        if log?.previous == true {
+            return studioText("请结合退出记录、上次日志和可用的修订快照，区分直接证据和推测。先核对什么？如何验证恢复？")
         }
         return log == nil ? studioText("这个 Pod 当前是什么状态？下一步先检查什么？")
             : studioText("这段容器日志说明了什么？下一步先检查什么？")
@@ -192,12 +215,13 @@ final class DesktopAIAssistant: ObservableObject {
         phase = .collecting
         progressText = studioText("正在采集资源状态和告警事件…")
         let log = self.log
+        let revisionEvidence = self.revisionEvidence
         let metric = metricForScope?(scope)
         task = Task { [weak self] in
             do {
                 let snapshot: AIPodSnapshot
                 if scope.isPod {
-                    snapshot = try await AIPodSnapshot.read(scope, log: log, metric: metric)
+                    snapshot = try await AIPodSnapshot.read(scope, log: log, metric: metric, revisionEvidence: revisionEvidence)
                 } else {
                     snapshot = try await AIResourceDiagnosis.read(scope)
                 }
@@ -244,7 +268,8 @@ final class DesktopAIAssistant: ObservableObject {
             comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents)
         } else { comparison = [] }
         guard var preview = try? builder.build(configuration: configuration, question: questionTooLong ? "" : question,
-            evidence: evidence, notices: excluded.contains(.event) ? [] : snapshot.notices,
+            evidence: evidence, notices: (excluded.contains(.event) ? [] : snapshot.notices)
+                + (excluded.contains(.log) ? [] : snapshot.logNotices),
             logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: history(for: configuration),
             changes: comparison, language: key.language) else { return nil }
         if let log, !excluded.contains(.log),
@@ -273,6 +298,8 @@ final class DesktopAIAssistant: ObservableObject {
 
     private func start(_ configuration: AIProviderConfiguration, historical: Bool,
                        client suppliedClient: (any AIModelClient)? = nil, approved: AIRequestPreview? = nil) {
+        let selectedExclusions = excluded
+        let revisionDate = revisionCapturedAt
         guard isEnabled, let scope, let snapshot, !expired, phase == .idle,
               let draft = preview(for: configuration), !questionTooLong, !historical || needsReview else { return }
         guard draft.canSend else { issue = draft.issue; return }
@@ -313,6 +340,12 @@ final class DesktopAIAssistant: ObservableObject {
                     self.finish()
                     return
                 }
+                if let exit = sourceLog?.exit, !historical, PreviousExit(current, container: exit.container) != exit {
+                    self.needsReview = true
+                    self.issue = studioText("容器又发生了变化。可分析原快照，或重新采集上次日志。")
+                    self.finish()
+                    return
+                }
                 if !historical && (self.isStale || snapshot.differs(from: current)) {
                     self.needsReview = true
                     self.issue = studioText("资源已变化或快照超过 30 秒，请更新证据或明确选择分析原快照。")
@@ -329,8 +362,10 @@ final class DesktopAIAssistant: ObservableObject {
                 let diagnosis = try AIDiagnosis.decode(response, allowedIDs: Set(input.evidence.map(\.id)),
                                                        evidence: input.evidence, mask: builder.mask)
                 let turn = AIDiagnosisTurn(configuration: configuration, input: input, diagnosis: diagnosis, log: sourceLog,
-                                           historical: historical, privacy: draft.policy, customKeys: keys)
+                                           historical: historical, privacy: draft.policy, customKeys: keys,
+                                           failure: snapshot.failure, revisionCapturedAt: revisionDate, excluded: selectedExclusions)
                 self.turns = Array((self.turns + [turn]).suffix(40))
+                self.didDiagnose?(turn)
                 self.question = ""
                 self.finish()
             } catch {
@@ -342,11 +377,33 @@ final class DesktopAIAssistant: ObservableObject {
         }
     }
 
+    func crossCheck(_ turn: AIDiagnosisTurn, now: Date = Date()) -> CrashLoopCrossCheck? {
+        if let session = activeInvestigation?(), session.scope == scope, turn.input.capturedAt >= session.started {
+            return session.crossCheck(turn, assistant: self, now: now)
+        }
+        guard let exit = turn.failure, exit.status == "CrashLoopBackOff" else { return nil }
+        return evaluate(turn, exit: exit, stale: turn.revisionCapturedAt != nil, now: now)
+    }
+
+    fileprivate func evaluate(_ turn: AIDiagnosisTurn, exit: CrashExit, stale: Bool, now: Date) -> CrashLoopCrossCheck {
+        let outdated = stale || expired || needsReview || turn.failure != exit || snapshot?.failure != exit
+            || snapshot?.capturedAt != turn.input.capturedAt || turn.privacy != policy
+            || turn.customKeys != customKeys || turn.excluded != excluded
+            || (turn.input.logCapturedAt != nil && turn.input.logCapturedAt != log?.capturedAt)
+        let alias = snapshot?.containerNames.firstIndex(of: exit.container).map { "[CONTAINER_\($0 + 1)]" }
+        return CrashLoopCrossCheck(turn: turn, exit: exit, stale: outdated, now: now, containerAlias: alias,
+                                   eventTimes: snapshot?.eventTimes ?? [:])
+    }
+
     func report() -> String? {
         guard let latest = turns.last else { return nil }
         let result = latest.diagnosis
         var lines = ["# " + studioText("AI 诊断"), latest.input.capturedAt.ISO8601Format(), "", result.summary,
                      "", studioText("证据") + " · " + result.evidenceIDs.joined(separator: ", ")]
+        if let check = crossCheck(latest) {
+            lines += ["", "## " + studioText("证据核对"), check.report]
+            lines += check.items.map { "- " + $0.kind.label + " " + String($0.index + 1) + " · " + $0.verdict.label + " · " + $0.reason }
+        }
         for (title, findings) in [(studioText("AI 观察"), result.observations), (studioText("可能原因"), result.hypotheses)] {
             guard let findings, !findings.isEmpty else { continue }
             lines += ["", "## " + title]
@@ -404,6 +461,8 @@ final class DesktopAIAssistant: ObservableObject {
     func close() {
         cancel()
         scope = nil
+        revisionEvidence = nil
+        revisionCapturedAt = nil
         log = nil
         snapshot = nil
         priorSnapshot = nil
@@ -425,5 +484,16 @@ final class DesktopAIAssistant: ObservableObject {
         sendingConfiguration = nil
         progressText = ""
         phase = .idle
+    }
+}
+
+extension CrashLoopCase {
+    func crossCheck(_ turn: AIDiagnosisTurn, assistant: DesktopAIAssistant, now: Date = Date()) -> CrashLoopCrossCheck? {
+        guard exit.status == "CrashLoopBackOff", assistant.scope == scope, turn.input.capturedAt >= started,
+              assistant.turns.contains(where: { $0.id == turn.id }) else { return nil }
+        let stale = submittedAt != nil || external || verificationStartedAt != nil || operation != nil
+            || comparison?.capturedAt != turn.revisionCapturedAt
+            || (turn.input.logCapturedAt != nil && turn.input.logCapturedAt != log?.capturedAt)
+        return assistant.evaluate(turn, exit: exit, stale: stale, now: now)
     }
 }

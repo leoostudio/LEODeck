@@ -13,6 +13,8 @@ struct DesktopMaintenanceSheet: View {
     @State private var initialized = false
     @State private var replicas = ""
     @State private var revision: Int64?
+    @State private var rollbackFields: [String] = []
+    @State private var acknowledgedRollback = false
     @State private var automaticLocalPort = true
     @State private var localPort = ""
     @State private var remotePort = ""
@@ -41,6 +43,7 @@ struct DesktopMaintenanceSheet: View {
     private var current: Bool {
         workspace.dialogs.maintenanceRequest?.id == request.id && workspace.matches(target.connection, workbench: workbench)
             && (request.workspaceNamespace == nil || request.workspaceNamespace == workspace.namespace)
+            && (!request.fromCrashLoop || workspace.canSubmitCrashLoop(request.id))
     }
     private var presets: [DesktopForwardPreset] {
         (workbench.preferences.forwardPresets ?? []).filter { $0.matches(forwardTarget) }.sorted { $0.title < $1.title }
@@ -58,7 +61,8 @@ struct DesktopMaintenanceSheet: View {
         switch action {
         case .restart: return true
         case .scale: return Int32(replicas.trimmed).map { $0 >= 0 && Int($0) != preview.replicas } ?? false
-        case .rollback: return revision != nil && revision != preview.currentRevision
+        case .rollback:
+            return revision != nil && revision != preview.currentRevision && (!request.fromCrashLoop || acknowledgedRollback)
         case .forward:
             if let selectedForwardPod, forwardPodChoices?.contains(selectedForwardPod) != true { return false }
             return ports != nil
@@ -185,10 +189,24 @@ struct DesktopMaintenanceSheet: View {
                         Text("\(item.id) · \(item.title)").tag(Optional(item.id))
                     }
                 }
+                .disabled(submitting || request.fromCrashLoop)
                 if let chosen = candidates.first(where: { $0.id == revision }), !chosen.images.isEmpty {
                     LabeledContent(studioText("历史容器镜像")) {
                         Text(chosen.images.joined(separator: "\n")).textSelection(.enabled)
                     }
+                }
+                if request.fromCrashLoop {
+                    Text(studioText("回滚仅替换 Pod 模板。以下字段会变更，已隐藏具体值。"))
+                    ScrollView {
+                        Text(verbatim: rollbackFields.joined(separator: "\n"))
+                            .font(.caption.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 84)
+                    Toggle(studioText("已核对影响范围和外部配置兼容性"), isOn: $acknowledgedRollback)
+                        .disabled(submitting)
+                        #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.crashRollback) }
+                        #endif
                 }
             }
         case .forward:
@@ -424,6 +442,15 @@ struct DesktopMaintenanceSheet: View {
                 }
                 workloadUID = result.uid
             }
+            if request.fromCrashLoop {
+                acknowledgedRollback = false
+                guard current, let comparison = workspace.crashLoop?.comparison else { throw ResourceMutationFailure.changedScope }
+                let fields = try await Task.detached(priority: .userInitiated) {
+                    try comparison.rollbackFields(result)
+                }.value
+                guard current, !Task.isCancelled, generation == attempt else { return }
+                rollbackFields = fields
+            }
             preview = result
             if !initialized {
                 initialized = true
@@ -469,7 +496,16 @@ struct DesktopMaintenanceSheet: View {
                     guard workload == operation.target.resource else { throw ResourceMutationFailure.conflict }
                     try validatePodWorkloadScope()
                 }
+                if request.fromCrashLoop {
+                    guard let session = workspace.crashLoop else { throw ResourceMutationFailure.changedScope }
+                    try await session.revalidate(request.id, rollback: preview, revision: Int64(desired))
+                    guard current, !workbench.isReadOnly(target.connection) else { throw ResourceMutationFailure.changedScope }
+                }
                 try await WorkloadMaintenance.execute(operation, preview: preview, value: desired)
+                if action == .rollback {
+                    workspace.crashLoop?.submitted(id: request.id, action: success(desired),
+                        manifest: preview.revisions.first { $0.id == Int64(desired) }?.template, uncertain: false)
+                }
                 let detail = action == .restart && preview.updateStrategy == "OnDelete"
                     ? studioText("已更新 Pod 模板，等待手动替换现有 Pod。") : success(desired)
                 workspace.maintenance.record(title, target: target, detail: detail, outcome: .submitted)
@@ -479,6 +515,10 @@ struct DesktopMaintenanceSheet: View {
                 dismiss()
             } catch {
                 submitting = false
+                if action == .rollback, error is WorkloadMaintenance.WriteUnverified {
+                    workspace.crashLoop?.submitted(id: request.id, action: studioText("回滚目标修订 \(desired)"),
+                        manifest: preview.revisions.first { $0.id == Int64(desired) }?.template, uncertain: true)
+                }
                 self.preview = nil
                 self.error = error.localizedDescription
                 workspace.maintenance.record(title, target: target, detail: error.localizedDescription,

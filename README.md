@@ -9,7 +9,7 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 - **Browse resources.** Switch contexts and namespaces, and explore built-in and discovered API resources in a wide table or a three-column view. Pin frequently used resources and open related objects directly in the inspector. Press `⌘N` to open another workspace window.
 - **Browse custom resources.** Open **Custom Resources** in the desktop sidebar to view CRD definitions and instances, or select **All APIs** to browse the full API catalog.
 - **Find resources across namespaces.** Open **Find Resources** from the toolbar or press `⌘K`. Filter supported resource types by name and labels, reopen a recent search for the current context, and open a result in the inspector.
-- **Troubleshoot Pods.** Open **View Troubleshooting Steps** in the inspector for a Pod that needs attention. Follow the built-in guide to check events, container details, or previous logs and confirm recovery. You can also stream logs, open a container terminal, and manage local port forwards for eligible Pods and Services.
+- **Troubleshoot Pods.** Choose **Investigate** or expand **View Troubleshooting Steps** in the inspector for a Pod that needs attention. Follow the built-in guide to check events, container details, or previous logs and confirm recovery. You can also stream logs, open a container terminal, and manage local port forwards for eligible Pods and Services.
 - **Manage workloads and YAML.** Check rollouts, restart, scale, or roll back supported workloads. Inspect CronJob run history and estimated next runs, and trigger Jobs where permitted. Review or edit YAML and compare local snapshots for supported resources.
 - **Inspect Helm, access, and metrics.** Browse Helm releases, revisions, manifests, and values in read-only mode. Inspect RBAC bindings and check permissions. View Pod and node metrics when the cluster exposes the metrics API.
 - **Check health from the menu bar.** See Pod and node status, track issues in Alerts, and search or pin actions in Commands. Choose English, Simplified Chinese, or the system language under **Settings → General**.
@@ -17,6 +17,14 @@ LEO Deck is an open-source Kubernetes client for macOS 26 and later. The native 
 **Settings → Beta Features** lets you enable Cluster, RBAC, Tools, and AI Assistant independently. Beta features are off by default. The built-in Pod troubleshooting steps are available with AI Assistant off.
 
 In **Settings → AI Assistant → Connected CLI**, choose a detected Codex CLI or Claude Code installation and select **Test and Enable**. The test sends synthetic data using the CLI's existing sign-in. Codex requires a valid file-based sign-in in `~/.codex/auth.json`. Renew an expired sign-in in Terminal before testing. **Model API** offers presets for DeepSeek, OpenAI, Google Gemini, OpenRouter, Z.ai, Zhipu BigModel, and SiliconFlow. **Offline CLI** runs a local model in a network-disabled sandbox.
+
+When there is one usable Codex installation and no previous choice, it is preselected. Only clicking the test button sends a sample. The footer shows progress, elapsed time and the result. Codex must support `exec --output-schema`. LEO Deck validates diagnoses and citations locally before activation. Cancelling or failing a test keeps the previous provider. **Retry Diagnosis** sends a new sample. **Retry Save** only persists the verified configuration. A changed CLI requires a fresh test.
+
+Claude Code requires a signed native build with `--json-schema`. When `auth status` is unavailable, the sample diagnosis checks sign-in. If your session expires, open Claude Code in Terminal and run `/login`.
+
+For **Model API** and **Offline CLI**, choose **Test Diagnosis** even with AI Assistant off. The test checks the response and evidence references without switching providers. **Save as Default** or **Save and Enable** applies the draft. Online tests can consume quota. Changing the API address clears any newly entered key. Only the exact saved address can reuse its key. The default OpenAI and Gemini presets request a JSON schema. DeepSeek, Z.ai, BigModel and SiliconFlow request a JSON object. OpenRouter, custom addresses and changed models use basic Chat Completions requests.
+
+Enter one offline argument per line, without shell quotes. Use `{model}` or `--model={model}` for the selected GGUF file. The executable must accept the request on standard input and write one diagnosis JSON object to standard output. Send diagnostic logs to standard error.
 
 ### View logs across replicas
 
@@ -26,9 +34,11 @@ Hover over a workload or revision name in Pods, or a Deployment or ReplicaSet na
 - Snapshots merge the last 200 lines from each Pod's default container by timestamp. In log settings, change the time range, include all regular containers, or switch to live follow.
 - All windows share up to 5 concurrent snapshot reads and 10 live streams for group logs. Each container uses one slot. Extra snapshot reads queue automatically. Individual Pod tabs run independently. Collapsing the pane keeps live streams open. Stop receiving logs or close the tab to free slots.
 - Click the waveform and usage count (for example, **6/10**) in the bottom log tab bar to see which groups are using live streams across all windows. Reserved streams count even before they emit a line. Identify a session by window number, context, namespace and resource name. Hover for full names and combined group members.
+- The timer shows hours, minutes and seconds since the session first reserved a live stream. It keeps running across window changes, collapsed panes, scaling, waits for replicas and partial retries. Reconnecting the whole group starts a new timer.
 - Click a session name or the adjacent arrow to return to its existing log tab. This restores a minimized window or collapsed pane and keeps the search, source filters and live connection. If the destination shows a dialog or Quick Start, return to the workbench in that window first.
 - Click **Stop** on a row to release all live streams for that session. Its tab and existing output remain available. Reconnect from the original tab to resume.
-- Live groups check for replica changes about every 15 seconds. When shared capacity runs low, click **Manage Live Streams** below the warning, stop a group you no longer need, dismiss the list and click **Retry Live Follow** or **Retry Failed**. If one group alone needs more than 10 streams, use a snapshot or select fewer containers.
+- Live groups check for replica changes about every 15 seconds. When capacity is limited, the log footer and **Manage Live Streams** show how many streams the request needs and how many to free. With 9/10 in use, a group of 3 needs 2 more slots. A partial retry counts only failed sources.
+- Stop other groups you no longer need. The shortfall updates automatically. Once enough slots are free, dismiss the list and click **Retry Live Follow** or **Retry Failed**. If one group alone needs more than 10 streams, use a snapshot or select fewer containers.
 - Click the Pod name at the start of a line to open or reuse its tab for previous-instance logs or AI diagnosis. You can also use **All Pods** to filter the display by Pod or revision and click the arrow beside a selected Pod to open its tab. Failed sources can be retried independently.
 - Older records are discarded when the buffer fills. Copies and exports include only retained logs.
 
@@ -39,6 +49,27 @@ Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, no
 - **Overview** shows built-in guidance, suggested questions and snapshot changes. Refreshing keeps the attached log excerpt. Attach it again to include new lines. Sending rechecks resource identity. If the state changes or the snapshot is over 30 seconds old, refresh or choose the original snapshot.
 - **Evidence** lets you select a provider for this cluster, enable strict redaction, confirm online sends or allow only offline inference. AI settings can retain multiple API profiles and extra field names to mask. Check the full preview because automatic redaction may miss sensitive business data. Requests over 24 KiB drop older turns and then older warnings before asking for confirmation. The request budget never further trims the chosen log excerpt.
 - **Conversation** separates model observations from possible causes. Follow the citations and verify the explanation against live state. Export the latest diagnosis or manually keep up to ten reports per resource in local preferences under **Evidence**. Saved reports stay out of model requests. Clear them in AI settings.
+
+### Investigate crashes, memory termination and image pull failures
+
+Select an affected Pod and choose **Investigate** in the inspector. AI is optional. Each workspace keeps one investigation while the inspector is collapsed. Switching context or namespace clears progress.
+
+Choose the affected container when several are failing.
+
+- **CrashLoopBackOff.** Check exit details, probes and startup errors. Both the log viewer and investigation try to verify the previous instance. Treat unverified excerpts as historical context. If the Pod restarts again, explicitly choose historical analysis or collect fresh logs. AI suggestions can open supported read-only checks. Refresh stale evidence first.
+- **OOMKilled.** Compare memory requests and limits, recent usage and changes across revisions. Neither exit code 137 nor post-restart usage establishes a memory leak.
+- **ImagePullBackOff, ErrImagePull and InvalidImageName.** Check pull events and image versions for registry access, path, platform, certificate and network issues. For **CreateContainerConfigError**, check configuration sources and keys. These paths skip application logs.
+
+The CrashLoopBackOff inspector separates **confirmed facts**, **possible causes** and **missing evidence**. Source labels S, L, E and R identify status, previous logs, warnings and revisions. For example, an explicit missing `REDIS_URL` startup error paired with a removed required reference on the same container suggests a cause. Check the object, key and application requirements. The investigation does not fetch Secret values or automatically attach local conclusions to model requests. **I verified this cause** records your assessment for this round only. You can undo it, and updating evidence or switching containers clears it.
+
+Expand **Incident timeline** to see the latest 64 entries, newest first. Cluster timestamps come from ReplicaSet creation, container exits and related warnings. Evidence collection, write receipts, verification and timer resets use the local clock. Operator actions have a separate label. A reused ReplicaSet can predate a rollout. The Markdown review orders entries chronologically within each round and records only aggregate AI check counts in the timeline.
+
+**Evidence check** compares each AI summary, observation and hypothesis with the citations in that request. Click a citation to inspect the source. Local rules recognize specific claims about exits, restart counts, missing variables, nearby warnings and revision readiness. Complex claims and missing citations show **Insufficient evidence**. If S1 reports exit code 1 and the assistant says 137, the result shows **Conflict**. Citation IDs are local to each request. Refresh and analyze again after 30 seconds, a target change or repair submission. **Supported** still requires operator judgment. AI cannot confirm a cause or authorize a write.
+
+1. Check the failing container, exit code, timestamp and events. Optionally read the last 100 lines from the previous instance. The Pod UID and exit record are checked before and after collection. To use AI, opt in to attaching logs, check redaction, model and request in **Evidence**, then send manually. Revision evidence contains only revision and readiness information. Template differences stay local.
+2. For a verified Deployment, compare the current and preceding available revisions. If startup logs indicate a missing variable, check the reference and dependency. Previous revision readiness cannot prove historical stability. A restore draft requires a missing variable in the verified log, a matching removed required Secret or ConfigMap key reference and no envFrom imports in either revision. Review the YAML diff and server preflight before confirming. Rolling back the Pod template affects the entire Deployment and requires separate confirmation. For GitOps, fix the source of truth. Read-only users can select **Fixed elsewhere, verify recovery**.
+3. Start verification to sample about every 15 seconds for up to 15 minutes. A completed rollout and all replicas ready without new restarts for five consecutive minutes indicate stability. Replica, rollout or restart counter changes and sampling gaps reset the timer. Without a verified Deployment only the original Pod UID is tracked. Another supported failure type pauses observation. Select a failed replica to continue with a new round. The summary is retained. Logs and pending writes stay behind.
+4. Optionally check ready endpoints of matching Services. Exercise the business flow yourself, record success, failure or unknown, and export a Markdown review as needed. Leave the cause unconfirmed unless you have verified it yourself. No business requests are sent. Ending the case leaves submitted changes in effect.
 
 ### Menu bar monitoring and notifications
 
@@ -63,7 +94,7 @@ By default, data collection runs while Health or Alerts is open. To keep monitor
 
 ## Install
 
-LEO Deck 0.2.19 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.19/LEO-Deck-0.2.19-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.19) · [Build from source](#build-and-launch)
+LEO Deck 0.2.20 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later. Open the DMG, drag **LEO Deck.app** to **Applications**, then open it from **Applications** after it finishes copying. [Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.20/LEO-Deck-0.2.20-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.20) · [Build from source](#build-and-launch)
 
 **Blocked on first launch?** The preview is ad hoc signed and has no Apple notarization. Confirm that you downloaded the DMG from the official GitHub release and verify its SHA-256. After trying to open LEO Deck from **Applications**, check **System Settings → Privacy & Security** for **Open Anyway** and confirm there if the option appears. [Apple’s guide to opening apps safely](https://support.apple.com/en-us/102445)
 
@@ -155,6 +186,8 @@ The Xcode project uses LEO Deck’s public GitHub OAuth Client ID by default. Fo
 
 The tests require Xcode and Python 3 on `PATH`. Local fixtures simulate `kubectl` and Helm to cover resource operations, troubleshooting, and other app behavior without a cluster or credentials. [GitHub Actions](.github/workflows/ci.yml) runs the Debug build and smoke tests on pushes and pull requests targeting `main`.
 
+To test a signed, authenticated Codex installation separately, run `LEODECK_TEST_REAL_CODEX="$(command -v codex)" ./scripts/test-maintenance.command`. This opt-in mode uses model quota for one setup check and three synthetic Pod diagnoses. Settings stay in a temporary directory and no live cluster data is sent. Regular regression tests use fixtures.
+
 Run `LEODECK_TEST_CODEX_HTTPS=1 ./scripts/test-maintenance.command` to also check DNS and HTTPS from the Codex model-request sandbox. The fixture sends an anonymous HEAD request to `https://chatgpt.com/robots.txt` and requires working internet access and macOS `sandbox-exec`. The regular smoke tests check DNS socket permission scope locally.
 
 To also verify against a disposable, ready kind cluster without the AWS CLI, run `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`. The test checks context discovery, resource lists, logs, port forwarding, and the embedded terminal.
@@ -170,6 +203,8 @@ On macOS 26 or later, use Xcode, Python 3, a running local Docker engine, and `k
 ```bash
 ./scripts/test-kind-e2e.command
 ```
+
+Run `./scripts/test-kind-e2e.command --crashloop` to isolate the CrashLoopBackOff scenario. The test removes a synthetic configuration reference, observes the actual crash and restores the reference through the workspace preflight, patch and read-back flow. It verifies denial before granting patch access to one named Deployment. After a real five-minute stability window the test checks a temporary HTTP service through the API server proxy, verifies the responding replica and checks the review. The temporary cluster and its credentials are cleaned up on exit. A local model fixture receives the reviewed request and tests an incorrect exit code, insufficient evidence, expiry after submission and timeline privacy without contacting an external model.
 
 The script downloads and verifies a pinned kind binary, creates a Kubernetes 1.34 cluster, and uses a restricted service account in two test namespaces. It checks permission revocation and restoration, Secret creation and edits through the selected connection, Pod log reconnection and previous-instance logs, and CronJob suspend, manual trigger, and resume. The cluster and its dedicated kubeconfigs are removed when the script exits.
 

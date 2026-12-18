@@ -1,6 +1,25 @@
 import Darwin
 import Foundation
 
+enum OfflineCLIError: Error, Equatable, Sendable {
+    case missingModel, placeholder, dependency, arguments, modelLoad, interrupted
+    case emptyOutput, outputLimit, outputFormat
+
+    var errorDescription: String {
+        switch self {
+        case .missingModel: studioText("参数引用了 {model}。请选择 GGUF 文件，或移除该参数。")
+        case .placeholder: studioText("请将 {model} 单独写一行，或使用 --model={model}。不要添加引号。")
+        case .dependency: studioText("离线 CLI 无法加载依赖库。请使用独立可执行文件，或将所需动态库与 CLI 放在同一目录。")
+        case .arguments: studioText("离线 CLI 不接受当前参数。请核对选项名称，每行只填一个参数。")
+        case .modelLoad: studioText("离线 CLI 无法加载模型。请检查 GGUF 文件、模型参数和可用内存。")
+        case .interrupted: studioText("离线 CLI 意外退出。请检查可用内存和本机版本兼容性。")
+        case .emptyOutput: studioText("离线 CLI 没有返回内容。请确认它从标准输入读取请求并向标准输出写入诊断 JSON。")
+        case .outputLimit: studioText("离线 CLI 输出超过限制。请关闭详细日志并缩短回答。")
+        case .outputFormat: studioText("离线 CLI 已响应，但未返回单个诊断 JSON 对象。请关闭提示词回显，将日志写到标准错误。")
+        }
+    }
+}
+
 struct AILocalCLIConfiguration: Codable, Equatable, Sendable {
     let executable: URL
     let arguments: [String]
@@ -11,10 +30,17 @@ struct AILocalCLIConfiguration: Codable, Equatable, Sendable {
               FileManager.default.isExecutableFile(atPath: executable.path),
               Self.isMachO(executable) else { throw AIModelError.invalidCLIExecutable }
         guard arguments.count <= 64, arguments.lazy.map(\.utf8.count).reduce(0, +) <= 4096,
-              arguments.allSatisfy({ !$0.isEmpty && $0.rangeOfCharacter(from: .controlCharacters) == nil }),
-              !arguments.contains("{model}") || modelPath != nil else { throw AIModelError.invalidCLIArguments }
+              arguments.allSatisfy({ !$0.trimmed.isEmpty && $0.rangeOfCharacter(from: .controlCharacters) == nil })
+        else { throw AIModelError.invalidCLIArguments }
+        for argument in arguments where argument.contains("{model}") {
+            guard argument == "{model}" ||
+                    argument.range(of: #"^--?[A-Za-z0-9][A-Za-z0-9._-]*=\{model\}$"#, options: .regularExpression) != nil
+            else { throw AIModelError.offline(.placeholder) }
+            guard let modelPath, !modelPath.trimmed.isEmpty else { throw AIModelError.offline(.missingModel) }
+        }
         if let modelPath {
-            guard let file = Self.regularFile(modelPath), Self.header(file) == Data("GGUF".utf8) else {
+            guard let file = Self.regularFile(modelPath), Self.header(file) == Data("GGUF".utf8),
+                  let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 4 else {
                 throw AIModelError.invalidCLIModel
             }
             modelFile = file
@@ -23,6 +49,13 @@ struct AILocalCLIConfiguration: Codable, Equatable, Sendable {
         }
         self.executable = executable
         self.arguments = arguments
+    }
+
+    /// A runner may have a built-in default path. Warn about missing arguments without breaking that setup.
+    static func referencesModel(_ arguments: [String], modelPath: String) -> Bool {
+        arguments.contains { argument in
+            argument.contains("{model}") || argument == modelPath || argument.hasSuffix("=" + modelPath)
+        }
     }
 
     static func isMachO(_ file: URL) -> Bool {
@@ -60,6 +93,7 @@ struct AILocalCLIClient: AIModelClient {
     let configuration: AILocalCLIConfiguration
 
     func complete(_ messages: [AIModelMessage]) async throws -> String {
+        try Task.checkCancellation()
         let input = AIRequestBuilder.cliData(messages)
         guard input.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         let command = try sandboxedCommand()
@@ -71,11 +105,40 @@ struct AILocalCLIClient: AIModelClient {
         } catch {
             throw AIModelError.cliIsolationUnavailable
         }
+        try Task.checkCancellation()
+        return try Self.response(result)
+    }
+
+    static func response(_ result: CommandResult) throws -> String {
         if result.timedOut { throw AIModelError.cliTimedOut }
-        if result.stderr.starts(with: Data("sandbox-exec:".utf8)) { throw AIModelError.cliIsolationUnavailable }
-        guard result.succeeded, result.exitedNormally else { throw AIModelError.cliFailed(result.status) }
-        guard !result.truncated, let output = String(data: result.stdout, encoding: .utf8)?.trimmed, !output.isEmpty else {
-            throw AIModelError.cliInvalidOutput
+        // Report only known symptoms. Neither stream is safe to include in UI errors.
+        guard result.succeeded, result.exitedNormally else {
+            let detail = String(decoding: result.stderr.prefix(4096), as: UTF8.self).lowercased()
+            if detail.hasPrefix("sandbox-exec:") { throw AIModelError.cliIsolationUnavailable }
+            if detail.contains("library not loaded:") || detail.contains("symbol not found:") {
+                throw AIModelError.offline(.dependency)
+            }
+            if !result.exitedNormally { throw AIModelError.offline(.interrupted) }
+            if detail.contains("unknown argument") || detail.contains("unrecognized option") || detail.contains("unknown option") {
+                throw AIModelError.offline(.arguments)
+            }
+            if detail.contains("failed to load model") || detail.contains("error loading model") {
+                throw AIModelError.offline(.modelLoad)
+            }
+            throw AIModelError.cliFailed(result.status)
+        }
+        guard !result.truncated else { throw AIModelError.offline(.outputLimit) }
+        guard let output = String(data: result.stdout, encoding: .utf8)?.trimmed else { throw AIModelError.cliInvalidOutput }
+        guard !output.isEmpty else { throw AIModelError.offline(.emptyOutput) }
+        // Preserve the existing fenced-JSON compatibility in AIDiagnosis.decode.
+        let content: String
+        if output.hasPrefix("```") && output.hasSuffix("```"), let line = output.firstIndex(of: "\n") {
+            content = String(output[output.index(after: line)...].dropLast(3)).trimmed
+        } else {
+            content = output
+        }
+        guard (try? JSONSerialization.jsonObject(with: Data(content.utf8))) is [String: Any] else {
+            throw AIModelError.offline(.outputFormat)
         }
         return output
     }
@@ -132,7 +195,8 @@ struct AILocalCLIClient: AIModelClient {
         (deny process-fork)
         """
         let arguments = verified.modelFile.map { model in
-            verified.arguments.map { $0 == "{model}" ? model.path : $0 }
+            // Each substituted value remains one literal argv member, including spaces and shell punctuation.
+            verified.arguments.map { $0.replacingOccurrences(of: "{model}", with: model.path) }
         } ?? verified.arguments
         return Command(executable: sandbox, arguments: ["-p", profile] + parameters + [verified.executable.path] + arguments,
                        environment: ["PATH": "/usr/bin:/bin", "HOME": "/var/empty", "TMPDIR": "/var/empty", "LC_ALL": "en_US.UTF-8"],

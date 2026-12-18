@@ -196,6 +196,37 @@ private struct DesktopGroupLogSourceMenu: View {
     }
 }
 
+/// Only a blocked request needs to refresh when another window gains or releases streams.
+private struct DesktopGroupCapacityNotice: View {
+    @ObservedObject var session: DesktopLogSession
+    @ObservedObject private var usage = DesktopGroupLogUsage.shared
+    let expanded: Bool
+    let dismiss: (() -> Void)?
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let hint = session.liveCapacityHint(used: usage.used) {
+            let palette = WorkbenchPalette(scheme: scheme)
+            let tint = hint.shortfall > 0 ? palette.warning : palette.reference
+            Group {
+                if expanded {
+                    DesktopSessionIssueDetails(title: hint.text, detail: session.diagnostics, tint: tint, dismiss: dismiss)
+                } else {
+                    let detail = session.groupLive ? session.groupSnapshot?.failures.first : studioText("仍显示上次快照")
+                    let message = hint.text + (detail.map { " · " + $0 } ?? "")
+                    Text(message).foregroundStyle(tint)
+                        .lineLimit(3).textSelection(.enabled)
+                        .help(message)
+                        .accessibilityIdentifier("desktopLogConnectionIssue")
+                }
+            }
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.groupShortfall(session.id), message: hint.text) }
+            #endif
+        }
+    }
+}
+
 struct DesktopLogView<SessionTabs: View>: View {
     @ObservedObject var session: DesktopLogSession
     @Binding var colorMode: PodLogColorMode
@@ -608,19 +639,18 @@ struct DesktopLogView<SessionTabs: View>: View {
             }
 
             if let connectionIssue = session.connectionIssue {
-                // Releasing other groups only helps with shared capacity, never
-                // when this group exceeds the per-session limit on its own.
-                let canManage = session.isInScope && session.state != .scopeChanged
-                    && (session.groupSnapshot?.liveCapacityExceeded == true || session.groupSnapshot?.retryCapacityExceeded == true)
+                let canManage = session.pendingLiveStreams != nil
                 HStack(spacing: 6) {
-                    if issueToReveal == .connection {
+                    if canManage {
+                        DesktopGroupCapacityNotice(session: session, expanded: issueToReveal == .connection, dismiss: dismissIssue)
+                    } else if issueToReveal == .connection {
                         DesktopSessionIssueDetails(title: connectionIssue.title, detail: session.diagnostics,
                                                    tint: palette.color(for: connectionIssue.severity), dismiss: dismissIssue)
                     } else if session.isGroup {
                         let reason = session.state == .scopeChanged ? nil : session.groupSnapshot?.failures.first
                         let message = connectionIssue.title + (reason.map { " · " + $0 } ?? "")
                         Text(message).foregroundStyle(palette.color(for: connectionIssue.severity))
-                            .lineLimit(canManage ? 3 : 1)
+                            .lineLimit(1)
                             .truncationMode(.middle).textSelection(.enabled)
                             .help(message)
                             .accessibilityIdentifier("desktopLogConnectionIssue")

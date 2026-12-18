@@ -18,7 +18,8 @@ int main(int argc, char **argv) {
     char working_directory[128];
     if (!getcwd(working_directory, sizeof(working_directory)) || strcmp(working_directory, "/") != 0)
         return 12;
-    FILE *model = fopen(argv[2], "rb");
+    const char *model_path = !strncmp(argv[2], "--model=", 8) ? argv[2] + 8 : argv[2];
+    FILE *model = fopen(model_path, "rb");
     char header[4];
     if (!model || fread(header, 1, sizeof(header), model) != sizeof(header) || memcmp(header, "GGUF", 4) != 0)
         return 13;
@@ -26,7 +27,7 @@ int main(int argc, char **argv) {
     int denied_file = open(argv[3], O_RDONLY);
     if (denied_file >= 0 || (errno != EPERM && errno != EACCES))
         return 14;
-    int denied_write = open(argv[2], O_WRONLY);
+    int denied_write = open(model_path, O_WRONLY);
     if (denied_write >= 0 || (errno != EPERM && errno != EACCES))
         return 15;
 
@@ -53,8 +54,26 @@ int main(int argc, char **argv) {
     char input[32768] = {0};
     size_t length = fread(input, 1, sizeof(input) - 1, stdin);
     if (length == 0 || !strstr(input, "[SYSTEM]") || !strstr(input, "[USER]")
-        || !strstr(input, "synthetic-status-marker") || strstr(input, "excluded-warning-marker"))
+        || !(strstr(input, "synthetic-status-marker") || strstr(input, "sample-pod"))
+        || strstr(input, "excluded-warning-marker"))
         return 18;
+    if (strstr(input, "probe-unknown-option")) {
+        fputs("unknown option: sensitive-content", stderr);
+        return 2;
+    }
+    if (strstr(input, "probe-model-load")) {
+        fputs("failed to load model: sensitive-content", stderr);
+        return 3;
+    }
+    if (strstr(input, "probe-empty")) return 0;
+    if (strstr(input, "probe-text")) {
+        puts("sensitive-content");
+        return 0;
+    }
+    if (strstr(input, "probe-long")) {
+        for (int i = 0; i < 140000; ++i) putchar('x');
+        return 0;
+    }
     puts("{\"summary\":\"Pod remains pending.\",\"evidenceIDs\":[\"S1\"],\"nextSteps\":[],\"missingInformation\":null}");
     return 0;
 }

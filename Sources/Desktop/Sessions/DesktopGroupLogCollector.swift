@@ -23,6 +23,12 @@ final class DesktopGroupLogUsage: ObservableObject {
         let kind: String
         let count: Int
         let windowNumber: Int?
+        let started: ContinuousClock.Instant
+
+        func elapsedText(at now: ContinuousClock.Instant) -> String {
+            let seconds = max(0, started.duration(to: now).components.seconds)
+            return String(format: "%02lld:%02lld:%02lld", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        }
 
         @MainActor var title: String {
             DesktopLogSession.groupTitle(name: owners.first ?? "", namespace: namespace, count: owners.count)
@@ -31,7 +37,7 @@ final class DesktopGroupLogUsage: ObservableObject {
 
     private struct Reservation: Sendable {
         weak var session: DesktopLogSession?
-        let started = ContinuousClock.now
+        var started: ContinuousClock.Instant?
         var count = 0
     }
 
@@ -52,6 +58,9 @@ final class DesktopGroupLogUsage: ObservableObject {
                 return false
             }
             if previous != count {
+                // Exclude inventory discovery. Retries and replica changes keep
+                // this run's first admission time, even after an empty interval.
+                if count > 0 && reservations[id]?.started == nil { reservations[id]?.started = .now }
                 reservations[id]?.count = count
                 Task { @MainActor in shared.refresh() }
             }
@@ -67,14 +76,13 @@ final class DesktopGroupLogUsage: ObservableObject {
 
     fileprivate func refresh() {
         // Read the current ledger on the main actor rather than replaying queued deltas.
-        let active = Self.reservations.withLock { $0 }.filter { $0.value.count > 0 }
-        let next = active.sorted { $0.value.started < $1.value.started }.compactMap { id, item -> Entry? in
-            guard let session = item.session else { return nil }
+        let next = Self.reservations.withLock { $0 }.compactMap { id, item -> Entry? in
+            guard item.count > 0, let started = item.started, let session = item.session else { return nil }
             return Entry(id: id, sessionID: session.id, context: session.connection.context.name,
                          namespace: session.target.namespace,
                          owners: session.groupOwners.map(\.name), kind: session.target.kind.title,
-                         count: item.count, windowNumber: session.groupWindowNumber)
-        }
+                         count: item.count, windowNumber: session.groupWindowNumber, started: started)
+        }.sorted { $0.started < $1.started }
         if entries != next { entries = next }
     }
 
@@ -222,9 +230,6 @@ private actor GroupLogRun {
     typealias Snapshot = DesktopGroupLogCollector.Snapshot
 
     let runID = UUID()
-    private var capacityIssue: String {
-        studioText("组日志实时跟踪共限 10 路。请切换到快照，或停止其他组的实时跟踪后重试。")
-    }
 
     private struct Source: Hashable {
         let pod: DesktopResourceReference
@@ -412,7 +417,7 @@ private actor GroupLogRun {
         pending = sources.filter { !previous.contains($0) }.reversed()
         if live && !reserveLive(tasks.count + pending.count) {
             snapshot.liveCapacityExceeded = true
-            fail(capacityIssue)
+            fail(studioText("实时跟踪待重试"))
             return
         }
         pump()

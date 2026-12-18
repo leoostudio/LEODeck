@@ -138,7 +138,7 @@ struct AIAgentCLIClient: AIModelClient {
     var home = FileManager.default.homeDirectoryForCurrentUser
     var isTrusted: @Sendable (AIAgentCLIConfiguration) -> Bool = { $0.hasOfficialSignature }
 
-    func verify() async throws {
+    func verify(onLogin: @Sendable (String?) async -> Void = { _ in }) async throws {
         let tool = configuration.tool
         try await withInvocation { invocation in
             let version = try await invocation.run(["--version"])
@@ -146,17 +146,35 @@ struct AIAgentCLIClient: AIModelClient {
             guard version.succeeded, String(decoding: version.stdout, as: UTF8.self).contains(name) else {
                 throw AIModelError.agentCLIUnsupported
             }
+            let number = String(decoding: version.stdout, as: UTF8.self).split(whereSeparator: \.isWhitespace)
+                .first { $0.range(of: #"^\d+\.\d+\.\d+[-+.a-zA-Z0-9]{0,32}$"#, options: .regularExpression) != nil }
             let help = try await invocation.run(tool == .codex ? ["exec", "--help"] : ["--help"])
             let documentation = String(decoding: help.stdout, as: UTF8.self)
             let required = tool == .codex ? ["--ignore-user-config", "--ephemeral", "--json", "--sandbox"]
-                : ["--tools", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "--disable-slash-commands"]
+                : ["--print", "--output-format", "--tools", "--no-session-persistence", "--strict-mcp-config",
+                   "--setting-sources", "--settings", "--disable-slash-commands"]
             guard help.succeeded, required.allSatisfy(documentation.contains) else { throw AIModelError.agentCLIUnsupported }
-            if tool == .codex || documentation.range(of: #"(?m)^\s+auth\s+"#, options: .regularExpression) != nil {
+            guard documentation.contains(tool == .codex ? "--output-schema" : "--json-schema") else {
+                throw AIModelError.agentSchemaUnavailable
+            }
+            await onLogin(number.map(String.init))
+            try Task.checkCancellation()
+            if tool == .codex && invocation.credentials.isEmpty { throw AIModelError.agentCLILogin(tool) }
+            // Some Claude versions have no auth subcommand. Their first model response verifies sign-in.
+            if tool == .codex || documentation.range(of: #"(?m)^\s*auth(?:\s|$)"#, options: .regularExpression) != nil {
                 let status = try await invocation.run(tool == .codex ? ["login", "status"] : ["auth", "status"])
-                if status.exitCode == 1, tool == .claude || Self.isAuthenticationFailure(status) {
+                if tool == .claude, let login = try? JSONDecoder().decode(ClaudeLogin.self, from: status.stdout),
+                   !login.loggedIn {
                     throw AIModelError.agentCLILogin(tool)
                 }
-                guard status.succeeded else { throw AIModelError.agentCLIFailed(tool, status.status) }
+                if !status.succeeded {
+                    let cause = Self.failure(status, tool: tool)
+                    if status.exitCode == 1 && cause == .agentCLIFailed(tool, 1) &&
+                        (tool == .claude || String(decoding: status.stdout, as: UTF8.self).lowercased().contains("not logged in")) {
+                        throw AIModelError.agentCLILogin(tool)
+                    }
+                    throw cause
+                }
             }
         }
     }
@@ -165,23 +183,36 @@ struct AIAgentCLIClient: AIModelClient {
         let input = AIRequestBuilder.cliData(messages)
         guard input.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         let tool = configuration.tool
-        let arguments = switch tool {
+        var arguments = switch tool {
         case .codex:
             ["-a", "never", "exec", "--skip-git-repo-check", "--ignore-user-config", "--ephemeral", "--sandbox", "read-only",
              "-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.apps=false",
              "-c", "features.plugins=false", "-c", "analytics.enabled=false", "-c", #"web_search="disabled""#, "--json", "-"]
         case .claude:
-            ["--print", "--output-format", "json", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+            ["--print", "--output-format", "json", "--json-schema", String(decoding: AIDiagnosis.diagnosisSchema, as: UTF8.self),
+             "--tools", "", "--setting-sources", "", "--strict-mcp-config",
              "--disable-slash-commands", "--no-session-persistence", "--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#]
         default: throw AIModelError.agentCLIUnsupported
         }
         return try await withInvocation { invocation in
+            if tool == .codex {
+                guard !invocation.credentials.isEmpty else { throw AIModelError.agentCLILogin(tool) }
+                let file = invocation.directory.appendingPathComponent("diagnosis.schema.json")
+                do { try AIDiagnosis.diagnosisSchema.write(to: file, options: .withoutOverwriting) }
+                catch { throw AIModelError.cliIsolationUnavailable }
+                arguments.insert(contentsOf: ["--output-schema", file.path], at: arguments.count - 1)
+            }
             let result = try await invocation.run(arguments, input: input)
             guard result.succeeded, result.exitedNormally else {
-                if Self.isAuthenticationFailure(result) { throw AIModelError.agentCLILogin(tool) }
-                throw AIModelError.agentCLIFailed(tool, result.status)
+                throw Self.failure(result, tool: tool)
             }
-            return try Self.decode(result.stdout, tool: tool)
+            let text = try Self.decode(result.stdout, tool: tool)
+            guard let diagnosis = try? JSONDecoder().decode(AIDiagnosis.self, from: Data(text.utf8)),
+                  diagnosis.observations != nil, diagnosis.hypotheses != nil, diagnosis.recoveryChecks != nil,
+                  let checks = diagnosis.checks, checks.count <= 2,
+                  checks.allSatisfy({ PodCheck(rawValue: $0) != nil })
+            else { throw AIModelError.agentProtocolError }
+            return text
         }
     }
 
@@ -192,35 +223,103 @@ struct AIAgentCLIClient: AIModelClient {
         case .codex:
             var final: String?
             var completed = false
+            var failureMessage: String?
             for line in data.split(separator: 0x0A) {
-                guard let event = try? decoder.decode(CodexEvent.self, from: Data(line)) else { throw AIModelError.cliInvalidOutput }
+                guard let event = try? decoder.decode(CodexEvent.self, from: Data(line)) else { throw AIModelError.agentOutput }
                 switch event.type {
-                case "turn.failed": throw AIModelError.cliInvalidOutput
+                case "error": failureMessage = event.message
+                case "turn.failed":
+                    throw classified(event.error?.message ?? failureMessage ?? "", tool: tool) ?? AIModelError.agentInterrupted
                 case "turn.completed": completed = true
                 case "item.started", "item.completed", "item.updated":
-                    guard let item = event.item, ["agent_message", "reasoning", "todo_list", "error"].contains(item.type) else {
-                        throw AIModelError.cliInvalidOutput
+                    guard !completed, let item = event.item else { throw AIModelError.agentOutput }
+                    guard ["agent_message", "reasoning", "todo_list", "error"].contains(item.type) else {
+                        throw AIModelError.agentToolUse
                     }
                     if event.type == "item.completed", item.type == "agent_message" { final = item.text }
                 default: break
                 }
             }
-            text = completed ? final : nil
+            guard completed else { throw classified(failureMessage ?? "", tool: tool) ?? AIModelError.agentInterrupted }
+            text = final
         case .claude:
-            let result = try? decoder.decode(ClaudeResult.self, from: data)
-            text = result?.type == "result" && result?.is_error == false && result?.subtype == "success" ? result?.result : nil
+            guard let result = try? decoder.decode(ClaudeResult.self, from: data), result.type == "result" else {
+                throw AIModelError.agentOutput
+            }
+            if result.hasTools { throw AIModelError.agentToolUse }
+            guard !result.is_error, result.subtype == "success" else {
+                throw classified(result.failureDetails, tool: .claude) ?? AIModelError.agentInterrupted
+            }
+            // Claude may put prose in result even when the schema response is present.
+            guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw AIModelError.agentOutput
+            }
+            if let structured = envelope["structured_output"] {
+                guard let object = structured as? [String: Any],
+                      let payload = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
+                    throw AIModelError.agentProtocolError
+                }
+                text = String(decoding: payload, as: UTF8.self)
+            } else {
+                text = result.result
+            }
         default: throw AIModelError.agentCLIUnsupported
         }
-        guard let response = text?.trimmed, !response.isEmpty, response.utf8.count <= AIModelLimits.response else {
-            throw AIModelError.cliInvalidOutput
-        }
+        guard let response = text?.trimmed, !response.isEmpty else { throw AIModelError.agentOutput }
+        guard response.utf8.count <= AIModelLimits.response else { throw AIModelError.agentVolume }
         return response
     }
 
-    private static func isAuthenticationFailure(_ result: CommandResult) -> Bool {
-        let details = String(decoding: result.stderr + result.stdout, as: UTF8.self).lowercased()
-        return ["not logged in", "please run /login", "authentication_error", "invalid api key", "401 unauthorized"]
-            .contains { details.contains($0) }
+    // Do not surface CLI output: it can contain tokens, model text or environment details.
+    static func failure(_ result: CommandResult, tool: AIAgentCLI) -> AIModelError {
+        if tool == .codex {
+            for line in result.stdout.split(separator: 0x0A).reversed() {
+                guard let event = try? JSONDecoder().decode(CodexEvent.self, from: Data(line)),
+                      event.type == "turn.failed" || event.type == "error" else { continue }
+                if let cause = classified(event.error?.message ?? event.message ?? "", tool: tool) { return cause }
+            }
+        } else if tool == .claude, let report = try? JSONDecoder().decode(ClaudeResult.self, from: result.stdout) {
+            if report.hasTools { return .agentToolUse }
+            if report.is_error || report.subtype != "success",
+               let cause = classified(report.failureDetails, tool: tool) { return cause }
+        } else if tool == .claude, let cause = classified(String(decoding: result.stdout, as: UTF8.self), tool: tool) {
+            return cause
+        }
+        return classified(String(decoding: result.stderr, as: UTF8.self), tool: tool) ?? .agentCLIFailed(tool, result.status)
+    }
+
+    private static func classified(_ message: String, tool: AIAgentCLI) -> AIModelError? {
+        let text = message.lowercased()
+        func contains(_ tokens: String...) -> Bool { tokens.contains(where: text.contains) }
+        if tool == .claude {
+            if contains("unknown option '--json-schema'", "invalid json schema") { return .agentSchemaUnavailable }
+            if contains("error_max_structured_output_retries", "structured output validation") { return .agentProtocolError }
+            if contains("oauth token has expired", "api error: 401", "invalid authentication credentials") {
+                return .agentCLILogin(.claude)
+            }
+            if contains("api error: 429", "usage_limit_reached") { return .rateLimited }
+            if contains("api error: 403", "permission_error") { return .agentAccess }
+            if contains("overloaded_error", "api error: 529") { return .serverUnavailable }
+            if contains("enotfound", "econnrefused", "econnreset", "etimedout", "unable to connect") { return .connectionFailed }
+        }
+        if contains("not logged in", "please run /login", "authentication_error", "invalid api key", "401 unauthorized",
+                    "refresh_token", "token has expired", "token_expired", "unauthorized_error", "invalid_grant") {
+            return .agentCLILogin(tool)
+        }
+        if contains("too many requests", "rate_limit", "rate limit", "usage limit", "insufficient_quota", "status 429") {
+            return .rateLimited
+        }
+        if contains("403 forbidden", "permission_denied", "model_not_found", "does not have access") { return .agentAccess }
+        if contains("certificate", "invalid peer", "unknownissuer", "tls handshake") { return .agentTLS }
+        if contains("502 bad gateway", "503 service", "504 gateway", "500 internal", "server_error") { return .serverUnavailable }
+        if contains("dns error", "resolve host", "network is unreachable", "connection refused", "error sending request",
+                    "connection reset", "connect error", "timed out", "stream disconnected", "name resolution") {
+            return .connectionFailed
+        }
+        if tool == .codex && contains("unexpected argument '--output-schema'", "invalid_json_schema") {
+            return .agentSchemaUnavailable
+        }
+        return nil
     }
 
     private func withInvocation<T>(_ work: (Invocation) async throws -> T) async throws -> T {
@@ -237,13 +336,43 @@ struct AIAgentCLIClient: AIModelClient {
         struct Item: Decodable { let type: String; let text: String? }
         let type: String
         let item: Item?
+        let message: String?
+        struct Failure: Decodable { let message: String? }
+        let error: Failure?
+    }
+
+    private struct ClaudeLogin: Decodable {
+        let loggedIn: Bool
     }
 
     private struct ClaudeResult: Decodable {
+        struct Entry: Decodable {}
+        struct Usage: Decodable {
+            struct ServerTools: Decodable {
+                let web_search_requests: Int?
+                let web_fetch_requests: Int?
+            }
+            let server_tool_use: ServerTools?
+        }
         let type: String
         let is_error: Bool
         let subtype: String
         let result: String?
+        let errors: [String]?
+        let stop_reason: String?
+        let tool_use_id: String?
+        let permission_denials: [Entry]?
+        let usage: Usage?
+
+        var hasTools: Bool {
+            stop_reason == "tool_use" || tool_use_id != nil || permission_denials?.isEmpty == false ||
+                (usage?.server_tool_use?.web_search_requests ?? 0) > 0 ||
+                (usage?.server_tool_use?.web_fetch_requests ?? 0) > 0
+        }
+
+        var failureDetails: String {
+            ([subtype, result ?? ""] + (errors ?? [])).joined(separator: "\n")
+        }
     }
 
     private struct Invocation {
@@ -294,13 +423,15 @@ struct AIAgentCLIClient: AIModelClient {
             let sandbox = "/usr/bin/sandbox-exec"
             guard FileManager.default.isExecutableFile(atPath: sandbox) else { throw AIModelError.cliIsolationUnavailable }
             var parameters = ["-D", "AI_EXEC=\(configuration.executable.path)", "-D", "AI_DIR=\(directory.path)"]
-            let grants = credentials.enumerated().map { index, source in
+            let inspecting = arguments.contains("--version") || arguments.contains("--help")
+            let readable = inspecting ? [] : credentials
+            let grants = readable.enumerated().map { index, source in
                 let name = "AI_AUTH_\(index)"
                 parameters += ["-D", "\(name)=\(source.path)"]
                 return "(allow file-read* file-test-existence (literal (param \"\(name)\")))"
             }.joined(separator: "\n")
             var parentPaths = Set<String>()
-            for url in [directory, configuration.executable] + credentials {
+            for url in [directory, configuration.executable] + readable {
                 var parent = url.deletingLastPathComponent()
                 while parentPaths.insert(parent.path).inserted && parent.path != "/" {
                     parent.deleteLastPathComponent()
@@ -314,11 +445,13 @@ struct AIAgentCLIClient: AIModelClient {
             // Claude's launcher calls the macOS Keychain helper through the system shell; built-in tools and hooks stay disabled.
             let runtime = configuration.tool == .claude ? """
                 (allow dynamic-code-generation)
+                """ : "(deny process-fork)"
+            let keychain = configuration.tool == .claude && !inspecting ? """
                 (allow process-fork)
                 (allow process-exec (literal "/usr/bin/security") (literal "/bin/sh") (literal "/bin/bash"))
                 (allow file-read* file-test-existence file-map-executable
                     (literal "/usr/bin/security") (literal "/bin/sh") (literal "/bin/bash"))
-                """ : "(deny process-fork)"
+                """ : ""
             let network: String
             if input == nil {
                 network = ""
@@ -362,6 +495,7 @@ struct AIAgentCLIClient: AIModelClient {
                     "com.apple.mDNSResponder" "com.apple.SystemConfiguration.configd" "com.apple.system.opendirectoryd.libinfo"))
                 (allow system-socket (socket-domain AF_SYSTEM) (socket-protocol 2))
                 \(runtime)
+                \(keychain)
                 \(network)
                 \(grants)
                 \(parentRules)
@@ -369,17 +503,19 @@ struct AIAgentCLIClient: AIModelClient {
             let command = Command(executable: sandbox, arguments: ["-p", profile] + parameters + [configuration.executable.path] + arguments,
                                   environment: environment, workingDirectory: workingDirectory)
             let result: CommandResult
+            let timeout = input == nil ? 8 : 120
             do {
-                result = try await CommandRunner.runInMemory(command, input: input, timeout: input == nil ? 8 : 120,
+                result = try await CommandRunner.runInMemory(command, input: input, timeout: TimeInterval(timeout),
                                                              outputLimit: input == nil ? 64 * 1024 : 512 * 1024)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 throw AIModelError.cliIsolationUnavailable
             }
-            if result.timedOut { throw AIModelError.cliTimedOut }
+            try Task.checkCancellation()
+            if result.timedOut { throw AIModelError.agentTimeout(timeout) }
             if result.stderr.starts(with: Data("sandbox-exec:".utf8)) { throw AIModelError.cliIsolationUnavailable }
-            if result.truncated { throw AIModelError.cliInvalidOutput }
+            if result.truncated { throw AIModelError.agentVolume }
             return result
         }
     }

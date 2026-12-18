@@ -50,6 +50,7 @@ enum MaintenanceInput: Sendable {
 }
 
 struct MaintenanceRequest: Identifiable, Sendable {
+    var fromCrashLoop = false
     let id = UUID()
     let action: MaintenanceAction
     let target: MaintenanceTarget
@@ -63,7 +64,9 @@ struct WorkloadRevision: Identifiable, Sendable {
     let title: String
     let images: [String]
     let template: Data
+    let uid: String?
     let annotations: [String: String]
+    var createdAt: Date? = nil
 }
 
 struct ForwardPortOption: Hashable, Sendable {
@@ -292,12 +295,13 @@ enum WorkloadMaintenance {
             }
             let template = try JSONSerialization.jsonObject(with: selected.template)
             var changes = [["op": "replace", "path": "/spec/template", "value": template]]
-            if target.resource.kind == .deployments {
+            // The incident review covers only the Pod template. Keep unrelated Deployment annotations intact.
+            if target.resource.kind == .deployments && !request.fromCrashLoop {
                 let annotations = preview.deploymentAnnotations.filter { deploymentAnnotationsToKeep.contains($0.key) }
                     .merging(selected.annotations.filter { !deploymentAnnotationsToKeep.contains($0.key) }) { current, _ in current }
                 changes.append(["op": "add", "path": "/metadata/annotations", "value": annotations])
             }
-            try await patch(target, preview: preview, changes: changes)
+            try await patch(target, preview: preview, changes: changes, verifyOnDisconnect: request.fromCrashLoop)
         case .forward:
             throw DesktopReadError(studioText("请通过端口转发会话启动连接。"))
         }
@@ -348,7 +352,7 @@ enum WorkloadMaintenance {
         throw DesktopReadError(studioText("权限不足 · pods/\(subresource)"))
     }
 
-    private static func revisionHistory(for target: MaintenanceTarget, uid: String, selector: String) async throws -> [WorkloadRevision] {
+    static func revisionHistory(for target: MaintenanceTarget, uid: String, selector: String) async throws -> [WorkloadRevision] {
         let deployment = target.resource.kind == .deployments
         let kind = deployment ? "replicasets.apps" : "controllerrevisions.apps"
         let data = try await DesktopResourceReader.read(target.command(["get", kind, "--selector", selector, "-o", "json"]),
@@ -379,7 +383,8 @@ enum WorkloadMaintenance {
             guard !containers.isEmpty else { continue }
             let revision = WorkloadRevision(id: number, title: name, images: containers.compactMap { $0["image"] as? String },
                                             template: try JSONSerialization.data(withJSONObject: template, options: [.sortedKeys]),
-                                            annotations: annotations)
+                                            uid: metadata["uid"] as? String, annotations: annotations,
+                                            createdAt: DesktopCronJobTiming.timestamp(metadata["creationTimestamp"] as? String))
             if let existing = revisions[number], existing.template != revision.template {
                 throw DesktopReadError(studioText("Revision \(number) 对应多个不同的模板，无法确认回滚目标。"))
             }
@@ -388,7 +393,7 @@ enum WorkloadMaintenance {
         return revisions.values.sorted { $0.id > $1.id }
     }
 
-    private static func labelSelector(_ object: Any?,
+    static func labelSelector(_ object: Any?,
                                       invalid: String = studioText("无法核对历史版本的标签选择器。"),
                                       empty: String = studioText("资源缺少标签选择器，无法核对历史版本。")) throws -> String {
         let selector = fields(object)
@@ -412,14 +417,15 @@ enum WorkloadMaintenance {
     }
 
     private static func patch(_ target: MaintenanceTarget, preview: MaintenancePreview,
-                              changes: [[String: Any]]) async throws {
+                              changes: [[String: Any]], verifyOnDisconnect: Bool = false) async throws {
         let preconditions = [
             ["op": "test", "path": "/metadata/uid", "value": preview.uid],
             ["op": "test", "path": "/metadata/resourceVersion", "value": preview.version]
         ]
         // kubectl parses a JSON Patch array through its YAML decoder, which rejects escaped slashes.
         let data = try JSONSerialization.data(withJSONObject: preconditions + changes, options: .withoutEscapingSlashes)
-        try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]), input: data)
+        try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]),
+                           input: data, verifyOnDisconnect: verifyOnDisconnect)
     }
 
     // An explicit API rejection can itself quote a disconnected admission webhook.

@@ -35,7 +35,7 @@ extension DesktopWorkspace {
         if isShowingBatchArchive { return !panes.compactResourceLayout || batchArchiveSelection != nil }
         guard connection != nil, !showingCommandHistory, !isShowingCustomResources else { return false }
         if hasResourceBrowser && batchMode && foundInspection == nil { return false }
-        return panes.compactResourceLayout ? hasInspectorContent : hasResourceBrowser || hasInspectorContent
+        return panes.compactResourceLayout ? hasInspectorContent || (hasResourceBrowser && crashLoop != nil) : hasResourceBrowser || hasInspectorContent
     }
 
     var isInspectorVisible: Bool {

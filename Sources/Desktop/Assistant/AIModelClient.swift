@@ -7,22 +7,26 @@ struct AIModelConfiguration: Codable, Equatable, Sendable {
     var credentialID: UUID?
 
     init(address: String, model: String, credentialID: UUID? = nil) throws {
-        guard let endpoint = URL(string: address.trimmed), Self.isAllowed(endpoint) else {
+        guard let endpoint = URL(string: address.trimmed, encodingInvalidCharacters: false) else {
             throw AIModelError.invalidEndpoint
         }
-        let model = model.trimmed
-        guard !model.isEmpty, model.utf8.count <= 256,
-              model.rangeOfCharacter(from: .controlCharacters) == nil else {
-            throw AIModelError.invalidModel
-        }
         self.endpoint = endpoint
-        self.model = model
+        self.model = model.trimmed
         self.credentialID = credentialID
+        try validate()
     }
 
     static func isAllowed(_ endpoint: URL) -> Bool {
         endpoint.scheme?.lowercased() == "https" && endpoint.host?.isEmpty == false
             && endpoint.user == nil && endpoint.password == nil && endpoint.query == nil && endpoint.fragment == nil
+            && endpoint.baseURL == nil && (1...65535).contains(endpoint.port ?? 443)
+    }
+
+    // Older settings may have been decoded without going through the validating initializer.
+    func validate() throws {
+        guard Self.isAllowed(endpoint) else { throw AIModelError.invalidEndpoint }
+        guard model == model.trimmed, !model.isEmpty, model.utf8.count <= 256,
+              model.rangeOfCharacter(from: .controlCharacters) == nil else { throw AIModelError.invalidModel }
     }
 }
 
@@ -71,7 +75,7 @@ enum AIProviderConfiguration: Equatable, Sendable {
 
     var isReady: Bool {
         switch self {
-        case .api(let configuration): configuration.credentialID != nil
+        case .api(let configuration): configuration.credentialID != nil && (try? configuration.validate()) != nil
         case .cli, .agentCLI: true
         }
     }
@@ -91,14 +95,26 @@ enum AIProviderConfiguration: Equatable, Sendable {
 
 enum AIModelError: LocalizedError, Equatable {
     case invalidEndpoint, invalidModel, missingKey, keychain, saveFailed
+    case offline(OfflineCLIError)
+    case invalidKey, forbidden, quota, redirect, responseTooLarge, responseFiltered, unexpectedToolCall
     case authentication, endpointNotFound, rateLimited, serverUnavailable, requestRejected, timedOut, connectionFailed
     case requestTooLarge, invalidResponse, incompleteResponse, invalidDiagnosis
     case invalidCLIExecutable, invalidCLIArguments, invalidCLIModel, cliIsolationUnavailable
     case cliFailed(Int32), cliInvalidOutput, cliTimedOut
+    case agentSchemaUnavailable, agentOutput, agentToolUse, agentProtocolError, agentTimeout(Int)
+    case agentTLS, agentAccess, agentSave, agentVolume, agentInterrupted
     case agentCLIUnsupported, agentCLIUntrusted, agentCLIChanged, agentCLILogin(AIAgentCLI), agentCLIFailed(AIAgentCLI, Int32)
 
     var errorDescription: String? {
         switch self {
+        case .offline(let error): error.errorDescription
+        case .invalidKey: studioText("请只填写 API Key，不要包含空格、换行或 Bearer 前缀。")
+        case .forbidden: studioText("模型服务拒绝访问，请检查密钥的模型权限及工作区限制。")
+        case .quota: studioText("模型服务额度不足，请检查账户余额和用量限制。")
+        case .redirect: studioText("已阻止 API 重定向。请直接填写最终的 HTTPS 请求地址。")
+        case .responseTooLarge: studioText("模型响应过大。请缩小问题范围或更换模型。")
+        case .responseFiltered: studioText("模型未能返回诊断。请检查请求内容和服务的内容限制。")
+        case .unexpectedToolCall: studioText("模型返回了工具调用，已拒绝该结果。请使用支持纯文本诊断的模型。")
         case .invalidEndpoint: studioText("请输入完整的 HTTPS 请求地址，地址中不能包含账号、查询参数或片段。")
         case .invalidModel: studioText("请输入有效的模型名称。")
         case .missingKey: studioText("请在 AI 设置中填写 API Key。")
@@ -120,8 +136,18 @@ enum AIModelError: LocalizedError, Equatable {
         case .invalidCLIModel: studioText("无法读取所选 GGUF 模型文件。")
         case .cliIsolationUnavailable: studioText("无法启动本地 CLI 隔离环境，未运行配置的 CLI。")
         case .cliFailed(let code): studioText("本地 CLI 运行失败（退出状态 \(code)）。请检查模型、参数和隔离要求。")
-        case .cliInvalidOutput: studioText("本地 CLI 未返回有效的文本，或输出超出大小限制。")
-        case .cliTimedOut: studioText("本地 CLI 推理超时。")
+        case .cliInvalidOutput: studioText("标准输出不是有效的 UTF-8 文本。请仅输出诊断 JSON。")
+        case .cliTimedOut: studioText("离线推理超过 180 秒。请检查 CLI 是否等待交互，或尝试较小的模型。")
+        case .agentSchemaUnavailable: studioText("当前 CLI 缺少结构化输出支持，请更新后重新检测。")
+        case .agentOutput: studioText("CLI 返回的数据格式异常。请重试诊断，若仍失败请更新 CLI。")
+        case .agentToolUse: studioText("CLI 尝试使用工具，已拒绝该结果。请检查 CLI 版本和隔离设置。")
+        case .agentProtocolError: studioText("模型已响应，但诊断结构不完整。请重试诊断。")
+        case .agentTimeout(let seconds): studioText("等待超过 \(seconds) 秒。请检查网络和 CLI 响应后重试。")
+        case .agentTLS: studioText("无法验证服务证书。请检查系统时间、代理和证书信任设置。")
+        case .agentAccess: studioText("当前账号无权使用该模型。请检查工作区和模型权限。")
+        case .agentSave: studioText("诊断已通过，但设置写入失败。请检查设置目录权限后重试保存。")
+        case .agentVolume: studioText("CLI 输出过长，已停止解析。请减少证据或更新 CLI。")
+        case .agentInterrupted: studioText("CLI 响应中断，未收到完整结果。请检查连接后重试。")
         case .agentCLIUnsupported: studioText("此 CLI 安装不支持所需的非交互模式。请更新到官方 macOS 原生版本后重试。")
         case .agentCLIUntrusted: studioText("无法验证 CLI 的官方签名。请安装供应商签名的 macOS 版本后重试。")
         case .agentCLIChanged: studioText("CLI 安装已移动、更新或移除。请在 AI 设置中重新检测并测试。")
@@ -137,8 +163,8 @@ enum AIModelCredentials {
     private static let service = (Bundle.main.bundleIdentifier ?? "LEODeck") + ".ai-model"
 
     static func validate(_ key: String) throws {
-        guard !key.isEmpty, key.utf8.count <= 4096,
-              key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw AIModelError.missingKey }
+        guard !key.isEmpty else { throw AIModelError.missingKey }
+        guard key.utf8.count <= 4096, key.utf8.allSatisfy({ (33...126).contains($0) }) else { throw AIModelError.invalidKey }
     }
 
     private static func query(_ id: UUID, endpoint: URL) -> [String: Any] {
@@ -147,6 +173,7 @@ enum AIModelCredentials {
     }
 
     static func read(_ configuration: AIModelConfiguration) throws -> String {
+        try configuration.validate()
         guard let id = configuration.credentialID else { throw AIModelError.missingKey }
         var request = query(id, endpoint: configuration.endpoint)
         request[kSecReturnData as String] = true
@@ -162,6 +189,7 @@ enum AIModelCredentials {
     }
 
     static func store(_ key: String, endpoint: URL) throws -> UUID {
+        guard AIModelConfiguration.isAllowed(endpoint) else { throw AIModelError.invalidEndpoint }
         try validate(key)
         let id = UUID()
         var request = query(id, endpoint: endpoint)
@@ -220,31 +248,100 @@ struct AIChatCompletionsClient: AIModelClient {
         }
     }
 
-    private struct RequestBody: Encodable {
-        let model: String
-        let messages: [AIModelMessage]
-        let stream = false
-    }
-
-    private struct ResponseBody: Decodable {
-        struct Choice: Decodable {
-            struct Message: Decodable { let content: String? }
-            let message: Message
-            let finish_reason: String?
+    static func requestData(model: String, messages: [AIModelMessage], configuration: AIModelConfiguration? = nil) throws -> Data {
+        var body: [String: Any] = ["model": model, "stream": false,
+                                   "messages": messages.map { ["role": $0.role, "content": $0.content] }]
+        // Custom endpoints, changed models and auto-routing gateways may reject provider-specific options.
+        if let configuration, configuration.model == model,
+           let preset = AIAPIPreset.matching(configuration.endpoint.absoluteString), model == preset.model {
+            switch preset {
+            case .openAI, .gemini:
+                let schema = try JSONSerialization.jsonObject(with: AIDiagnosis.diagnosisSchema)
+                body["response_format"] = ["type": "json_schema",
+                                           "json_schema": ["name": "diagnosis", "strict": true, "schema": schema]]
+            case .deepSeek, .zai, .bigModel, .siliconFlow:
+                body["response_format"] = ["type": "json_object"]
+            case .openRouter: break
+            }
         }
-        let choices: [Choice]
+        return try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes, .sortedKeys])
     }
 
-    static func requestData(model: String, messages: [AIModelMessage]) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        return try encoder.encode(RequestBody(model: model, messages: messages))
+    // Only inspect status and machine-readable error codes. Provider messages may contain credentials or evidence.
+    private static func failure(status: Int, error: [String: Any]?) -> AIModelError {
+        let codes = ["code", "type", "status"].compactMap { (error?[$0] as? String)?.lowercased() }
+        for code in codes {
+            switch code {
+            case "invalid_api_key", "authentication_error", "unauthenticated": return .authentication
+            case "permission_denied": return .forbidden
+            case "model_not_found": return .endpointNotFound
+            case "insufficient_quota", "insufficient_balance", "billing_hard_limit_reached": return .quota
+            case "rate_limit_exceeded", "resource_exhausted": return .rateLimited
+            case "context_length_exceeded": return .requestTooLarge
+            case "content_filter", "content_policy_violation": return .responseFiltered
+            default: continue
+            }
+        }
+        switch status {
+        case 300...399: return .redirect
+        case 401: return .authentication
+        case 402: return .quota
+        case 403: return .forbidden
+        case 404, 405: return .endpointNotFound
+        case 408, 504: return .timedOut
+        case 413: return .requestTooLarge
+        case 429: return .rateLimited
+        case 500...599: return .serverUnavailable
+        default: return .requestRejected
+        }
+    }
+
+    private static func decode(_ data: Data, status: Int) throws -> String {
+        let envelope = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let error = envelope?["error"] as? [String: Any]
+        guard (200...299).contains(status) else { throw failure(status: status, error: error) }
+        if let value = envelope?["error"], !(value is NSNull) {
+            let code = error?["code"] as? Int ?? (error?["code"] as? String).flatMap(Int.init)
+            throw failure(status: code ?? status, error: error)
+        }
+        guard let choice = (envelope?["choices"] as? [[String: Any]])?.first else { throw AIModelError.invalidResponse }
+        if let reason = choice["finish_reason"], !(reason is NSNull) {
+            switch reason as? String {
+            case "stop": break
+            case "tool_calls", "function_call": throw AIModelError.unexpectedToolCall
+            case "content_filter", "sensitive": throw AIModelError.responseFiltered
+            default: throw AIModelError.incompleteResponse
+            }
+        }
+        guard let message = choice["message"] as? [String: Any] else { throw AIModelError.invalidResponse }
+        for key in ["tool_calls", "function_call"] {
+            if let value = message[key], !(value is NSNull), (value as? [Any])?.isEmpty != true {
+                throw AIModelError.unexpectedToolCall
+            }
+        }
+        if let refusal = message["refusal"], !(refusal is NSNull), (refusal as? String) != "" {
+            throw AIModelError.responseFiltered
+        }
+        let text: String
+        if let parts = message["content"] as? [[String: Any]] {
+            text = try parts.map { part in
+                guard part["type"] as? String == "text", let text = part["text"] as? String else {
+                    throw AIModelError.invalidResponse
+                }
+                return text
+            }.joined().trimmed
+        } else {
+            text = (message["content"] as? String)?.trimmed ?? ""
+        }
+        guard !text.isEmpty else { throw AIModelError.invalidResponse }
+        return text
     }
 
     func complete(_ messages: [AIModelMessage]) async throws -> String {
-        guard AIModelConfiguration.isAllowed(configuration.endpoint) else { throw AIModelError.invalidEndpoint }
+        try Task.checkCancellation()
+        try configuration.validate()
         try AIModelCredentials.validate(key)
-        let body = try Self.requestData(model: configuration.model, messages: messages)
+        let body = try Self.requestData(model: configuration.model, messages: messages, configuration: configuration)
         guard body.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         var request = URLRequest(url: configuration.endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 45)
         request.httpMethod = "POST"
@@ -255,31 +352,27 @@ struct AIChatCompletionsClient: AIModelClient {
         do {
             let (stream, response) = try await session.bytes(for: request)
             guard let response = response as? HTTPURLResponse else { throw AIModelError.invalidResponse }
-            switch response.statusCode {
-            case 200...299: break
-            case 401, 403: throw AIModelError.authentication
-            case 404: throw AIModelError.endpointNotFound
-            case 429: throw AIModelError.rateLimited
-            case 500...599: throw AIModelError.serverUnavailable
-            default: throw AIModelError.requestRejected
-            }
-            guard response.expectedContentLength <= AIModelLimits.response else { throw AIModelError.invalidResponse }
+            let status = response.statusCode
+            if (300...399).contains(status) { throw AIModelError.redirect }
+            let success = (200...299).contains(status)
+            let limit = success ? AIModelLimits.response : 8192
+            let tooLarge: AIModelError = success ? .responseTooLarge : Self.failure(status: status, error: nil)
+            guard response.expectedContentLength <= limit else { throw tooLarge }
             var data = Data()
             for try await byte in stream {
-                guard data.count < AIModelLimits.response else { throw AIModelError.invalidResponse }
+                guard data.count < limit else { throw tooLarge }
                 data.append(byte)
             }
-            guard let choice = (try? JSONDecoder().decode(ResponseBody.self, from: data))?.choices.first else {
-                throw AIModelError.invalidResponse
-            }
-            guard choice.finish_reason == nil || choice.finish_reason == "stop" else {
-                throw AIModelError.incompleteResponse
-            }
-            guard let reply = choice.message.content?.trimmed, !reply.isEmpty else { throw AIModelError.invalidResponse }
-            return reply
+            try Task.checkCancellation()
+            return try Self.decode(data, status: status)
         } catch let error as URLError {
             if Task.isCancelled || error.code == .cancelled { throw CancellationError() }
-            throw error.code == .timedOut ? AIModelError.timedOut : AIModelError.connectionFailed
+            switch error.code {
+            case .timedOut: throw AIModelError.timedOut
+            case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid, .secureConnectionFailed: throw AIModelError.agentTLS
+            default: throw AIModelError.connectionFailed
+            }
         }
     }
 }

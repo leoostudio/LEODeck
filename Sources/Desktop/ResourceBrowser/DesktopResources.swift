@@ -429,6 +429,7 @@ struct DesktopBatchOutline {
 }
 
 struct DesktopEventDetail: Sendable {
+    let containerField: String?
     let target: DesktopResourceReference?
     let targetName: String
     let reason: String?
@@ -447,6 +448,7 @@ struct DesktopEventDetail: Sendable {
 
     init(_ object: [String: Any], lastObserved: Date?) {
         let reference = (object["involvedObject"] ?? object["regarding"]) as? [String: Any] ?? [:]
+        containerField = reference["fieldPath"] as? String
         let kindName = reference["kind"] as? String ?? ""
         let name = reference["name"] as? String ?? ""
         let namespace = reference["namespace"] as? String ?? ""

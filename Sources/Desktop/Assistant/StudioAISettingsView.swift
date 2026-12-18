@@ -68,7 +68,7 @@ struct APIKeyReplacement: Equatable {
             guard draft.credentialID == nil else { throw AIModelError.saveFailed }
             next.credentialID = try store(key, draft.endpoint)
         } else {
-            guard let id = draft.credentialID, saved?.credentialID == id, draft.endpoint == saved?.endpoint
+            guard let id = draft.credentialID, saved?.credentialID == id, draft.endpoint.absoluteString == saved?.endpoint.absoluteString
             else { throw AIModelError.missingKey }
         }
         guard persist(next) else {
@@ -123,8 +123,8 @@ struct StudioAISettingsView: View {
     @State private var scanning = true
     @State private var status: String?
     @State private var failed = false
-    @State private var testTask: Task<Void, Never>?
-    @State private var testProgress = ""
+    @StateObject private var connectionTest = AIConnectionTest()
+    @State private var testedDraft: AIProviderConfiguration?
     @State private var retainPrevious = false
     @State private var confirmClearReports = false
     @AppStorage("aiLastDiagnosisTest") private var lastTest = 0.0
@@ -138,10 +138,22 @@ struct StudioAISettingsView: View {
     private var savedAgent: AIAgentCLIConfiguration? { workbench.preferences.aiAgentCLI }
 
     private func setting(_ value: Binding<String>) -> Binding<String> {
-        Binding(get: { value.wrappedValue }, set: { value.wrappedValue = $0; status = nil })
+        Binding(get: { value.wrappedValue }, set: {
+            guard value.wrappedValue != $0 else { return }
+            value.wrappedValue = $0
+            invalidateTest()
+        })
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            settingsForm
+            Divider()
+            connectionFooter
+        }
+    }
+
+    private var settingsForm: some View {
         Form {
             Section(studioText("Beta 功能")) {
                 Toggle(studioText("AI 助手"), isOn: Binding(get: { isEnabled }, set: {
@@ -165,7 +177,7 @@ struct StudioAISettingsView: View {
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("aiConnectionMode")
             }
-            .disabled(testTask != nil)
+            .disabled(connectionTest.busy)
             Group {
                 switch mode {
                 case .agentCLI: agentFields
@@ -173,56 +185,9 @@ struct StudioAISettingsView: View {
                 case .cli: cliFields
                 }
             }
-            .disabled(testTask != nil)
-            Section {
-                HStack {
-                    if testTask != nil {
-                        ProgressView(testProgress).controlSize(.small)
-                        Button(studioText("停止测试"), action: stopTest)
-                    } else if mode == .agentCLI {
-                        Button(action: test) {
-                            AIProviderLabel(title: studioText("测试并启用"), brand: selectedAgent?.tool.brand, fallback: "play")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(scanning || selectedAgent?.canConnect != true)
-                        .accessibilityIdentifier("aiTestAndEnableCLI")
-                    } else {
-                        Button(studioText("测试诊断"), action: test)
-                            .disabled(!isEnabled)
-                            .accessibilityIdentifier("aiTestConnection")
-                        Button(studioText("保存"), action: save).buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("aiSaveConfiguration")
-                    }
-                    Spacer()
-                }
-                if mode == .api, let target = removableKey {
-                    Button(studioText("移除 \(target.host) 的本地密钥…"), role: .destructive) {
-                        keyConfirmation = .remove(target)
-                    }
-                    .disabled(testTask != nil)
-                    .accessibilityIdentifier("aiRemoveSavedKey")
-                }
-                if let status {
-                    Label(status, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle")
-                        .foregroundStyle(failed ? .orange : .secondary)
-                        .accessibilityIdentifier("aiSettingsStatus")
-                }
-                if mode != .agentCLI {
-                    Text(studioText("测试使用模拟 Pod，检查模型能否返回诊断和有效的证据引用。"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if mode == .api {
-                    ForEach(unusedCredentials, id: \.credentialID) { item in
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(studioText("\(item.endpoint.absoluteString) 的未使用密钥仍在本机钥匙串中。"))
-                                .foregroundStyle(.secondary).textSelection(.enabled)
-                            Button(studioText("重试清理未使用的密钥")) { retryCleanup(item) }
-                                .disabled(testTask != nil)
-                                .accessibilityHint(item.endpoint.absoluteString)
-                                .accessibilityIdentifier("aiRetryKeyCleanup")
-                        }
-                    }
-                }
+            .disabled(connectionTest.busy)
+            if mode == .api, removableKey != nil || !unusedCredentials.isEmpty {
+                keyActions
             }
             Section(studioText("证据脱敏")) {
                 TextField(studioText("额外遮盖的字段"), text: $customKeys, prompt: Text("customer_id, employee_code"))
@@ -271,15 +236,19 @@ struct StudioAISettingsView: View {
             } else if let savedAgent, !discovered.contains(where: { $0.tool == savedAgent.tool && $0.path == savedAgent.path }) {
                 manualInstallation = AIAgentCLIInstallation(tool: savedAgent.tool, path: savedAgent.path)
             }
-            if let selectedAgent, !agentInstallations.contains(selectedAgent) { self.selectedAgent = nil }
-            if selectedAgent == nil, let savedAgent {
-                selectedAgent = agentInstallations.first { $0.tool == savedAgent.tool && $0.path == savedAgent.path }
+            #if DESKTOP_GUI_REGRESSION
+            if let fixture = DesktopGUIRegression.agentFixture {
+                installations = [AIAgentCLIInstallation(tool: fixture.configuration.tool,
+                                                        path: fixture.configuration.path)].compactMap { $0 }
             }
+            #endif
+            selectedAgent = AIConnectionTest.choice(agentInstallations, selection: selectedAgent, saved: savedAgent)
             scanning = false
         }
         .fileImporter(isPresented: $choosingAgent, allowedContentTypes: [.item]) { result in
             guard case .success(let url) = result else { return }
             guard let installation = AIAgentCLIInstallation(tool: manualTool, path: url.path), installation.canConnect else {
+                connectionTest.reset()
                 report(AIModelError.agentCLIUnsupported.localizedDescription, failed: true)
                 return
             }
@@ -287,11 +256,35 @@ struct StudioAISettingsView: View {
             selectedAgent = installation
             status = nil
         }
-        .onChange(of: mode) { status = nil }
-        .onReceive(betaPreferences.$enabled) { enabled in
-            if !enabled.contains(.aiAssistant) { stopTest(); status = nil }
+        .onChange(of: selectedAgent) {
+            // Discovery can finish after a draft test has already started in another tab.
+            if mode == .agentCLI { invalidateTest() }
         }
-        .onDisappear { stopTest(); key = "" }
+        .onChange(of: mode) { invalidateTest() }
+        .onReceive(betaPreferences.$enabled) { enabled in
+            if !enabled.contains(.aiAssistant) { invalidateTest() }
+        }
+        .onDisappear { invalidateTest(); key = "" }
+    }
+
+    private var keyActions: some View {
+        Section {
+            if let target = removableKey {
+                Button(studioText("移除 \(target.host) 的本地密钥…"), role: .destructive) {
+                    keyConfirmation = .remove(target)
+                }
+                .accessibilityIdentifier("aiRemoveSavedKey")
+            }
+            ForEach(unusedCredentials, id: \.credentialID) { item in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(studioText("\(item.endpoint.absoluteString) 的未使用密钥仍在本机钥匙串中。"))
+                        .foregroundStyle(.secondary).textSelection(.enabled)
+                    Button(studioText("重试清理未使用的密钥")) { retryCleanup(item) }
+                        .accessibilityHint(item.endpoint.absoluteString)
+                        .accessibilityIdentifier("aiRetryKeyCleanup")
+                }
+            }
+        }.disabled(connectionTest.busy)
     }
 
     private var apiFields: some View {
@@ -305,6 +298,7 @@ struct StudioAISettingsView: View {
                                 report(AIModelError.saveFailed.localizedDescription, failed: true)
                                 return
                             }
+                            invalidateTest()
                             address = profile.endpoint.absoluteString
                             model = profile.model
                             key = ""
@@ -321,16 +315,16 @@ struct StudioAISettingsView: View {
                         Button { apply(preset) } label: { AIProviderLabel(title: preset.title, brand: preset.brand) }
                     }
                     Divider()
-                    Button(studioText("自定义")) { address = ""; model = ""; key = ""; status = nil }
+                    Button(studioText("自定义")) { address = ""; model = ""; key = ""; retainPrevious = false; invalidateTest() }
                 } label: {
                     AIProviderLabel(title: apiPreset?.title ?? studioText("自定义"), brand: apiPreset?.brand, fallback: "slider.horizontal.3")
                 }
                 .accessibilityIdentifier("aiAPIPreset")
             }
             TextField(studioText("API 请求地址"), text: Binding(get: { address }, set: { value in
-                if value.trimmed != address.trimmed { key = "" }
+                if value.trimmed != address.trimmed { key = ""; retainPrevious = false }
                 address = value
-                status = nil
+                invalidateTest()
             }), prompt: Text("https://ai.example.com/v1/chat/completions"))
                 .accessibilityIdentifier("aiEndpoint")
             TextField(studioText("模型名称"), text: setting($model))
@@ -347,15 +341,189 @@ struct StudioAISettingsView: View {
     }
 
     private func apply(_ preset: AIAPIPreset) {
-        if address.trimmed != preset.endpoint { key = "" }
+        if address.trimmed != preset.endpoint { key = ""; retainPrevious = false }
         address = preset.endpoint
         model = preset.model
-        status = nil
+        invalidateTest()
     }
 
     private var agentInstallations: [AIAgentCLIInstallation] {
         guard let manualInstallation else { return installations }
         return [manualInstallation] + installations.filter { $0.id != manualInstallation.id }
+    }
+
+    private var agentAction: String {
+        switch connectionTest.state {
+        case .failed(.save, .agentSave): return studioText("重试保存")
+        case .failed(.diagnosis, _): return studioText("重试诊断")
+        case .failed: return studioText("重试")
+        default:
+            if isEnabled, workbench.preferences.aiConnectionMode == .agentCLI,
+               savedAgent?.executable == selectedAgent?.executable, savedAgent != nil,
+               (try? savedAgent?.validate()) != nil { return studioText("重新测试") }
+            return studioText("测试并启用")
+        }
+    }
+
+    private func testAgent() {
+        guard let selectedAgent, !scanning, !connectionTest.busy else { return }
+        status = nil
+        func save(_ config: AIAgentCLIConfiguration) -> Bool {
+            guard workbench.saveAIProvider(.agentCLI(config)) else { return false }
+            betaPreferences.setEnabled(true, for: .aiAssistant)
+            lastTestProvider = config.tool.title
+            lastTest = Date().timeIntervalSince1970
+            return true
+        }
+        #if DESKTOP_GUI_REGRESSION
+        if let fixture = DesktopGUIRegression.agentFixture {
+            guard selectedAgent.path == fixture.configuration.path else { return }
+            connectionTest.run(fixture, save: save)
+            return
+        }
+        #endif
+        connectionTest.start(selectedAgent, save: save)
+    }
+
+    // Outside the scrolling form so both the action and its outcome stay in view.
+    private var footerTitle: String {
+        switch mode {
+        case .agentCLI: selectedAgent?.tool.title ?? mode.title
+        case .api: apiPreset?.title ?? URL(string: address.trimmed)?.host ?? mode.title
+        case .cli: executable.trimmed.isEmpty ? mode.title : URL(fileURLWithPath: executable).lastPathComponent
+        }
+    }
+
+    private var footerBrand: AIProviderBrand? {
+        switch mode {
+        case .agentCLI: selectedAgent?.tool.brand
+        case .api: apiPreset?.brand
+        case .cli: nil
+        }
+    }
+
+    private var draftTestLabel: String {
+        switch connectionTest.state {
+        case .failed: studioText("重试诊断")
+        case .verified: studioText("重新测试")
+        default: studioText("测试诊断")
+        }
+    }
+
+    private var draftTestButton: some View {
+        Button(draftTestLabel, action: testDraft)
+            .accessibilityIdentifier("aiTestConnection")
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.draftTest, message: mode.rawValue, action: testDraft) }
+            #endif
+    }
+
+    private var draftSaveButton: some View {
+        Button(isEnabled ? studioText("保存为默认") : studioText("保存并启用"), action: save)
+            .accessibilityIdentifier("aiSaveConfiguration")
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.draftSave, message: mode.rawValue, action: save) }
+            #endif
+    }
+
+    private var draftActions: some View {
+        HStack(spacing: 8) {
+            if connectionTest.state == .verified {
+                draftTestButton
+                draftSaveButton.buttonStyle(.borderedProminent)
+            } else {
+                draftTestButton.buttonStyle(.borderedProminent)
+                draftSaveButton
+            }
+        }.fixedSize()
+    }
+
+    private var connectionFooter: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    AIProviderLabel(title: footerTitle, brand: footerBrand, fallback: mode == .api ? "network" : "terminal")
+                        .lineLimit(1).truncationMode(.middle)
+                    if let version = connectionTest.version { Text(verbatim: version).foregroundStyle(.secondary) }
+                    if !connectionTest.busy && connectionTest.elapsed > 0 {
+                        Text(studioText("\(connectionTest.elapsed) 秒")).foregroundStyle(.secondary)
+                    }
+                }.font(.callout.weight(.medium))
+                connectionStatus
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("aiSettingsStatus")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.agentStatusProbe(connectionTest.state) }
+                    #endif
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if connectionTest.busy {
+                Button(studioText("停止测试")) { connectionTest.cancel() }
+                    .accessibilityIdentifier("aiStopAgentTest")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.agentCancel, action: connectionTest.cancel) }
+                    #endif
+            } else if mode != .agentCLI {
+                draftActions
+            } else {
+                Button(agentAction, action: testAgent)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(scanning || selectedAgent?.canConnect != true)
+                    .accessibilityIdentifier("aiTestAndEnableCLI")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background {
+                        DesktopGUIRegression.probe(.agentStart, message: scanning ? nil : selectedAgent?.path, action: testAgent)
+                    }
+                    #endif
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .accessibilityIdentifier(mode == .agentCLI ? "aiAgentFooter" : "aiDraftFooter")
+    }
+
+    @ViewBuilder private var connectionStatus: some View {
+        let title = selectedAgent?.tool.title ?? ""
+        if let status {
+            Label(status, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
+                .foregroundStyle(failed ? Color.orange : Color.green)
+        } else {
+            switch connectionTest.state {
+            case .idle:
+                Group {
+                    switch mode {
+                    case .agentCLI:
+                        Text(selectedAgent == nil ? studioText("请选择可用的 CLI。") : studioText("使用模拟 Pod 测试，通过后设为默认接入。"))
+                    case .api: Text(studioText("测试只发送模拟数据，保存后才切换接入。"))
+                    case .cli: Text(studioText("断网测试模拟 Pod，保存后才切换接入。"))
+                    }
+                }.foregroundStyle(.secondary)
+            case .running(let stage):
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(verbatim: mode == .agentCLI ? "\(stage.rawValue + 1)/\(AIConnectionTest.Stage.allCases.count) · " + stage.title : stage.title)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Text(studioText("\(connectionTest.seconds) 秒")).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            case .failed(let stage, let issue):
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(mode == .cli && stage == .response ? studioText("离线推理失败") : stage.failureTitle,
+                          systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                    Text(issue.localizedDescription).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            case .verified:
+                Label(isEnabled && testedDraft == workbench.preferences.aiProvider
+                      ? studioText("当前接入测试通过。") : studioText("测试通过。保存后将设为默认接入。"),
+                      systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            case .enabled:
+                Label(studioText("诊断测试通过，已启用 \(title)。"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .cancelled:
+                Text(studioText("测试已取消，原设置保持不变。")).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var agentFields: some View {
@@ -366,20 +534,24 @@ struct StudioAISettingsView: View {
                 Text(studioText("未找到支持识别的 AI CLI。可手动选择 Codex 或 Claude Code。"))
                     .foregroundStyle(.secondary)
             }
-            ForEach(agentInstallations) { installation in
-                if installation.canConnect {
-                    Button {
-                        selectedAgent = installation
-                        status = nil
-                    } label: {
-                        agentRow(installation)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedAgent?.id == installation.id ? .isSelected : [])
-                    .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
-                } else {
+            ForEach(agentInstallations.filter(\.canConnect)) { installation in
+                Button {
+                    selectedAgent = installation
+                    status = nil
+                } label: {
                     agentRow(installation)
-                        .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selectedAgent?.id == installation.id ? .isSelected : [])
+                .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+            }
+            let others = agentInstallations.filter { !$0.canConnect }
+            if !others.isEmpty {
+                DisclosureGroup(studioText("其他安装（\(others.count)）")) {
+                    ForEach(others) { installation in
+                        agentRow(installation)
+                            .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+                    }
                 }
             }
             if let savedAgent, (try? savedAgent.validate()) == nil, !scanning {
@@ -387,7 +559,7 @@ struct StudioAISettingsView: View {
                     .foregroundStyle(.secondary)
             }
             HStack {
-                Button(studioText("重新检测")) { scanRevision += 1; status = nil }
+                Button(studioText("重新检测")) { connectionTest.reset(); scanRevision += 1; status = nil }
                     .disabled(scanning)
                     .accessibilityIdentifier("aiRescanCLI")
                 Menu(studioText("手动选择 CLI…")) {
@@ -398,9 +570,12 @@ struct StudioAISettingsView: View {
                 .fixedSize()
                 Spacer()
             }
-            Text(studioText("测试使用模拟诊断数据，并复用 CLI 登录。日常诊断会通过选定的服务发送已勾选的证据。"))
+            Text(studioText("复用 CLI 登录。日常诊断只发送你确认的请求内容。"))
                 .font(.caption).foregroundStyle(.secondary)
-            if selectedAgent?.tool == .codex {
+            if selectedAgent?.tool == .claude {
+                Text(studioText("请使用原生 Claude Code。若登录过期，请在终端打开 claude，使用 /login 后再试。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if selectedAgent?.tool == .codex {
                 Text(studioText("Codex 需要在 ~/.codex/auth.json 中保存的有效登录。请先在终端更新已过期的登录。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -470,7 +645,11 @@ struct StudioAISettingsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
                     .accessibilityIdentifier("aiCLIArguments")
             }
-            Text(studioText("以独立参数填写 {model} 可传入所选模型路径。CLI 需从标准输入读取提示，并在标准输出返回诊断 JSON。"))
+            if !modelPath.trimmed.isEmpty && !AILocalCLIConfiguration.referencesModel(parameters, modelPath: modelPath.trimmed) {
+                Label(studioText("已选择模型，但参数中没有路径。需要传入路径时，请添加 {model} 或 --model={model}。"),
+                      systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+            }
+            Text(studioText("每行一个参数，无需引号。可用 {model} 或 --model={model} 传入模型路径。CLI 需从标准输入读取请求并输出诊断 JSON。"))
                 .font(.caption).foregroundStyle(.secondary)
             Text(studioText("CLI 在离线隔离环境中运行，只能读取指定模型和运行所需文件。"))
                 .font(.caption).foregroundStyle(.secondary)
@@ -479,19 +658,22 @@ struct StudioAISettingsView: View {
 
     private func apiDraft() throws -> (configuration: AIModelConfiguration, key: String?) {
         var configuration = try AIModelConfiguration(address: address, model: model)
-        if !key.trimmed.isEmpty {
+        if !key.isEmpty {
             try AIModelCredentials.validate(key.trimmed)
             return (configuration, key.trimmed)
         }
-        if configuration.endpoint == saved?.endpoint {
+        if configuration.endpoint.absoluteString == saved?.endpoint.absoluteString {
             configuration.credentialID = saved?.credentialID
         }
         guard configuration.credentialID != nil else { throw AIModelError.missingKey }
         return (configuration, nil)
     }
 
+    private var parameters: [String] {
+        arguments.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
+    }
+
     private func cliDraft() throws -> AILocalCLIConfiguration {
-        let parameters = arguments.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
         let path = modelPath.trimmed
         return try AILocalCLIConfiguration(executablePath: executable, arguments: parameters,
                                           modelPath: path.isEmpty ? nil : path)
@@ -500,7 +682,7 @@ struct StudioAISettingsView: View {
     private func save() { save(approved: nil) }
 
     private func save(approved: APIKeyReplacement?) {
-        guard testTask == nil, approved == nil || mode == .api else { return }
+        guard !connectionTest.busy, approved == nil || mode == .api else { return }
         do {
             switch mode {
             case .agentCLI: return
@@ -517,6 +699,9 @@ struct StudioAISettingsView: View {
                     rememberUnused(unusedCredentials + [cleanup.unused])
                     if cleanup.savedNewConfiguration {
                         self.key = ""
+                        retainPrevious = false
+                        betaPreferences.setEnabled(true, for: .aiAssistant)
+                        invalidateTest()
                         report(studioText("新配置已保存，旧密钥未能移除。"), failed: true)
                     } else {
                         report(studioText("新配置未保存，临时密钥未能移除。"), failed: true)
@@ -526,9 +711,13 @@ struct StudioAISettingsView: View {
             case .cli:
                 guard try workbench.saveAIProvider(.cli(cliDraft())) else { throw AIModelError.saveFailed }
             }
-            self.key = ""
-            retainPrevious = false
-            report(studioText("AI 设置已保存。"))
+            if mode == .api {
+                self.key = ""
+                retainPrevious = false
+            }
+            betaPreferences.setEnabled(true, for: .aiAssistant)
+            invalidateTest()
+            report(studioText("已保存并设为默认接入。"))
         } catch {
             report(error.localizedDescription, failed: true)
         }
@@ -548,7 +737,7 @@ struct StudioAISettingsView: View {
     }
 
     private func retryCleanup(_ item: AIModelConfiguration) {
-        guard testTask == nil, mode == .api else { return }
+        guard !connectionTest.busy, mode == .api else { return }
         do {
             let remaining = try APIKeyReplacement.Cleanup.retry(item, in: unusedCredentials, saved: saved,
                                                                 remove: AIModelCredentials.remove)
@@ -560,79 +749,55 @@ struct StudioAISettingsView: View {
     }
 
     private func removeKey(_ target: SavedAPIKeyRemoval) {
-        guard mode == .api, testTask == nil else { return }
+        guard mode == .api, !connectionTest.busy else { return }
         do {
             try target.confirm(saved: saved, address: address, persist: {
                 workbench.saveAIProvider(.api($0), activate: false)
             }, remove: AIModelCredentials.remove)
+            invalidateTest()
             report(studioText("API Key 已移除。"))
         } catch {
             report(error.localizedDescription, failed: true)
         }
     }
 
-    private func test() {
-        guard (isEnabled || mode == .agentCLI), testTask == nil else { return }
-        do {
-            let client: any AIModelClient
-            let agent: AIAgentCLIClient?
-            let mode = self.mode
-            switch mode {
-            case .agentCLI:
-                guard let selectedAgent else { return }
-                let connected = try AIAgentCLIClient(configuration: .init(installation: selectedAgent))
-                agent = connected
-                client = connected
-            case .api:
-                agent = nil
-                let (configuration, suppliedKey) = try apiDraft()
-                let key = try suppliedKey ?? AIModelCredentials.read(configuration)
-                client = AIChatCompletionsClient(configuration: configuration, key: key)
-            case .cli:
-                agent = nil
-                client = try AIProviderConfiguration.cli(cliDraft()).makeClient()
-            }
-            status = nil
-            testProgress = studioText("正在检查接入方式…")
-            testTask = Task {
-                do {
-                    try Task.checkCancellation()
-                    try await agent?.verify()
-                    try Task.checkCancellation()
-                    testProgress = studioText("正在验证模拟诊断和证据引用…")
-                    let sample = AIEvidence(id: "S1", kind: .status, title: studioText("容器状态"), text: "Pending · 0/1")
-                    let input = AIDiagnosisInput(question: studioText("这个 Pod 当前是什么状态？下一步先检查什么？"),
-                                                 namespace: "example", pod: "sample-pod", capturedAt: Date(),
-                                                 logCapturedAt: nil, evidence: [sample], notices: [])
-                    let messages = try input.messages(history: [], language: StudioLanguage.preference.resolved())
-                    let response = try await client.complete(messages)
-                    _ = try AIDiagnosis.decode(response, allowedIDs: [sample.id], evidence: [sample])
-                    guard !Task.isCancelled else { return }
-                    if let agent {
-                        try agent.configuration.validate()
-                        guard workbench.saveAIProvider(.agentCLI(agent.configuration)) else { throw AIModelError.saveFailed }
-                        betaPreferences.setEnabled(true, for: .aiAssistant)
-                        report(studioText("诊断测试通过，已启用 \(agent.configuration.tool.title)。"))
-                    } else {
-                        report(studioText("诊断格式和证据引用验证通过。"))
-                    }
-                    lastTestProvider = agent?.configuration.tool.title
-                        ?? (mode == .api ? (URL(string: address)?.host ?? "") + " · " + model : mode.title)
-                    lastTest = Date().timeIntervalSince1970
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    report(error.localizedDescription, failed: true)
-                }
-                testTask = nil
-            }
-        } catch {
-            report(error.localizedDescription, failed: true)
-        }
+    private func invalidateTest() {
+        connectionTest.reset()
+        testedDraft = nil
+        status = nil
     }
 
-    private func stopTest() {
-        testTask?.cancel()
-        testTask = nil
+    private func testDraft() {
+        guard !connectionTest.busy else { return }
+        invalidateTest()
+        do {
+            let client: any AIModelClient
+            let draft: AIProviderConfiguration
+            switch mode {
+            case .agentCLI: return
+            case .api:
+                let (configuration, suppliedKey) = try apiDraft()
+                draft = .api(configuration)
+                #if DESKTOP_GUI_REGRESSION
+                if let fixture = DesktopGUIRegression.apiFixture {
+                    client = fixture
+                    break
+                }
+                #endif
+                let secret = try suppliedKey ?? AIModelCredentials.read(configuration)
+                client = AIChatCompletionsClient(configuration: configuration, key: secret)
+            case .cli:
+                draft = .cli(try cliDraft())
+                client = try draft.makeClient()
+            }
+            connectionTest.testDraft(client) {
+                testedDraft = draft
+                lastTestProvider = draft.selectionLabel
+                lastTest = Date().timeIntervalSince1970
+            }
+        } catch {
+            report((error as? AIModelError ?? .invalidResponse).localizedDescription, failed: true)
+        }
     }
 
     private func report(_ message: String, failed: Bool = false) {

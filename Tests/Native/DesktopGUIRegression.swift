@@ -7,6 +7,7 @@ enum DesktopGUIRegression {
     enum Element: Hashable {
         case groupUsage(Int?), stopGroupUsage(UUID)
         case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
+        case groupShortfall(UUID), panelShortfall(UUID), groupElapsed(UUID)
         case finderDuplicates, compactBack
         case podMetric, nodeMetric, dashboardChart, commandSearch, monitoringSettings, monitoringPages
         case dashboardRow(Int), dashboardActions, dashboardMute, dashboardEvents, dashboardLogs
@@ -14,7 +15,10 @@ enum DesktopGUIRegression {
         case trendIncident, trendGroupFirst, incidentDetail
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
-        case aiComposer, aiEvidence, aiOverview, aiConversation
+        case agentStart, agentResult, agentCancel, draftTest, draftSave
+        case aiComposer, aiEvidence, aiOverview, aiConversation, aiCheck(String)
+        case crashEntry, crashPane, crashRead, crashRollback, crashTimeline, aiCitation(UUID, String), aiCitationDetail
+        case crashCause(String), crashFacts, crashMissing
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
         case clusterQuotaTab, clusterQuotaEdit
         case snapshotDocument, yamlText, yamlReload, yamlLocal, yamlApply, yamlChanges, yamlGrip, yamlApprove
@@ -85,6 +89,11 @@ enum DesktopGUIRegression {
                 NSApp.terminate(nil)
                 return
             }
+            for tool in [AIAgentCLI.codex, .claude] {
+                try await verifyAgentSettings(in: model.files.directory, tool: tool)
+            }
+            try await verifyDraftSettings(in: model.files.directory, mode: .api)
+            try await verifyDraftSettings(in: model.files.directory, mode: .cli)
             if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_ONLY"] == "1" {
                 let workspace = controller.workspace
                 try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
@@ -94,6 +103,7 @@ enum DesktopGUIRegression {
                     throw DesktopReadError("Missing diagnostic fixture")
                 }
                 try await verifyDiagnosis(window: window, workspace: workspace, model: model, row: row, connection: connection)
+                try await verifyCrashLoop(window: window, workspace: workspace, connection: connection, model: model)
                 NSApp.terminate(nil)
                 return
             }
@@ -616,6 +626,337 @@ enum DesktopGUIRegression {
         print("PASS simulated key replacement approval, same-key reuse, failed save, delayed cleanup and active key protection")
     }
 
+    private struct CrashDiagnosisFixture: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            """
+            {"summary":"Exit code 137","evidenceIDs":["S1","R1"],
+             "observations":[{"text":"Exit code 1","evidenceIDs":["S1"]}],
+             "hypotheses":[{"text":"Configuration changed","evidenceIDs":["R1"]}],"nextSteps":[]}
+            """
+        }
+    }
+
+    private static func verifyCrashCheck(_ session: CrashLoopCase, workspace: DesktopWorkspace) async throws {
+        let assistant = workspace.aiAssistant
+        defer {
+            assistant.close()
+            workspace.hideAssistant()
+        }
+        try await wait("collapsed timeline") { observations[.crashTimeline]?.message == "collapsed" }
+        actions[.crashTimeline]?()
+        try await wait("expanded timeline") { observations[.crashTimeline]?.message == "expanded" }
+        actions[.crashTimeline]?()
+        let api = try AIModelConfiguration(address: "https://example.invalid/v1/chat/completions",
+                                           model: "fixture", credentialID: UUID())
+        assistant.open(session.scope, log: session.log, comparison: session.comparison)
+        workspace.showAssistant()
+        assistant.page = .conversation
+        try await wait("crash assistant ready") { assistant.snapshot != nil && assistant.phase == .idle }
+        assistant.send(configuration: .api(api), client: CrashDiagnosisFixture())
+        try await wait("conflicting summary, supported observation and unsupported inference") {
+            observations[.aiCheck("summary-0")]?.message == "conflict" &&
+                observations[.aiCheck("observation-0")]?.message == "supported" &&
+                observations[.aiCheck("hypothesis-0")]?.message == "insufficient"
+        }
+        guard let turn = assistant.turns.last else { throw DesktopReadError("Missing AI response") }
+        let status = Element.aiCitation(turn.id, "S1")
+        try await wait("status citation") { actions[status] != nil }
+        actions[status]?()
+        try await wait("status snapshot in popover") { observations[.aiCitationDetail]?.message == "S1" }
+        actions[.aiCitationDetail]?()
+        assistant.excluded.insert(.status)
+        try await wait("stale after deselecting status") { observations[.aiCheck("summary-0")]?.message == "stale" }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_EXPIRY"] == "1" {
+            assistant.excluded.remove(.status)
+            try await wait("still-current status citation") { observations[.aiCheck("summary-0")]?.message == "conflict" }
+            let remaining = max(0, turn.input.capturedAt.addingTimeInterval(30).timeIntervalSinceNow)
+            try await Task.sleep(for: .seconds(remaining))
+            try await wait("automatic expiry of all findings") {
+                ["summary-0", "observation-0", "hypothesis-0"].allSatisfy {
+                    observations[.aiCheck($0)]?.message == "stale"
+                }
+            }
+            print("PASS live snapshot expiry at 30 seconds without user input")
+        }
+        try require(session.timeline.entries.filter { $0.kind == .crossCheck }.count == 1 &&
+                    session.confirmedHypothesis == nil && session.operation == nil &&
+                    workspace.dialogs.resourceMutation == nil, "AI changed the case or duplicated the check")
+        print("PASS incident timeline, AI conflict, citation popover and stale evidence")
+    }
+
+    private static func verifyCrashLoop(window: NSWindow, workspace: DesktopWorkspace, connection: DesktopConnection,
+                                        model: WorkbenchModel) async throws {
+        let flag = model.files.directory.appendingPathComponent("crash-loop")
+        try Data().write(to: flag)
+        defer {
+            try? FileManager.default.removeItem(at: flag)
+            workspace.endCrashLoop()
+            workspace.dismissFoundResource()
+        }
+        guard let target = workspace.rows.first(where: { $0.name == "api-01" })?.reference else {
+            throw DesktopReadError("Missing crash fixture")
+        }
+        let row = try await DesktopResourceReader.row(target, in: connection)
+        try require(CrashExit(row) != nil && workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace),
+                    "Cannot inspect the crash fixture")
+        try await wait("CrashLoopBackOff entry") { observations[.crashEntry] != nil }
+        try invokeInspectorAction(.crashEntry, in: window)
+        try await wait("CrashLoopBackOff panel") {
+            observations[.crashPane] != nil && observations[.crashRead] != nil && workspace.crashLoop?.busy == false
+        }
+        try checkControls([.crashPane], in: window)
+        try require(workspace.crashLoop?.supportedReferences.isEmpty == true,
+                    "A template difference alone unlocked a repair.")
+        try await wait("local evidence and missing checks without a log") {
+            observations[.crashFacts]?.message?.contains("R4") == true &&
+                observations[.crashMissing]?.message?.isEmpty == false
+        }
+        try require(workspace.crashLoop?.confirmedHypothesis == nil && workspace.crashLoop?.evidence.hypotheses.isEmpty == true,
+                    "One template difference was presented as a cause.")
+        try invokeInspectorAction(.crashRead, in: window)
+        try await wait("redacted previous logs") { workspace.crashLoop?.log?.exit?.restarts == 4 }
+        guard let session = workspace.crashLoop else { throw DesktopReadError("Missing crash investigation") }
+        guard let candidate = session.evidence.hypotheses.first, candidate.title.contains("REDIS_URL"),
+              candidate.support.contains("L1"), candidate.support.contains("R4") else {
+            throw DesktopReadError("No linked missing-variable hypothesis")
+        }
+        let confirm = Element.crashCause(candidate.id)
+        try await wait("local cause awaiting confirmation") {
+            observations[confirm]?.message == "pending" && observations[.crashFacts]?.message?.contains("L1") == true
+        }
+        try require(session.confirmedHypothesis == nil, "Evidence automatically confirmed a cause")
+        actions[confirm]?()
+        try await wait("operator-confirmed cause") {
+            observations[confirm]?.message == "confirmed" && session.confirmedHypothesis == candidate
+        }
+        try require(!session.report.contains("REDIS_URL") && !session.report.contains("private-fixture") &&
+                    session.operation == nil && workspace.dialogs.resourceMutation == nil &&
+                    workspace.dialogs.maintenanceRequest == nil, "Cause confirmation exposed evidence or initiated a change")
+        workspace.showingCrashLoop = false
+        try await wait("resume investigation") { !workspace.showingCrashLoop }
+        workspace.startCrashLoop(row, in: connection)
+        try require(workspace.crashLoop === session && workspace.showingCrashLoop && session.log != nil &&
+                    session.confirmedHypothesis == candidate &&
+                    workspace.aiAssistant.scope == nil, "Investigation lost state or auto-opened AI")
+        actions[confirm]?()
+        try await wait("withdrawn cause confirmation") {
+            observations[confirm]?.message == "pending" && session.confirmedHypothesis == nil
+        }
+        guard let reference = session.supportedReferences.first, reference.variable == "REDIS_URL",
+              session.log?.evidence.text.contains("private-fixture") == false else {
+            throw DesktopReadError(session.contextNotice ?? "Missing historical reference")
+        }
+        try await verifyCrashCheck(session, workspace: workspace)
+        session.step = .plan
+        session.present(workspace, workbench: model, rollback: true)
+        try await wait("rollback review with template field changes") { observations[.crashRollback] != nil }
+        try require(workspace.dialogs.maintenanceRequest?.fromCrashLoop == true, "Unlinked rollback")
+        workspace.dialogs.maintenanceRequest = nil
+        try await wait("dismiss rollback") { window.attachedSheet == nil }
+        session.present(workspace, workbench: model, reference: reference)
+        try await wait("restored reference in native YAML editor") {
+            observations[.yamlText]?.message?.contains("REDIS_URL") == true
+        }
+        guard let request = workspace.dialogs.resourceMutation else { throw DesktopReadError("Missing YAML sheet") }
+        try require(workspace.canSubmitCrashLoop(request.id) && request.fromCrashLoop, "Unlinked YAML request")
+        try await session.revalidate(request.id)
+        workspace.dialogs.resourceMutation = nil
+        try await wait("dismiss YAML fixture") { window.attachedSheet == nil }
+        session.verify()
+        try await wait("failed Pod observed") { session.observation.last?.healthy == false }
+        session.cancel()
+        try require(!session.busy && session.recoveredAt == nil, "Closing did not cancel monitoring")
+        print("PASS native CrashLoopBackOff inspector, previous logs, resume, rollback review, YAML restoration and verification cancellation")
+
+        // An external repair may reveal another failure. Preserve the summary, never the log or write request.
+        let scope = model.contextScope(for: connection.context)
+        try require(model.saveContextSettings(displayName: nil, readOnly: true, for: scope), "Cannot set fixture read-only")
+        workspace.synchronize(with: model)
+        defer {
+            _ = model.saveContextSettings(displayName: nil, readOnly: false, for: scope)
+            workspace.synchronize(with: model)
+        }
+        try require(workspace.readOnly && !workspace.canSubmitCrashLoop(request.id), "Pending repair survived read-only mode.")
+        let reads = try auditCount("previous-log", in: model.files.directory)
+        var current = session
+        for (mode, kind) in [("memory", PodFailureKind.memory), ("image", PodFailureKind.image)] {
+            try Data(mode.utf8).write(to: flag, options: .atomic)
+            current.verify()
+            try await wait("pause verification on \(kind.rawValue)") {
+                !current.busy && current.step == .submitted && current.failures.first?.kind == kind
+            }
+            guard let failure = current.failures.first else { throw DesktopReadError("No failing replica") }
+            observations[.crashPane] = nil
+            observations[.crashRead] = nil
+            current.investigate(failure, in: workspace)
+            try await wait("read-only \(kind.rawValue) investigation") {
+                observations[.crashPane] != nil && workspace.crashLoop?.exit.kind == kind && workspace.crashLoop?.busy == false
+            }
+            try checkControls([.crashPane], in: window)
+            guard let next = workspace.crashLoop else { throw DesktopReadError("Investigation was lost") }
+            try require(next.previousRounds.count == current.previousRounds.count + 1 &&
+                        next.report.contains("CrashLoopBackOff") && !next.report.contains("private-fixture") &&
+                        !next.matches(request.id) && next.log == nil && next.supportedReferences.isEmpty &&
+                        next.comparison?.onCurrent == true, "Investigation history or isolation failed.")
+            if kind == .memory {
+                try require(next.exit.code == 137 && next.findings?.resources.contains("256Mi") == true,
+                            "Missing OOM exit details or memory limit")
+            } else {
+                try require(next.exit.previous == nil && observations[.crashRead] == nil &&
+                            next.findings?.event?.contains("unauthorized") == true &&
+                            next.findings?.hint == PodFindings.pullHint("unauthorized"),
+                            "Image pull investigation offered previous logs or lost the registry event")
+                next.collectLog(strict: false)
+                try require(!next.busy, "Image pull investigation initiated a log read")
+            }
+            next.step = .plan
+            next.present(workspace, workbench: model)
+            try await wait("block read-only change") { !next.busy }
+            try require(workspace.dialogs.resourceMutation == nil && workspace.dialogs.maintenanceRequest == nil &&
+                        next.operation == nil && workspace.aiAssistant.scope == nil, "Read-only diagnosis opened a write or AI request")
+            current = next
+        }
+        try require(try auditCount("previous-log", in: model.files.directory) == reads, "Unexpected previous-log collection")
+        current.verify()
+        try await wait("image pull verification") { current.step == .verifying && current.observation.last?.healthy == false }
+        workspace.endCrashLoop()
+        try require(!current.busy && current.recoveredAt == nil, "Closing did not cancel monitoring")
+        print("PASS native OOM and image pull handoff, redacted history, read-only investigation and verification")
+    }
+
+    static var agentFixture: AIAgentCLIClient?
+    static var apiFixture: (any AIModelClient)?
+
+    static func agentStatusProbe(_ state: AIConnectionTest.State) -> some View {
+        let message: String = switch state {
+        case .idle: "idle"
+        case .running(let stage): "running-\(stage)"
+        case .failed(let stage, _): "failed-\(stage)"
+        case .cancelled: "cancelled"
+        case .verified: "verified"
+        case .enabled: "enabled"
+        }
+        return probe(.agentResult, message: message)
+    }
+
+    private static func verifyAgentSettings(in directory: URL, tool: AIAgentCLI) async throws {
+        let home = directory.appendingPathComponent("cli-home-" + tool.rawValue)
+        let auth = home.appendingPathComponent(tool == .codex ? ".codex/auth.json" : ".claude/.credentials.json")
+        try FileManager.default.createDirectory(at: auth.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let path = directory.appendingPathComponent(tool.rawValue).path
+        guard let installation = AIAgentCLIInstallation(tool: tool, path: path) else { throw DesktopReadError("Missing CLI fixture") }
+        let config = try AIAgentCLIConfiguration(installation: installation)
+        agentFixture = AIAgentCLIClient(configuration: config, home: home, isTrusted: { $0 == config })
+        let model = WorkbenchModel(files: EnvironmentFiles(directory: directory.appendingPathComponent("cli-preferences-" + tool.rawValue)))
+        let beta = DesktopBetaPreferences()
+        let host = NSHostingView(rootView: StudioAISettingsView(workbench: model, betaPreferences: beta).studioLocalized())
+        host.sizingOptions = []
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 465, height: 375),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = host
+        panel.orderFront(nil)
+        defer {
+            panel.close()
+            agentFixture = nil
+            for key in [Element.agentStart, .agentResult, .agentCancel] {
+                observations[key] = nil
+                actions[key] = nil
+            }
+        }
+        func begin(_ mode: String) async throws {
+            try await wait("selected native CLI") { observations[.agentStart]?.message == path }
+            try Data(mode.utf8).write(to: auth)
+            actions[.agentStart]?()
+        }
+        try await begin("slow")
+        try await wait("waiting on the model") {
+            observations[.agentResult]?.message == "running-response" && actions[.agentCancel] != nil
+        }
+        try checkControls([.agentCancel, .agentResult], in: panel)
+        actions[.agentCancel]?()
+        try await wait("cancel test") { observations[.agentResult]?.message == "cancelled" }
+        try await begin("invalid")
+        try await wait("invalid citation") { observations[.agentResult]?.message == "failed-diagnosis" }
+        try checkControls([.agentStart, .agentResult], in: panel)
+        try require(model.preferences.aiProvider == nil, "A failed test changed the provider")
+        try await begin("valid")
+        try await wait("test and enable") { observations[.agentResult]?.message == "enabled" }
+        try require(model.preferences.aiProvider == .agentCLI(config), "A successful test did not select the fixture")
+        try await begin("expired")
+        try await wait("login feedback") { observations[.agentResult]?.message == "failed-login" }
+        try checkControls([.agentStart, .agentResult], in: panel)
+        try require(model.preferences.aiProvider == .agentCLI(config), "A failed retest replaced the last saved provider")
+        print("PASS narrow \(tool.title) settings, pinned progress, cancellation, citation error, retry and retained configuration")
+    }
+
+    private struct RejectedAPI: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String { throw AIModelError.forbidden }
+    }
+
+    private static func verifyDraftSettings(in directory: URL, mode: AIConnectionMode) async throws {
+        let workbench = WorkbenchModel(files: EnvironmentFiles(directory: directory.appendingPathComponent("draft-" + mode.rawValue)))
+        let configuration: AIProviderConfiguration
+        if mode == .api {
+            configuration = .api(try .init(address: "https://test.invalid/v1/chat/completions", model: "sample", credentialID: UUID()))
+            apiFixture = RejectedAPI()
+        } else {
+            let file = directory.appendingPathComponent("test model.gguf")
+            let denied = directory.appendingPathComponent("private-test-data")
+            try Data("GGUF sample".utf8).write(to: file)
+            try Data("fixture".utf8).write(to: denied)
+            configuration = .cli(try .init(executablePath: directory.appendingPathComponent("ai-local-cli").path,
+                arguments: ["one argument; $literal", "--model={model}", denied.path], modelPath: file.path))
+        }
+        try require(workbench.saveAIProvider(configuration), "Cannot set up isolated draft")
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        let beta = DesktopBetaPreferences(defaults: defaults)
+        let host = NSHostingView(rootView: StudioAISettingsView(workbench: workbench, betaPreferences: beta).studioLocalized())
+        host.sizingOptions = []
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 465, height: 375),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = host
+        panel.orderFront(nil)
+        defer {
+            panel.close()
+            defaults.removePersistentDomain(forName: domain)
+            apiFixture = nil
+            for key in [Element.draftTest, .draftSave, .agentResult, .agentCancel] {
+                observations[key] = nil
+                actions[key] = nil
+            }
+        }
+        try await wait("draft buttons") { observations[.draftTest]?.message == mode.rawValue && actions[.draftSave] != nil }
+        try checkControls([.draftTest, .draftSave], in: panel)
+        if mode == .api {
+            actions[.draftTest]?()
+            try await wait("API denied") { observations[.agentResult]?.message == "failed-response" }
+            try checkControls([.draftTest, .draftSave, .agentResult], in: panel)
+            apiFixture = SuggestedCheck()
+        }
+        actions[.draftTest]?()
+        try await wait("valid draft diagnosis") { observations[.agentResult]?.message == "verified" }
+        try require(!beta.enabled.contains(.aiAssistant), "Testing activated a draft before saving")
+        try checkControls([.draftTest, .draftSave, .agentResult], in: panel)
+        actions[.draftSave]?()
+        try await wait("explicit save") { beta.enabled.contains(.aiAssistant) && workbench.preferences.aiProvider == configuration }
+        print("PASS \(mode.rawValue) draft test before enable, pinned result and explicit activation")
+    }
+
+    private static var focusedResources: DesktopResourceReference?
+
+    static func didFocusPodResources(_ resource: DesktopResourceReference) {
+        focusedResources = resource
+    }
+
+    private struct SuggestedCheck: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            #"{"summary":"Inspect container limits","evidenceIDs":["S1"],"nextSteps":["Check resources"],"checks":["resources","delete"]}"#
+        }
+    }
+
     private static func verifyDiagnosis(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel,
                                         row: DesktopResourceRow, connection: DesktopConnection) async throws {
         let assistant = workspace.aiAssistant
@@ -652,6 +993,15 @@ enum DesktopGUIRegression {
         assistant.page = .conversation
         try await wait("AI conversation") { observations[.aiConversation] != nil }
         try require(assistant.turns.isEmpty && assistant.question.contains("fixture"), "Tab switch lost the draft")
+        focusedResources = nil
+        assistant.send(configuration: .api(api), client: SuggestedCheck())
+        try await wait("native AI resource check") { actions[.aiCheck("resources")] != nil }
+        try require(actions[.aiCheck("delete")] == nil && workspace.dialogs.resourceMutation == nil, "Unrecognized AI action")
+        actions[.aiCheck("resources")]?()
+        try await wait("targeted Pod resource disclosure") { focusedResources == row.reference }
+        try require(workspace.foundInspection?.focusPodResources == false, "Resource focus was not consumed")
+        workspace.dismissFoundResource()
+        print("PASS native AI check opens the intended Pod resources and ignores unknown actions")
         print("PASS native AI overview, masked preview, evidence, conversation, retained profiles and cluster selection")
     }
 
@@ -705,9 +1055,14 @@ enum DesktopGUIRegression {
         try require(rows.count == 4 && workspace.batchMode, "Expected four Pods in batch mode")
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
-        try await wait("batch table focus") {
-            guard let list = table(in: window.contentView) else { return false }
-            return window.makeFirstResponder(list) && window.isKeyWindow && !workspace.resourceSearchActive
+        do {
+            try await wait("batch table focus") {
+                guard let list = table(in: window.contentView) else { return false }
+                return window.makeFirstResponder(list) && window.isKeyWindow && !workspace.resourceSearchActive
+            }
+        } catch {
+            let list = table(in: window.contentView)
+            throw DesktopReadError("Batch focus timeout (active=\(NSApp.isActive), key=\(window.isKeyWindow), table=\(list != nil), responder=\(window.firstResponder === list), filter=\(workspace.resourceSearchActive)).")
         }
         workspace.selection = rows[0].id
         try key(49, " ")
@@ -1013,8 +1368,19 @@ enum DesktopGUIRegression {
             popover() != nil && observations[stop] != nil && observations[.stopGroupUsage(local.id)] != nil
         }
         guard let panel = popover() else { throw DesktopReadError("Missing live usage popover.") }
-        try checkControls([stop, .stopGroupUsage(local.id)], in: panel)
+        let timer = Element.groupElapsed(remote.id)
+        try checkControls([stop, .stopGroupUsage(local.id), timer, .groupElapsed(local.id)], in: panel)
+        guard let firstTime = observations[timer]?.message, firstTime.range(of: #"^\d{2,}:\d{2}:\d{2}$"#,
+                                                                         options: .regularExpression) != nil else {
+            throw DesktopReadError("A live session has no elapsed time.")
+        }
         let firstStop = try bounds(of: stop)
+        try await wait("elapsed time advances while the usage panel is open") {
+            (observations[timer]?.message ?? "") > firstTime
+        }
+        try require(observations[stop]?.frame == firstStop && observations[badge]?.message == "6",
+                    "A clock tick moved the stop button or changed live usage.")
+        print("PASS native elapsed timers advance independently of log output without moving controls")
         try clickButton(stop, in: panel)
         try click(NSPoint(x: firstStop.midX, y: firstStop.midY), in: panel, count: 2)
         try await wait("stop only the background group") {
@@ -1059,10 +1425,23 @@ enum DesktopGUIRegression {
         revision.setGroupLive(true)
         let manage = Element.manageGroupUsage(revision.id)
         let retry = Element.retryGroupLive(revision.id)
+        let footerHint = Element.groupShortfall(revision.id)
+        let panelHint = Element.panelShortfall(revision.id)
+        func reflectsCapacity(_ used: Int, _ needed: Int, _ missing: Int, inPanel: Bool = false) -> Bool {
+            guard let hint = revision.liveCapacityHint(used: usage.used),
+                  hint.used == used, hint.needed == needed, hint.shortfall == missing,
+                  observations[footerHint]?.message == hint.text else { return false }
+            if !inPanel { return true }
+            let expected = missing == 0
+                ? studioText("本次需 \(needed) 路，额度已足够。关闭列表后可手动重试。")
+                : studioText("本次需 \(needed) 路，还需从其他会话释放 \(missing) 路。")
+            return observations[panelHint]?.message == expected
+        }
         try await wait("capacity warning with manage and retry controls") {
             revision.groupSnapshot?.liveCapacityExceeded == true && observations[manage] != nil && observations[retry] != nil
+                && reflectsCapacity(9, 2, 1)
         }
-        try checkControls([manage, retry], in: window)
+        try checkControls([manage, retry, footerHint], in: window)
         try require(!previous.isEmpty && revision.output == previous && !revision.groupLive, "Lost the fallback snapshot.")
         func openUsage(from button: Element, lookingFor target: Element) async throws -> NSWindow {
             observations[target] = nil
@@ -1118,8 +1497,13 @@ enum DesktopGUIRegression {
             window.isKeyWindow && workspace.isSessionContentVisible && observations[manage] != nil && observations[retry] != nil
         }
         let manageList = try await openUsage(from: manage, lookingFor: stop)
+        try await wait("manager shows one slot missing for two new streams") { reflectsCapacity(9, 2, 1, inPanel: true) }
+        try checkControls([panelHint, stop, .groupElapsed(local.id)], in: manageList)
         try clickButton(stop, in: manageList)
-        try await wait("release streams from warning") { remote.state == .stopped && usage.used == 6 }
+        try await wait("release streams from warning") {
+            remote.state == .stopped && reflectsCapacity(6, 2, 0, inPanel: true)
+        }
+        try require(!revision.running && revision.output == previous, "Capacity recovery should wait for manual retry.")
         try clickButton(badge, in: window)
         try await wait("dismiss manager for retry") { !manageList.isVisible }
         try clickButton(retry, in: window)
@@ -1152,8 +1536,12 @@ enum DesktopGUIRegression {
         try require(revision.running && revision.diagnostics?.contains("Forbidden") == true,
                     "Retry discarded the original source failure.")
         let retryPanel = try await openUsage(from: manage, lookingFor: stop)
+        try await wait("manager counts only the failed stream") { reflectsCapacity(10, 1, 1, inPanel: true) }
         try clickButton(stop, in: retryPanel)
-        try await wait("release capacity for one source") { usage.used == 7 }
+        try await wait("release capacity for one source") { reflectsCapacity(7, 1, 0, inPanel: true) }
+        try require(revision.diagnostics?.contains("Forbidden") == true && revision.groupSnapshot?.succeeded == 1,
+                    "Releasing streams lost the underlying error or retried a source automatically.")
+        print("PASS native live shortfall and manual retry hints in both the log footer and usage popover")
         try clickButton(badge, in: window)
         try await wait("close partial retry manager") { !retryPanel.isVisible }
         revision.retryFailed()
@@ -1217,6 +1605,7 @@ enum DesktopGUIRegression {
             throw DesktopReadError("Missing Pod or connection")
         }
         try await verifyDiagnosis(window: window, workspace: workspace, model: model, row: first, connection: connection)
+        try await verifyCrashLoop(window: window, workspace: workspace, connection: connection, model: model)
         workspace.navigate(to: .init(kind: .pods, name: first.name, namespace: first.namespace, uid: "replaced"))
         try require(workspace.navigationIssue != nil, "A replaced Pod must not be targeted by name.")
         workspace.selection = first.id

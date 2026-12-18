@@ -45,7 +45,11 @@ struct StudioSettingsView: View {
                     Text(navigation.section.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     Text(navigation.section.summary).font(.callout).foregroundStyle(.secondary)
                 }
-                if navigation.section == .environment {
+                if navigation.section == .aiAssistant {
+                    StudioAISettingsView(workbench: model, betaPreferences: betaPreferences)
+                        .frame(maxWidth: 680)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                } else if navigation.section == .environment {
                     StudioEnvironmentSettings(model: model, navigation: navigation)
                         .frame(maxWidth: 940)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -105,8 +109,7 @@ struct StudioSettingsView: View {
         case .terminal: terminalSection
         case .refresh: refreshSection
         case .beta: betaSection
-        case .environment, .monitoring: EmptyView()
-        case .aiAssistant: StudioAISettingsView(workbench: model, betaPreferences: betaPreferences)
+        case .environment, .monitoring, .aiAssistant: EmptyView()
         }
     }
 

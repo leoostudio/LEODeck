@@ -138,10 +138,26 @@ extension DesktopInspector {
         }
     }
 
+    private var hasGuidedDiagnosis: Bool {
+        workspace.hasResourceBrowser && CrashExit(row) != nil &&
+            (workspace.crashLoop == nil || workspace.crashLoop?.scope.pod == row.reference)
+    }
+
     @ViewBuilder private func podHeaderActions(_ pod: PodResult, issue: String?) -> some View {
         let canOpenLog = workspace.canOpenLog(row)
         if request.overviewWarning {
-            if let previous = previousLogContainer(pod), canOpenLog {
+            if hasGuidedDiagnosis && workspace.crashLoop == nil {
+                Button {
+                    workspace.startCrashLoop(row, in: connection)
+                } label: {
+                    Label(studioText("开始排查"), systemImage: "stethoscope")
+                }
+                .buttonStyle(.borderedProminent).controlSize(.small)
+                .accessibilityIdentifier("desktopStartCrashLoop")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.crashEntry) { workspace.startCrashLoop(row, in: connection) } }
+                #endif
+            } else if let previous = previousLogContainer(pod), canOpenLog {
                 Button {
                     workspace.openLog(row, container: previous, previous: true)
                 } label: {
@@ -174,7 +190,8 @@ extension DesktopInspector {
     }
 
     private func previousLogContainer(_ pod: PodResult) -> String? {
-        pod.containers.first { $0.name == pod.health?.blockingContainer && $0.restarts > 0 }?.name
+        if let failure = CrashExit(row) { return failure.previous?.container }
+        return pod.containers.first { $0.name == pod.health?.blockingContainer && $0.restarts > 0 }?.name
     }
 
     private var podScope: String {
@@ -202,6 +219,18 @@ extension DesktopInspector {
                 .padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityIdentifier("desktopPodInspectorDetails")
+            .onChange(of: workspace.foundInspection?.focusPodResources, initial: true) { _, requested in
+                guard requested == true, let target = workspace.foundInspection,
+                      target.connection == connection, target.target == row.reference else { return }
+                workspace.foundInspection?.focusPodResources = false
+                if let container = CrashExit(row)?.container ?? pod.health?.blockingContainer {
+                    podDetail.containers[container] = true
+                }
+                proxy.scrollTo(PodSection.resources, anchor: .top)
+                #if DESKTOP_GUI_REGRESSION
+                DesktopGUIRegression.didFocusPodResources(row.reference)
+                #endif
+            }
             .onChange(of: workspace.inspectorTab, initial: true) { _, target in
                 switch target {
                 case .events: revealPodEvents(proxy)
@@ -471,17 +500,22 @@ extension DesktopInspector {
             if let observed = warning?.eventDetail?.lastObserved {
                 Text(observed, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
-            if workspace.canDiagnose(row) {
+            if !hasGuidedDiagnosis, workspace.canDiagnose(row) {
                 Button(studioText("AI 辅助诊断")) { workspace.diagnose(row, in: connection) }
                     .buttonStyle(.bordered).controlSize(.small)
                     .accessibilityIdentifier("desktopDiagnosePodIssue")
             }
-            if previousLogContainer(pod) != nil, workspace.canOpenLog(row) {
+            if hasGuidedDiagnosis && workspace.crashLoop == nil, let previous = CrashExit(row)?.previous, workspace.canOpenLog(row) {
+                Button(studioText("查看上次日志")) { workspace.openLog(row, container: previous.container, previous: true) }
+                    .buttonStyle(.link)
+            }
+            if hasGuidedDiagnosis || previousLogContainer(pod) != nil && workspace.canOpenLog(row) {
                 Button { revealPodEvents(proxy) } label: {
                     Label(studioText("查看事件"), systemImage: "list.bullet.rectangle")
                 }.buttonStyle(.bordered).controlSize(.small)
             }
-            if let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: warning) {
+            if !hasGuidedDiagnosis,
+               let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: warning) {
                 DisclosureGroup(isExpanded: $podDetail.troubleshooting) {
                     podTroubleshooting(guide, proxy: proxy)
                         .padding(.top, 8)

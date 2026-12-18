@@ -26,7 +26,8 @@ final class DesktopSplitLayout {
          openQuickCommands: @escaping () -> Void,
          openToolsSettings: @escaping (ConnectionFocus) -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
-        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, openQuickCommands: openQuickCommands))
+        let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
+                                                          openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
                                                        openToolsSettings: openToolsSettings), protecting: workspace.dialogs.editorSession)
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))

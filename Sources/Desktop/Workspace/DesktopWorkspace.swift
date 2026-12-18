@@ -11,6 +11,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published var panes = DesktopPaneState()
     let maintenance: MaintenanceSessions
     let aiAssistant: DesktopAIAssistant
+    @Published var crashLoop: CrashLoopCase?
+    @Published var showingCrashLoop = false
     @Published private(set) var betaFeatures: Set<DesktopBetaFeature>
     @Published private(set) var connection: DesktopConnection?
     @Published private(set) var contextName: String?
@@ -377,6 +379,12 @@ final class DesktopWorkspace: ObservableObject {
         showingPulse = startsOnPulse
         betaFeatures = betaPreferences.enabled
         aiAssistant = DesktopAIAssistant(isEnabled: betaPreferences.enabled.contains(.aiAssistant))
+        aiAssistant.activeInvestigation = { [weak self] in self?.crashLoop }
+        aiAssistant.didDiagnose = { [weak self] turn in
+            guard let self, let session = self.crashLoop,
+                  let check = session.crossCheck(turn, assistant: self.aiAssistant) else { return }
+            session.recordCrossCheck(check, turn: turn)
+        }
         aiAssistant.metricForScope = { [weak self] scope in
             guard let self, self.connection == scope.connection, scope.isPod else { return nil }
             return self.podMetrics[scope.pod.namespace + "/" + scope.pod.name]
@@ -629,6 +637,7 @@ final class DesktopWorkspace: ObservableObject {
         clearCatalogInspection()
         catalogGuide = nil
         resetSavedCatalogOrigin()
+        endCrashLoop()
         aiAssistant.expire()
         connectionGeneration = UUID()
         revision &+= 1
@@ -705,6 +714,7 @@ final class DesktopWorkspace: ObservableObject {
         clearCatalogInspection()
         resetSavedCatalogOrigin()
         discardPulseReturn()
+        endCrashLoop()
         aiAssistant.expire()
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
@@ -1092,6 +1102,7 @@ final class DesktopWorkspace: ObservableObject {
     func close() {
         closed = true
         cancelPendingPodTerminal()
+        endCrashLoop()
         aiAssistant.close()
         clearCatalogInspection()
         clearRelationInspection()

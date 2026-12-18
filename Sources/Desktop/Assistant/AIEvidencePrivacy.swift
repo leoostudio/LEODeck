@@ -145,6 +145,7 @@ enum AIEvidenceText {
 }
 
 struct AILogEvidence: Sendable {
+    var exit: PreviousExit?
     let evidence: AIEvidence
     let capturedAt: Date
     let container: String
@@ -300,7 +301,7 @@ struct AILogRequest: Sendable {
             indices = sourceLines
             redacted = excerpts.joined(separator: "\n")
         }
-        return AILogEvidence(redacted: redacted, container: source.container, previous: source.previous,
+        var result = AILogEvidence(redacted: redacted, container: source.container, previous: source.previous,
                              sessionID: source.sessionID, capturedAt: capturedAt, strict: strict, customKeys: customKeys,
                              portion: portion, bufferTruncated: source.truncated) { included in
             let bytes = source.output.utf8
@@ -314,6 +315,8 @@ struct AILogRequest: Sendable {
             }
             return positions.isEmpty ? nil : DesktopLogAnchor(bufferID: source.bufferID, lines: positions)
         }
+        result?.exit = source.exit
+        return result
     }
 }
 
@@ -326,4 +329,5 @@ struct AILogSource: Sendable {
     let container: String
     let previous: Bool
     var displayMode: PodLogTimestampMode = .original
+    var exit: PreviousExit?
 }

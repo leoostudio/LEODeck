@@ -53,11 +53,17 @@ enum KindE2E {
         guard let connection = workspace.connection, connection.context.name == context else {
             throw DesktopReadError("Could not open a workspace for the kind context.")
         }
+        if environment["LEODECK_CRASHLOOP_KIND_ONLY"] == "1" {
+            try await CrashLoopKindE2E.run(workspace, model: model, connection: connection, admin: admin,
+                                          reader: reader, directory: directory, image: environment["LEODECK_CRASHLOOP_TEST_IMAGE"])
+            return
+        }
         try await verifyNamespaceAccess(workspace, connection: connection, admin: admin, reader: reader)
         try await verifySecretWrites(workspace, connection: connection, model: model, admin: admin, in: directory)
         try await verifyPodLogs(workspace, reader: reader)
         try await verifyCronJob(workspace, connection: connection, model: model, admin: admin, reader: reader)
         try await verifyGroupLogs(workspace, admin: admin)
+        try await verifyPullFailure(workspace, connection: connection, admin: admin)
         try await verifyClusterWorkbenchWrites(admin: admin, executable: wrapper.path, in: directory)
     }
 
@@ -250,7 +256,38 @@ enum KindE2E {
         log.change(container: "app", previous: true)
         try await wait("The previous container log was not returned.") { !log.running && log.output.contains("qa-previous") }
         try check(!log.output.contains("qa-current"), "Current log output leaked into the previous instance.")
+        try check(log.aiSource.exit?.pod == row.reference && log.aiSource.exit?.container == "app",
+                  "Previous logs were not bound to the actual terminated container.")
         print("PASS kind E2E: inclusive Pod log replay, new records after reconnect, and previous-instance logs")
+    }
+
+    // Exercise the actual ReplicaSet ownership chain, with no registry traffic outside the test node.
+    private static func verifyPullFailure(_ workspace: DesktopWorkspace, connection: DesktopConnection, admin: Kubectl) async throws {
+        try await admin.call(["-n", qa, "set", "image", "deployment/log-check", "*=127.0.0.1:1/test:missing"])
+        let deadline = ContinuousClock.now + .seconds(60)
+        var failed: DesktopResourceRow?
+        repeat {
+            let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: .named(qa), selector: "app=log-check")
+            failed = pods.first { CrashExit($0)?.kind == .image }
+            if failed != nil { break }
+            try await Task.sleep(for: .seconds(1))
+        } while ContinuousClock.now < deadline
+        guard let failed else { throw DesktopReadError("No image failure in the test rollout.") }
+        workspace.startCrashLoop(failed, in: connection)
+        defer { workspace.endCrashLoop() }
+        guard let session = workspace.crashLoop else { throw DesktopReadError("No image investigation.") }
+        try await wait("Image comparison did not complete.") { !session.busy }
+        guard let comparison = session.comparison, comparison.onCurrent, comparison.previousReady > 0,
+              comparison.currentReady == 0, session.exit.previous == nil, session.log == nil else {
+            throw DesktopReadError(session.issue ?? session.contextNotice ?? "Did not isolate the broken revision.")
+        }
+        try await admin.call(["-n", qa, "rollout", "undo", "deployment/log-check"])
+        try await admin.call(["-n", qa, "rollout", "status", "deployment/log-check", "--timeout=60s"], timeout: 65)
+        session.verify()
+        try await wait("Recovery did not sample the replacement revision.") { session.observation.last != nil || !session.busy }
+        try check(session.observation.last?.healthy == true && session.recoveredAt == nil && session.business == .unknown,
+                  session.issue ?? "Expected a healthy first sample without premature recovery.")
+        print("PASS kind E2E: image pull investigation, revision isolation and recovery after an external rollback")
     }
 
     private static func verifyGroupLogs(_ workspace: DesktopWorkspace, admin: Kubectl) async throws {
@@ -278,6 +315,7 @@ enum KindE2E {
         log.setGroupLive(true)
         try await wait("Did not receive both streams.") { log.groupSnapshot?.succeeded == 2 }
         try check(usage.used == 2 && usage.entries.map(\.sessionID) == [log.id], "Missing live usage for the Deployment.")
+        guard let beforeScale = usage.entries.first else { throw DesktopReadError("Missing two-stream reservation.") }
         try await admin.call(["-n", qa, "scale", "deployment/log-check", "--replicas=3"])
         try await wait("Group follow missed the new replica.") {
             log.groupSnapshot?.succeeded == 3 && log.groupSnapshot?.podNames.allSatisfy {
@@ -286,6 +324,8 @@ enum KindE2E {
         }
         try check(usage.used == 3 && usage.entries.first?.count == 3, "Usage missed scale-up.")
         guard let live = usage.entries.first else { throw DesktopReadError("Missing active group.") }
+        try check(beforeScale.id == live.id && beforeScale.started == live.started
+                  && live.elapsedText(at: .now) != "00:00:00", "Scale-up reset the running group's timer.")
         log.search = "group-record"
         let buffer = log.outputID
         workspace.hideSessions()
@@ -311,6 +351,9 @@ enum KindE2E {
         try await wait("Concurrent group exceeded the shared stream limit.") { !next.running }
         try check(next.groupSnapshot?.liveCapacityExceeded == true && next.output.isEmpty
                   && log.running && admitted.allSatisfy(\.running), "Capacity denial interrupted another group.")
+        let denied = next.liveCapacityHint(used: usage.used)
+        try check(denied?.used == 9 && denied?.needed == 3 && denied?.shortfall == 2,
+                  "A fourth three-replica group should require two more free slots.")
         next.setGroupLive(false)
         try await wait("Snapshot blocked by live streams.") { !next.running && next.groupSnapshot?.succeeded == 3 }
         guard usage.used == 9 && usage.entries.count == 3,
@@ -319,13 +362,21 @@ enum KindE2E {
         }
         try check(!workspace.revealGroupLog(item) && workspace.activeLog == log.id,
                   "A matching Deployment name cannot redirect a jump to another session.")
+        next.setGroupLive(true)
+        try await wait("Live switch did not restore the snapshot.") { next.groupSnapshot?.liveCapacityExceeded == true }
+        try check(!next.groupLive && next.liveCapacityHint(used: usage.used)?.shortfall == 2 && !next.output.isEmpty,
+                  "The snapshot fallback lost the two-stream deficit.")
         usage.stop(item)
         try check(usage.used == 6 && !others[0].running && !others[0].output.isEmpty && log.running && others[1].running,
                   "Stopping one entry did not release just its three streams.")
+        try check(next.liveCapacityHint(used: usage.used)?.shortfall == 0 && !next.running,
+                  "Releasing a group should allow manual retry without starting new streams.")
         next.setGroupLive(true)
         try await wait("Could not reuse released streams.") { next.groupSnapshot?.succeeded == 3 && next.running }
         try check(usage.used == 9 && usage.entries.contains(where: { $0.sessionID == next.id }),
                   "Usage missed the retried live group.")
+        try check(next.liveCapacityHint(used: usage.used) == nil, "Successful retry left a stale quota hint.")
+        print("PASS kind E2E: uninterrupted live duration across scale-up and 9 + 3 stream deficit recovery")
         print("PASS kind E2E: live usage after scale-up and stopping one of three identical groups")
         print("PASS kind E2E: shared group limits, snapshot fallback and manual retry after stop")
     }
@@ -425,7 +476,7 @@ enum KindE2E {
         throw DesktopReadError(message)
     }
 
-    private struct Kubectl {
+    struct Kubectl {
         let executable: String
         let context: String
         let config: String

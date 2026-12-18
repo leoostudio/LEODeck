@@ -14,6 +14,10 @@ Run `LEODECK_TEST_GROUP_LOGS_ONLY=1 ./scripts/test-desktop-ui.command` for just 
 
 Across two windows, follow groups of six and four containers. Open another group in snapshot mode and try switching to live follow. Check that the previous snapshot remains visible with a capacity warning and both live groups continue. Close one live group and retry. Review a queued snapshot and stop it before it starts. Verify that an individual Pod tab works throughout.
 
+Check the elapsed times in the live usage panel, including a quiet session. Keep the panel open for two seconds, close it, then reopen it. Timers should advance without moving the Stop buttons. Scale a group, retry a failed source and check that the original timer continues. Reconnect the whole group and verify a fresh timer.
+
+With nine streams in use, request three more. The footer and usage panel should report that two must be freed. Stop one three-stream group and check that both surfaces say a manual retry is possible. Verify that the blocked group stays idle until retry. With ten in use, retry a single failed source and check that the shortfall is one even if several other sources in that session are healthy.
+
 With nine streams occupied, switch a two-source revision to live follow. Use **Manage Live Streams** and click a group name. Check the active tab, search, source filter, and connection. Repeat with the destination window minimized and its log pane hidden. A modal dialog in the destination should block the jump and keep the original tab selected. Return to the blocked revision, stop a different session from the warning, dismiss the popover and retry. A group that alone needs over ten streams should offer a snapshot. If a failed-source retry is blocked by other groups, check that **Manage Live Streams** appears alongside **Retry Failed** and keeps the original error.
 
 Open the same Deployment in two workbench windows and enable live follow in each. Collapse the second pane. In the first window, click the waveform count and verify the window numbers, context, namespace, current tab, and counts. Double-click Stop for the second group. Its tab and output should remain, its pane should stay hidden, and the first group should still be following. Stop the last group and check the empty state. Reconnect, then check that closing the other window releases its streams. With several combined groups, hover over a truncated row to check the full owner list before stopping it.
@@ -49,9 +53,30 @@ For a separate manual check in an isolated test account, use a test environment 
 
 ## AI diagnosis
 
-Run `LEODECK_TEST_AI_ONLY=1 ./scripts/test-desktop-ui.command` for just the bilingual AI checks. The 690 × 520 fixture verifies the three tabs, draft preservation, masked request preview, alternate API profiles and a cluster-specific selection. The fixture has no real API key and makes no model requests.
+Run `LEODECK_TEST_AI_ONLY=1 ./scripts/test-desktop-ui.command` for just the bilingual AI checks. The 465 × 375 settings fixture checks automatic selection, pinned progress, cancellation, citation failure, retry and previous configuration retention for Codex and Claude Code using local test executables and dummy credentials. It also tests an API permission error and retry, an offline model path with spaces, and explicit activation after a successful draft test with AI Assistant off. The 690 × 520 fixture verifies the three tabs, draft preservation, masked request preview, alternate API profiles and a cluster-specific selection. A simulated response includes one supported resource check and one unknown action. The check opens the intended Pod’s resource section, consumes the navigation request and leaves the unknown action unavailable. The fixture has no real API key and makes no external model requests.
+
+For an optional check of a signed Claude Code installation, run `LEODECK_INSPECT_CLAUDE="$(command -v claude)" ./scripts/test-maintenance.command`. The installation check uses an empty home and stops before login. Verify that it prints the installed version. For API testing, change the address after entering a dummy key, verify the field clears, then cancel without saving. For offline testing, try `--model={model}` without selecting a file and verify that the message identifies the missing file.
 
 For a manual check, filter container logs before attaching them. Inspect the request and confirm that hidden lines stay out. Change the privacy policy and confirm that the original excerpt must be reattached or deselected. Open a fresh snapshot, wait 30 seconds, and confirm that sending requires a choice between refreshing and using the historical snapshot.
+
+## CrashLoopBackOff, OOMKilled and ImagePullBackOff
+
+Run `LEODECK_TEST_AI_ONLY=1 LEODECK_TEST_AI_EXPIRY=1 ./scripts/test-desktop-ui.command` to include the 30-second expiry check in each language. The fixture expands and collapses the incident timeline, injects a local AI response, checks all three live verdicts, opens the current turn's S1 citation, and deselects the status evidence. With the expiry check enabled, it reselects status and waits for all findings to become stale without user input. These checks use the native UI and synthetic data.
+
+In a disposable case, compare the timestamp and source of a cluster exit with local detection. Check that a repeated refresh does not duplicate the exit. After changing the container or submitting a repair, verify that earlier evidence cannot support a current diagnosis. Check the Markdown review for ordered timestamps and aggregate counts. Raw logs, AI replies, configuration values and object names must stay out of the incident timeline.
+
+The bilingual AI check also opens the investigation from the Pod inspector, collects previous logs, resumes the case, opens both repair sheets, checks a restored reference in the YAML editor, and stops verification. It follows the same workload through OOM and image pull failures in read-only mode, verifies summary retention and checks that pull failures never request previous logs. It never confirms a cluster write. Run `./scripts/test-maintenance.command` for the simulated patch, disconnected rollback, exit races, readiness window and EndpointSlice checks.
+
+The same GUI fixture checks the evidence sections before and after log collection, explicit confirmation, resuming a confirmed case and undo. For the actual rollout run `./scripts/test-kind-e2e.command --crashloop`. It uses a disposable cluster, a synthetic Secret and a namespace reader with no Secret access. It runs the workspace logic without clicking through the GUI or sending anything to a model. Allow at least five minutes after the patch for stability monitoring.
+
+For release testing, use a disposable Deployment with two retained revisions and a synthetic configuration dependency. Remove one required environment reference in the second revision so startup fails.
+
+1. Disable AI and inspect the failing Pod. Check the blocking container, exit details, revision counts, event navigation and resume action. Confirm that another Pod with the same labels but a different owner is excluded.
+2. Enable AI and read previous logs. Check that attaching is opt-in and the evidence preview contains no manifest. Allow another exit before sending and verify that sending stops until you explicitly select historical analysis or attach a fresh excerpt. Check that historical answers have no live check buttons.
+3. In read-only mode, verify that repair actions are absent. With write access, open the reference draft, change the Deployment elsewhere and check that stale confirmation fails. Check that rollback requires explicit acknowledgement and targets only the Pod template.
+4. After an authorized repair in the disposable environment, verify that replacing a replica or incrementing a restart counter resets the timer. Confirm that the case survives collapsing the inspector and stops on namespace change.
+5. Switch between failing containers. Check that the event, exit and previous log options belong to the chosen container. Check memory limits for an OOM and pull errors for a missing image.
+6. Verify endpoint coverage after five stable minutes. Try both failed and unverified business outcomes. Confirm the exported review reflects the chosen outcome and omits logs, object names and environment values.
 
 ## Manual walkthrough
 

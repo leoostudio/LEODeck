@@ -17,6 +17,9 @@ for language in simplifiedChinese english; do
     fixture="$fixture_root/$language"
     mkdir -- "$fixture"
     fixture="$(python3 "$project_root/Tests/Fixtures/desktop-gui.py" --prepare "$fixture" --custom-resources --cluster-edits)"
+    xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$fixture/codex"
+    cp "$fixture/codex" "$fixture/claude"
+    xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$fixture/ai-local-cli"
     printf '\nDesktop UI regression (%s)\n' "$language"
     PATH="$fixture:$PATH" LEODECK_DESKTOP_GUI_FIXTURE="$fixture" "$test_app" -studioLanguage "$language"
 done

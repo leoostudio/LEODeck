@@ -103,6 +103,7 @@ struct DesktopResourceInspection: Identifiable {
     var row: DesktopResourceRow?
     var issue: String?
     var loadedRevision: Int?
+    var focusPodResources = false
 
     func loadKey(revision: Int) -> LoadKey { .init(inspection: id, revision: revision) }
 }

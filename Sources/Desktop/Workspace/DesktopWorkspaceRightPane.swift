@@ -78,7 +78,25 @@ struct DesktopWorkspaceRightPane: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 Divider()
-                DesktopInspectorPane(workspace: workspace, workbench: workbench)
+                if let session = workspace.crashLoop, workspace.hasResourceBrowser, !workspace.batchMode {
+                    if workspace.showingCrashLoop {
+                        DesktopCrashLoopPane(session: session, workspace: workspace, workbench: workbench,
+                                             assistant: workspace.aiAssistant)
+                            .id(ObjectIdentifier(session))
+                    } else {
+                        Button {
+                            workspace.showingCrashLoop = true
+                        } label: {
+                            Label(studioText("继续排查 \(session.scope.pod.name)"), systemImage: "stethoscope")
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        .buttonStyle(.link).padding(8)
+                        Divider()
+                        DesktopInspectorPane(workspace: workspace, workbench: workbench)
+                    }
+                } else {
+                    DesktopInspectorPane(workspace: workspace, workbench: workbench)
+                }
             }
             .background(Color(nsColor: .windowBackgroundColor))
             .accessibilityElement(children: .contain)

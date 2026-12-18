@@ -8,6 +8,7 @@ struct DesktopResourceSidebar: View {
     private static let iconHeight: CGFloat = 30
 
     @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
     let openQuickCommands: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -40,8 +41,8 @@ struct DesktopResourceSidebar: View {
     }
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var selectedTint: Color { palette.reference }
-    private var selectionBackground: Color { palette.reference.opacity(scheme == .dark ? 0.20 : 0.11) }
+    private var selectedTint: Color { workspace.environmentColor(in: workbench)?.foreground ?? palette.reference }
+    private var selectionBackground: Color { selectedTint.opacity(scheme == .dark ? 0.20 : 0.11) }
 
     private var selectedKind: DesktopResourceKind? {
         workspace.showingCommandHistory || workspace.showingPulse || workspace.rbacSubjectRequest != nil ||

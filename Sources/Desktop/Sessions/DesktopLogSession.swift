@@ -111,6 +111,35 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         if isGroup { return groupAllContainers ? studioText("全部常规容器") : studioText("默认容器") }
         return container.isEmpty ? studioText("所有容器") : container
     }
+
+    struct LiveCapacityHint: Equatable {
+        let used: Int
+        let needed: Int
+        let limit = DesktopGroupLogCollector.liveLimit
+        var shortfall: Int { max(0, used + needed - limit) }
+
+        var text: String {
+            if shortfall == 0 {
+                return studioText("已用 \(used)/\(limit) 路，本次需 \(needed) 路，额度已足够，可手动重试。")
+            }
+            return studioText("已用 \(used)/\(limit) 路，本次需 \(needed) 路，还需释放 \(shortfall) 路。")
+        }
+    }
+
+    var pendingLiveStreams: Int? {
+        guard isInScope, state != .scopeChanged, state != .stopped,
+              let snapshot = groupSnapshot, snapshot.supportsLive, snapshot.total > 0 else { return nil }
+        // A rejected start or expansion releases this group's entire reservation.
+        // A partial retry keeps its healthy streams in the global usage count.
+        if snapshot.liveCapacityExceeded { return snapshot.total }
+        if snapshot.retryCapacityExceeded && !snapshot.failures.isEmpty { return snapshot.failures.count }
+        return nil
+    }
+
+    func liveCapacityHint(used: Int) -> LiveCapacityHint? {
+        pendingLiveStreams.map { LiveCapacityHint(used: used, needed: $0) }
+    }
+
     var running: Bool { state.running }
     var presentationStatus: StudioStatus {
         if isGroup, state != .scopeChanged, state != .stopped, let snapshot = groupSnapshot {
@@ -119,12 +148,9 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                     || issue == studioText("暂无关联 Pod") || !snapshot.supportsLive && groupLive
                 return .init(title: issue, severity: warning ? .attention : .failure)
             }
-            if snapshot.retryCapacityExceeded {
-                return .init(title: studioText("实时跟踪名额不足，停止其他组的实时跟踪后可重试失败项。"), severity: .attention)
-            }
             if !snapshot.failures.isEmpty {
                 return .init(title: studioText("\(snapshot.failures.count.formatted()) 路日志读取失败"),
-                             severity: snapshot.succeeded > 0 ? .attention : .failure)
+                             severity: snapshot.retryCapacityExceeded || snapshot.succeeded > 0 ? .attention : .failure)
             }
             if snapshot.waitingForSnapshot {
                 return .init(title: studioText("快照排队中"), severity: .neutral)
@@ -219,9 +245,11 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         if citation != nil { citation = nil }
     }
 
+    private var verifiedExit: PreviousExit?
+
     var aiSource: AILogSource {
         .init(output: output, bufferID: outputID, offset: outputOffset, truncated: truncated,
-              sessionID: id, container: container, previous: previous, displayMode: timestampMode)
+              sessionID: id, container: container, previous: previous, displayMode: timestampMode, exit: verifiedExit)
     }
 
     func aiEvidence(text: String, selectedLines: [Int]?) -> AILogEvidence? {
@@ -289,6 +317,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         state = previous ? .readingPrevious : .connecting
         let capturedConnection = connection
         let capturedTarget = target
+        let selectedContainer = container
         let scope = DesktopNamespace.named(target.namespace).listArguments
         var arguments = ["logs", "pod/" + target.name, "--timestamps=true"]
         arguments.append(resumeTime.map { "--since-time=" + $0 } ?? range.argument)
@@ -307,6 +336,11 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                     )
                     guard current == uid else { throw DesktopReadError(studioText("该 Pod 已被替换。请从资源表重新打开日志。")) }
                 }
+                // Keep ordinary logs usable when full Pod status is unavailable. Mark those excerpts unverified.
+                var before: PreviousExit?
+                if previous, let row = try? await DesktopResourceReader.row(capturedTarget, in: capturedConnection) {
+                    before = PreviousExit(row, container: selectedContainer)
+                }
                 guard !Task.isCancelled, self?.generation == identifier else { return }
                 let stream = try CommandLogProcess(command, recordsHistory: previous, removingReplayOf: existing)
                 self?.process = stream
@@ -315,6 +349,13 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                 while !Task.isCancelled, self?.generation == identifier {
                     if let (next, snapshot) = stream.snapshot(after: revision) {
                         revision = next
+                        if snapshot.status == 0, let before,
+                           let row = try? await DesktopResourceReader.row(capturedTarget, in: capturedConnection),
+                           PreviousExit(row, container: selectedContainer) == before {
+                            guard !Task.isCancelled, self?.generation == identifier else { return }
+                            self?.verifiedExit = before
+                        }
+                        guard !Task.isCancelled, self?.generation == identifier else { return }
                         self?.receive(snapshot, previousOutput: existing, startOffset: startOffset)
                         if snapshot.status != nil { return }
                     }
@@ -354,6 +395,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
     }
 
     private func resetOutput() {
+        verifiedExit = nil
         clearCitation()
         matchAnchor = nil
         outputID = UUID()
@@ -413,7 +455,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
            prior.pods == update.pods, prior.revisions == update.revisions, prior.total == update.total {
             groupLive = false
             prior.liveCapacityExceeded = true
-            prior.issue = studioText("实时跟踪名额不足，仍显示上次快照。停止其他组的实时跟踪后可重试。")
+            prior.issue = studioText("仍显示上次快照")
             snapshot = prior
         }
         snapshotBeforeLive = nil
