@@ -93,9 +93,9 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .removeDuplicates()
             .sink { NSApp.appearance = $0.appearance }
         installMainMenu()
-        betaPreferences.$enabled.map { $0.contains(.aiAssistant) }
-            .combineLatest(model.$preferences.map { $0.desktopSearchShortcut })
-            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+        let assistantEnabled = betaPreferences.$enabled.map { $0.contains(.aiAssistant) }.removeDuplicates()
+        let searchShortcut = model.$preferences.map(\.desktopSearchShortcut).removeDuplicates()
+        assistantEnabled.combineLatest(searchShortcut)
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.installMainMenu() }

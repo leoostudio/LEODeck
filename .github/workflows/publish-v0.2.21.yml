@@ -14,7 +14,7 @@ concurrency:
 
 env:
   VERSION: 0.2.21
-  RELEASE_COMMIT: dbcdf5081a1980b3db04e0765870e87bd0e0d784
+  RELEASE_COMMIT: 3be721dc14622fb61ce835ed264efd793ab439b9
 
 jobs:
   publish:
