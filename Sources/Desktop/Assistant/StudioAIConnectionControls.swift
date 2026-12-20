@@ -3,18 +3,35 @@ import SwiftUI
 extension AIProviderConfiguration {
     /// Display only the destination and source category. Never echo arguments, URLs with paths or secret values.
     var connectionSummary: String {
+        let title = if case .agentCLI(let cli) = self { cli.tool.title } else { mode.title }
+        return title + " · " + connectionDetail
+    }
+
+    fileprivate var connectionDetail: String {
         switch self {
         case .api(let api):
-            return [mode.title, api.origin, api.model, api.credentialID == nil ? "API Key" : studioText("钥匙串")].joined(separator: " · ")
+            return [api.origin, api.model, api.credentialID == nil ? "API Key" : studioText("钥匙串")].joined(separator: " · ")
         case .cli(let cli):
-            return mode.title + " · " + (cli.modelFile ?? cli.executable).lastPathComponent
+            return (cli.modelFile ?? cli.executable).lastPathComponent
         case .agentCLI(let cli):
             let options = cli.options
             let origin = options.service?.origin ?? (cli.tool == .codex ? "OpenAI" : "Anthropic")
             let source = options.follow?.source.title ?? (options.service != nil ? "API Key" :
-                (cli.tool == .codex ? options.store.rawValue : studioText("官方登录")))
-            return [cli.tool.title, origin, options.model.isEmpty ? studioText("默认模型") : options.model, source]
+                (cli.tool == .codex ? options.store.title : studioText("官方登录")))
+            return [origin, options.model.isEmpty ? studioText("默认模型") : options.model, source]
                 .joined(separator: " · ")
+        }
+    }
+}
+
+extension AICodexEnvironment.Store {
+    var title: String {
+        switch self {
+        case .automatic: studioText("跟随 Codex 配置")
+        case .file: "auth.json"
+        case .keyring: "Keychain"
+        case .auto: "auto · Keychain / auth.json"
+        case .dedicated: studioText("独立登录")
         }
     }
 }
@@ -25,27 +42,68 @@ struct StudioAIConnectionSummary: View {
     let enabled: Bool
     let effective: AIProviderConfiguration?
     let verified: Date?
+    @Environment(\.colorScheme) private var scheme
+
+    private var fallback: String {
+        guard let effective else { return "sparkles" }
+        return effective.mode == .api ? "network" : "terminal"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(verbatim: cluster ?? studioText("未选集群")).fontWeight(.medium).truncationMode(.middle)
-                Text(override ? studioText("集群覆盖") : studioText("全局默认")).foregroundStyle(.secondary)
-                if !enabled { Text(studioText("未启用")).foregroundStyle(.secondary) }
-                Spacer(minLength: 0)
-                if let verified {
-                    Text(verified, format: .dateTime.month().day().hour().minute())
-                        .help(studioText("上次完整验证") + " · " + verified.formatted())
-                        .accessibilityLabel(studioText("上次完整验证") + " · " + verified.formatted())
+        let palette = WorkbenchPalette(scheme: scheme)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let title = effective?.shortTitle ?? studioText("暂无可用接入")
+        let context = cluster ?? studioText("未选集群")
+        HStack(spacing: 11) {
+            AIProviderMark(brand: effective?.brand, fallback: fallback, size: 30)
+                .font(.title2).foregroundStyle(palette.muted)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(verbatim: title).font(.headline).truncationMode(.middle).help(title)
+                    if !enabled {
+                        Text(studioText("未启用")).foregroundStyle(palette.muted).fixedSize()
+                    } else if let effective {
+                        let ready = effective.isReady
+                        HStack(spacing: 4) {
+                            Circle().frame(width: 6, height: 6).accessibilityHidden(true)
+                            Text(ready ? studioText("当前使用") : studioText("未就绪"))
+                        }
+                        .foregroundStyle(ready ? palette.positive : palette.warning)
+                        .fixedSize()
+                    }
+                }.lineLimit(1)
+                if let effective {
+                    Text(verbatim: effective.connectionDetail)
+                        .lineLimit(2).truncationMode(.middle)
+                        .foregroundStyle(palette.muted)
+                        .help(effective.connectionSummary)
                 }
-            }.lineLimit(1)
-            let summary = effective?.connectionSummary ?? studioText("暂无可用接入")
-            Text(verbatim: summary)
-                .lineLimit(2).truncationMode(.middle)
-                .help(summary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(verbatim: context).truncationMode(.middle).help(context)
+                    Text(override ? studioText("集群覆盖") : studioText("全局默认"))
+                        .foregroundStyle(palette.muted).fixedSize()
+                }
+                if let verified {
+                    let description = studioText("上次完整验证") + " · " + verified.formatted()
+                    Label {
+                        Text(verified, format: .dateTime.month().day().hour().minute())
+                    } icon: {
+                        Image(systemName: "checkmark.circle")
+                    }
+                    .foregroundStyle(palette.muted)
+                    .help(description).accessibilityLabel(description)
+                }
+            }
+            .lineLimit(1)
+            .frame(maxWidth: 190, alignment: .trailing)
         }
         .font(.caption)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(palette.surface, in: shape)
+        .overlay { shape.strokeBorder(palette.border) }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("aiEffectiveProvider")
         #if DESKTOP_GUI_REGRESSION
@@ -68,20 +126,16 @@ struct StudioAIConnectionActions: View {
     let applyCluster: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
-            if mode == .agentCLI {
-                Button(studioText("仅测试"), action: testOnly)
-                    .accessibilityIdentifier("aiTestOnlyCLI")
-                    #if DESKTOP_GUI_REGRESSION
-                    .background { DesktopGUIRegression.probe(.aiOnlyTest, action: testOnly) }
-                    #endif
-            } else {
-                Button(studioText("仅测试"), action: testOnly)
-                    .accessibilityIdentifier("aiTestConnection")
-                    #if DESKTOP_GUI_REGRESSION
-                    .background { DesktopGUIRegression.probe(.draftTest, message: mode.rawValue, action: testOnly) }
-                    #endif
-            }
+        WorkloadFilterLayout {
+            Button(studioText("仅测试"), action: testOnly)
+                .help(studioText("仅测试不会切换接入。"))
+                .accessibilityIdentifier(mode == .agentCLI ? "aiTestOnlyCLI" : "aiTestConnection")
+                #if DESKTOP_GUI_REGRESSION
+                .background {
+                    DesktopGUIRegression.probe(mode == .agentCLI ? .aiOnlyTest : .draftTest,
+                                               message: mode.rawValue, action: testOnly)
+                }
+                #endif
             if canApply, let cluster {
                 Button(studioText("应用到当前集群"), action: applyCluster)
                     .help(cluster)
@@ -90,41 +144,30 @@ struct StudioAIConnectionActions: View {
                     .background { DesktopGUIRegression.probe(.aiApplyCluster, message: cluster, action: applyCluster) }
                     #endif
             }
-            if mode == .agentCLI {
-                if canApply {
-                    Button(studioText("设为全局默认"), action: applyDefault)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("aiApplyDefault")
-                        #if DESKTOP_GUI_REGRESSION
-                        .background { DesktopGUIRegression.probe(.aiApplyDefault, action: applyDefault) }
-                        #endif
-                } else {
-                    Button(primaryTitle, action: testAndEnable)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("aiTestAndEnableCLI")
-                        #if DESKTOP_GUI_REGRESSION
-                        .background { DesktopGUIRegression.probe(.agentStart, message: agentPath, action: testAndEnable) }
-                        #endif
-                }
-            } else {
-                if !canApply {
-                    Button(studioText("测试并启用"), action: testAndEnable)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("aiEnableDraft")
-                        #if DESKTOP_GUI_REGRESSION
-                        .background { DesktopGUIRegression.probe(.aiEnableDraft, action: testAndEnable) }
-                        #endif
-                }
+            if canApply {
                 Button(studioText("设为全局默认"), action: applyDefault)
-                    .disabled(!canApply)
-                    .accessibilityIdentifier("aiSaveConfiguration")
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier(mode == .agentCLI ? "aiApplyDefault" : "aiSaveConfiguration")
                     #if DESKTOP_GUI_REGRESSION
-                    .background { DesktopGUIRegression.probe(.draftSave, message: mode.rawValue, action: applyDefault) }
+                    .background {
+                        DesktopGUIRegression.probe(mode == .agentCLI ? .aiApplyDefault : .draftSave,
+                                                   message: mode.rawValue, action: applyDefault)
+                    }
+                    #endif
+            } else {
+                Button(mode == .agentCLI ? primaryTitle : studioText("测试并设为全局默认"), action: testAndEnable)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier(mode == .agentCLI ? "aiTestAndEnableCLI" : "aiEnableDraft")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background {
+                        DesktopGUIRegression.probe(mode == .agentCLI ? .agentStart : .aiEnableDraft,
+                                                   message: agentPath, action: testAndEnable)
+                    }
                     #endif
             }
         }
         .disabled(!canTest)
         .controlSize(.small)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

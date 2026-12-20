@@ -9,6 +9,7 @@ struct KubeconfigTrustRequest: Equatable, Identifiable, Sendable {
     let executable: String?
     let usesLocalFiles: Bool
     let overridesTransport: Bool
+    let tlsServerName: String?
     let usesAuthProvider: Bool
 }
 
@@ -218,7 +219,8 @@ struct KubeconfigScan: Sendable {
             let transport = cluster.fields
             let usesLocalFiles = !references.isEmpty || transport["certificate-authority"] != nil
             let explicitlyHTTPS = (transport["server"] as? String)?.lowercased().hasPrefix("https://") == true
-            let overridesTransport = transport["insecure-skip-tls-verify"] as? Bool == true
+            let tlsServerName = (transport["tls-server-name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let overridesTransport = transport["insecure-skip-tls-verify"] as? Bool == true || tlsServerName != nil
                 || transport["proxy-url"] != nil || !explicitlyHTTPS
             guard plugin != nil || provider != nil || usesLocalFiles || overridesTransport else { return nil }
 
@@ -235,7 +237,7 @@ struct KubeconfigScan: Sendable {
             return KubeconfigTrustRequest(id: try digest(definition), context: context.name, sources: sources,
                 executable: plugin?["command"] as? String ?? providerConfig["cmd-path"] as? String,
                 usesLocalFiles: usesLocalFiles,
-                overridesTransport: overridesTransport, usesAuthProvider: provider != nil)
+                overridesTransport: overridesTransport, tlsServerName: tlsServerName, usesAuthProvider: provider != nil)
         }
     }
 

@@ -3,19 +3,53 @@ import SwiftUI
 /// Saving transcripts is a separate opt-in from enabling AI or manually saving a report.
 struct StudioConversationStorage: View {
     @AppStorage(AIConversationArchive.daysKey) private var days = 0
+    @AppStorage(AIEvidenceText.customKeysDefaultsKey) private var customKeys = ""
+    @State private var confirmClearReports = false
     @State private var proposed: Int?
     @State private var busy = false
     @State private var message: String?
 
+    private func retentionTitle(_ value: Int) -> String {
+        switch value {
+        case 1: studioText("加密保存 24 小时")
+        case 7: studioText("加密保存 7 天")
+        case 30: studioText("加密保存 30 天")
+        default: studioText("仅内存")
+        }
+    }
+
     var body: some View {
-        Section(studioText("会话与记忆")) {
+        DisclosureGroup {
+            archiveSettings
+            VStack(alignment: .leading, spacing: 8) {
+                Text(studioText("证据脱敏")).fontWeight(.medium)
+                TextField(studioText("额外遮盖的字段"), text: $customKeys, prompt: Text("customer_id, employee_code"))
+                    .accessibilityIdentifier("aiCustomSensitiveKeys")
+                Text(studioText("只填写字段名，用逗号或空格分隔。请勿在此输入密钥或其他敏感值。可在诊断的「证据」中设置集群隐私选项。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(studioText("清除本机全部诊断记录…"), role: .destructive) { confirmClearReports = true }
+                    .confirmationDialog(studioText("删除所有集群手动保存的诊断记录？"), isPresented: $confirmClearReports) {
+                        Button(studioText("删除记录"), role: .destructive) { AILocalReport.clearAll() }
+                        Button(studioText("取消"), role: .cancel) {}
+                    }
+            }
+        } label: {
+            LabeledContent(studioText("会话与隐私")) {
+                Text(retentionTitle(days) + " · " + studioText("证据脱敏"))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("aiPrivacySettings")
+    }
+
+    private var archiveSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
             Picker(studioText("本机会话存档"), selection: Binding(get: { days }, set: { value in
                 if value != days { proposed = value }
             })) {
-                Text(studioText("仅内存")).tag(0)
-                Text(studioText("加密保存 24 小时")).tag(1)
-                Text(studioText("加密保存 7 天")).tag(7)
-                Text(studioText("加密保存 30 天")).tag(30)
+                ForEach([0, 1, 7, 30], id: \.self) { value in
+                    Text(retentionTitle(value)).tag(value)
+                }
             }
             .accessibilityIdentifier("aiConversationRetention")
             Text(studioText("默认仅保存在内存中。启用后加密保存脱敏问题和回答摘要。重启后，从「管理会话」的「加密存档」恢复通用和集群对话。资源存档核验身份后可只读查看。"))

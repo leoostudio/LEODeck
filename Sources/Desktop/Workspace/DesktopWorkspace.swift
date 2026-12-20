@@ -1106,7 +1106,7 @@ final class DesktopWorkspace: ObservableObject {
             if !request.includesBatchResources || confirmedBatchKinds.contains(pendingSelection.kind) {
                 selectPending(reportMissing: true, refreshedBatch: request.includesBatchResources)
             }
-        } else if !isBatchPage {
+        } else {
             reconcileFilteredSelection()
         }
     }

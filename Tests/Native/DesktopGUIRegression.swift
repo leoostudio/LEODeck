@@ -16,12 +16,14 @@ enum DesktopGUIRegression {
         case trendIncident, trendGroupFirst, incidentDetail
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
+        case aiPreset(AIAPIPreset?)
         case aiDiscoveredAgent, aiConnectAgent, aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiFocus
         case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
         case aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale
         case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
         case aiConversationLists, aiRestoreConversation, aiRestoredAnswer, aiLastSuggestion, aiMoreSuggestions
         case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiConsoleExpand, aiPreview
+        case aiTimelineOptions, aiTimelineExport, aiTimelineFilter, aiTimelineChannel, aiTimelineAttempt(UUID)
         case crashEntry, crashPane, crashRead, crashRollback, crashTimeline, aiCitation(UUID, String), aiCitationDetail
         case crashCause(String), crashFacts, crashMissing
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
@@ -1185,22 +1187,77 @@ enum DesktopGUIRegression {
                 actions[key] = nil
             }
         }
-        try await wait("draft buttons") { observations[.draftTest]?.message == mode.rawValue && actions[.draftSave] != nil }
+        try await wait("draft buttons") { observations[.draftTest]?.message == mode.rawValue && actions[.draftTest] != nil }
         try await wait("test and enable option") { observations[.aiEnableDraft] != nil }
-        try checkControls([.draftTest, .draftSave, .aiEnableDraft], in: panel)
+        try checkControls([.draftTest, .aiEnableDraft], in: panel)
+        try require(actions[.draftSave] == nil, "An unverified draft can be applied")
         if mode == .api {
             actions[.draftTest]?()
             try await wait("API denied") { observations[.agentResult]?.message == "failed-response" }
-            try checkControls([.draftTest, .draftSave, .agentResult], in: panel)
+            try checkControls([.draftTest, .aiEnableDraft, .agentResult], in: panel)
+            try require(actions[.draftSave] == nil, "A failed draft can be applied")
             apiFixture = SuggestedCheck()
         }
         actions[.draftTest]?()
-        try await wait("valid draft diagnosis") { observations[.agentResult]?.message == "verified" }
+        try await wait("valid draft diagnosis") {
+            observations[.agentResult]?.message == "verified" && observations[.draftSave]?.message == mode.rawValue
+        }
         try require(!beta.enabled.contains(.aiAssistant), "Testing activated a draft before saving")
         try checkControls([.draftTest, .draftSave, .agentResult], in: panel)
+        if mode == .api {
+            panel.setContentSize(NSSize(width: 720, height: 760))
+            try await focus(panel, before: "custom API selection")
+            try await wait("selected custom API tile") {
+                observations[.aiPreset(nil)]?.message == "selected" && actions[.aiPreset(nil)] != nil
+            }
+            try invokeInspectorAction(.aiPreset(nil), in: panel)
+            // Saving below must still apply the verified endpoint without a second test.
+            try require(observations[.agentResult]?.message == "verified", "Reselecting Custom invalidated the draft")
+        }
         actions[.draftSave]?()
         try await wait("explicit save") { beta.enabled.contains(.aiAssistant) && workbench.preferences.aiProvider == configuration }
+        if mode == .api {
+            try await verifyProviderPicker(panel, workbench: workbench, saved: configuration)
+        }
         print("PASS \(mode.rawValue) draft test before enable, pinned result and explicit activation")
+    }
+
+    private static func verifyProviderPicker(_ panel: NSWindow, workbench: WorkbenchModel,
+                                             saved: AIProviderConfiguration) async throws {
+        let presets = AIAPIPreset.allCases.map { Element.aiPreset($0) } + [.aiPreset(nil)]
+        defer {
+            for item in presets {
+                observations[item] = nil
+                actions[item] = nil
+            }
+        }
+        let brands = Set(AIAPIPreset.allCases.map(\.brand) + AIAgentCLI.allCases.map(\.brand))
+        for brand in brands {
+            try require(NSImage(named: brand.assetName) != nil, "Missing provider logo: " + brand.assetName)
+        }
+        try await wait("custom API and provider tiles") {
+            observations[.aiPreset(nil)]?.message == "selected" && presets.allSatisfy { actions[$0] != nil }
+        }
+        for dark in [false, true] {
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let choice = Element.aiPreset(dark ? .openAI : .deepSeek)
+            try await focus(panel, before: "provider draft selection")
+            // This fixture uses a standard title bar. GeometryReader's origin is
+            // the top of the content view, below the window frame's top edge.
+            let frame = try bounds(of: choice)
+            try click(NSPoint(x: frame.midX, y: frame.midY + panel.frame.height - panel.contentLayoutRect.maxY), in: panel)
+            try await wait("provider draft selection") {
+                observations[choice]?.message == "selected" && observations[.agentResult]?.message == "idle"
+            }
+            try checkControls(presets, in: panel)
+            try require(workbench.preferences.aiProvider == saved, "Preset selection replaced the active API")
+            if ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"]?.isEmpty == false {
+                // Allow AppKit to finish the switch and appearance transitions before capture.
+                try await Task.sleep(for: .milliseconds(350))
+                try captureFixture(panel, dark ? "ai-api-dark" : "ai-api-light")
+            }
+        }
+        print("PASS bundled AI logos, provider selection and unchanged active API in both appearances")
     }
 
     private static var focusedResources: DesktopResourceReference?
@@ -1944,11 +2001,32 @@ enum DesktopGUIRegression {
             workspace.assistantKeys.send(input)
             try require(input.handled, "No active assistant command handler")
         }
+        observations[.aiPreview] = nil
         try command(.evidence)
-        try await wait("evidence in the active session") { assistant.page == .evidence && observations[.aiReturnToChat] != nil }
+        try await wait("evidence in the active session") {
+            assistant.page == .evidence && observations[.aiReturnToChat] != nil &&
+            (observations[.aiPreview]?.frame.height ?? 0) >= 26
+        }
+        try checkControls([.aiReturnToChat, .aiPreview], in: window)
+        try captureFixture(window, "evidence-sidebar")
+        let attemptsBeforePreview = assistant.timeline.attempts.count
+        try clickButton(.aiPreview, in: window)
+        try await wait("full request preview") { window.attachedSheet?.isKeyWindow == true }
+        guard let sheet = window.attachedSheet,
+              let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                  isARepeat: false, keyCode: 53) else {
+            throw DesktopReadError("Cannot dismiss the full request preview.")
+        }
+        NSApp.sendEvent(escape)
+        try await wait("dismiss full request preview") { window.attachedSheet == nil && window.isKeyWindow }
+        try require(assistant.page == .evidence && assistant.question == draft && assistant.timeline.attempts.count == attemptsBeforePreview,
+                    "Preview changed the draft, left the evidence page or submitted a request")
         try command(.back)
         try await wait("draft restored after evidence") { assistant.page == .conversation && assistant.question == draft }
         print("PASS evidence and return commands preserve the active draft")
+        try await verifyTimelineSidebar(window, assistant: assistant)
         window.appearance = NSAppearance(named: .aqua)
         try command(.focus)
         try await wait("three-column capacity") { observations[.aiSessions]?.message == "3" && observations[.aiMemory]?.message == "3" }
@@ -3206,6 +3284,46 @@ enum DesktopGUIRegression {
         try checkControls([element], in: window)
         guard let action = actions[element] else { throw DesktopReadError("No inspector action for \(element).") }
         action()
+    }
+
+    private static func verifyTimelineSidebar(_ window: NSWindow, assistant: DesktopAIAssistant) async throws {
+        guard let attempt = assistant.timeline.questions.first?.latest else {
+            throw DesktopReadError("Missing timeline fixture")
+        }
+        let draft = assistant.question
+        let card = Element.aiTimelineAttempt(attempt.id)
+        try clickButton(.aiShowTimeline, in: window)
+        try await wait("sidebar timeline") {
+            observations[.aiTimelineOptions] != nil && observations[card]?.message == "collapsed"
+        }
+        let options = try bounds(of: .aiTimelineOptions)
+        try click(NSPoint(x: options.minX + 6, y: options.midY), in: window)
+        try await wait("expanded timeline filters") {
+            guard let channel = observations[.aiTimelineChannel]?.frame,
+                  let group = observations[.aiTimelineOptions]?.frame,
+                  let row = observations[card]?.frame else { return false }
+            return group.contains(channel) && group.maxY <= row.minY
+        }
+        // SwiftUI reports final layout frames before the disclosure animation finishes drawing.
+        try await Task.sleep(for: .milliseconds(450))
+        let controls: [Element] = [.aiTimelineExport, .aiTimelineFilter, .aiTimelineChannel]
+        try checkControls(controls, in: window)
+        let pane = try bounds(of: .pulseAssistant)
+        for control in controls {
+            let frame = try bounds(of: control)
+            try require(frame.height >= 24 && pane.contains(frame), "Timeline control too small or clipped: \(control) \(frame)")
+        }
+        try captureFixture(window, "timeline-filters")
+        try click(NSPoint(x: options.minX + 6, y: options.midY), in: window)
+        try await wait("collapse timeline filters") { observations[.aiTimelineOptions]?.frame == options }
+        try await Task.sleep(for: .milliseconds(450))
+        try clickButton(card, in: window)
+        try await wait("expanded timeline card") { observations[card]?.message == "expanded" }
+        try captureFixture(window, "timeline-details")
+        try clickButton(.aiReturnToChat, in: window)
+        try await wait("return from sidebar timeline") { assistant.page == .conversation }
+        try require(assistant.question == draft, "Timeline changed the draft")
+        print("PASS native sidebar timeline controls, filters, expanded details and draft preservation")
     }
 
     private static func checkComposerRow(in window: NSWindow, longDraft: Bool = false) throws {

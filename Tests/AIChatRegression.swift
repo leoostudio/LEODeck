@@ -41,6 +41,18 @@ enum AIChatRegression {
         try check(assistant.provider(for: first) == alternate && assistant.question == "Explain further"
                   && first.turns.count == 1 && assistant.preview(for: alternate)?.historyCount == 0,
                   "service switch preserves the draft and visible answers without exporting history")
+        assistant.fork(at: first.turns[0], editing: true)
+        let branch = assistant.current
+        try check(branch !== first && assistant.provider(for: branch) == provider
+                  && assistant.preview(for: provider)?.requiresConfirmation == true,
+                  "editing a question in a branch reviews the return to the default service")
+        assistant.send(configuration: provider, client: General())
+        await branch.task?.value
+        try check(branch.timeline.attempts.isEmpty && branch.question == first.turns[0].input.question,
+                  "an unconfirmed edit cannot send the original question to another service")
+        try check(assistant.provider(for: first) == alternate, "the parent retains its session-only service")
+        assistant.select(first)
+        assistant.deleteSession(branch)
         assistant.newConversation()
         let second = assistant.current
         try check(first !== second && assistant.provider(for: second) == provider && assistant.provider(for: first) == alternate,

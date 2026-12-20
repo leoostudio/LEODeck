@@ -511,11 +511,9 @@ struct StudioCodexSettings: View {
     @ViewBuilder private var authentication: some View {
         Section(studioText("登录与认证")) {
             Picker(studioText("凭据存储"), selection: $options.store) {
-                Text(studioText("跟随 Codex 配置")).tag(AICodexEnvironment.Store.automatic)
-                Text("auth.json").tag(AICodexEnvironment.Store.file)
-                Text("Keychain").tag(AICodexEnvironment.Store.keyring)
-                Text("auto · Keychain / auth.json").tag(AICodexEnvironment.Store.auto)
-                Text(studioText("独立登录")).tag(AICodexEnvironment.Store.dedicated)
+                ForEach(AICodexEnvironment.Store.allCases, id: \.self) { store in
+                    Text(store.title).tag(store)
+                }
             }
             if let localStore {
                 LabeledContent(studioText("当前凭据模式"), value: localStore.rawValue).font(.caption)

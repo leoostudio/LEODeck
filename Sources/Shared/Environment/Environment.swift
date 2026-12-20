@@ -688,7 +688,11 @@ struct EnvironmentFiles {
             [[ -x "$value" ]] && export PATH="${value:h}:$PATH"
         fi
         value="$(/usr/bin/plutil -extract terminalKubeconfig raw -expect string -o - - 2>/dev/null <<< "$settings")" || return 0
-        [[ -n "$value" && -r "${value##*:}" ]] || return 0
+        # A missing namespace overlay would silently select the base config's namespace.
+        [[ -n "$value" ]] || return 0
+        for entry in "${(@s.:.)value}"; do
+            [[ -f "$entry" && -r "$entry" ]] || return 0
+        done
         export KUBECONFIG="$value"
         /usr/bin/plutil -type terminalEnvironment -expect dictionary - 2>/dev/null <<< "$settings" >/dev/null || return 0
         if value="$(/usr/bin/plutil -extract terminalEnvironment.executableDirectory raw -expect string -o - - 2>/dev/null <<< "$settings")" && [[ -d "$value" ]]; then

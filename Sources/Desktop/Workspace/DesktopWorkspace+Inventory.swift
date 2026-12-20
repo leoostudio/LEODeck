@@ -181,8 +181,7 @@ extension DesktopWorkspace {
                        let plan = batchOutline.plans.first(where: { !$0.runs.isEmpty }) {
                         batchExpandedPlans.insert(plan.id)
                     }
-                    if !batchMode, pendingSelection == nil, pendingBatchPosition == nil,
-                       (resolvingNavigation && selection == nil) || selectedRow.map(filterHidesBatchRow) == true {
+                    if resolvingNavigation, !batchMode, pendingSelection == nil, pendingBatchPosition == nil, selection == nil {
                         selectBatchRow(firstBatchMatch?.id)
                     }
                 case .failure(let error) where !(error is CancellationError):

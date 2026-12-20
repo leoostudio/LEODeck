@@ -561,6 +561,11 @@ struct StudioConnectionSettings: View {
                     if request.usesLocalFiles { Text(studioText("此配置引用本机证书、密钥或令牌文件。")) }
                     if request.usesAuthProvider { Text(studioText("此配置使用额外的身份验证提供程序。")) }
                     if request.overridesTransport { Text(studioText("此配置使用代理或更改 TLS 安全设置。")) }
+                    if let name = request.tlsServerName {
+                        LabeledContent(studioText("指定的 TLS 服务器名称")) {
+                            Text(verbatim: name).font(.callout.monospaced()).textSelection(.enabled)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .font(.callout)

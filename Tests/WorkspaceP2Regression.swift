@@ -39,6 +39,7 @@ enum WorkspaceP2Regression {
         try await verifyCacheReviewRegressions(in: root)
         try await verifyAccessEpochReadIsolation(in: root)
         try await verifyRefreshPresentation(in: root)
+        try await verifyBatchRefreshSelection(in: root)
         try await verifyPartialBatchReturn(in: root)
         try await verifyConfiguredNamespaces(in: root)
         try await verifyMenuBarHandoff(in: root)
@@ -1416,6 +1417,42 @@ enum WorkspaceP2Regression {
         try check(coverage.parts[services] == nil && coverage.parts[pods] != nil,
                   "losing authorization removes only the matching Finder fragment")
         print("PASS stable verified empty pages and progressive Finder coverage")
+    }
+
+    private static func verifyBatchRefreshSelection(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "batch-refresh-selection", in: workspace)
+        workspace.setKind(.jobs)
+        let request = try require(workspace.request, "batch refresh request")
+        func job(_ name: String, completed: Bool = false) -> [String: Any] {
+            let status: [String: Any] = completed ? ["conditions": [["type": "Complete", "status": "True"]]] : ["active": 1]
+            return ["apiVersion": "batch/v1", "kind": "Job", "status": status,
+                    "metadata": ["name": name, "namespace": "qa", "uid": name]]
+        }
+        try fixture.writeBatch(plans: [], jobs: [job("first"), job("second"), job("third")])
+        await workspace.load(request, revision: workspace.revision)
+        workspace.filterBatchStatus(.running)
+        workspace.selectBatchRow("second")
+        try fixture.writeBatch(plans: [], jobs: [job("first"), job("second", completed: true), job("third")])
+        await workspace.load(request, revision: workspace.revision)
+        try check(workspace.selection == nil && workspace.firstBatchMatch?.id == "first",
+                  "a completed Job leaves the running filter without moving actions to a different Job")
+
+        workspace.selectBatchRow("third")
+        let preview = try require(DesktopResourceRow(kind: .pods, object: pod("preview", uid: "pod-uid", version: "1", phase: "Running")),
+                                  "Finder preview Pod")
+        try check(workspace.inspectFoundResource(preview, in: request.connection, workspaceNamespace: workspace.namespace),
+                  "open a Finder preview above the Job selection")
+        try fixture.writeBatch(plans: [], jobs: [job("first"), job("second", completed: true), job("third", completed: true)])
+        await workspace.load(request, revision: workspace.revision)
+        try check(workspace.inspectedResource == preview.reference, "a Job finishing cannot dismiss an independent Finder preview")
+        workspace.dismissFoundResource()
+        try check(workspace.selection == nil && workspace.visibleRows.map(\.id) == ["first"],
+                  "closing Finder rechecks the Job status without selecting a fallback")
+        print("PASS filtered Job refresh preserves Finder and never retargets actions")
     }
 
     private static func verifyPartialBatchReturn(in root: URL) async throws {

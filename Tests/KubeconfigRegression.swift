@@ -24,7 +24,10 @@ extension MaintenanceSmoke {
         try Data(stub.utf8).write(to: kubectl)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: kubectl.path)
 
-        func write(_ url: URL, server: String, pluginArgument: String, token: String = "fixture-value") throws {
+        func write(_ url: URL, server: String, pluginArgument: String, token: String = "fixture-value",
+                   tlsServerName: String? = nil) throws {
+            var cluster = ["server": server]
+            cluster["tls-server-name"] = tlsServerName
             let config: [String: Any] = [
                 "current-context": "ordinary",
                 "contexts": [
@@ -34,7 +37,7 @@ extension MaintenanceSmoke {
                     ["name": "missing", "context": ["cluster": "missing", "user": "ordinary"]],
                 ],
                 "clusters": [
-                    ["name": "fixture", "cluster": ["server": server]],
+                    ["name": "fixture", "cluster": cluster],
                     ["name": "plugin-api", "cluster": ["server": "https://plugin.example.invalid",
                                                         "certificate-authority": "./ca.pem"]],
                 ],
@@ -71,9 +74,24 @@ extension MaintenanceSmoke {
         model.selectNamespace("fixture-ns")
         let selectedTerminal = try requireKubeconfig(model.preferences.terminalKubeconfig)
         let terminalPaths = selectedTerminal.split(separator: ":").map(String.init)
-        let overlay = try String(contentsOfFile: try requireKubeconfig(terminalPaths.first), encoding: .utf8)
+        let overlayPath = try requireKubeconfig(terminalPaths.first)
+        let overlay = try String(contentsOfFile: overlayPath, encoding: .utf8)
         check(terminalPaths.count == 2 && terminalPaths.last == terminalPath && overlay.contains("fixture-ns"),
               "zsh applies the chosen namespace on top of the reviewed snapshot")
+        func shellSelection() async throws -> String {
+            let script = #"source "$1" && printf '%s' "$KUBECONFIG""#
+            let command = Command(executable: "/bin/zsh", arguments: ["-f", "-c", script, "fixture", files.shellScript.path],
+                                  environment: ["KUBECONFIG": "inherited"])
+            let result = try await CommandRunner.runInMemory(command)
+            check(result.succeeded, "zsh sources the managed environment")
+            return String(decoding: result.stdout, as: UTF8.self)
+        }
+        let completeSelection = try await shellSelection()
+        check(completeSelection == selectedTerminal, "zsh exports the complete managed selection")
+        try FileManager.default.removeItem(atPath: overlayPath)
+        let incompleteSelection = try await shellSelection()
+        check(incompleteSelection == "inherited", "a missing overlay must not redirect zsh to the base namespace")
+        model.selectNamespace("fixture-ns")
         check(model.pendingKubeconfigTrust.map(\.context) == ["plugin"], "risky kubeconfig contexts require individual trust")
         let plugin = try requireKubeconfig(model.contexts.first { $0.name == "plugin" })
         let missing = try requireKubeconfig(model.contexts.first { $0.name == "missing" })
@@ -163,6 +181,21 @@ extension MaintenanceSmoke {
         let implicitConfig = try JSONDecoder().decode(KubernetesConfig.self, from: Data(contentsOf: implicitSnapshot))
         check(implicitConfig.clusters?.first?.cluster.server == "127.0.0.1:1",
               "kubectl receives the original address without an explicit scheme")
+        try write(primaryFile, server: "https://new.example.invalid", pluginArgument: "changed",
+                  tlsServerName: "tls.example.invalid")
+        await model.refresh()
+        let tlsRequest = try requireKubeconfig(model.kubeconfigTrustRequest(for: ordinary.name))
+        check(tlsRequest.overridesTransport && tlsRequest.tlsServerName == "tls.example.invalid"
+              && model.connection(for: ordinary) == nil,
+              "overriding the server identity requires transport review even on HTTPS")
+        await model.approveKubeconfigTrust(tlsRequest)
+        check(model.connection(for: ordinary) != nil, "the reviewed TLS name permits a connection")
+        try write(primaryFile, server: "https://new.example.invalid", pluginArgument: "changed",
+                  tlsServerName: "other.example.invalid")
+        await model.refresh()
+        let changedTLS = try requireKubeconfig(model.kubeconfigTrustRequest(for: ordinary.name))
+        check(changedTLS.id != tlsRequest.id && model.connection(for: ordinary) == nil,
+              "changing the TLS name invalidates the previous approval")
         model.removeKubeconfigSnapshots()
         check(!FileManager.default.fileExists(atPath: oldSnapshot.path)
               && !FileManager.default.fileExists(atPath: pluginSnapshot.path)

@@ -1098,6 +1098,11 @@ final class DesktopAIAssistant: ObservableObject {
         guard let scope, !expired, let index = turns.firstIndex(where: { $0.id == turn.id }) else { return }
         let source = current
         guard create(scope) else { return }
+        // Session overrides stay in the parent. Review before sending a copied question
+        // to a different default, even in general chat with no attached evidence.
+        let changed = current.observedProvider.map { $0 != turn.configuration } ?? false
+        current.reviewProviderChange = changed || current.observedProvider != source.observedProvider
+        current.reviewDraft = editing && current.reviewProviderChange
         current.clusterSummary = source.clusterSummary
         current.parent = source.id
         current.parentTurn = turn.number

@@ -31,6 +31,7 @@
         000000000000000000000585 /* AIRequestBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000584; };
         000000000000000000000587 /* AIResourceDiagnosis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000586; };
         000000000000000000000589 /* StudioAISettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000588; };
+        4CE1D894E80E4D84A0BF2388 /* StudioAIProviderPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B9A0968C1F41B39E689BCA; };
         00000000000000000000022A /* DesktopAIAssistant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000229; };
         A6B5BEB25375419E99AF1AAC /* AIAutoInspection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB32B83DE14457E96988978; };
         BC3B698A31B84C268D0C6013 /* AIClusterSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D47107C32A40908C486478; };
@@ -232,6 +233,7 @@
         000000000000000000000584 /* AIRequestBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIRequestBuilder.swift; sourceTree = "<group>"; };
         000000000000000000000586 /* AIResourceDiagnosis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIResourceDiagnosis.swift; sourceTree = "<group>"; };
         000000000000000000000588 /* StudioAISettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAISettingsView.swift; sourceTree = "<group>"; };
+        11B9A0968C1F41B39E689BCA /* StudioAIProviderPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAIProviderPicker.swift; sourceTree = "<group>"; };
         000000000000000000000229 /* DesktopAIAssistant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistant.swift; sourceTree = "<group>"; };
         FEB32B83DE14457E96988978 /* AIAutoInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAutoInspection.swift; sourceTree = "<group>"; };
         D1D47107C32A40908C486478 /* AIClusterSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIClusterSummary.swift; sourceTree = "<group>"; };
@@ -507,6 +509,7 @@
                 000000000000000000000584 /* AIRequestBuilder.swift */,
                 000000000000000000000586 /* AIResourceDiagnosis.swift */,
                 000000000000000000000588 /* StudioAISettingsView.swift */,
+                11B9A0968C1F41B39E689BCA /* StudioAIProviderPicker.swift */,
                 000000000000000000000229 /* DesktopAIAssistant.swift */,
                 FEB32B83DE14457E96988978 /* AIAutoInspection.swift */,
                 D1D47107C32A40908C486478 /* AIClusterSummary.swift */,
@@ -934,6 +937,7 @@
                 000000000000000000000585 /* AIRequestBuilder.swift in Sources */,
                 000000000000000000000587 /* AIResourceDiagnosis.swift in Sources */,
                 000000000000000000000589 /* StudioAISettingsView.swift in Sources */,
+                4CE1D894E80E4D84A0BF2388 /* StudioAIProviderPicker.swift in Sources */,
                 00000000000000000000022A /* DesktopAIAssistant.swift in Sources */,
                 A6B5BEB25375419E99AF1AAC /* AIAutoInspection.swift in Sources */,
                 BC3B698A31B84C268D0C6013 /* AIClusterSummary.swift in Sources */,
@@ -1121,12 +1125,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 24;
+                CURRENT_PROJECT_VERSION = 25;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.22;
+                MARKETING_VERSION = 0.2.23;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -1138,12 +1142,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 24;
+                CURRENT_PROJECT_VERSION = 25;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.22;
+                MARKETING_VERSION = 0.2.23;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

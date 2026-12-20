@@ -23,13 +23,25 @@ struct AIProviderMark: View {
     let brand: AIProviderBrand?
     var fallback = "sparkles"
     var size: CGFloat = 15
+    @Environment(\.colorScheme) private var scheme
+
+    private func markColor(_ brand: AIProviderBrand) -> Color {
+        switch brand {
+        case .openAI, .openRouter, .cursor, .openCode, .copilot: .primary
+        case .kimi: scheme == .dark ? .primary : brand.tint
+        case .zai: scheme == .dark ? WorkbenchPalette(scheme: scheme).configuration : brand.tint
+        default: brand.tint
+        }
+    }
 
     var body: some View {
         Group {
             if let brand {
+                let template = brand.usesTemplate || (brand == .kimi && scheme == .dark)
                 Image(brand.assetName)
-                    .renderingMode(brand.usesTemplate ? .template : .original)
-                    .resizable().scaledToFit().foregroundStyle(brand.tint)
+                    .renderingMode(template ? .template : .original)
+                    .resizable().scaledToFit().foregroundStyle(markColor(brand))
+                    .brightness(scheme == .dark && (brand == .siliconFlow || brand == .qwen) ? 0.22 : 0)
             } else {
                 Image(systemName: fallback)
             }

@@ -118,6 +118,8 @@ private func traceTime(_ value: TimeInterval) -> String {
 
 /// Embedded in the assistant's existing ScrollView. Timers are scoped to in-flight rows.
 struct DesktopAITimelineView: View {
+    private typealias Typography = DesktopAIAssistantPane.Typography
+
     let timeline: AIConversationTimeline
     let canRetry: UUID?
     var focus: UUID? = nil
@@ -182,34 +184,43 @@ struct DesktopAITimelineView: View {
                 Button { prepareExport() } label: {
                     Label(studioText("脱敏报告"), systemImage: "square.and.arrow.up")
                 }
+                .buttonStyle(DesktopAIAssistantPane.EvidenceActionStyle())
                 .disabled(timeline.attempts.isEmpty)
                 .accessibilityIdentifier("aiTimelineExport")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiTimelineExport))
+                #endif
             }
-            DisclosureGroup(studioText("统计与筛选")) {
+            DisclosureGroup {
                 metrics
                 filters
+            } label: {
+                Text(studioText("统计与筛选")).font(Typography.chatTitle)
             }
             .font(.callout)
             .accessibilityIdentifier("aiTimelineOptions")
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.aiTimelineOptions))
+            #endif
             if timeline.truncated {
                 Text(studioText("已省略早期记录。统计仅含当前保留的请求。"))
-                    .font(.caption).foregroundStyle(palette.warning)
+                    .font(Typography.chatDetail).foregroundStyle(palette.warning)
             }
             if filter == .snapshots && !timeline.snapshots.isEmpty {
                 LazyVStack(alignment: .leading, spacing: 9) {
                     ForEach(timeline.snapshots.reversed()) { snapshot in
                         Label(studioText("证据快照 V\(snapshot.version)"), systemImage: "square.stack.3d.up")
-                            .font(.caption.weight(.medium)).foregroundStyle(palette.configuration)
+                            .font(Typography.chatDetail.weight(.medium)).foregroundStyle(palette.configuration)
                         Text(snapshot.date, format: .dateTime.month().day().hour().minute().second())
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                 }
             } else if items.isEmpty {
-                Text(studioText("暂无匹配记录。")).foregroundStyle(.secondary)
+                Text(studioText("暂无匹配记录。")).font(Typography.chatDetail).foregroundStyle(.secondary)
             } else {
                 if filter != .all || channel != nil {
                     Text(studioText("展开可查看匹配问题的所有尝试。"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Typography.chatDetail).foregroundStyle(.secondary)
                 }
                 LazyVStack(alignment: .leading, spacing: 9) {
                     ForEach(items) { question in
@@ -247,7 +258,7 @@ struct DesktopAITimelineView: View {
                 metric(studioText("失败 / 尝试"), "\(failures.count) / \(attempts.count)", failures.isEmpty ? palette.ink : palette.critical)
             }
             Text(studioText("全部保留记录 · 重试 \(retries) 次 · 最新在前"))
-                .font(.caption2).foregroundStyle(.secondary)
+                .font(Typography.chatDetail).foregroundStyle(.secondary)
         }
         .padding(9)
         .background(palette.well, in: .rect(cornerRadius: 9))
@@ -256,7 +267,7 @@ struct DesktopAITimelineView: View {
 
     private func metric(_ title: String, _ value: String, _ tint: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(title).font(Typography.chatDetail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(verbatim: value).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(tint)
                 .lineLimit(1).minimumScaleFactor(0.7)
         }
@@ -273,17 +284,37 @@ struct DesktopAITimelineView: View {
                         else { Text(value.label) }
                     }
                 }
-            } label: { Label(filter.label, systemImage: "line.3.horizontal.decrease.circle") }
+            } label: {
+                filterLabel { Label(filter.label, systemImage: "line.3.horizontal.decrease.circle") }
+            }
             .accessibilityIdentifier("aiTimelineFilter")
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.aiTimelineFilter))
+            #endif
             if filter != .snapshots {
                 Menu {
                     Button(studioText("全部服务")) { channel = nil; selected = nil }
                     ForEach(Trace.Channel.allCases.filter { value in timeline.attempts.contains { $0.channel == value } }, id: \.self) { value in
                         Button(value.label) { channel = value; selected = nil }
                     }
-                } label: { Text(channel?.label ?? studioText("全部服务")) }
+                } label: {
+                    filterLabel { Text(channel?.label ?? studioText("全部服务")) }
+                }
                 .accessibilityIdentifier("aiTimelineChannel")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiTimelineChannel))
+                #endif
             }
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(DesktopAIAssistantPane.EvidenceActionStyle())
+    }
+
+    private func filterLabel(@ViewBuilder content: () -> some View) -> some View {
+        HStack(spacing: 6) {
+            content()
+            Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
         }
     }
 
@@ -308,7 +339,8 @@ struct DesktopAITimelineView: View {
                     }
                     HStack {
                         Text(attempt.status).foregroundStyle(attempt.color(palette))
-                        Text(verbatim: "· " + attempt.channel.label + " · V\(attempt.version)").foregroundStyle(.secondary)
+                        Text(verbatim: "· " + attempt.channel.label + " · V\(attempt.version)")
+                            .font(Typography.chatDetail).foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                         if visible && scenePhase == .active && attempt.outcome == nil {
                             TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -318,9 +350,9 @@ struct DesktopAITimelineView: View {
                             Text(verbatim: traceTime(attempt.duration)).monospacedDigit()
                         }
                     }
-                    .font(.caption.weight(.medium))
+                    .font(Typography.chatDetail.weight(.medium))
                     Text(studioText("原文 \(attempt.full.count) 轮 · 摘要 \(attempt.summarized.count) 轮 · 排除 \(attempt.excluded.count) 轮"))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Typography.chatDetail).foregroundStyle(.secondary)
                     if attempt.outcome != nil && attempt.duration > 0 {
                         durationBar(attempt)
                     }
@@ -331,6 +363,9 @@ struct DesktopAITimelineView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("aiTimelineAttempt.\(attempt.turn).\(attempt.number)")
             .accessibilityHint(expanded ? studioText("收起请求详情") : studioText("展开请求详情"))
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.aiTimelineAttempt(attempt.id), message: expanded ? "expanded" : "collapsed"))
+            #endif
             if expanded {
                 ForEach(question.attempts.reversed()) { item in
                     Divider()
@@ -345,7 +380,7 @@ struct DesktopAITimelineView: View {
                     detail(studioText("证据采集时间"), "V\(item.version) · " + item.capturedAt.formatted(date: .abbreviated, time: .standard))
                     if let previous = question.attempts.last(where: { $0.number < item.number }), previous.version != item.version {
                         Label(studioText("更新证据 V\(previous.version) → V\(item.version)"), systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption).foregroundStyle(palette.configuration)
+                            .font(Typography.chatDetail).foregroundStyle(palette.configuration)
                     }
                     details(item)
                 }
@@ -378,7 +413,7 @@ struct DesktopAITimelineView: View {
             Text(verbatim: value).monospacedDigit().multilineTextAlignment(.trailing)
                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         }
-        .font(.caption)
+        .font(Typography.chatDetail)
     }
 
     private func turnNumbers(_ values: [Int]) -> String {
@@ -389,7 +424,7 @@ struct DesktopAITimelineView: View {
     }
 
     @ViewBuilder private func details(_ a: Trace.Attempt) -> some View {
-        Text(studioText("分阶段耗时")).font(.caption.weight(.semibold))
+        Text(studioText("分阶段耗时")).font(Typography.chatTitle)
         ForEach(a.steps, id: \.phase) { step in
             HStack(spacing: 5) {
                 Circle().fill(step.phase.color(palette)).frame(width: 7, height: 7)
@@ -407,7 +442,7 @@ struct DesktopAITimelineView: View {
         detail(studioText("已调用模型"), a.wasCalled ? studioText("是") : studioText("否"))
         detail(studioText("首段内容延迟"), a.firstContent.map(traceTime) ?? studioText("不可观测"))
         Divider()
-        Text(studioText("本次上下文")).font(.caption.weight(.semibold))
+        Text(studioText("本次上下文")).font(Typography.chatTitle)
         detail(studioText("证据模式"), a.historical ? studioText("原快照") : studioText("实时诊断"))
         detail(studioText("证据数量"), "\(a.evidence)")
         detail(studioText("请求大小"), "\(a.bytes) B")
@@ -416,20 +451,38 @@ struct DesktopAITimelineView: View {
         detail(studioText("排除问答"), turnNumbers(a.excluded))
         if !a.summarized.isEmpty {
             Text(studioText("摘要用于节省请求空间，旧证据仅供历史参考。"))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(Typography.chatDetail).foregroundStyle(.secondary)
         }
         if a.discarded {
             Label(studioText("迟到回复已丢弃"), systemImage: "clock.badge.xmark")
-                .font(.caption).foregroundStyle(palette.warning)
+                .font(Typography.chatDetail).foregroundStyle(palette.warning)
         }
-        Text(a.guidance).font(.caption).foregroundStyle(attemptTint(a))
+        Text(a.guidance).font(Typography.chatDetail).foregroundStyle(attemptTint(a))
             .fixedSize(horizontal: false, vertical: true)
         if a.outcome == .success {
             Button(studioText("定位到对话")) { locate(a.turnID) }
+                .buttonStyle(TimelineActionStyle(tint: palette.reference))
                 .accessibilityIdentifier("aiTimelineLocate")
         } else if canRetry == a.id, a.outcome != nil {
             Button(studioText("重试本轮")) { retry(a.id) }
+                .buttonStyle(TimelineActionStyle(tint: palette.reference, prominent: true))
                 .accessibilityIdentifier("aiTimelineRetry")
+        }
+    }
+
+    private struct TimelineActionStyle: ButtonStyle {
+        let tint: Color
+        var prominent = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .font(prominent ? Typography.chatTitle : Typography.chatDetail)
+                .foregroundStyle(tint)
+                .padding(.horizontal, prominent ? 10 : 8)
+                .frame(minHeight: prominent ? 26 : 24)
+                .background(tint.opacity(configuration.isPressed ? 0.2 : 0.11),
+                            in: .rect(cornerRadius: prominent ? 6 : 5))
+                .contentShape(Rectangle())
         }
     }
 

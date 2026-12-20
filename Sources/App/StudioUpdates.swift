@@ -8,6 +8,12 @@ enum StudioReleaseCheck: Equatable {
 
     static let releasesPage = URL(string: "https://github.com/leoostudio/LEODeck/releases")!
 
+    // A preview can later be promoted to stable under the same version.
+    var notificationID: String? {
+        guard case let .update(version, _, prerelease) = self else { return nil }
+        return prerelease ? "preview-" + version : version
+    }
+
     private struct Release: Decodable {
         let tagName: String
         let draft: Bool
@@ -294,8 +300,8 @@ final class StudioUpdateController: ObservableObject {
                 showResult(result)
             } else if automaticallyChecks, case let .success(result) = result {
                 pendingUpdate = nil
-                if case let .update(version, _, _) = result,
-                   version != UserDefaults.standard.string(forKey: Self.lastNotifiedVersionKey) {
+                if let id = result.notificationID,
+                   id != UserDefaults.standard.string(forKey: Self.lastNotifiedVersionKey) {
                     pendingUpdate = result
                     showPendingUpdate()
                 }
@@ -342,10 +348,12 @@ final class StudioUpdateController: ObservableObject {
     private func showResult(_ result: Result<StudioReleaseCheck, Error>) {
         let alert = NSAlert()
         let releasePage: URL?
+        if case let .success(release) = result, let id = release.notificationID {
+            UserDefaults.standard.set(id, forKey: Self.lastNotifiedVersionKey)
+        }
         switch result {
         case let .success(.update(version, page, prerelease)):
             releasePage = page
-            UserDefaults.standard.set(version, forKey: Self.lastNotifiedVersionKey)
             alert.messageText = prerelease ? studioText("LEO Deck \(version) 测试版已发布") : studioText("LEO Deck \(version) 已发布")
             alert.informativeText = studioText("前往 GitHub Releases 查看并下载新版本。")
             alert.addButton(withTitle: studioText("前往下载"))

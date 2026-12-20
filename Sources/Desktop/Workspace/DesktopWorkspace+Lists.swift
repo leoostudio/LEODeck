@@ -393,12 +393,21 @@ extension DesktopWorkspace {
         if usesPVCWorkbench { pvcFilter = nil }
     }
 
-    // Local filters do not cause a list read. Invalidate an ordinary selection immediately,
-    // without moving actions to the first match or disturbing a separate Finder preview.
+    // Recheck after both local edits and inventory updates. Never move actions to a different
+    // resource or dismiss an independent inspection when a row stops matching.
     func reconcileFilteredSelection() {
         guard hasResourceBrowser, hasVisibleInventory, !kind.hasClusterWorkbench,
               foundInspection == nil, relationInspection == nil, pendingSelection == nil,
               let row = selectedRow else { return }
+        if isBatchPage {
+            guard !batchStatusFilters.isEmpty || warningsOnly || !search.trimmed.isEmpty else { return }
+            // A collapsed run is still a match, and a grouping-only plan remains inspectable.
+            let outline = batchOutline
+            if !outline.matchingIDs.contains(row.id) && !outline.plans.contains(where: { $0.id == row.id }) {
+                selection = nil
+            }
+            return
+        }
         if usesPVCWorkbench {
             if !matchesPVC(pvcEntry(for: row), search: resourceSearch) { selection = nil }
             return

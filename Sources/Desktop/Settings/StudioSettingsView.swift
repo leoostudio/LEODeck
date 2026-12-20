@@ -50,14 +50,16 @@ struct StudioSettingsView: View {
             .navigationSplitViewColumnWidth(min: 146, ideal: 157, max: 184)
         } detail: {
             VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(navigation.section.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Text(navigation.section.summary).font(.callout).foregroundStyle(.secondary)
+                if navigation.section != .aiAssistant {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(navigation.section.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        Text(navigation.section.summary).font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 if navigation.section == .aiAssistant {
                     StudioAISettingsView(workbench: model, betaPreferences: betaPreferences)
-                        .frame(maxWidth: 680)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .frame(maxWidth: 720)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 } else if navigation.section == .environment {
                     StudioEnvironmentSettings(model: model, navigation: navigation)
                         .frame(maxWidth: 940)
@@ -81,7 +83,7 @@ struct StudioSettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, 18)
+            .padding(.horizontal, navigation.section == .aiAssistant ? 0 : 18)
             .padding(.vertical, 12)
             .safeAreaPadding(.top, 5)
             .frame(height: height)

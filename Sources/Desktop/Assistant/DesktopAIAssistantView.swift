@@ -64,6 +64,8 @@ struct DesktopAIAssistantPane: View {
         static let inputFont = NSFont.systemFont(ofSize: conversationSize)
         static let chatTitle = Font.system(size: 12, weight: .medium)
         static let chatDetail = Font.system(size: 11)
+        static let scopeTitle = Font.system(size: 11, weight: .medium)
+        static let scopeDetail = Font.system(size: 10)
         static let control = Font.body
         static let detail = Font.callout
         static let lineSpacing: CGFloat = 3
@@ -274,15 +276,11 @@ struct DesktopAIAssistantPane: View {
             scopeChoices(scope)
         } label: {
             HStack(spacing: 4) {
-                Label {
-                    Text(scope.mode.title)
-                } icon: {
-                    Image(systemName: scope.mode.symbol)
-                        .font(scope.mode == .general ? Typography.chatTitle : Typography.control)
-                }
-                Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
+                Label(scope.mode.title, systemImage: scope.mode.symbol)
+                    .font(Typography.scopeTitle)
+                Image(systemName: "chevron.down")
+                    .font(Typography.chatTitle).imageScale(.small).accessibilityHidden(true)
             }
-            .font(Typography.chatTitle)
             .frame(minHeight: 22).contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
@@ -475,7 +473,12 @@ struct DesktopAIAssistantPane: View {
                 scopeMenu(scope)
             } else {
                 Button { assistant.page = .conversation } label: {
-                    Label(studioText("返回对话"), systemImage: "chevron.left")
+                    Label {
+                        Text(studioText("返回对话"))
+                            .font(assistant.page == .evidence || assistant.page == .timeline ? Typography.detail : Typography.control)
+                    } icon: {
+                        Image(systemName: "chevron.left")
+                    }
                 }
                 .fixedSize().accessibilityIdentifier("aiReturnToChat")
                 #if DESKTOP_GUI_REGRESSION
@@ -499,6 +502,11 @@ struct DesktopAIAssistantPane: View {
     }
 
     private func scopeIdentity(_ scope: AIPodScope) -> some View {
+        let detailFont: Font = switch assistant.page {
+        case .conversation: Typography.scopeDetail
+        case .evidence, .timeline: Typography.chatDetail
+        case .overview: Typography.detail
+        }
         let environment = [scope.connection.context.label, scope.mode == .cluster ? scope.workspaceNamespace.name : scope.pod.namespace, assistant.log?.container]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
         let layout = splitReply ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
@@ -518,7 +526,7 @@ struct DesktopAIAssistantPane: View {
                 }
                 Text(verbatim: scope.mode == .general ? studioText("不附加集群数据") : environment)
                     .foregroundStyle(palette.muted)
-                    .font(assistant.page == .conversation ? Typography.chatDetail : Typography.detail)
+                    .font(detailFont)
             }.font(Typography.detail)
         }
         .lineLimit(1).truncationMode(.middle)
@@ -961,24 +969,42 @@ struct DesktopAIAssistantPane: View {
         .accessibilityElement(children: .combine)
     }
 
+    struct EvidenceActionStyle: ButtonStyle {
+        @Environment(\.isEnabled) private var enabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .font(Typography.chatDetail)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 24)
+                .background(.primary.opacity(configuration.isPressed ? 0.16 : 0.08), in: .rect(cornerRadius: 5))
+                .contentShape(Rectangle())
+                .opacity(enabled ? 1 : 0.5)
+        }
+    }
+
     @ViewBuilder var evidencePage: some View {
         Label(studioText("证据与隐私"), systemImage: "lock.shield").font(.headline)
         if !assistant.expired, let destination = preview?.configuration ?? configuration {
             if usesHTTP(destination) { StudioHTTPWarning() }
             destinationDetails(destination)
-                .font(.caption).fixedSize(horizontal: false, vertical: true)
+                .font(Typography.chatDetail).fixedSize(horizontal: false, vertical: true)
         }
         if !assistant.expired, let snapshot = assistant.snapshot {
             if assistant.current.mode != .general { captureTime(snapshot) }
-            attachmentOptions
+            attachmentOptions(onEvidencePage: true)
             Divider()
         }
         if !assistant.expired {
             VStack(alignment: .leading, spacing: 6) {
-                Button(action: openSettings) { Label(studioText("前往 AI 设置"), systemImage: "gearshape") }.buttonStyle(.link)
+                Button(action: openSettings) {
+                    Label(studioText("前往 AI 设置"), systemImage: "gearshape")
+                        .font(Typography.chatDetail).frame(minHeight: 24).contentShape(Rectangle())
+                }.buttonStyle(.link)
                 if assistant.current.providerOverride != nil {
-                    Text(studioText("当前会话已单独选择 AI 服务。")).font(.caption).foregroundStyle(.secondary)
+                    Text(studioText("当前会话已单独选择 AI 服务。")).font(Typography.chatDetail).foregroundStyle(.secondary)
                     Button(studioText("跟随默认设置")) { assistant.switchProvider(to: nil) }
+                        .buttonStyle(EvidenceActionStyle())
                         .disabled(!assistant.canFollowDefault)
                 }
                 if let connection = workspace.connection {
@@ -990,12 +1016,15 @@ struct DesktopAIAssistantPane: View {
                 Toggle(studioText("严格脱敏"), isOn: $assistant.strictPrivacy)
                     .accessibilityIdentifier("aiStrictPrivacy")
                 Text(studioText("额外遮盖资源名称、IP 地址、域名和邮箱。发送前请核对请求内容。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Typography.chatDetail).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 18)
                 Toggle(studioText("联网发送前确认"), isOn: $assistant.confirmExternal)
                     .accessibilityIdentifier("aiConfirmExternal")
                 Toggle(studioText("仅允许离线 CLI"), isOn: $assistant.offlineOnly)
                     .accessibilityIdentifier("aiOfflineOnly")
             }
+            .font(Typography.detail)
             .toggleStyle(.checkbox)
             .disabled(assistant.phase != .idle)
             Divider()
@@ -1011,6 +1040,7 @@ struct DesktopAIAssistantPane: View {
             }
         } else if assistant.phase == .idle && !assistant.expired {
             Button(studioText("重新读取证据"), action: assistant.refresh)
+                .buttonStyle(EvidenceActionStyle())
         }
     }
 
@@ -1018,7 +1048,7 @@ struct DesktopAIAssistantPane: View {
         DisclosureGroup(studioText("本机诊断记录")) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(studioText("手动保留此资源最近 10 份脱敏报告。记录保存在本机偏好设置中，不会发送给模型。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Typography.chatDetail).foregroundStyle(.secondary)
                 if let latest, !assistant.savedReports.contains(where: { $0.id == latest.id }) {
                     Button(studioText("在本机保留最近一次诊断"), action: assistant.saveLatestReport)
                         .disabled(assistant.phase != .idle)
@@ -1062,12 +1092,12 @@ struct DesktopAIAssistantPane: View {
         #endif
     }
 
-    @ViewBuilder var attachmentOptions: some View {
+    @ViewBuilder func attachmentOptions(onEvidencePage: Bool) -> some View {
         if assistant.current.mode != .general {
             Text(studioText("本轮附带证据")).font(.callout.weight(.semibold))
         }
         ForEach(AIEvidence.Kind.allCases, id: \.self) { kind in
-            attachment(kind)
+            attachment(kind, onEvidencePage: onEvidencePage)
         }
         if !assistant.excluded.contains(.log), let log = assistant.log {
             ForEach(assistant.snapshot?.logNotices ?? [], id: \.self) { notice in
@@ -1081,26 +1111,27 @@ struct DesktopAIAssistantPane: View {
             let history = assistant.history(for: configuration, honoringPreference: false)
             if !history.isEmpty || !assistant.changes.isEmpty {
                 Toggle(studioText("附带可用的历史问答和变化"), isOn: $assistant.includeHistory)
+                    .font(onEvidencePage ? Typography.detail : nil)
                     .toggleStyle(.checkbox).disabled(assistant.phase != .idle)
                     .accessibilityIdentifier("aiIncludeHistory")
             }
             if let preview {
                 if !assistant.turns.isEmpty {
                     Text(verbatim: preview.plan.label)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(onEvidencePage ? Typography.chatDetail : .caption).foregroundStyle(.secondary)
                 }
-                requestNotices(preview)
-                previewButton(configuration, preview: preview)
+                requestNotices(preview, font: onEvidencePage ? Typography.chatDetail : .caption)
+                previewButton(configuration, preview: preview, presentation: onEvidencePage ? .evidence : .attachments)
             }
         }
     }
 
-    @ViewBuilder func requestNotices(_ preview: AIRequestPreview) -> some View {
+    @ViewBuilder func requestNotices(_ preview: AIRequestPreview, font: Font = .caption) -> some View {
         if let issue = preview.issue {
-            Label(issue, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(palette.warning)
+            Label(issue, systemImage: "exclamationmark.circle").font(font).foregroundStyle(palette.warning)
         }
         ForEach(Array(preview.notices.enumerated()), id: \.offset) { notice in
-            Text(verbatim: notice.element).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: notice.element).font(font).foregroundStyle(.secondary)
         }
     }
 
@@ -1130,7 +1161,7 @@ struct DesktopAIAssistantPane: View {
                             .frame(width: 24, height: 24)
                             .background(sourceTint(item.kind).opacity(0.10), in: .rect(cornerRadius: 5))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title).lineLimit(1).truncationMode(.middle)
+                            Text(item.title).font(Typography.detail).lineLimit(1).truncationMode(.middle)
                             Text([item.id, item.kind == .status ? snapshot.status.title : item.kind.title,
                                   item.truncated ? studioText("已截取") : nil].compactMap { $0 }.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(.secondary)

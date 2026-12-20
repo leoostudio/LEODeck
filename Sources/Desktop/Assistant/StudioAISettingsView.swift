@@ -90,6 +90,7 @@ struct StudioAISettingsView: View {
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var betaPreferences: DesktopBetaPreferences
 
+    @Environment(\.colorScheme) private var scheme
     @State private var mode = AIConnectionMode.agentCLI
     @State private var address = ""
     @State private var model = ""
@@ -108,7 +109,6 @@ struct StudioAISettingsView: View {
     @State private var keyConfirmation: KeyConfirmation?
     // Keep only configuration references for failed cleanup, never key material.
     @AppStorage("aiPendingCredentialCleanup") private var pendingCleanup = Data()
-    @AppStorage(AIEvidenceText.customKeysDefaultsKey) private var customKeys = ""
     @State private var executable = ""
     @State private var arguments = ""
     @State private var modelPath = ""
@@ -143,23 +143,42 @@ struct StudioAISettingsView: View {
     @State private var testedCluster: String?
     @AppStorage("aiVerifiedConnections.v1") private var verificationData = Data()
     @State private var retainPrevious = false
-    @State private var confirmClearReports = false
     private var saved: AIModelConfiguration? { workbench.preferences.aiModel }
+    private var savedAPIs: [AIModelConfiguration] {
+        var profiles = workbench.preferences.aiChoices.compactMap { choice -> AIModelConfiguration? in
+            if case .api(let api) = choice { return api }
+            return nil
+        }
+        if case .api(let profile) = effective, profile.credentialID != nil, !profiles.contains(profile) {
+            profiles.append(profile)
+        }
+        return profiles
+    }
     private var draftProfile: AIModelConfiguration? {
-        if let apiProfile, workbench.preferences.aiAlternateModels?.contains(apiProfile) == true { return apiProfile }
-        return saved
+        guard let apiProfile else { return saved }
+        // A removed profile must not silently use another account on the same endpoint.
+        return savedAPIs.contains(apiProfile) ? apiProfile : nil
     }
     private var cluster: DesktopConnection? { workbench.activeContext.flatMap(workbench.connection(for:)) }
     private var clusterKey: String? { cluster.map { AIPrivacyPolicy.key($0) } }
     private var effective: AIProviderConfiguration? { workbench.preferences.aiProvider(for: cluster) }
     private var hasOverride: Bool { clusterKey.flatMap { workbench.preferences.aiClusterProviders?[$0] } != nil }
     private var sharedCredentialIDs: Set<UUID> {
-        var result = Set<UUID>()
-        for provider in (workbench.preferences.aiClusterOverrides ?? [:]).values {
-            if case .api(let item) = provider, let id = item.credentialID { result.insert(id) }
-            if case .agentCLI(let agent) = provider, let id = agent.options.service?.credentialID { result.insert(id) }
-        }
-        return result
+        // A cluster can pin a saved profile by ID or keep an independent snapshot.
+        let preferences = workbench.preferences
+        let assigned = Set((preferences.aiClusterProviders ?? [:]).values)
+        let retained = preferences.aiChoices.filter { assigned.contains($0.selectionID) }
+            + (preferences.aiClusterOverrides ?? [:]).values
+        return Set(retained.compactMap { provider in
+            switch provider {
+            case .api(let item): item.credentialID
+            case .agentCLI(let agent): agent.options.service?.credentialID
+            case .cli: nil
+            }
+        })
+    }
+    private var mustRetainSavedAPI: Bool {
+        draftProfile != saved || saved?.credentialID.map { sharedCredentialIDs.contains($0) } == true
     }
     private var receipts: [String: Date] {
         (try? JSONDecoder().decode([String: Date].self, from: verificationData)) ?? [:]
@@ -172,7 +191,10 @@ struct StudioAISettingsView: View {
         guard let identity = try? AIConnectionIdentity(provider) else { return }
         verificationData = identity.record(in: verificationData, at: connectionTest.finishedAt ?? Date())
     }
-    private var removableKey: SavedAPIKeyRemoval? { SavedAPIKeyRemoval(saved: saved, address: address) }
+    private var removableKey: SavedAPIKeyRemoval? {
+        guard draftProfile == saved else { return nil }
+        return SavedAPIKeyRemoval(saved: saved, address: address)
+    }
     private var canReuseKey: Bool { SavedAPIKeyRemoval(saved: draftProfile, address: address) != nil }
     private var isEnabled: Bool { betaPreferences.enabled.contains(.aiAssistant) }
     private var apiPreset: AIAPIPreset? { AIAPIPreset.matching(address) }
@@ -188,46 +210,77 @@ struct StudioAISettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            StudioAIConnectionSummary(cluster: cluster?.context.name, override: hasOverride, enabled: isEnabled,
-                                      effective: effective, verified: verifiedAt)
-                .padding(.horizontal, 12).padding(.vertical, 7)
-            Divider()
+            settingsHeader
+                .padding(.horizontal, 20)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             settingsForm.frame(maxHeight: .infinity)
-            Divider()
+            Divider().padding(.horizontal, 20)
             connectionFooter
+                .padding(.horizontal, 20)
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
         }
     }
 
-    private var settingsForm: some View {
-        Form {
-            Section(studioText("Beta 功能")) {
-                Toggle(studioText("AI 助手"), isOn: Binding(get: { isEnabled }, set: {
+    private var settingsHeader: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text(StudioSettingsSection.aiAssistant.title)
+                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text("Beta")
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(.quaternary, in: .rect(cornerRadius: 5))
+                Spacer()
+                Toggle(isOn: Binding(get: { isEnabled }, set: {
                     betaPreferences.setEnabled($0, for: .aiAssistant)
-                }))
+                })) {
+                    Text(studioText(isEnabled ? "已启用" : "已关闭"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .toggleStyle(.switch)
+                .accessibilityLabel(studioText("AI 助手"))
                 .accessibilityIdentifier("aiSettingsEnabled")
             }
-            Section {
-                if let current = workbench.preferences.aiProvider, hasOverride {
-                    LabeledContent(studioText("全局默认"), value: current.connectionSummary)
-                }
-                if let cluster, hasOverride {
-                    Button(studioText("跟随默认设置")) {
-                        if !workbench.selectAIProvider("", for: cluster) {
-                            report(AIModelError.saveFailed.localizedDescription, failed: true)
+            StudioAIConnectionSummary(cluster: cluster?.context.name, override: hasOverride, enabled: isEnabled,
+                                      effective: effective, verified: verifiedAt)
+            if hasOverride {
+                HStack {
+                    if let current = workbench.preferences.aiProvider {
+                        AIProviderLabel(title: studioText("全局默认") + " · " + current.shortTitle, brand: current.brand,
+                                        fallback: current.mode == .cli ? "terminal" : "network")
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(current.connectionSummary)
+                    }
+                    Spacer(minLength: 4)
+                    if let cluster {
+                        Button(studioText("跟随默认设置")) {
+                            if !workbench.selectAIProvider("", for: cluster) {
+                                report(AIModelError.saveFailed.localizedDescription, failed: true)
+                            }
                         }
+                        .buttonStyle(.link).fixedSize()
+                        .disabled(connectionTest.busy)
                     }
                 }
-                Picker(studioText("接入方式"), selection: $mode) {
-                    ForEach(AIConnectionMode.allCases) { choice in
-                        Text(choice.title).tag(choice)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("aiConnectionMode")
+                .font(.callout)
             }
+            Picker(studioText("接入方式"), selection: $mode) {
+                ForEach(AIConnectionMode.allCases) { choice in
+                    Text(choice.title).tag(choice)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.large)
             .disabled(connectionTest.busy)
+            .accessibilityIdentifier("aiConnectionMode")
+        }
+    }
+
+    private var settingsForm: some View {
+        Form {
             Group {
                 switch mode {
                 case .agentCLI: agentFields
@@ -239,21 +292,14 @@ struct StudioAISettingsView: View {
             if mode == .api, removableKey != nil || !unusedCredentials.isEmpty {
                 keyActions
             }
-            StudioAIInspectionSettings(assistantEnabled: isEnabled, offline: workbench.preferences.aiLocalCLI)
-            StudioConversationStorage()
-            Section(studioText("证据脱敏")) {
-                TextField(studioText("额外遮盖的字段"), text: $customKeys, prompt: Text("customer_id, employee_code"))
-                    .accessibilityIdentifier("aiCustomSensitiveKeys")
-                Text(studioText("只填写字段名，用逗号或空格分隔。请勿在此输入密钥或其他敏感值。可在诊断的「证据」中设置集群隐私选项。"))
-                    .font(.caption).foregroundStyle(.secondary)
-                Button(studioText("清除本机全部诊断记录…"), role: .destructive) { confirmClearReports = true }
-                    .confirmationDialog(studioText("删除所有集群手动保存的诊断记录？"), isPresented: $confirmClearReports) {
-                        Button(studioText("删除记录"), role: .destructive) { AILocalReport.clearAll() }
-                        Button(studioText("取消"), role: .cancel) {}
-                    }
+            Section {
+                StudioAIInspectionSettings(assistantEnabled: isEnabled, offline: workbench.preferences.aiLocalCLI)
+                StudioConversationStorage()
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .contentMargins(.vertical, 0, for: .scrollContent)
         .alert(item: $keyConfirmation) { confirmation in
             switch confirmation {
             case .remove(let target):
@@ -279,6 +325,7 @@ struct StudioAISettingsView: View {
                 #endif
             }
             mode = workbench.preferences.aiConnectionMode ?? (saved == nil ? .agentCLI : .api)
+            apiProfile = saved
             address = saved?.endpoint.absoluteString ?? ""
             model = saved?.model ?? ""
             apiWire = saved?.wire ?? .chat
@@ -352,7 +399,10 @@ struct StudioAISettingsView: View {
             chooseService(custom: true)
             if mode == .agentCLI { showCodexSettings = true }
         }, api: openDetectedAPI))
-        .onChange(of: mode) { invalidateTest() }
+        .onChange(of: mode) {
+            invalidateTest()
+            if mode == .agentCLI, selectedAgent?.tool == .codex { refreshCodex() }
+        }
         .onChange(of: clusterKey) { invalidateTest() }
         .onChange(of: connectionTest.state) {
             if connectionTest.state == .verified, let current = try? currentDraft(),
@@ -368,11 +418,15 @@ struct StudioAISettingsView: View {
 
     private var keyActions: some View {
         Section {
-            if let target = removableKey, draftProfile == saved {
-                Button(studioText("移除 \(target.host) 的本地密钥…"), role: .destructive) {
-                    keyConfirmation = .remove(target)
+            if let target = removableKey {
+                if sharedCredentialIDs.contains(target.id) {
+                    Text(studioText("此密钥仍由集群使用，请先更换集群接入。")).foregroundStyle(.secondary)
+                } else {
+                    Button(studioText("移除 \(target.host) 的本地密钥…"), role: .destructive) {
+                        keyConfirmation = .remove(target)
+                    }
+                    .accessibilityIdentifier("aiRemoveSavedKey")
                 }
-                .accessibilityIdentifier("aiRemoveSavedKey")
             }
             ForEach(unusedCredentials, id: \.credentialID) { item in
                 VStack(alignment: .leading, spacing: 5) {
@@ -386,45 +440,46 @@ struct StudioAISettingsView: View {
         }.disabled(connectionTest.busy)
     }
 
-    private var apiFields: some View {
-        Section(studioText("模型 API")) {
-            if let alternatives = workbench.preferences.aiAlternateModels, !alternatives.isEmpty {
-                Menu(studioText("切换已保存的 API")) {
-                    ForEach(alternatives, id: \.credentialID) { profile in
-                        Button(profile.endpoint.absoluteString + " · " + profile.model) {
-                            guard workbench.preferences.aiAlternateModels?.contains(profile) == true else {
-                                report(AIModelError.saveFailed.localizedDescription, failed: true)
-                                return
-                            }
-                            invalidateTest()
-                            apiProfile = profile
-                            address = profile.endpoint.absoluteString
-                            model = profile.model
-                            apiWire = profile.wire
-                            apiStreaming = profile.streaming
-                            key = ""
-                            retainPrevious = false
-                            report(studioText("已修改，待验证。"))
-                        }
-                    }
-                }
-                .accessibilityIdentifier("aiSavedAPIs")
+    @ViewBuilder private var apiFields: some View {
+        Section {
+            StudioAIProviderPicker(selection: apiPreset, profiles: savedAPIs, choose: apply, load: loadAPIProfile)
+        }
+        Section {
+            TextField(studioText("模型名称"), text: setting($model))
+                .accessibilityIdentifier("aiModel")
+            TextField(studioText("API 请求地址"), text: Binding(get: { address }, set: { value in
+                guard value.trimmed != address.trimmed else { address = value; return }
+                resetAPICredentials()
+                apiStreaming = false
+                address = value
+                invalidateTest()
+            }), prompt: Text("https://ai.example.com/v1/chat/completions"))
+                .accessibilityIdentifier("aiEndpoint")
+            SecureField("API Key", text: setting($key), prompt: Text(studioText(canReuseKey ? "已保存，可输入新密钥替换" : "输入 API Key")))
+                .accessibilityIdentifier("aiAPIKey")
+            StudioTerminalKeyImport(address: address, hint: variableHint, key: setting($key)).id(address)
+            if saved?.credentialID != nil && !key.trimmed.isEmpty {
+                let required = mustRetainSavedAPI
+                Toggle(studioText("保留原 API 配置和密钥，另存为新配置"), isOn: required ? .constant(true) : $retainPrevious)
+                    .disabled(required)
+                    .accessibilityIdentifier("aiRetainAPI")
             }
-            LabeledContent(studioText("服务预设")) {
-                Menu {
-                    ForEach(AIAPIPreset.allCases) { preset in
-                        Button(preset.title) { apply(preset) }
-                    }
-                    Divider()
-                    Button(studioText("自定义")) { address = ""; model = ""; apiWire = .chat; apiStreaming = false; key = ""; retainPrevious = false; invalidateTest() }
-                } label: {
-                    Label(apiPreset?.title ?? studioText("自定义"), systemImage: "slider.horizontal.3")
-                }
-                .accessibilityIdentifier("aiAPIPreset")
-            }
+            apiAdvancedFields
+            Text(studioText("填写完整的 HTTP 或 HTTPS 请求地址。保存后密钥将存入钥匙串。"))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var apiAdvancedFields: some View {
+        let supportsStreaming = address.trimmed.lowercased().hasPrefix("https://")
+        let streamState = apiStreaming ? studioText("流式开启") : studioText("流式关闭")
+        return DisclosureGroup {
             Picker(studioText("接口协议"), selection: Binding(get: { apiWire }, set: { wire in
                 if wire != apiWire {
-                    if AIServiceProtocol.infer(address) != nil { address = wire.suggestedEndpoint(address) }
+                    if AIServiceProtocol.infer(address) != nil {
+                        address = wire.suggestedEndpoint(address)
+                        resetAPICredentials()
+                    }
                     apiWire = wire
                     apiStreaming = false
                     key = ""
@@ -433,17 +488,7 @@ struct StudioAISettingsView: View {
             })) {
                 ForEach(AIServiceProtocol.allCases, id: \.self) { Text(verbatim: $0.title).tag($0) }
             }.accessibilityIdentifier("aiServiceProtocol")
-            TextField(studioText("API 请求地址"), text: Binding(get: { address }, set: { value in
-                if value.trimmed != address.trimmed { key = ""; retainPrevious = false; apiStreaming = false }
-                address = value
-                invalidateTest()
-            }), prompt: Text("https://ai.example.com/v1/chat/completions"))
-                .accessibilityIdentifier("aiEndpoint")
-            TextField(studioText("模型名称"), text: setting($model))
-                .accessibilityIdentifier("aiModel")
-            SecureField("API Key", text: setting($key), prompt: Text(studioText(canReuseKey ? "已保存，可输入新密钥替换" : "输入 API Key")))
-                .accessibilityIdentifier("aiAPIKey")
-            if address.trimmed.lowercased().hasPrefix("https://") {
+            if supportsStreaming {
                 Toggle(studioText("接收流式响应（SSE）"), isOn: Binding(get: { apiStreaming }, set: { apiStreaming = $0; invalidateTest() }))
                     .accessibilityIdentifier("aiAPIStreaming")
                 if apiStreaming {
@@ -451,22 +496,47 @@ struct StudioAISettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            StudioTerminalKeyImport(address: address, hint: variableHint, key: setting($key)).id(address)
-            if saved?.credentialID != nil && !key.trimmed.isEmpty {
-                Toggle(studioText("保留原 API 配置和密钥，另存为新配置"), isOn: $retainPrevious)
-                    .accessibilityIdentifier("aiRetainAPI")
+        } label: {
+            HStack {
+                Text(studioText("高级设置"))
+                Spacer(minLength: 8)
+                Text(verbatim: supportsStreaming ? apiWire.title + " · " + streamState : apiWire.title)
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text(studioText("填写完整的 HTTP 或 HTTPS 请求地址。保存后密钥将存入钥匙串。"))
-                .font(.caption).foregroundStyle(.secondary)
         }
+        .accessibilityIdentifier("aiAPIAdvanced")
     }
 
-    private func apply(_ preset: AIAPIPreset) {
-        if address.trimmed != preset.endpoint { key = ""; retainPrevious = false }
+    private func resetAPICredentials() {
+        key = ""
+        retainPrevious = false
+        variableHint = nil
+        apiProfile = nil
+    }
+
+    private func loadAPIProfile(_ profile: AIModelConfiguration) {
+        guard savedAPIs.contains(profile) else {
+            report(AIModelError.saveFailed.localizedDescription, failed: true)
+            return
+        }
+        guard profile != apiProfile || profile.endpoint.absoluteString != address.trimmed else { return }
+        invalidateTest()
+        resetAPICredentials()
+        apiProfile = profile
+        address = profile.endpoint.absoluteString
+        model = profile.model
+        apiWire = profile.wire
+        apiStreaming = profile.streaming
+    }
+
+    private func apply(_ preset: AIAPIPreset?) {
+        // Re-selecting a highlighted tile should leave an edited or verified draft intact.
+        guard preset != apiPreset else { return }
+        resetAPICredentials()
         apiWire = .chat
         apiStreaming = false
-        address = preset.endpoint
-        model = preset.model
+        address = preset?.endpoint ?? ""
+        model = preset?.model ?? ""
         invalidateTest()
     }
 
@@ -478,7 +548,7 @@ struct StudioAISettingsView: View {
     private var agentTestLabel: String {
         if connectionTest.state == .failed(.save, .agentSave) { return studioText("重试保存") }
         if isEnabled && draftIsEffective && effective == workbench.preferences.aiProvider { return studioText("重新测试") }
-        return studioText("测试并启用")
+        return studioText("测试并设为全局默认")
     }
 
     private var savedServices: [AIAgentCLIConfiguration] {
@@ -490,12 +560,12 @@ struct StudioAISettingsView: View {
 
     private func openServiceAPI(_ endpoint: String, _ name: String, _ wire: AIServiceProtocol, _ variable: String?) {
         invalidateTest()
+        resetAPICredentials()
         address = wire.suggestedEndpoint(endpoint)
         model = name
         apiWire = wire
         apiStreaming = false
         variableHint = variable
-        key = ""
         serviceKey = ""
         retainPrevious = true
         mode = .api
@@ -508,7 +578,7 @@ struct StudioAISettingsView: View {
     }
 
     private func refreshCodex() {
-        guard codexOptions.follow != nil, !connectionTest.busy, !codexLocal.busy, !codexNetwork.busy,
+        guard mode == .agentCLI, codexOptions.follow != nil, !connectionTest.busy, !codexLocal.busy, !codexNetwork.busy,
               serviceKey.isEmpty else { return }
         do {
             let updated = try codexOptions.refreshed(FileManager.default.homeDirectoryForCurrentUser)
@@ -565,18 +635,21 @@ struct StudioAISettingsView: View {
 
     @ViewBuilder private var serviceMenu: some View {
         Menu {
-            Button(studioText("跟随 Codex 配置")) { followCodex() }
-            Button(studioText("OpenAI 官方服务")) { chooseService(custom: false) }
-            Button(studioText("配置自定义 Codex 服务")) {
+            Button { followCodex() } label: {
+                AIProviderLabel(title: studioText("跟随 Codex 配置"), brand: .codex)
+            }
+            Button { chooseService(custom: false) } label: {
+                AIProviderLabel(title: studioText("OpenAI 官方服务"), brand: .openAI)
+            }
+            Button(studioText("配置自定义 Codex 服务"), systemImage: "slider.horizontal.3") {
                 chooseService(custom: true)
                 if mode == .agentCLI { showCodexSettings = true }
             }
-            Button(studioText("转到模型 API 配置"), action: openDetectedAPI)
+            Button(studioText("转到模型 API 配置"), systemImage: "network", action: openDetectedAPI)
             if !savedServices.isEmpty {
                 Divider()
                 ForEach(savedServices, id: \.options.service?.identity) { saved in
-                    Button(AIProviderConfiguration.agentCLI(saved).selectionLabel + " · " +
-                           String((saved.options.service?.identity?.uuidString ?? "OpenAI").prefix(6))) {
+                    Button {
                         guard let cli = AIAgentCLIInstallation(tool: .codex, path: saved.path), cli.canConnect else {
                             report(AIModelError.agentCLIChanged.localizedDescription, failed: true)
                             return
@@ -588,12 +661,20 @@ struct StudioAISettingsView: View {
                         codexOptions = saved.options
                         terminalBase = saved.options.follow?.terminalBase
                         refreshCodex()
+                    } label: {
+                        AIProviderLabel(title: AIProviderConfiguration.agentCLI(saved).selectionLabel + " · " +
+                                        String((saved.options.service?.identity?.uuidString ?? "OpenAI").prefix(6)),
+                                        brand: saved.options.service == nil ? .openAI : nil, fallback: "network")
                     }
                 }
             }
         } label: {
-            Text(studioText("模型服务") + " · " + (codexOptions.service?.origin ?? "OpenAI"))
-        }.accessibilityIdentifier("codexServicePicker")
+            AIProviderLabel(title: codexOptions.service?.origin ?? "OpenAI",
+                            brand: codexOptions.service == nil ? .openAI : nil, fallback: "network")
+                .lineLimit(1).truncationMode(.middle)
+        }
+        .help(codexOptions.service?.origin ?? "OpenAI")
+        .accessibilityIdentifier("codexServicePicker")
     }
 
     private func testAgent(only: Bool) {
@@ -705,58 +786,82 @@ struct StudioAISettingsView: View {
     }
 
     private var connectionFooter: some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(studioText("草稿")).font(.caption).foregroundStyle(.secondary)
-                    Label(footerTitle, systemImage: mode == .api ? "network" : "terminal")
-                        .lineLimit(1).truncationMode(.middle)
-                    if let version = connectionTest.version { Text(verbatim: version).foregroundStyle(.secondary) }
-                    if !connectionTest.busy && connectionTest.elapsed > 0 {
-                        Text(studioText("\(connectionTest.elapsed) 秒")).foregroundStyle(.secondary)
-                    }
-                }.font(.callout.weight(.medium))
-                if (mode == .agentCLI && selectedAgent?.tool == .codex && codexOptions.service?.address.hasPrefix("http://") == true)
-                    || (mode == .api && address.trimmed.lowercased().hasPrefix("http://")) {
-                    StudioHTTPWarning()
-                }
-                connectionStatus
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("aiSettingsStatus")
-                    #if DESKTOP_GUI_REGRESSION
-                    .background { DesktopGUIRegression.agentStatusProbe(connectionTest.state) }
-                    #endif
+        let info = footerInfo.frame(maxWidth: .infinity, alignment: .leading)
+        let buttons = footerButtons
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                info
+                buttons.fixedSize()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if connectionTest.busy {
-                Button(studioText("停止测试")) { connectionTest.cancel() }
-                    .accessibilityIdentifier("aiStopAgentTest")
-                    #if DESKTOP_GUI_REGRESSION
-                    .background { DesktopGUIRegression.probe(.agentCancel, action: connectionTest.cancel) }
-                    #endif
-            } else {
-                connectionActions
+            VStack(alignment: .trailing, spacing: 6) {
+                info
+                buttons
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
         .accessibilityIdentifier(mode == .agentCLI ? "aiAgentFooter" : "aiDraftFooter")
     }
 
+    @ViewBuilder private var footerButtons: some View {
+        if connectionTest.busy {
+            Button(studioText("停止测试")) { connectionTest.cancel() }
+                .accessibilityIdentifier("aiStopAgentTest")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.agentCancel, action: connectionTest.cancel) }
+                #endif
+        } else {
+            connectionActions
+        }
+    }
+
+    private var footerInfo: some View {
+        let brand: AIProviderBrand? = switch mode {
+        case .api: apiPreset?.brand
+        case .agentCLI: selectedAgent?.tool.brand
+        case .cli: nil
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                AIProviderMark(brand: brand, fallback: mode == .api ? "network" : "terminal", size: 17)
+                Text(verbatim: footerTitle).font(.callout.weight(.semibold))
+                    .truncationMode(.middle).help(footerTitle)
+                if connectionTest.state == .idle, status == nil, mode != .agentCLI || selectedAgent != nil, !draftIsEffective {
+                    Text(studioText("草稿") + " · " + studioText("待验证"))
+                        .foregroundStyle(.secondary).fixedSize()
+                }
+                if let version = connectionTest.version { Text(verbatim: version).foregroundStyle(.secondary) }
+                if !connectionTest.busy && connectionTest.elapsed > 0 {
+                    Text(studioText("\(connectionTest.elapsed) 秒")).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            if (mode == .agentCLI && selectedAgent?.tool == .codex && codexOptions.service?.address.hasPrefix("http://") == true)
+                || (mode == .api && address.trimmed.lowercased().hasPrefix("http://")) {
+                StudioHTTPWarning()
+            }
+            connectionStatus
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("aiSettingsStatus")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.agentStatusProbe(connectionTest.state) }
+                #endif
+        }
+        .font(.caption)
+    }
+
     @ViewBuilder private var connectionStatus: some View {
+        let palette = WorkbenchPalette(scheme: scheme)
         if let status {
             Label(status, systemImage: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
-                .foregroundStyle(failed ? Color.orange : Color.green)
+                .foregroundStyle(failed ? palette.warning : palette.positive)
         } else {
             switch connectionTest.state {
             case .idle:
                 if mode == .agentCLI && selectedAgent == nil {
                     Text(studioText("请选择可用的 CLI。")).foregroundStyle(.secondary)
                 } else {
-                    Text((draftIsEffective ? "" : studioText("已修改，待验证。") + " ") +
-                         studioText("仅测试使用模拟数据，不切换接入。测试并启用会更新全局默认。"))
-                        .foregroundStyle(.secondary)
+                    Text(mode == .cli ? studioText("仅测试不会切换接入。") : studioText("测试使用模拟数据，可能消耗额度。"))
+                        .foregroundStyle(palette.muted)
                 }
             case .running(let stage):
                 HStack(spacing: 7) {
@@ -770,7 +875,7 @@ struct StudioAISettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     let failure = issue == .codex(.rejected) ? studioText("模型服务拒绝认证") : stage.failureTitle
                     Label(mode == .cli && stage == .response ? studioText("离线推理失败") : failure,
-                          systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                          systemImage: "exclamationmark.circle").foregroundStyle(palette.warning)
                     if mode == .agentCLI && selectedAgent?.tool == .codex {
                         let authentication = stage == .login || issue == .codex(.rejected) || issue == .codex(.refresh)
                         let action = authentication ? studioText("检查认证来源") : studioText("查看脱敏详情")
@@ -789,10 +894,10 @@ struct StudioAISettingsView: View {
             case .verified:
                 Label(canApply ? studioText("完整测试通过，尚未切换接入。") : studioText("配置已变化，请重新测试。"),
                       systemImage: canApply ? "checkmark.circle.fill" : "exclamationmark.circle")
-                    .foregroundStyle(canApply ? Color.green : Color.orange)
+                    .foregroundStyle(canApply ? palette.positive : palette.warning)
             case .enabled:
                 Label(appliedToCluster ? studioText("已应用到当前集群，全局默认未变。") : studioText("已保存并设为默认接入。"),
-                      systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                      systemImage: "checkmark.circle.fill").foregroundStyle(palette.positive)
             case .cancelled:
                 Text(studioText("测试已取消，原设置保持不变。")).foregroundStyle(.secondary)
             }
@@ -800,30 +905,42 @@ struct StudioAISettingsView: View {
     }
 
     private var agentFields: some View {
-        Section(studioText("已安装的 AI CLI")) {
+        let groups = Dictionary(grouping: agentInstallations, by: \.canConnect)
+        let available = groups[true] ?? []
+        let others = groups[false] ?? []
+        return Section(studioText("已安装的 AI CLI")) {
             if scanning {
                 ProgressView(studioText("正在检测 CLI…")).controlSize(.small)
-            } else if agentInstallations.isEmpty {
+            } else if available.isEmpty && others.isEmpty {
                 Text(studioText("未找到支持识别的 AI CLI。可手动选择 Codex 或 Claude Code。"))
                     .foregroundStyle(.secondary)
             }
-            ForEach(agentInstallations.filter(\.canConnect)) { installation in
-                Button {
-                    selectedAgent = installation
-                    status = nil
-                } label: {
-                    agentRow(installation)
+            if !available.isEmpty {
+                LazyVGrid(columns: [GridItem(available.count == 1 ? .flexible() : .adaptive(minimum: 224), spacing: 8)],
+                          spacing: 8) {
+                    ForEach(available) { installation in
+                        agentCard(installation)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selectedAgent?.id == installation.id ? .isSelected : [])
-                .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+                .padding(.vertical, 2)
             }
-            let others = agentInstallations.filter { !$0.canConnect }
             if !others.isEmpty {
                 DisclosureGroup(studioText("其他安装（\(others.count)）")) {
                     ForEach(others) { installation in
-                        agentRow(installation)
-                            .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+                        HStack(spacing: 9) {
+                            installationLabel(installation)
+                            Spacer(minLength: 0)
+                            if !installation.tool.supportsDiagnosis, let preset = installation.tool.relatedAPI {
+                                Button(studioText("使用 \(preset.title) API")) { apply(preset); mode = .api }
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("aiDiscoveredPreset." + installation.tool.rawValue)
+                            } else {
+                                Text(studioText(installation.tool.supportsDiagnosis ? "需要原生版本" : "仅检测到安装"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                        .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
                     }
                 }
             }
@@ -831,130 +948,164 @@ struct StudioAISettingsView: View {
                 Label(AIModelError.agentCLIChanged.localizedDescription, systemImage: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
             }
-            HStack {
-                Button(studioText("重新检测")) { invalidateTest(); scanRevision += 1 }
+            HStack(spacing: 8) {
+                Button(studioText("重新检测"), systemImage: "arrow.clockwise") { invalidateTest(); scanRevision += 1 }
                     .disabled(scanning)
                     .accessibilityIdentifier("aiRescanCLI")
+                Spacer(minLength: 4)
                 Menu(studioText("手动选择 CLI…")) {
                     ForEach(AIAgentCLI.allCases.filter(\.supportsDiagnosis)) { tool in
-                        Button(tool.title) { manualTool = tool; choosingAgent = true }
+                        Button { manualTool = tool; choosingAgent = true } label: {
+                            AIProviderLabel(title: tool.title, brand: tool.brand)
+                        }
                     }
                 }
                 .fixedSize()
-                Spacer()
             }
-            if selectedAgent?.tool == .codex || selectedAgent == nil || !agentInstallations.contains(where: { $0.tool == .codex && $0.canConnect }) {
-                Button(studioText("Codex 环境与排障")) { showCodexSettings = true }
+            .controlSize(.small)
+            if selectedAgent?.tool == .codex {
+                codexServiceFields
+            }
+            if selectedAgent?.tool == .codex || selectedAgent == nil || !available.contains(where: { $0.tool == .codex }) {
+                Button(studioText("Codex 环境与排障"), systemImage: "wrench.and.screwdriver") { showCodexSettings = true }
                     .accessibilityIdentifier("aiCodexSettings")
             }
-            if selectedAgent?.tool == .codex {
-                serviceMenu
-                if let follow = codexOptions.follow {
-                    Text(studioText("跟随 Codex 配置") + " · " + follow.source.title)
-                        .font(.caption).foregroundStyle(.secondary)
-                    if follow.source == .pending && serviceKey.isEmpty {
-                        Button(studioText("核对地址并授权")) { showCodexSettings = true }
-                    }
-                }
-                if let service = codexOptions.service {
-                    Text(verbatim: service.origin + " · " + codexOptions.model).font(.caption).textSelection(.enabled)
+            agentNotes
+        }
+    }
+
+    private var codexServiceFields: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            LabeledContent(studioText("模型服务")) { serviceMenu }
+            if let follow = codexOptions.follow {
+                Text(studioText("跟随 Codex 配置") + " · " + follow.source.title)
+                    .font(.caption).foregroundStyle(.secondary)
+                if follow.source == .pending && serviceKey.isEmpty {
+                    Button(studioText("核对地址并授权")) { showCodexSettings = true }
                 }
             }
-            if selectedAgent?.tool != .codex || codexOptions.service == nil {
-                Text(studioText("复用 CLI 登录。日常诊断只发送你确认的请求内容。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if selectedAgent?.tool == .claude {
-                Text(studioText("请使用原生 Claude Code。若登录过期，请在终端打开 claude，使用 /login 后再试。"))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else if selectedAgent?.tool == .codex {
-                Text(codexOptions.service == nil ? studioText("使用官方服务和现有登录。测试发送模拟数据，可能占用模型额度。") :
-                     studioText("测试会向上方选定的自定义服务发送模拟数据，可能消耗额度。"))
-                    .font(.caption).foregroundStyle(.secondary)
+            if let service = codexOptions.service {
+                Text(verbatim: service.origin + " · " + codexOptions.model)
+                    .font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func agentRow(_ installation: AIAgentCLIInstallation) -> some View {
-        let selected = selectedAgent?.id == installation.id
-        let active = isEnabled && selected && draftIsEffective
-        return HStack(spacing: 9) {
-            Image(systemName: "terminal").frame(width: 21, height: 21)
-                .padding(6)
-                .background(installation.tool.brand.tint.opacity(0.13), in: .rect(cornerRadius: 7))
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(installation.tool.title).fontWeight(.medium)
-                    if installation.tool == .codex {
-                        if installation.origin != "CLI" {
-                            Text(verbatim: installation.origin).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if verifiedInstallations.contains(installation.executable) {
-                            Image(systemName: "checkmark.shield").foregroundStyle(.green)
-                                .help(studioText("已验证官方签名"))
-                        }
-                    }
-                }
-                Text(verbatim: installation.executable.lastPathComponent).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
+    private var agentNotes: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if selectedAgent?.tool != .codex || codexOptions.service == nil {
+                Text(studioText("复用 CLI 登录。日常诊断只发送你确认的请求内容。"))
             }
-            Spacer(minLength: 6)
-            if active {
-                Text(studioText("当前使用")).font(.caption).foregroundStyle(installation.tool.brand.tint)
-            } else if !installation.canConnect {
-                if !installation.tool.supportsDiagnosis, let preset = installation.tool.relatedAPI {
-                    Button(studioText("使用 \(preset.title) API")) { apply(preset); mode = .api }
-                        .controlSize(.small)
-                        .accessibilityIdentifier("aiDiscoveredPreset." + installation.tool.rawValue)
-                } else {
-                    Text(studioText(installation.tool.supportsDiagnosis ? "需要原生版本" : "仅检测到安装"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if installation.canConnect {
-                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selected ? installation.tool.brand.tint : .secondary)
-                    .accessibilityHidden(true)
+            if selectedAgent?.tool == .claude {
+                Text(studioText("请使用原生 Claude Code。若登录过期，请在终端打开 claude，使用 /login 后再试。"))
+            } else if selectedAgent?.tool == .codex {
+                Text(codexOptions.service == nil ? studioText("使用官方服务和现有登录。测试发送模拟数据，可能占用模型额度。") :
+                     studioText("测试会向上方选定的自定义服务发送模拟数据，可能消耗额度。"))
             }
         }
-        .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .help(installation.origin + " · " + installation.executable.lastPathComponent)
+        .font(.caption).foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func agentCard(_ installation: AIAgentCLIInstallation) -> some View {
+        let selected = selectedAgent?.id == installation.id
+        return Button {
+            selectedAgent = installation
+            status = nil
+        } label: {
+            installationLabel(installation, active: isEnabled && selected && draftIsEffective)
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .padding(.vertical, 10).padding(.leading, 12).padding(.trailing, 28)
+                .aiProviderTile(selected: selected)
+                .overlay(alignment: .trailing) {
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 14)).foregroundStyle(Color.accentColor)
+                            .padding(7).accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("aiDiscoveredCLI." + installation.tool.rawValue)
+    }
+
+    private func installationLabel(_ installation: AIAgentCLIInstallation, active: Bool = false) -> some View {
+        let binary = installation.executable.lastPathComponent
+        let detail = installation.origin == "CLI" ? binary : installation.origin + " · " + binary
+        return HStack(spacing: 10) {
+            AIProviderMark(brand: installation.tool.brand, size: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(installation.tool.title).fontWeight(.medium)
+                    if installation.tool == .codex && verifiedInstallations.contains(installation.executable) {
+                        Image(systemName: "checkmark.shield").foregroundStyle(.green)
+                            .accessibilityLabel(studioText("已验证官方签名"))
+                            .help(studioText("已验证官方签名"))
+                    }
+                }
+                HStack(spacing: 5) {
+                    if active {
+                        Text(studioText("当前使用")).foregroundStyle(WorkbenchPalette(scheme: scheme).positive).fixedSize()
+                    }
+                    Text(verbatim: detail).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .font(.caption)
+            }
+        }
+        .help(installation.origin + " · " + installation.executable.path)
     }
 
     private var cliFields: some View {
         Section(studioText("离线 CLI")) {
-            HStack {
-                TextField(studioText("CLI 可执行文件"), text: setting($executable))
-                    .accessibilityIdentifier("aiCLIExecutable")
-                Button(studioText("选择可执行文件…")) { choosingExecutable = true }
-                    .fileImporter(isPresented: $choosingExecutable, allowedContentTypes: [.item]) { result in
-                        if case .success(let url) = result { setting($executable).wrappedValue = url.path }
-                    }
-            }
-            HStack {
-                TextField(studioText("GGUF 模型文件（可选）"), text: setting($modelPath))
-                    .accessibilityIdentifier("aiCLIModel")
-                Button(studioText("选择模型文件…")) { choosingModel = true }
-                    .fileImporter(isPresented: $choosingModel, allowedContentTypes: [UTType(filenameExtension: "gguf") ?? .data]) { result in
-                        if case .success(let url) = result { setting($modelPath).wrappedValue = url.path }
-                    }
-            }
-            LabeledContent(studioText("CLI 参数（每行一个）")) {
+            cliFileField(studioText("CLI 可执行文件"), path: setting($executable), identifier: "aiCLIExecutable",
+                         choose: studioText("选择可执行文件…"), presented: $choosingExecutable, type: .item)
+            cliFileField(studioText("GGUF 模型文件（可选）"), path: setting($modelPath), identifier: "aiCLIModel",
+                         choose: studioText("选择模型文件…"), presented: $choosingModel, type: UTType(filenameExtension: "gguf") ?? .data)
+            DisclosureGroup {
                 TextEditor(text: setting($arguments))
                     .font(.system(.callout, design: .monospaced))
                     .frame(minHeight: 72)
                     .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
+                    .accessibilityLabel(studioText("CLI 参数（每行一个）"))
                     .accessibilityIdentifier("aiCLIArguments")
+                Text(studioText("每行一个参数，无需引号。可用 {model} 或 --model={model} 传入模型路径。CLI 需从标准输入读取请求并输出诊断 JSON。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } label: {
+                HStack {
+                    Text(studioText("CLI 参数（每行一个）"))
+                    Spacer()
+                    Text(parameters.count, format: .number).foregroundStyle(.secondary)
+                }
             }
             if !modelPath.trimmed.isEmpty && !AILocalCLIConfiguration.referencesModel(parameters, modelPath: modelPath.trimmed) {
                 Label(studioText("已选择模型，但参数中没有路径。需要传入路径时，请添加 {model} 或 --model={model}。"),
                       systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
             }
-            Text(studioText("每行一个参数，无需引号。可用 {model} 或 --model={model} 传入模型路径。CLI 需从标准输入读取请求并输出诊断 JSON。"))
-                .font(.caption).foregroundStyle(.secondary)
-            Text(studioText("CLI 在离线隔离环境中运行，只能读取指定模型和运行所需文件。"))
-                .font(.caption).foregroundStyle(.secondary)
+            Label(studioText("CLI 在离线隔离环境中运行，只能读取指定模型和运行所需文件。"), systemImage: "lock.shield")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func cliFileField(_ title: String, path: Binding<String>, identifier: String, choose: String,
+                              presented: Binding<Bool>, type: UTType) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                Button(choose, systemImage: "folder") { presented.wrappedValue = true }
+                    .controlSize(.small)
+                    .fileImporter(isPresented: presented, allowedContentTypes: [type]) { result in
+                        if case .success(let url) = result { path.wrappedValue = url.path }
+                    }
+            }
+            TextField(title, text: path)
+                .labelsHidden().textFieldStyle(.roundedBorder)
+                .font(.system(.callout, design: .monospaced))
+                .help(path.wrappedValue.isEmpty ? title : path.wrappedValue)
+                .accessibilityIdentifier(identifier)
         }
     }
 
@@ -990,6 +1141,7 @@ struct StudioAISettingsView: View {
             report(studioText("配置已变化，请重新测试。"), failed: true)
             return
         }
+        status = nil
         do {
             switch mode {
             case .agentCLI:
@@ -1002,8 +1154,7 @@ struct StudioAISettingsView: View {
                 return
             case .api:
                 let draft = try apiDraft()
-                let shared = saved?.credentialID.map { sharedCredentialIDs.contains($0) } == true
-                let keep = toCluster || draftProfile != saved || (draft.key != nil && (retainPrevious || shared))
+                let keep = toCluster || mustRetainSavedAPI || (draft.key != nil && retainPrevious)
                 let replacing = draft.key == nil ? draftProfile : (keep ? nil : saved)
                 if approved == nil, let target = APIKeyReplacement(saved: replacing, destination: draft.configuration) {
                     keyConfirmation = .replace(target)
@@ -1013,8 +1164,8 @@ struct StudioAISettingsView: View {
                     store: AIModelCredentials.store, persist: { persist(.api($0), toCluster: toCluster, retainAPI: keep) }, remove: AIModelCredentials.remove) {
                     rememberUnused(unusedCredentials + [cleanup.unused])
                     if cleanup.savedNewConfiguration {
-                        self.key = ""
-                        retainPrevious = false
+                        resetAPICredentials()
+                        apiProfile = saved
                         betaPreferences.setEnabled(true, for: .aiAssistant)
                         invalidateTest()
                         report(studioText("新配置已保存，旧密钥未能移除。"), failed: true)
@@ -1027,9 +1178,9 @@ struct StudioAISettingsView: View {
                 guard try persist(.cli(cliDraft()), toCluster: toCluster) else { throw AIModelError.saveFailed }
             }
             if mode == .api {
-                self.key = ""
-                apiProfile = nil
-                retainPrevious = false
+                resetAPICredentials()
+                if toCluster, case .api(let applied) = effective { apiProfile = applied }
+                else { apiProfile = saved }
             }
             betaPreferences.setEnabled(true, for: .aiAssistant)
             invalidateTest()
@@ -1074,6 +1225,7 @@ struct StudioAISettingsView: View {
             try target.confirm(saved: saved, address: address, persist: {
                 workbench.saveAIProvider(.api($0), activate: false)
             }, remove: AIModelCredentials.remove)
+            apiProfile = nil
             invalidateTest()
             report(studioText("API Key 已移除。"))
         } catch {
@@ -1146,7 +1298,7 @@ private struct StudioAIInspectionSettings: View {
     }
 
     var body: some View {
-        Section(studioText("自动巡检与主动分析")) {
+        DisclosureGroup {
             Toggle(studioText("启用自动巡检"), isOn: Binding(get: { enabled }, set: { value in
                 enabled = value
                 if !value { approved = "" }
@@ -1175,6 +1327,12 @@ private struct StudioAIInspectionSettings: View {
                     Button(studioText("撤销旧配置的自动分析授权")) { approved = "" }
                 }
             }
+        } label: {
+            LabeledContent(studioText("自动巡检")) {
+                Text(enabled && !assistantEnabled ? studioText("已暂停") : studioText(enabled ? "已启用" : "已关闭"))
+                    .foregroundStyle(.secondary)
+            }
         }
+        .accessibilityIdentifier("aiInspectionSettings")
     }
 }

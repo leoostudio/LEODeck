@@ -276,7 +276,7 @@ extension DesktopAIAssistantPane {
             .background(DesktopGUIRegression.probe(.aiMemory, message: String(columns), action: toggleContextPanel))
             #endif
             if let configuration, let draft {
-                previewButton(configuration, preview: draft, compact: true)
+                previewButton(configuration, preview: draft, presentation: .composer)
             }
         }
         .buttonStyle(.borderless).font(Typography.detail).lineLimit(1)
@@ -360,20 +360,31 @@ extension DesktopAIAssistantPane {
         #endif
     }
 
-    func previewButton(_ configuration: AIProviderConfiguration, preview: AIRequestPreview, compact: Bool = false) -> some View {
+    enum PreviewPresentation { case composer, attachments, evidence }
+
+    func previewButton(_ configuration: AIProviderConfiguration, preview: AIRequestPreview, presentation: PreviewPresentation) -> some View {
         let budget = String(format: "%.1f / %d KiB", Double(preview.byteCount) / 1024, AIModelLimits.request / 1024)
+        let tint = preview.fits ? palette.reference : palette.critical
         return Button {
             showingAttachments = false
             request = .init(configuration: configuration, preview: preview, historical: assistant.historicalMode, confirmation: false)
         } label: {
-            if compact {
+            switch presentation {
+            case .composer:
                 Image(systemName: "eye").frame(width: 24, height: 24)
-            } else {
+            case .attachments:
                 Label(studioText("预览完整请求"), systemImage: "eye")
                     .lineLimit(1).monospacedDigit()
+            case .evidence:
+                Label(studioText("预览完整请求"), systemImage: "eye")
+                    .font(Typography.chatTitle)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 26)
+                    .background(tint.opacity(0.11), in: .rect(cornerRadius: 6))
+                    .contentShape(Rectangle())
             }
         }
-        .foregroundStyle(preview.fits ? palette.reference : palette.critical)
+        .foregroundStyle(tint)
         .buttonStyle(.borderless)
         .fixedSize()
         .help(studioText("预览完整请求") + " · " + budget)
@@ -636,7 +647,7 @@ extension DesktopAIAssistantPane {
                     assistant.page = .evidence
                 } label: { Label(studioText("证据与隐私"), systemImage: "lock.shield") }
                 .buttonStyle(.link)
-                attachmentOptions
+                attachmentOptions(onEvidencePage: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -645,7 +656,7 @@ extension DesktopAIAssistantPane {
         .frame(idealHeight: 235, maxHeight: 320)
     }
 
-    @ViewBuilder func attachment(_ kind: AIEvidence.Kind) -> some View {
+    @ViewBuilder func attachment(_ kind: AIEvidence.Kind, onEvidencePage: Bool) -> some View {
         let active = !assistant.excluded.contains(kind)
         let evidence = active ? preview?.input.evidence ?? assistant.evidence : assistant.snapshot?.evidence ?? []
         let items = evidence.filter { $0.kind == kind }
@@ -658,17 +669,31 @@ extension DesktopAIAssistantPane {
                     let label = kind == .event ? kind.title : items.map(\.title).joined(separator: " · ")
                     Text(label).lineLimit(2).help(label)
                 }
+                .font(onEvidencePage ? Typography.detail : nil)
                 .toggleStyle(.checkbox)
                 .disabled(assistant.phase != .idle)
                 .accessibilityIdentifier("aiIncludeEvidence.\(kind.rawValue)")
                 Spacer(minLength: 0)
                 if kind == .event { Text(studioText("\(items.count) 条")).foregroundStyle(.secondary) }
-                Menu(studioText("预览")) {
+                let choices = {
                     ForEach(items) { item in
                         Button("\(item.id) · \(item.title)") {
                             showingAttachments = false
                             citation = .init(source: item, unavailable: false, log: item.kind == .log ? assistant.log : nil)
                         }
+                    }
+                }
+                Group {
+                    if onEvidencePage {
+                        Menu(content: choices) {
+                            HStack(spacing: 6) {
+                                Text(studioText("预览"))
+                                Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
+                            }
+                        }
+                        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(EvidenceActionStyle())
+                    } else {
+                        Menu(studioText("预览"), content: choices)
                     }
                 }
                 .fixedSize()

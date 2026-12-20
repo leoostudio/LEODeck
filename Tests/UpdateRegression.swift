@@ -45,6 +45,9 @@ extension MaintenanceSmoke {
         let optedIn = try await StudioReleaseCheck.check(currentVersion: "0.2.0", includesPrereleases: true, session: session)
         check(optedIn == .update(version: "0.10.0", page: releasePage, prerelease: true),
               "the prerelease channel selects the newest eligible release")
+        check(optedIn.notificationID != nil && newer.notificationID == "0.10.0"
+              && optedIn.notificationID != newer.notificationID && same.notificationID == nil,
+              "seeing a preview does not suppress the same version's stable release notification")
         let alreadyInstalled = try await StudioReleaseCheck.check(currentVersion: "0.10.0", includesPrereleases: true, session: session)
         check(alreadyInstalled == .upToDate, "an installed prerelease does not report itself as an update")
         let fixtureToken = "test-oauth-token"
