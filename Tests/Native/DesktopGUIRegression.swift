@@ -1,5 +1,6 @@
 #if DESKTOP_GUI_REGRESSION
 import AppKit
+import CryptoKit
 import SwiftUI
 
 @MainActor
@@ -8,15 +9,19 @@ enum DesktopGUIRegression {
         case groupUsage(Int?), stopGroupUsage(UUID)
         case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
         case groupShortfall(UUID), panelShortfall(UUID), groupElapsed(UUID)
-        case finderDuplicates, compactBack
+        case finderDuplicates, compactBack, relationBack, inspectorLoaded
         case podMetric, nodeMetric, dashboardChart, commandSearch, monitoringSettings, monitoringPages
         case dashboardRow(Int), dashboardActions, dashboardMute, dashboardEvents, dashboardLogs
         case dashboardRecovery, dashboardUnavailable, dashboardDetails
         case trendIncident, trendGroupFirst, incidentDetail
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
-        case agentStart, agentResult, agentCancel, draftTest, draftSave
-        case aiComposer, aiEvidence, aiOverview, aiConversation, aiCheck(String)
+        case aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiFocus
+        case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
+        case aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale
+        case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
+        case aiConversationLists, aiRestoreConversation, aiRestoredAnswer
+        case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiOpenEvidence, aiNextStep, aiSuggestion, aiSidebarFocus, aiConsoleExpand, aiPreview
         case crashEntry, crashPane, crashRead, crashRollback, crashTimeline, aiCitation(UUID, String), aiCitationDetail
         case crashCause(String), crashFacts, crashMissing
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
@@ -41,6 +46,33 @@ enum DesktopGUIRegression {
     private static var observations: [Element: Observation] = [:]
     private static var actions: [Element: () -> Void] = [:]
 
+    private static func captureFixture(_ window: NSWindow, _ name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"], !directory.isEmpty,
+              let view = window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: image)
+        // The content view can be transparent over the window, especially in XRay.
+        // Include its backing color so exported text remains legible in any viewer.
+        if let context = NSGraphicsContext(bitmapImageRep: image)?.cgContext {
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                context.setBlendMode(.destinationOver)
+                context.setFillColor(window.backgroundColor.cgColor)
+                context.fill(CGRect(x: 0, y: 0, width: image.pixelsWide, height: image.pixelsHigh))
+            }
+        }
+        let file = StudioLanguage.preference.rawValue + "-" + name + ".png"
+        try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent(file))
+    }
+
+    nonisolated static func testArchive() -> AIConversationArchive {
+        let env = ProcessInfo.processInfo.environment
+        let key = env["LEODECK_TEST_ARCHIVE_KEY"].map { SymmetricKey(data: Data($0.utf8)) } ?? SymmetricKey(size: .bits256)
+        guard let path = env["LEODECK_DESKTOP_GUI_FIXTURE"], let physical = AILocalCLIConfiguration.physicalPath(path)
+        else { preconditionFailure("Missing desktop fixture directory") }
+        let folder = URL(fileURLWithPath: physical, isDirectory: true).appendingPathComponent("test-archive")
+        return AIConversationArchive(folder: folder, suite: nil,
+            keys: .init(read: { key }, create: { _ in }, remove: {}))
+    }
+
     static func makeDelegate() -> LEOStudioDelegate {
         guard let path = ProcessInfo.processInfo.environment["LEODECK_DESKTOP_GUI_FIXTURE"] else {
             fail("Run scripts/test-desktop-ui.command to prepare an isolated fixture.")
@@ -48,6 +80,9 @@ enum DesktopGUIRegression {
         let directory = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("custom-resources").path) else {
             fail("The isolated fixture must include custom resources.")
+        }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_ARCHIVE_PHASE"] != "resume" {
+            UserDefaults.standard.removeObject(forKey: AIConversationArchive.daysKey)
         }
         UserDefaults.standard.set(false, forKey: "automaticallyCheckForUpdates")
         UserDefaults.standard.set(true, forKey: "desktop.sidebarLabels")
@@ -72,21 +107,75 @@ enum DesktopGUIRegression {
         .accessibilityHidden(true)
     }
 
+    // Report content changes independently of the collapsed form's layout.
+    static func recordReport(_ text: String, dismiss: @escaping () -> Void) {
+        // Check every transition, including the interval before the new environment read completes.
+        if text.contains("Route: direct") && text.contains("Proxy configured: true") {
+            fail("A direct route showed a proxy from an earlier settings draft.")
+        }
+        observations[.agentReport] = Observation(state: nil, differences: nil, message: text, frame: .zero)
+        actions[.agentReport] = dismiss
+    }
+
+    private static func complete() {
+        print("COMPLETE Desktop UI \(StudioLanguage.preference.rawValue)")
+        NSApp.terminate(nil)
+    }
+
+    private static func focus(_ window: NSWindow, before step: String) async throws {
+        window.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { NSApp.activate() }
+        let recheck = ContinuousClock.now + .seconds(1)
+        var requestedAgain = false
+        var wasReady = false
+        do {
+            try await wait("active window before " + step) {
+                let visible = window.isVisible && window.occlusionState.contains(.visible)
+                let ready = visible && NSApp.isActive && window.isKeyWindow
+                defer { wasReady = ready }
+                // LaunchServices can complete activation after the first key-window request.
+                // Reassert focus once for an unobscured test window, never over a sheet.
+                if !ready, visible, !requestedAgain, ContinuousClock.now >= recheck,
+                   window.attachedSheet == nil, NSApp.modalWindow == nil {
+                    requestedAgain = true
+                    if !NSApp.isActive { NSApp.activate() }
+                    window.makeKey()
+                }
+                return ready && wasReady
+            }
+        } catch {
+            throw DesktopReadError("Focus timeout before \(step) (active=\(NSApp.isActive), key=\(window.isKeyWindow), visible=\(window.isVisible), sheet=\(window.attachedSheet != nil), occluded=\(!window.occlusionState.contains(.visible))).")
+        }
+    }
+
     static func run(_ controller: DesktopWindowController?, model: WorkbenchModel) async {
         do {
             guard let controller, let window = controller.window else {
                 throw DesktopReadError("The app did not open a workbench window.")
             }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_LAYOUT_ONLY"] == "1" {
+                try await verifyAILayout(window, controller.workspace, model)
+                complete()
+                return
+            }
+            // Let the launch window finish becoming key before opening a second settings window.
+            try await focus(window, before: "workbench startup")
+            if let phase = ProcessInfo.processInfo.environment["LEODECK_TEST_ARCHIVE_PHASE"], phase != "normal" {
+                try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
+                try await verifyArchiveRelaunch(window: window, workspace: controller.workspace, phase: phase)
+                complete()
+                return
+            }
             if ProcessInfo.processInfo.environment["LEODECK_TEST_GROUP_LOGS_ONLY"] == "1" {
                 try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
                 try await verifyGroupLogs(window: window, workspace: controller.workspace, fixture: model.files.directory)
-                NSApp.terminate(nil)
+                complete()
                 return
             }
             if ProcessInfo.processInfo.environment["LEODECK_TEST_HEALTH_ONLY"] == "1" {
                 try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
                 try await verifyMenuHealth(model)
-                NSApp.terminate(nil)
+                complete()
                 return
             }
             for tool in [AIAgentCLI.codex, .claude] {
@@ -104,7 +193,7 @@ enum DesktopGUIRegression {
                 }
                 try await verifyDiagnosis(window: window, workspace: workspace, model: model, row: row, connection: connection)
                 try await verifyCrashLoop(window: window, workspace: workspace, connection: connection, model: model)
-                NSApp.terminate(nil)
+                complete()
                 return
             }
             try await verifyEditorSafeguards()
@@ -113,7 +202,7 @@ enum DesktopGUIRegression {
             try await verifySnapshotSelection(workspace: controller.workspace, model: model)
             try await verifyClusterEdits(window: window, workspace: controller.workspace, fixture: model.files.directory)
             try await verifyMenuHealth(model)
-            NSApp.terminate(nil)
+            complete()
         } catch {
             fail(error.localizedDescription)
         }
@@ -825,6 +914,7 @@ enum DesktopGUIRegression {
     }
 
     static var agentFixture: AIAgentCLIClient?
+    static var followDraft: AICodexEnvironment?
     static var apiFixture: (any AIModelClient)?
 
     static func agentStatusProbe(_ state: AIConnectionTest.State) -> some View {
@@ -855,19 +945,23 @@ enum DesktopGUIRegression {
                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.contentView = host
-        panel.orderFront(nil)
         defer {
             panel.close()
             agentFixture = nil
-            for key in [Element.agentStart, .agentResult, .agentCancel] {
+            followDraft = nil
+            for key in [Element.aiOnlyTest, .aiApplyDefault, .aiEffectiveProvider, .agentStart, .agentResult, .agentCancel, .agentHelp, .agentReport, .agentLocalCheck, .agentFullCheck, .codexService, .codexCustomFields, .httpWarning] {
                 observations[key] = nil
                 actions[key] = nil
             }
         }
+        try await focus(panel, before: "CLI settings")
         func begin(_ mode: String) async throws {
             try await wait("selected native CLI") { observations[.agentStart]?.message == path }
+            guard let start = actions[.agentStart] else { throw DesktopReadError("Missing CLI test action") }
             try Data(mode.utf8).write(to: auth)
-            actions[.agentStart]?()
+            // A valid retest can finish with the same status as the previous activation.
+            observations[.agentResult] = nil
+            start()
         }
         try await begin("slow")
         try await wait("waiting on the model") {
@@ -880,6 +974,18 @@ enum DesktopGUIRegression {
         try await wait("invalid citation") { observations[.agentResult]?.message == "failed-diagnosis" }
         try checkControls([.agentStart, .agentResult], in: panel)
         try require(model.preferences.aiProvider == nil, "A failed test changed the provider")
+        try Data("valid".utf8).write(to: auth)
+        try await wait("CLI test only available") { actions[.aiOnlyTest] != nil }
+        try checkControls([.aiOnlyTest, .agentStart], in: panel)
+        actions[.aiOnlyTest]?()
+        try await wait("CLI test without enabling") {
+            observations[.agentResult]?.message == "verified" && actions[.aiApplyDefault] != nil
+        }
+        try require(model.preferences.aiProvider == nil, "Test only must keep the effective service unchanged")
+        try checkControls([.aiApplyDefault, .aiOnlyTest, .agentResult], in: panel)
+        actions[.aiApplyDefault]?()
+        try await wait("apply verified CLI") { model.preferences.aiProvider == .agentCLI(config) && observations[.agentResult]?.message == "enabled" }
+        print("PASS native CLI test-only followed by explicit activation")
         try await begin("valid")
         try await wait("test and enable") { observations[.agentResult]?.message == "enabled" }
         try require(model.preferences.aiProvider == .agentCLI(config), "A successful test did not select the fixture")
@@ -887,6 +993,150 @@ enum DesktopGUIRegression {
         try await wait("login feedback") { observations[.agentResult]?.message == "failed-login" }
         try checkControls([.agentStart, .agentResult], in: panel)
         try require(model.preferences.aiProvider == .agentCLI(config), "A failed retest replaced the last saved provider")
+        if tool == .codex {
+            try await wait("Codex troubleshooting action") { actions[.agentHelp] != nil }
+            actions[.agentHelp]?()
+            try await wait("Codex report sheet") { observations[.agentReport]?.message?.contains("CDX-301") == true }
+            let report = observations[.agentReport]?.message ?? ""
+            try require(!report.contains(home.path) && !report.contains(path) && !report.contains("expired"),
+                        "Report leaked a path or raw credential")
+            actions[.agentReport]?()
+            try await wait("return from troubleshooting") { panel.attachedSheet == nil && panel.isKeyWindow }
+            for key in [Element.agentReport, .agentLocalCheck, .agentFullCheck, .codexService] {
+                observations[key] = nil
+                actions[key] = nil
+            }
+            try require(model.preferences.aiProvider == .agentCLI(config), "Viewing a failure modified the active CLI")
+            try await begin("rejected")
+            try await wait("model authentication feedback") { observations[.agentResult]?.message == "failed-response" }
+            try checkControls([.agentStart, .agentHelp, .agentResult], in: panel)
+            actions[.agentHelp]?()
+            try await wait("model rejection in troubleshooting") {
+                observations[.agentReport]?.message?.contains("Full: failed response CDX-302") == true && actions[.agentLocalCheck] != nil
+            }
+            try Data("valid".utf8).write(to: auth)
+            actions[.agentLocalCheck]?()
+            try await wait("local check preserves model rejection") {
+                let text = observations[.agentReport]?.message ?? ""
+                return text.contains("Local: passed") && text.contains("Full: failed response CDX-302") &&
+                    !text.contains("private-marker") && observations[.agentResult]?.message == "failed-response"
+            }
+            guard let sheet = panel.attachedSheet else { throw DesktopReadError("Missing Codex sheet") }
+            try checkControls([.agentFullCheck, .agentLocalCheck], in: sheet)
+            let localButton = try bounds(of: .agentLocalCheck)
+            let retryButton = try bounds(of: .agentFullCheck)
+            try require(localButton.maxY + 28 < retryButton.minY, "Check buttons overlap the pinned actions")
+            actions[.agentFullCheck]?()
+            try await wait("retry full check in sheet") { observations[.agentReport]?.message?.contains("Full: enabled") == true }
+            try await wait("official Codex selected") {
+                observations[.codexService]?.message == "official" && actions[.codexService] != nil
+                    && observations[.agentReport]?.message?.contains("Full: enabled") == true
+            }
+            try checkControls([.codexService], in: sheet)
+            for index in 1...3 {
+                observations[.codexCustomFields] = nil
+                observations[.agentReport] = nil
+                actions[.codexService]?()
+                do {
+                    try await wait("custom provider draft without an inherited credential") {
+                        let report = observations[.agentReport]?.message ?? ""
+                        return observations[.codexCustomFields]?.message == "empty" && observations[.codexService]?.message == "custom" &&
+                            ["Service: custom", "Store: service key", "Full: not run", "Local: not run",
+                             "Network: not run"].allSatisfy { report.contains($0) }
+                    }
+                } catch {
+                    let report = observations[.agentReport]?.message ?? ""
+                    let empty = observations[.codexCustomFields]?.message == "empty"
+                    let custom = observations[.codexService]?.message == "custom"
+                    let reset = report.contains("Full: not run")
+                    let updated = report.contains("Service: custom")
+                    throw DesktopReadError("Service switch \(index) failed. Custom menu \(custom), address mounted \(observations[.codexCustomFields] != nil), empty key \(empty), report updated \(updated), previous test reset \(reset)")
+                }
+                try checkControls([.codexService, .codexCustomFields], in: sheet)
+                if index < 3 {
+                    actions[.codexService]?()
+                    try await wait("return to official before repeating service switch") {
+                        observations[.codexService]?.message == "official" &&
+                            observations[.agentReport]?.message?.contains("Service: OpenAI") == true
+                    }
+                }
+            }
+            let folder = auth.deletingLastPathComponent()
+            try Data("""
+            model = "ui-model"
+            model_provider = "test"
+            [model_providers.test]
+            base_url = "http://127.0.0.1:19898/v1"
+            experimental_bearer_token = "ui-secret-marker"
+            """.utf8).write(to: folder.appendingPathComponent("config.toml"))
+            guard let canonical = AILocalCLIConfiguration.physicalPath(folder.path) else { throw CocoaError(.fileNoSuchFile) }
+            var followed = try AICodexEnvironment(home: canonical).following(home)
+            followed.route = .custom
+            followed.proxy = "http://proxy.invalid:18765"
+            followDraft = followed
+            actions[.codexCustomFields]?()
+            try await wait("custom route with redacted proxy") {
+                let report = observations[.agentReport]?.message ?? ""
+                return report.contains("Route: custom") && report.contains("Proxy configured: true") &&
+                    !report.contains("proxy.invalid") && !report.contains("18765")
+            }
+            followed.route = .direct
+            followed.proxy = ""
+            followDraft = followed
+            actions[.codexCustomFields]?()
+            try await wait("HTTP follow warning and live source") {
+                let report = observations[.agentReport]?.message ?? ""
+                return report.contains("Source: providerToken") && report.contains("HTTP: true") &&
+                    report.contains("Route: direct") && report.contains("Proxy configured: false") &&
+                    !report.contains("ui-secret-marker") && !report.contains("19898") &&
+                    observations[.httpWarning]?.message == "CDX-323"
+            }
+            try checkControls([.httpWarning], in: sheet)
+            print("PASS HTTP follow warning, credential source and sanitized report")
+            print("PASS custom proxy to direct route without stale configuration during refresh")
+            try require(model.preferences.aiProvider == .agentCLI(config), "Draft changed the active provider")
+            actions[.codexService]?()
+            try await wait("return to official Codex") {
+                observations[.codexService]?.message == "official" &&
+                    observations[.agentReport]?.message?.contains("Service: OpenAI") == true
+            }
+            print("PASS official/custom service selection, empty secret and active configuration retention")
+            actions[.agentReport]?()
+            try await wait("return from full test") { panel.attachedSheet == nil }
+            panel.close()
+
+            let settings = StudioSettingsWindowController(model: model, updates: StudioUpdateController(), betaPreferences: beta,
+                                                          chooseFile: { _ in }, chooseKubeconfigFiles: { _ in }, editQuickActions: {})
+            guard let window = settings.window else { throw DesktopReadError("Missing settings window") }
+            defer { window.close() }
+            observations[.agentStart] = nil
+            observations[.agentHelp] = nil
+            settings.navigation.request(.section(.aiAssistant))
+            window.setContentSize(NSSize(width: 640, height: 470))
+            try await focus(window, before: "minimum settings window")
+            try await begin("rejected")
+            // Restoring an autosaved window frame can animate across the first test result.
+            // Measure once all three controls have settled, without relaxing the bounds check.
+            var previous: [CGRect] = []
+            var stable = 0
+            try await wait("settled minimum settings window") {
+                let frames = [Element.agentStart, .agentHelp, .agentResult].compactMap { observations[$0]?.frame }
+                guard frames.count == 3, observations[.agentResult]?.message == "failed-response" else { return false }
+                stable = frames == previous ? stable + 1 : 0
+                previous = frames
+                return stable >= 4
+            }
+            try checkControls([.agentStart, .agentHelp, .agentResult], in: window)
+            try captureFixture(window, "settings")
+            // SwiftUI global frames start at the top of the full-size content view (including
+            // title bar). AppKit's contentLayoutRect starts at the bottom of the window.
+            for key in [Element.aiOnlyTest, .aiApplyDefault, .aiEffectiveProvider, .agentStart, .agentHelp, .agentResult] {
+                var control = try bounds(of: key)
+                control.origin.y = window.frame.height - control.maxY
+                try require(window.contentLayoutRect.contains(control), "Clipped settings control \(key): \(control)")
+            }
+            print("PASS Codex full/local state separation, safe report, in-sheet retry and minimum settings window")
+        }
         print("PASS narrow \(tool.title) settings, pinned progress, cancellation, citation error, retry and retained configuration")
     }
 
@@ -923,13 +1173,14 @@ enum DesktopGUIRegression {
             panel.close()
             defaults.removePersistentDomain(forName: domain)
             apiFixture = nil
-            for key in [Element.draftTest, .draftSave, .agentResult, .agentCancel] {
+            for key in [Element.aiEnableDraft, .draftTest, .draftSave, .agentResult, .agentCancel] {
                 observations[key] = nil
                 actions[key] = nil
             }
         }
         try await wait("draft buttons") { observations[.draftTest]?.message == mode.rawValue && actions[.draftSave] != nil }
-        try checkControls([.draftTest, .draftSave], in: panel)
+        try await wait("test and enable option") { observations[.aiEnableDraft] != nil }
+        try checkControls([.draftTest, .draftSave, .aiEnableDraft], in: panel)
         if mode == .api {
             actions[.draftTest]?()
             try await wait("API denied") { observations[.agentResult]?.message == "failed-response" }
@@ -949,6 +1200,13 @@ enum DesktopGUIRegression {
 
     static func didFocusPodResources(_ resource: DesktopResourceReference) {
         focusedResources = resource
+    }
+
+    private struct SlowCheck: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            try await Task.sleep(for: .milliseconds(1250))
+            return try await SuggestedCheck().complete(messages)
+        }
     }
 
     private struct SuggestedCheck: AIModelClient {
@@ -981,31 +1239,555 @@ enum DesktopGUIRegression {
         }
         try require(assistant.scope?.pod == row.reference && assistant.turns.isEmpty && assistant.phase == .idle,
                     "Opening the diagnosis collected the wrong resource or sent a request")
+        for (width, expected) in [(719, 1), (720, 2), (1079, 2), (1080, 3)] {
+            try require(DesktopAIAssistantPane.columnCount(width: CGFloat(width)) == expected,
+                        "Unexpected column layout at \(width) pt")
+        }
         let composer = try bounds(of: .aiComposer)
         try require(composer.minX >= 0 && composer.maxX <= window.frame.width + 1 && composer.height > 15,
                     "The AI composer is clipped in the narrow window.")
-        assistant.page = .evidence
-        try await wait("AI evidence options") { observations[.aiEvidence] != nil }
+        try require(assistant.page == .conversation, "Resource diagnosis must open on the chat with a summary")
+        try captureFixture(window, "resource-summary")
+        assistant.question = ""
+        try await wait("AI suggestion ready") { observations[.aiSuggestion]?.frame.isEmpty == false }
+        try clickButton(.aiSuggestion, in: window)
+        try await wait("fill without sending") { assistant.question == assistant.current.suggestedQuestions.first }
+        try require(assistant.phase == .idle && assistant.timeline.attempts.isEmpty, "Selecting a suggestion submitted a request")
+        try await focus(window, before: "AI evidence navigation")
+        try await wait("evidence button") { observations[.aiOpenEvidence]?.frame.isEmpty == false }
+        try clickButton(.aiOpenEvidence, in: window)
+        try await wait("AI evidence options") { assistant.page == .evidence && observations[.aiEvidence] != nil }
+        try captureFixture(window, "evidence")
         assistant.question = "fixture api_key=hidden-value"
         let preview = assistant.preview(for: .api(api))
         try require(preview?.canSend == true && preview?.messages.last?.content.contains("hidden-value") == false,
                     "The AI request preview is not redacted")
-        assistant.page = .conversation
-        try await wait("AI conversation") { observations[.aiConversation] != nil }
+        observations[.aiConversation] = nil
+        try clickButton(.aiReturnToChat, in: window)
+        try await wait("AI conversation") { assistant.page == .conversation && observations[.aiConversation] != nil }
         try require(assistant.turns.isEmpty && assistant.question.contains("fixture"), "Tab switch lost the draft")
         focusedResources = nil
-        assistant.send(configuration: .api(api), client: SuggestedCheck())
+        observations[.aiWaitingCard] = nil
+        assistant.send(configuration: .api(api), client: SlowCheck())
+        try require(assistant.question.isEmpty && assistant.pending?.preview.input.question.contains("hidden-value") == false,
+                    "Pending request must be masked and release the editor immediately")
+        assistant.question = "next draft during preflight"
+        try await wait("visible waiting animation") {
+            assistant.pending?.stage == .waiting && observations[.aiWaitingCard]?.frame.isEmpty == false
+        }
         try await wait("native AI resource check") { actions[.aiCheck("resources")] != nil }
+        try require(assistant.question == "next draft during preflight", "Reply erased an in-progress draft")
+        print("PASS native AI waiting card, frozen input and drafting during a delayed request")
+        try await verifyConversationControls(window: window, assistant: assistant)
         try require(actions[.aiCheck("delete")] == nil && workspace.dialogs.resourceMutation == nil, "Unrecognized AI action")
         actions[.aiCheck("resources")]?()
         try await wait("targeted Pod resource disclosure") { focusedResources == row.reference }
         try require(workspace.foundInspection?.focusPodResources == false, "Resource focus was not consumed")
         workspace.dismissFoundResource()
         print("PASS native AI check opens the intended Pod resources and ignores unknown actions")
+        guard let turn = assistant.turns.last else { throw DesktopReadError("Missing fixture answer") }
+        let key = AIVerificationLedger.Key(turnID: turn.id, kind: .nextStep, index: 0)
+        let control = Element.aiVerification(key.kind.rawValue, key.index)
+        try await wait("typed verification action") { observations[control]?.message == turn.id.uuidString }
+        focusedResources = nil
+        actions[control]?()
+        try await wait("read-only verification visit") {
+            focusedResources == row.reference && assistant.current.verification.records[key]?.check == .resources
+        }
+        try require(assistant.current.verification.records[key]?.summary.contains(studioText("重启次数")) == true,
+                    "Read-only verification did not return an inline resource summary")
+        try require(assistant.current.verification.records[key]?.verdict == nil && assistant.timeline.attempts.count == 1,
+                    "Opening a Pod inferred a verdict or sent a new question")
+        workspace.dismissFoundResource()
+        assistant.question = "interrupted request"
+        assistant.send(configuration: .api(api), client: SlowCheck())
+        guard let interrupted = assistant.pending else { throw DesktopReadError("Missing second pending request") }
+        assistant.question = "preserve this draft"
+        assistant.cancel()
+        try await wait("failed preflight card") { observations[.aiFailure]?.message == interrupted.id.uuidString }
+        try require(assistant.question == "preserve this draft" && assistant.failures.last?.preview.input.question == "interrupted request"
+                    && assistant.timeline.attempts.last?.wasCalled == false, "Cancellation lost a draft or invoked the model")
+        print("PASS native read-only verification, unconfirmed visit and separate cancelled question with next draft")
         print("PASS native AI overview, masked preview, evidence, conversation, retained profiles and cluster selection")
+        try await verifyGlobalAI(window: window, workspace: workspace, provider: .api(api))
     }
 
-    private static func prepareNarrowFixture(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+    private struct GeneralReply: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            #"{"summary":"A Pod runs one or more containers.","evidenceIDs":[],"nextSteps":[]}"#
+        }
+    }
+
+    private static func verifyAIFocus(_ window: NSWindow, _ workspace: DesktopWorkspace,
+                                      _ cluster: AIConversationSession) async throws {
+        let original = window.appearance
+        defer { window.appearance = original }
+        try await wait("sidebar toolbar at top of wide window") {
+            guard let frame = observations[.aiSidebarFocus]?.frame, let pane = observations[.pulseAssistant]?.frame else { return false }
+            return frame.width >= 24 && frame.height >= 24 && pane.contains(frame) && frame.maxY < pane.minY + 60
+        }
+        observations[.aiConsoleExpand] = nil
+        observations[.aiSessions] = nil
+        try clickButton(.aiSidebarFocus, in: window)
+        try await wait("expanded AI assistant") {
+            workspace.panes.sessionPaneExpanded && workspace.isAssistantVisible &&
+            observations[.aiConsoleExpand] != nil && observations[.aiSessions] != nil
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        observations[.aiSessionsPanel] = nil
+        observations[.aiMemory] = nil
+        try clickButton(.aiSessions, in: window)
+        try await wait("docked sessions") { observations[.aiSessionsPanel] != nil && observations[.aiMemory] != nil }
+        observations[.aiMemoryPanel] = nil
+        try clickButton(.aiMemory, in: window)
+        try await wait("docked context") { observations[.aiMemoryPanel] != nil }
+        try require(window.attachedSheet == nil, "Wide assistant unexpectedly opened a modal panel")
+        try captureFixture(window, "focus-light")
+        func shortcut(_ character: String, code: UInt16, flags: NSEvent.ModifierFlags) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                  context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false,
+                  keyCode: code) else { throw DesktopReadError("Cannot send assistant shortcut") }
+            NSApp.postEvent(event, atStart: false)
+        }
+        try shortcut("E", code: 14, flags: [.command, .shift])
+        try await wait("keyboard evidence") { workspace.aiAssistant.page == .evidence }
+        try shortcut("\u{1b}", code: 53, flags: [])
+        try await wait("keyboard evidence return") { workspace.aiAssistant.page == .conversation }
+        try require(cluster.question == "Review cluster health", "Keyboard navigation lost the draft")
+        let sessions = try bounds(of: .aiSessionsPanel)
+        let memory = try bounds(of: .aiMemoryPanel)
+        let composer = try bounds(of: .aiComposer)
+        try require(sessions.maxX <= composer.minX && composer.maxX <= memory.minX,
+                    "An assistant panel overlapped the composer")
+        observations[.pulseAssistant] = nil
+        try clickButton(.aiConsoleExpand, in: window)
+        try await wait("return to AI sidebar") { workspace.showsAssistantSidebar && observations[.pulseAssistant] != nil }
+        try require(workspace.aiAssistant.current === cluster && cluster.question == "Review cluster health",
+                    "Focus mode replaced the draft or changed the conversation")
+        print("PASS native AI focus, three columns, light appearance and sidebar restoration")
+    }
+
+    private static func verifyGlobalAI(window: NSWindow, workspace: DesktopWorkspace,
+                                       provider: AIProviderConfiguration) async throws {
+        guard let controller = window.windowController as? DesktopWindowController else {
+            throw DesktopReadError("Missing AI toolbar controller")
+        }
+        let assistant = workspace.aiAssistant
+        let resource = assistant.current
+        let capture = resource.snapshot?.capturedAt
+        let previousKind = workspace.kind
+        defer { workspace.setKind(previousKind) }
+        workspace.hideAssistant()
+        workspace.openPulse()
+        observations[.aiConversation] = nil
+        try require(workspace.startAIChat(.cluster, question: "Review cluster health"), "Pulse could not prepare the draft")
+        let cluster = assistant.current
+        try await wait("cluster chat on Pulse") {
+            workspace.isShowingPulse && workspace.isAssistantVisible && cluster.phase == .idle &&
+                observations[.aiConversation]?.frame.isEmpty == false
+        }
+        try require(cluster.mode == .cluster && cluster.clusterSummary?.evidence.isEmpty == false &&
+                    !cluster.suggestedQuestions.isEmpty && cluster.timeline.attempts.isEmpty &&
+                    cluster.question == "Review cluster health", "Pulse collected no evidence or auto-sent a draft")
+        try captureFixture(window, "cluster-chat")
+        if let screen = window.screen?.visibleFrame, screen.width >= 1160 {
+            let frame = window.frame
+            let sessions = workspace.panes.sessionsVisible
+            workspace.panes.sessionsVisible = false
+            var wide = screen.insetBy(dx: 8, dy: 8)
+            wide.size.width = min(1440, wide.width)
+            wide.size.height = min(760, wide.height)
+            wide.origin.y = screen.maxY - wide.height - 8
+            observations[.pulseAssistant] = nil
+            window.setFrame(wide, display: true)
+            try await wait("overview assistant dock") {
+                workspace.showsPulseAssistant && !workspace.isConsoleVisible &&
+                    (observations[.pulseAssistant]?.frame.height ?? 0) > 320 &&
+                    (observations[.pulseAssistant]?.frame.width ?? 0) >= 420
+            }
+            try require((observations[.pulseAssistant]?.frame.width ?? 0) <= 480, "Default sidebar width exceeds 480 pt")
+            try captureFixture(window, "overview-assistant")
+            if wide.width >= 1300 && wide.height >= 570 {
+                try await verifyAIFocus(window, workspace, cluster)
+            }
+            try clickButton(.pulseShowAI, in: window)
+            do {
+                try await wait("Pulse AI conversation shortcut") {
+                    guard let panel = observations[.pulseSessions]?.frame else { return false }
+                    return panel.minY >= 0 && panel.maxY < window.frame.height && panel.height > 80
+                }
+            } catch {
+                try captureFixture(window, "overview-shortcut-failure")
+                throw DesktopReadError("Pulse panel \(String(describing: observations[.pulseSessions]?.frame)), button \(try bounds(of: .pulseShowAI))")
+            }
+            try captureFixture(window, "overview-sessions")
+            window.setFrame(frame, display: true)
+            workspace.panes.sessionsVisible = sessions
+            try await wait("overview assistant compact tab") {
+                !workspace.showsPulseAssistant && workspace.isAssistantVisible && workspace.isConsoleVisible
+            }
+            try require(cluster.question == "Review cluster health", "Changing layout lost the draft")
+        }
+        workspace.switchAIChat(.general)
+        let general = assistant.current
+        assistant.question = "What is a Pod?"
+        guard let preview = assistant.preview(for: provider) else { throw DesktopReadError("Missing general preview") }
+        try require(general.mode == .general && preview.canSend && preview.input.evidence.isEmpty &&
+                    preview.input.namespace.isEmpty && preview.input.pod.isEmpty && preview.historyCount == 0,
+                    "General conversation unexpectedly included cluster or resource data")
+        workspace.switchAIChat(.cluster)
+        try require(assistant.current === cluster && assistant.question == "Review cluster health",
+                    "Scope switch lost the cluster draft")
+        workspace.switchAIChat(.general)
+        try require(assistant.current === general && assistant.question == "What is a Pod?",
+                    "Scope switch lost the general draft")
+        try await AIConversationArchive.shared.setRetention(1)
+        assistant.send(configuration: provider, client: GeneralReply())
+        controller.toggleAssistant()
+        try await wait("background general reply") { general.phase == .idle }
+        try require(!workspace.isAssistantVisible && general.turns.count == 1 && general.unread &&
+                    AIConversationSession.visibleByActivity(assistant.sessions).first === general,
+                    "Closing the toolbar panel lost the reply or marked it read")
+        cluster.archived = true
+        workspace.resumeAIConversation(cluster)
+        try require(!workspace.isAssistantVisible && AIConversationSession.visibleByActivity(assistant.sessions).count == 2,
+                    "A hidden conversation was exposed on Pulse")
+        cluster.archived = false
+        workspace.resumeAIConversation(resource)
+        try require(assistant.current === resource && assistant.page == .conversation && workspace.isShowingPulse &&
+                    workspace.isAssistantVisible && resource.snapshot?.capturedAt == capture &&
+                    resource.question == "preserve this draft" && resource.turns.count == 1 && general.unread,
+                    "Pulse failed to resume the exact resource conversation or refreshed its evidence")
+        workspace.showAIConversationCenter()
+        try await wait("native conversation center") {
+            window.attachedSheet?.identifier?.rawValue == "desktopAIConversationCenter" && window.attachedSheet?.isKeyWindow == true
+        }
+        guard let sheet = window.attachedSheet else { throw DesktopReadError("Missing conversation center") }
+        try captureFixture(sheet, "ai-conversation-center")
+        let opened = DesktopWindowController.revealAIConversation(in: workspace, id: general.id, from: workspace) {
+            window.endSheet(sheet)
+        }
+        try require(opened && assistant.current === general && !general.unread && assistant.sessions.count == 3,
+                    "Conversation center failed to open the requested reply")
+        try await wait("conversation center dismissal") { window.attachedSheet == nil && window.isKeyWindow }
+        try await verifyAIWindowHandoff(window: window, origin: workspace)
+        try await verifyArchiveResume(window: window, workspace: workspace, id: general.id)
+        workspace.hideAssistant()
+        assistant.close()
+        controller.toggleAssistant()
+        try require(workspace.isAssistantVisible && assistant.current.mode == .cluster && assistant.turns.isEmpty,
+                    "Toolbar failed to start a fresh cluster chat from Pulse")
+        print("PASS native Pulse resume, draft isolation, background reply, conversation center and global AI toolbar")
+    }
+
+    private struct ClusterReply: AIModelClient {
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            #"{"summary":"The fixture has one node.","evidenceIDs":["S1"],"nextSteps":[]}"#
+        }
+    }
+
+    private static func verifyArchiveRelaunch(window: NSWindow, workspace: DesktopWorkspace, phase: String) async throws {
+        let assistant = workspace.aiAssistant
+        let provider = AIProviderConfiguration.api(try .init(address: "https://example.invalid", model: "fixture"))
+        assistant.providerForScope = { _ in provider }
+        if phase == "save" {
+            try await AIConversationArchive.shared.setRetention(1)
+            try require(workspace.startAIChat(.general, question: "What is a Pod?"), "Missing general chat")
+            assistant.send(configuration: provider, client: GeneralReply())
+            await assistant.current.task?.value
+            try require(assistant.turns.count == 1, "No general answer before restart")
+            try require(workspace.startAIChat(.cluster, question: "How many nodes?"), "Missing cluster chat")
+            await assistant.current.task?.value
+            assistant.send(configuration: provider, client: ClusterReply())
+            await assistant.current.task?.value
+            try require(assistant.turns.count == 1, "No cluster answer before restart")
+            // Quit immediately. The application delegate must drain the last encrypted write.
+            print("PASS answered both chats before quit")
+            return
+        }
+        try require(assistant.archiveEnabled && workspace.startAIChat(.general), "Retention lost after restart")
+        guard let general = try await assistant.archivedSessions(for: .general).first,
+              let cluster = try await assistant.archivedSessions(for: .cluster).first,
+              try await assistant.restoreArchive(cluster.id, for: .cluster) else {
+            throw DesktopReadError("Missing chat after relaunch")
+        }
+        await assistant.current.task?.value
+        try require(assistant.current.restoredEntries.first?.question == "How many nodes?" &&
+                    assistant.current.clusterSummary != nil && assistant.turns.isEmpty, "Cluster restoration after restart")
+        try await verifyArchiveResume(window: window, workspace: workspace, id: general.id)
+        print("PASS restored general and cluster chats in a second app process")
+    }
+
+    private static func verifyArchiveResume(window: NSWindow, workspace: DesktopWorkspace, id: UUID) async throws {
+        let assistant = workspace.aiAssistant
+        workspace.hideAssistant()
+        assistant.close()
+        // The other workbench and the wide dock publish the same probe. Wait for a new
+        // layout in the original window instead of reusing their last coordinates.
+        try await focus(window, before: "archive recovery")
+        observations[.aiSessions] = nil
+        try require(workspace.startAIChat(.general, question: "unsent draft"), "No fresh conversation")
+        let untouched = assistant.current
+        observations[.aiRestoreConversation] = nil
+        observations[.aiRestoredAnswer] = nil
+        observations[.aiConversationLists] = nil
+        try await wait("manage conversations control") {
+            guard let frame = observations[.aiSessions]?.frame else { return false }
+            return !frame.isEmpty && frame.maxX < window.frame.width
+        }
+        try clickButton(.aiSessions, in: window)
+        try await wait("conversation lists") {
+            window.attachedSheet?.isKeyWindow == true && observations[.aiConversationLists]?.frame.isEmpty == false
+        }
+        guard let sheet = window.attachedSheet else { throw DesktopReadError("No conversation manager") }
+        let tabs = try bounds(of: .aiConversationLists)
+        try click(NSPoint(x: tabs.maxX - tabs.width / 6, y: tabs.midY), in: sheet)
+        do {
+            try await wait("archived general chat") { observations[.aiRestoreConversation]?.frame.isEmpty == false }
+        } catch {
+            try captureFixture(sheet, "archive-failure")
+            let records = try await assistant.archivedSessions(for: .general)
+            throw DesktopReadError("Missing restore button. Tab \(tabs), records \(records.count), archive \(assistant.archiveEnabled)")
+        }
+        try captureFixture(sheet, "conversation-archive")
+        try clickButton(.aiRestoreConversation, in: sheet)
+        try await wait("restored chat summary") {
+            guard let row = observations[.aiRestoredAnswer]?.frame, let composer = observations[.aiComposer]?.frame else { return false }
+            return window.attachedSheet == nil && assistant.current.id == id && !row.isEmpty &&
+                row.maxY <= composer.minY && row.minY > (observations[.aiSessions]?.frame.maxY ?? 0)
+        }
+        try require(assistant.current.restoredEntries.first?.question == "What is a Pod?" &&
+                    assistant.turns.isEmpty && assistant.question.isEmpty && untouched.question == "unsent draft",
+                    "Restore overwrote a draft or promoted history to model input")
+        try captureFixture(window, "restored-chat")
+        try await AIConversationArchive.shared.erase()
+        try await wait("clear restored archive") { assistant.current.restoredEntries.isEmpty }
+        print("PASS native encrypted history, resume, draft isolation and clearing restored summaries")
+    }
+
+    private static func verifyAIWindowHandoff(window: NSWindow, origin: DesktopWorkspace) async throws {
+        guard let menu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: {
+            $0.indexOfItem(withTitle: studioText("新建工作台窗口")) >= 0
+        }) else { throw DesktopReadError("Missing new workbench command") }
+        let local = origin.aiAssistant.current
+        local.question = "origin draft"
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: studioText("新建工作台窗口")))
+        try await wait("second AI workbench") { NSApp.keyWindow !== window && NSApp.keyWindow?.windowController is DesktopWindowController }
+        guard let second = NSApp.keyWindow, let peer = (second.windowController as? DesktopWindowController)?.workspace else {
+            throw DesktopReadError("Missing second AI workbench")
+        }
+        defer { second.close(); window.makeKeyAndOrderFront(nil) }
+        try await wait("second AI connection") { peer.connection != nil }
+        try require(peer.startAIChat(.general, question: "peer draft"), "Could not start peer chat")
+        let remote = peer.aiAssistant.current
+        peer.hideAssistant()
+        second.miniaturize(nil)
+        try await wait("minimized AI workbench") { second.isMiniaturized }
+        try await focus(window, before: "opening the AI center with a minimized peer")
+        origin.showAIConversationCenter()
+        try await wait("AI center with minimized workspace") { window.attachedSheet?.isKeyWindow == true }
+        guard let sheet = window.attachedSheet else { throw DesktopReadError("Missing multi-window center") }
+        let wrong = DesktopWindowController.revealAIConversation(in: peer, id: local.id, from: origin) { window.endSheet(sheet) }
+        try require(!wrong && window.attachedSheet === sheet, "A session from the wrong window was accepted")
+        let ok = DesktopWindowController.revealAIConversation(in: peer, id: remote.id, from: origin) { window.endSheet(sheet) }
+        try require(ok, "Cannot resume minimized workspace")
+        try await wait("AI handoff to original window") { !second.isMiniaturized && second.isKeyWindow && peer.isAssistantVisible }
+        try require(peer.aiAssistant.current === remote && origin.aiAssistant.current === local &&
+                    peer.aiAssistant.question == "peer draft" && origin.aiAssistant.question == "origin draft",
+                    "AI handoff mixed drafts or switched the source conversation")
+        print("PASS native AI center restores a minimized peer without transferring drafts")
+    }
+
+    private static func verifyConversationControls(window: NSWindow, assistant: DesktopAIAssistant) async throws {
+        guard let turn = assistant.turns.last, let attempt = assistant.timeline.attempts.last,
+              attempt.turnID == turn.id, attempt.outcome == .success else {
+            throw DesktopReadError("Missing completed Timeline entry for the fixture reply.")
+        }
+        let session = assistant.current.id
+        let previous = assistant.question
+        defer { assistant.question = previous }
+        let draft = "Fixture follow-up"
+        assistant.question = draft
+        try await focus(window, before: "AI conversation controls")
+        try captureFixture(window, "conversation")
+        let stepFrame = try bounds(of: .aiNextStep)
+        let composerFrame = try bounds(of: .aiComposer)
+        try require(stepFrame.maxY <= composerFrame.minY && stepFrame.minY > (observations[.aiSessions]?.frame.maxY ?? 0),
+                    "Next step not visible above the composer: \(stepFrame) vs \(composerFrame)")
+        for (button, panel) in [(Element.aiSessions, Element.aiSessionsPanel), (.aiMemory, .aiMemoryPanel)] {
+            observations[panel] = nil
+            try await wait("AI control \(button)") { observations[button]?.frame.isEmpty == false }
+            try require(window.isKeyWindow, "The workbench lost keyboard focus before opening \(panel).")
+            try checkControls([button, .aiComposer], in: window)
+            try clickButton(button, in: window)
+            try await wait("open \(panel)") {
+                window.attachedSheet?.isKeyWindow == true && observations[panel]?.frame.isEmpty == false
+            }
+            guard let sheet = window.attachedSheet,
+                  let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                    context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                    isARepeat: false, keyCode: 53) else {
+                throw DesktopReadError("Cannot send Escape to \(panel).")
+            }
+            try captureFixture(sheet, String(describing: panel))
+            NSApp.sendEvent(escape)
+            try await wait("Escape dismisses \(panel)") { window.attachedSheet == nil && window.isKeyWindow }
+            try require(assistant.current.id == session && assistant.question == draft && assistant.page == .conversation,
+                        "Dismissing \(panel) changed the session, page or draft.")
+        }
+
+        // Probes retain their last values after removal. Require fresh content on both page changes.
+        observations[.aiTimeline] = nil
+        try clickButton(.aiShowTimeline, in: window)
+        try await wait("AI Timeline") { observations[.aiTimeline]?.frame.isEmpty == false }
+        try captureFixture(window, "timeline")
+        observations[.aiConversation] = nil
+        actions[.aiCheck("resources")] = nil
+        try clickButton(.aiReturnToChat, in: window)
+        try await wait("return to AI conversation") {
+            observations[.aiConversation]?.frame.isEmpty == false && actions[.aiCheck("resources")] != nil
+        }
+        try require(assistant.current.id == session && assistant.turns.map(\.id) == [turn.id]
+                    && assistant.timeline.attempts.map(\.id) == [attempt.id]
+                    && assistant.question == draft && assistant.phase == .idle,
+                    "Timeline navigation changed the conversation or sent another request.")
+        print("PASS native AI sessions, memory, Escape and Timeline round trip with draft and reply retained")
+    }
+
+    // Component checks use a detached text view. Only the foreground suite drives keyboard and mouse input.
+    private static func verifyLogSelectionMenu() throws {
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
+        let coordinator = ConsoleTextView.Coordinator()
+        textView.delegate = coordinator
+        let sample = "api-01 🧪 容器超时"
+        let range = (sample as NSString).range(of: "容器超时")
+        textView.string = sample
+        textView.setSelectedRange(range)
+        var selections: [ConsoleTextView.Selection] = []
+        coordinator.selectionCommands = [.init(title: LogAction.explain.title, perform: { selections.append($0) })]
+        guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                             windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+              let menu = coordinator.textView(textView, menu: NSMenu(), for: event, at: range.location),
+              menu.items.first?.title == LogAction.explain.title else {
+            throw DesktopReadError("Missing native log selection menu")
+        }
+        menu.performActionForItem(at: 0)
+        try require(selections.count == 1 && selections.first?.text == "容器超时" && selections.first?.range == range,
+                    "Selection command lost Unicode text or its UTF-16 position")
+        textView.string = "api-01 🧪 已经更新"
+        textView.setSelectedRange(range)
+        menu.performActionForItem(at: 0)
+        try require(selections.count == 1, "Stale menu submitted a different log selection")
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        let empty = coordinator.textView(textView, menu: NSMenu(), for: event, at: 0)
+        try require(empty?.items.isEmpty == true, "Empty log selection exposed a selection command")
+        print("PASS AppKit log menu preserves Unicode selection and rejects stale and empty selections")
+    }
+
+    // The interactive suite separately exercises native focus, mouse and keyboard input.
+    private static func verifyAILayout(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
+        try verifyLogSelectionMenu()
+        try await prepareConnection(workspace: workspace, model: model)
+        workspace.setKind(.pods)
+        try await wait("layout fixture Pod") { workspace.rows.first?.pod != nil }
+        guard let row = workspace.rows.first, let connection = workspace.connection else {
+            throw DesktopReadError("Missing layout fixture")
+        }
+        let api = try AIModelConfiguration(address: "https://long-diagnostic-endpoint.example.invalid/v1",
+                                          model: "layout-fixture", credentialID: UUID())
+        try require(model.saveAIProvider(.api(api)), "Missing fixture provider")
+        workspace.panes.showingInspector = false
+        window.setFrame(NSRect(x: 0, y: 0, width: 1440, height: 760), display: true)
+        workspace.diagnose(row, in: connection)
+        let assistant = workspace.aiAssistant
+        try await wait("layout sidebar") {
+            assistant.snapshot != nil && workspace.showsAssistantSidebar &&
+            observations[.aiOverview] != nil && observations[.aiPreview] != nil
+        }
+        assistant.question = "Check the last restart"
+        assistant.send(configuration: .api(api), client: SuggestedCheck())
+        try await wait("layout answer") { observations[.aiNextStep] != nil && assistant.turns.count == 1 }
+        let draft = String(repeating: "Inspect the previous restart and verify the container limit. ", count: 5)
+        assistant.question = draft
+        workspace.panes.preferredAssistantWidth = 420
+        try await wait("minimum sidebar width") { observations[.pulseAssistant]?.frame.width == 420 }
+        try checkControls([.aiPreview, .aiMemory, .aiOpenEvidence, .aiSidebarFocus, .aiComposer], in: window)
+        let focusButton = try bounds(of: .aiSidebarFocus)
+        try require(focusButton.width >= 24 && focusButton.height >= 24,
+                    "The focus button has a small hit area: \(focusButton)")
+        try await wait("expandable draft") { observations[.aiExpandDraft]?.frame.width ?? 0 >= 22 }
+        try checkControls([.aiExpandDraft], in: window)
+        try captureFixture(window, "sidebar-long-draft")
+        let original = assistant.current
+        guard let other = workspace.rows.first(where: { $0.reference != row.reference && workspace.canDiagnose($0) }) else {
+            throw DesktopReadError("Missing second Pod for resource handoff")
+        }
+        workspace.selection = other.id
+        try await wait("different selected resource") { observations[.aiSwitchSelected]?.message == other.name }
+        try require(assistant.current === original && original.question == draft, "Selection silently changed diagnosis")
+        try captureFixture(window, "resource-handoff")
+        actions[.aiSwitchSelected]?()
+        try await wait("switch resource without sending") { assistant.scope?.pod == other.reference && assistant.phase == .idle }
+        try require(assistant.turns.isEmpty && assistant.timeline.attempts.isEmpty, "Resource switch sent a model request")
+        workspace.selection = row.id
+        try await wait("previous Pod available") { observations[.aiSwitchSelected]?.message == row.name }
+        actions[.aiSwitchSelected]?()
+        try await wait("return with draft") { assistant.current === original && assistant.question == draft }
+        print("PASS explicit resource handoff and return with draft, answer and scope intact")
+        func command(_ command: DesktopWorkspace.AssistantKey.Command) throws {
+            let input = DesktopWorkspace.AssistantKey(command)
+            workspace.assistantKeys.send(input)
+            try require(input.handled, "No active assistant command handler")
+        }
+        try command(.evidence)
+        try await wait("evidence in the active session") { assistant.page == .evidence && observations[.aiReturnToChat] != nil }
+        try command(.back)
+        try await wait("draft restored after evidence") { assistant.page == .conversation && assistant.question == draft }
+        print("PASS evidence and return commands preserve the active draft")
+        window.appearance = NSAppearance(named: .aqua)
+        try command(.focus)
+        try await wait("three-column capacity") { observations[.aiSessions]?.message == "3" && observations[.aiMemory]?.message == "3" }
+        try command(.search)
+        try await wait("session panel") { observations[.aiSessionsPanel] != nil }
+        actions[.aiMemory]?()
+        try await wait("memory panel") { observations[.aiMemoryPanel] != nil }
+        try checkControls([.aiSessions, .aiMemory, .aiConsoleExpand], in: window)
+        let left = try bounds(of: .aiSessionsPanel), right = try bounds(of: .aiMemoryPanel)
+        let editor = try bounds(of: .aiComposer)
+        try require(left.maxX <= editor.minX && editor.maxX <= right.minX, "Overlapping AI panels")
+        try captureFixture(window, "layout-three-columns")
+        window.appearance = NSAppearance(named: .darkAqua)
+        try command(.focus)
+        workspace.panes.preferredAssistantWidth = nil
+        window.setFrame(NSRect(x: 0, y: 0, width: 690, height: 520), display: true)
+        try await wait("compact AI layout") {
+            workspace.isConsoleVisible && observations[.aiSessions]?.message == "1" &&
+                (observations[.aiPreview]?.frame.maxX ?? .infinity) <= window.frame.width
+        }
+        try checkControls([.aiComposer, .aiOpenEvidence, .aiMemory, .aiPreview], in: window)
+        try captureFixture(window, "layout-compact")
+        try require(assistant.question == draft && assistant.turns.count == 1, "Layout change lost the draft or reply")
+        print("PASS native AI sidebar, long draft, light three-column focus and compact dark layout")
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_EXPIRY"] == "1" {
+            guard let capture = assistant.snapshot?.capturedAt else { throw DesktopReadError("No active snapshot") }
+            try await Task.sleep(for: .seconds(max(0, capture.addingTimeInterval(30).timeIntervalSinceNow)))
+            try await wait("stale evidence refresh action") { assistant.isStale && actions[.aiRefreshStale] != nil }
+            try checkControls([.aiRefreshStale, .aiComposer, .aiPreview, .aiOpenEvidence], in: window)
+            try captureFixture(window, "expired-snapshot")
+            actions[.aiRefreshStale]?()
+            try await wait("refreshed snapshot without an extra model request") {
+                assistant.phase == .idle && assistant.snapshot != nil && assistant.snapshot?.capturedAt != capture
+            }
+            try require(assistant.current.refreshSummary != nil && assistant.question == draft &&
+                        assistant.timeline.attempts.count == 1 && assistant.turns.count == 1, "Refresh lost the draft or resubmitted it")
+            try captureFixture(window, "refreshed-snapshot")
+            print("PASS native 30-second expiry and refresh preserving the draft without calling the model")
+        }
+    }
+
+    private static func prepareConnection(workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
         await model.refresh()
         guard let context = model.contexts.first(where: { $0.name == "desktop-fixture" }) else {
             throw DesktopReadError("The fixture Context was not loaded.")
@@ -1018,12 +1800,18 @@ enum DesktopGUIRegression {
         workspace.autoRefresh = false
         workspace.panes.sessionsVisible = false
         try await wait("fixture connection") { workspace.connection?.context.name == context.name }
+    }
 
+    private static func prepareNarrowFixture(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        try await prepareConnection(workspace: workspace, model: model)
         var frame = window.frame
         frame.size = NSSize(width: 690, height: 520)
+        // Leave room below the sheet for the YAML resize gesture, regardless of saved window position.
+        if let visible = window.screen?.visibleFrame {
+            frame.origin.y = visible.maxY - frame.height - 8
+        }
         window.setFrame(frame, display: true)
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+        try await focus(window, before: "narrow workbench layout")
         try await wait("690-point window") { window.frame.size == frame.size && workspace.panes.compactResourceLayout }
     }
 
@@ -1105,11 +1893,18 @@ enum DesktopGUIRegression {
                 workspace.resourceFinder != nil && !workspace.resourceSearchActive && window.firstResponder is NSTextView
             }
         }
-        try await openFinder()
-        try key(53, "\u{1b}")
-        try await wait("Escape restores filter focus") {
-            workspace.resourceFinder == nil && workspace.resourceSearchActive && window.firstResponder is NSTextView
+        for attempt in 1...3 {
+            try await openFinder()
+            try key(53, "\u{1b}")
+            try await wait("Escape closes Finder (\(attempt))") { workspace.resourceFinder == nil }
+            try await wait("Escape restores filter focus (\(attempt))") {
+                workspace.resourceSearchActive && window.firstResponder is NSTextView
+            }
         }
+        workspace.setBatchMode(true)
+        guard let marked = workspace.visibleRows.first else { throw DesktopReadError("Missing background Pod") }
+        workspace.mark(marked, enabled: true)
+        try require(workspace.batchMarks == [marked.id], "Could not seed batch selection behind Finder")
         try await openFinder()
         guard let editor = window.firstResponder as? NSTextView else { throw DesktopReadError("No Finder field editor") }
         editor.insertText("api-02", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -1121,6 +1916,7 @@ enum DesktopGUIRegression {
             observations[.finderDuplicates]?.message == "confirm"
         }
         try require(workspace.resourceFinder != nil && workspace.foundResource == nil, "Return opened an ambiguous Pod")
+        try captureFixture(window, "finder-confirmation")
         try key(125, "\u{f701}", [.function, .numericPad])
         try key(36, "\r")
         try await wait("explicit Finder target") { workspace.resourceFinder == nil && workspace.foundResource != nil }
@@ -1129,12 +1925,77 @@ enum DesktopGUIRegression {
         try await wait("focused back action") {
             observations[.compactBack]?.message == "focused" && !(window.firstResponder is NSTextView)
         }
+        try checkControls([.compactBack], in: window)
+        try captureFixture(window, "compact-pod")
+        try key(0, "a", [.command, .shift])
+        try require(workspace.batchMarks == [marked.id], "Select all reached a hidden batch list")
+        guard let found = workspace.foundResource, let connection = workspace.connection else {
+            throw DesktopReadError("Missing compact Pod inspection")
+        }
+        let service = DesktopResourceReference(kind: .services, name: "api", namespace: "qa", uid: "desktop-qa-Service-api")
+        let endpointReads = try auditCount("list", resource: "endpointslices", in: model.files.directory)
+        observations[.relationBack] = nil
+        observations[.inspectorLoaded] = nil
+        workspace.inspectRelation(service, from: found.reference, in: connection)
+        try await wait("focused Service relation back action") {
+            workspace.inspectedResource == service && observations[.relationBack]?.message == "focused"
+        }
+        try checkControls([.relationBack], in: window)
+        try await wait("rendered Service backends") {
+            observations[.inspectorLoaded]?.message == service.uid
+        }
+        try require(try auditCount("list", resource: "endpointslices", in: model.files.directory) == endpointReads + 1,
+                    "Expected one EndpointSlice lookup for the Service")
+        try captureFixture(window, "compact-service")
+        observations[.compactBack] = nil
+        try key(53, "\u{1b}")
+        try await wait("Escape returns to the original Pod") {
+            workspace.relationInspection == nil && workspace.inspectedResource == found.reference && workspace.isInspectorVisible
+        }
+        try await wait("back button refocused on original Pod") { observations[.compactBack]?.message == "focused" }
         try key(53, "\u{1b}")
         try await wait("Escape returns to the resource list") { !workspace.isInspectorVisible }
+        try require(workspace.batchMarks == [marked.id], "Inspector navigation cleared hidden batch marks")
+        workspace.setBatchMode(false)
+        workspace.showResourceInspector()
+        try await wait("reopened compact inspector") { workspace.isInspectorVisible && !workspace.resourceSearchActive }
+        controller.findInWorkspace()
+        try await wait("Find focuses the visible filter") {
+            !workspace.isInspectorVisible && workspace.resourceSearchActive && window.firstResponder is NSTextView
+        }
+        print("PASS compact Pod to Service and back, visible filter focus and hidden batch shortcut isolation")
         workspace.dismissFoundResource()
         try require(workspace.setNamespace(.named("qa")), "Failed to return to QA")
         try await wait("QA Pod inventory") { workspace.rows.count == 4 && !workspace.loading }
         print("PASS Control-K, Finder keyboard disambiguation, scoped Pod identity and compact inspector return")
+
+        guard let root = workspace.rows.first(where: { $0.reference == found.reference }) else {
+            throw DesktopReadError("Missing QA Pod for XRay")
+        }
+        workspace.openXRay(root)
+        guard let tree = workspace.xrayRequest else { throw DesktopReadError("Could not open XRay") }
+        try await wait("dependency tree detail") {
+            workspace.xrayRowRevision == workspace.revision && workspace.xrayRow?.reference == root.reference
+        }
+        let initialRevision = workspace.revision
+        workspace.refresh()
+        try await wait("refreshed dependency tree detail") {
+            workspace.revision != initialRevision && workspace.xrayRowRevision == workspace.revision
+                && workspace.xrayRow?.reference == root.reference
+        }
+        try captureFixture(window, "dependency-tree")
+        observations[.compactBack] = nil
+        workspace.inspectXRay(root.reference, request: tree)
+        try await wait("dependency tree compact inspector") {
+            workspace.isInspectorVisible && observations[.compactBack]?.message == "focused"
+        }
+        try key(53, "\u{1b}")
+        try await wait("Escape returns to dependency tree") {
+            !workspace.isInspectorVisible && workspace.xrayRequest == tree
+        }
+        workspace.closeXRay()
+        try await wait("back to QA Pod inventory") { workspace.hasVisibleInventory && !workspace.loading }
+        print("PASS XRay refresh preserves UID and Escape returns from compact detail to the same tree")
     }
 
     private static func verifyGroupLogs(window: NSWindow, workspace: DesktopWorkspace, fixture: URL) async throws {
@@ -1313,8 +2174,20 @@ enum DesktopGUIRegression {
         try await wait("batch mode disables shortcuts") { workspace.batchMode && !visible(deployment) }
         workspace.setBatchMode(false)
         print("PASS group hover shortcuts preserve disclosure, selection and log tabs on both pages")
+        let eventReads = try auditCount("list", resource: "events", in: fixture)
+        observations[.compactBack] = nil
+        observations[.inspectorLoaded] = nil
         try await press(deployment)
-        try await wait("Deployment single click") { workspace.isInspectorVisible && workspace.selection == deployment }
+        try await wait("Deployment single click") {
+            workspace.isInspectorVisible && workspace.selection == deployment && observations[.compactBack]?.message == "focused"
+        }
+        try checkControls([.compactBack], in: window)
+        try await wait("rendered Deployment events") {
+            observations[.inspectorLoaded]?.message == deployment
+        }
+        try require(try auditCount("list", resource: "events", in: fixture) > eventReads,
+                    "Deployment events did not perform a new lookup")
+        try captureFixture(window, "compact-deployment")
         print("PASS native disclosures, Pod and group double clicks, compact inspector and cross-page log reuse")
         workspace.closeRightPane()
         workspace.openGroupLog(parent)
@@ -1660,6 +2533,7 @@ enum DesktopGUIRegression {
             (observations[.diagnosticDisclosure]?.frame.height ?? 0) > diagnostic.height + 30
         }
         let expandedError = try bounds(of: .inspectorGuide)
+        try captureFixture(window, "catalog-recovery")
         try require(abs(expandedError.minY - collapsedError.minY) < 2,
                     "Expanding the diagnostic moved the read failure away from the top of the inspector.")
         let retryAfterExpansion = try bounds(of: .retry)

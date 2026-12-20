@@ -31,6 +31,7 @@ enum CommandRunnerRegression {
         }
         try await verifySuccessWithOpenDescendantPipe()
         try await verifyLogSnapshotTail()
+        try await verifyInterruptedWrites()
         try await verifyCancellationWithOpenDescendantPipe(directory: directory)
         try await verifyWatchCancellationWithOpenDescendantPipe(directory: directory)
         try await verifyWatchEmitsWhileProcessRuns(directory: directory)
@@ -57,6 +58,30 @@ enum CommandRunnerRegression {
         let ordinary = try await CommandRunner.runInMemory(command, outputLimit: 512 * 1024)
         try require(ordinary.truncated && ordinary.stdout.starts(with: Data("oldest\n".utf8)),
                     "ordinary memory capture still keeps the beginning of its output")
+        let exact = try await CommandRunner.logSnapshot(shell(#"""
+            /usr/bin/awk 'BEGIN {print "discard"; for (i=0; i<65536; i++) print "1234567"}'
+            """#))
+        try require(exact.truncated && exact.stdout.count == 512 * 1024 && exact.stdout.starts(with: "1234567\n".utf8),
+                    "a complete log line starting exactly at the tail boundary must not be dropped")
+    }
+
+    private static func verifyInterruptedWrites() async throws {
+        let disconnected = shell("echo 'error: connection reset by peer' >&2; exit 1")
+        for command in [disconnected, shell("exit 1"), shell("kill -KILL $$"),
+                        shell("echo 'Error from server (ServerTimeout): request expired' >&2; exit 1")] {
+            do {
+                try await WorkloadMaintenance.runWrite(command, input: Data())
+                throw Failure(message: "a lost write reply must not signal success")
+            } catch is WorkloadMaintenance.WriteUnverified {}
+        }
+        let rejected = shell("echo 'Error from server (Invalid): admission webhook denied due to i/o timeout' >&2; exit 1")
+        for (command, dryRun) in [(rejected, false), (disconnected, true)] {
+            do {
+                try await WorkloadMaintenance.runWrite(command, input: Data(), dryRun: dryRun)
+                throw Failure(message: "an explicit rejection or failed dry run must report failure")
+            } catch is DesktopReadError {}
+        }
+        print("PASS interrupted writes remain unverified while explicit rejections and dry runs fail")
     }
 
     private static func verifyCancellationBeforeLaunch(_ capture: Capture, directory: URL) async throws {

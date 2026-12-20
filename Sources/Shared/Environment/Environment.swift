@@ -187,9 +187,12 @@ struct Preferences: Codable, Sendable {
     var aiModel: AIModelConfiguration?
     var aiAlternateModels: [AIModelConfiguration]?
     var aiClusterProviders: [String: String]?
+    // Explicit overrides are snapshots. A change to the global profile must not retarget a cluster.
+    var aiClusterOverrides: [String: AIProviderConfiguration]?
     var aiConnectionMode: AIConnectionMode?
     var aiLocalCLI: AILocalCLIConfiguration?
     var aiAgentCLI: AIAgentCLIConfiguration?
+    var aiAlternateAgents: [AIAgentCLIConfiguration]?
     var awsProfile: String?
     var contextName: String?
     var namespaces: [String: String] = [:]

@@ -79,7 +79,7 @@ extension DesktopWorkspace {
         activityDetailRequest = nil
     }
 
-    private func aiScope(for pod: DesktopResourceReference, connection: DesktopConnection) -> AIPodScope? {
+    func aiScope(for pod: DesktopResourceReference, connection: DesktopConnection) -> AIPodScope? {
         guard shows(.aiAssistant), !closed, connection == self.connection, inventoryAccess.authenticationIssue == nil,
               pod.kind.aiResourceTitle != nil, showsResource(pod.kind), pod.uid?.isEmpty == false,
               KubernetesResourceKind.validName(pod.name) else { return nil }
@@ -100,9 +100,11 @@ extension DesktopWorkspace {
     func diagnose(_ row: DesktopResourceRow, in connection: DesktopConnection) {
         let target = row.eventDetail?.target ?? row.reference
         guard let scope = aiScope(for: target, connection: connection) else { return }
-        aiAssistant.open(scope)
+        let result = aiAssistant.open(scope)
+        if result == .capacity { showAssistant(); return }
+        guard result.opened, aiAssistant.scope == scope else { return }
         showAssistant()
-        aiAssistant.page = .overview
+        aiAssistant.page = .conversation
     }
 
     private var inspectedAIPodScope: AIPodScope? {
@@ -117,7 +119,7 @@ extension DesktopWorkspace {
 
     func analyzeInspectedPod() {
         guard canAnalyzeInspectedPod, let scope = inspectedAIPodScope else { return }
-        aiAssistant.open(scope)
+        if aiAssistant.open(scope).opened { aiAssistant.page = .conversation }
     }
 
     func canAttachLogToAssistant(_ session: DesktopLogSession) -> Bool {
@@ -143,15 +145,18 @@ extension DesktopWorkspace {
         guard canStartLogDiagnosis(session), logs.contains(where: { $0 === session }),
               log.sessionID == session.id, log.container == session.container, log.previous == session.previous,
               let scope = aiScope(for: session.target, connection: session.connection) else { return }
-        aiAssistant.open(scope, log: log)
+        let result = aiAssistant.open(scope, log: log)
+        if result == .capacity { showAssistant(); return }
+        guard result.opened, aiAssistant.scope == scope else { return }
+        aiAssistant.page = .conversation
         showAssistant()
     }
 
     func showAssistant() {
         guard shows(.aiAssistant), !closed else { return }
         closeCommandHistory()
-        panes.sessionPaneExpanded = false
         if !panes.showingAssistant {
+            panes.sessionPaneExpanded = false
             sessionTab = .logs
             panes.showingAssistant = true
         }
@@ -165,6 +170,8 @@ extension DesktopWorkspace {
     }
 
     func hideAssistant() {
+        if panes.showingAssistant && !panes.sessionsVisible { panes.sessionPaneExpanded = false }
+        if panes.assistantFocused { panes.assistantFocused = false }
         if panes.showingAssistant { panes.showingAssistant = false }
         if panes.assistantTabSelected { panes.assistantTabSelected = false }
     }
@@ -187,15 +194,6 @@ extension DesktopWorkspace {
         return true
     }
 
-    func revealAIPreviousLog(_ scope: AIPodScope, container: String) async -> Bool {
-        guard scope.isPod, canRevealAIScope(scope),
-              let row = try? await DesktopResourceReader.row(scope.pod, in: scope.connection),
-              !Task.isCancelled, canRevealAIScope(scope),
-              let pod = row.pod, pod.containers.contains(where: { $0.name == container && $0.restarts > 0 }) else { return false }
-        startLog(connection: scope.connection, row: row, pod: pod, container: container, previous: true, range: nil)
-        return true
-    }
-
     @discardableResult
     func revealAILog(_ log: AILogEvidence, scope: AIPodScope) -> Bool {
         guard canRevealAIScope(scope), let session = logs.first(where: {
@@ -210,7 +208,7 @@ extension DesktopWorkspace {
     }
 
     func toggleSessions() {
-        if panes.sessionsVisible || isAssistantOpen {
+        if panes.sessionsVisible || (isAssistantOpen && !showsAssistantSidebar) {
             hideSessions()
         } else {
             panes.sessionsVisible = true
@@ -541,6 +539,7 @@ extension DesktopWorkspace {
 
     func closeLog(_ session: DesktopLogSession) {
         if case .log(let id, _)? = sessionIssueDetail, id == session.id { dismissSessionIssue() }
+        aiAssistant.logSourceClosed(session.id)
         session.stop()
         logs.removeAll { $0.id == session.id }
         if activeLog == session.id { activeLog = logs.last?.id }

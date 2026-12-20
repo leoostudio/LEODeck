@@ -62,3 +62,165 @@ struct DesktopPulsePanel<Content: View>: View {
             .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border).allowsHitTesting(false) }
     }
 }
+
+extension AIConversationSession {
+    /// The overview and window picker share visibility and priority rules. A background
+    /// reply may have arrived since sessions were last reordered by select(_:).
+    static func visibleByActivity(_ sessions: [AIConversationSession]) -> [AIConversationSession] {
+        sessions.filter { !$0.archived && !$0.expired }.sorted {
+            if ($0.phase == .idle) != ($1.phase == .idle) { return $0.phase != .idle }
+            if $0.unread != $1.unread { return $0.unread }
+            return $0.touched > $1.touched
+        }
+    }
+
+    var activityStatus: (label: String, symbol: String, color: Color) {
+        if phase == .sending { return (studioText("分析中"), "waveform", .accentColor) }
+        if phase == .collecting { return (studioText("采集中"), "arrow.triangle.2.circlepath", .secondary) }
+        if issue != nil {
+            if timeline.attempts.last?.outcome == .stopped { return (studioText("已停止"), "pause.circle", .secondary) }
+            if timeline.attempts.last?.outcome == .failed { return (studioText("请求失败"), "exclamationmark.circle", .red) }
+            return (studioText("需关注"), "exclamationmark.triangle", .orange)
+        }
+        if unread { return (studioText("新回复"), "circle.fill", .accentColor) }
+        if !failures.isEmpty { return (studioText("未完成"), "arrow.clockwise.circle", .orange) }
+        if recoveryConfirmed { return (studioText("已恢复 · 人工确认"), "checkmark.circle", .green) }
+        if !question.trimmed.isEmpty { return (studioText("草稿"), "pencil", .secondary) }
+        if mode == .resource, let scope, scope.isPod, let last = turns.last {
+            let policy = AIPrivacyPolicy.load(scope.connection, from: .standard)
+            let keys = UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? ""
+            if verification.checklist(turns: [last], omitted: omitted, policy: policy,
+                                      customKeys: keys, expired: expired).contains(where: \.unresolved) {
+                return (studioText("待核验"), "circle.dashed", .orange)
+            }
+        }
+        if turns.isEmpty && !isInspection { return (studioText("已就绪"), "bubble.left", .secondary) }
+        if mode == .resource { return (studioText("排查中"), "magnifyingglass", .secondary) }
+        return (studioText("已完成"), "checkmark.circle", .secondary)
+    }
+}
+
+/// Isolate assistant updates and the draft from DesktopPulse's resource grids.
+struct DesktopPulseAI: View {
+    let workspace: DesktopWorkspace
+    @ObservedObject var assistant: DesktopAIAssistant
+    let suggestions: [String]
+    @Environment(\.colorScheme) private var scheme
+    @State private var question = ""
+
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+    var body: some View {
+        let items = AIConversationSession.visibleByActivity(assistant.sessions)
+        DesktopPulsePanel {
+            ViewThatFits(in: .horizontal) {
+                HStack { title(items.count); Spacer(minLength: 8); actions }
+                VStack(alignment: .leading, spacing: 5) { title(items.count); actions }
+            }
+            ForEach(items.prefix(3)) { item in
+                Divider()
+                session(item)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles").foregroundStyle(palette.reference).accessibilityHidden(true)
+                TextField(studioText("询问当前集群…"), text: $question)
+                    .textFieldStyle(.plain).onSubmit { compose() }
+                    .accessibilityIdentifier("pulseAIQuestion")
+                Menu {
+                    ForEach(suggestions, id: \.self) { suggestion in
+                        Button(suggestion) { workspace.startAIChat(.cluster, question: suggestion) }
+                    }
+                } label: {
+                    Label(studioText("建议问题"), systemImage: "lightbulb")
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help(studioText("建议问题"))
+                .accessibilityIdentifier("pulseAISuggestions")
+                Button(action: compose) {
+                    Label(studioText("在 AI 助手中预览问题"), systemImage: "arrow.up.circle.fill")
+                        .labelStyle(.iconOnly).font(.title2)
+                }
+                .buttonStyle(.borderless).help(studioText("在 AI 助手中预览问题"))
+                .accessibilityIdentifier("pulseAICompose")
+            }
+            .padding(8)
+            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.reference.opacity(0.4)).allowsHitTesting(false) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pulseAISessions")
+    }
+
+    private func compose() {
+        if workspace.startAIChat(.cluster, question: question.trimmed) { question = "" }
+    }
+
+    private func title(_ count: Int) -> some View {
+        HStack(spacing: 5) {
+            Label(studioText("AI 会话"), systemImage: "sparkles").font(.headline).foregroundStyle(palette.reference)
+            Text(count.formatted()).font(.caption).foregroundStyle(palette.muted)
+        }.fixedSize()
+    }
+
+    private var actions: some View {
+        HStack(spacing: 12) {
+            Button(studioText("查看全部")) { workspace.showAIConversationCenter() }
+                .buttonStyle(.link).accessibilityIdentifier("pulseAIAll")
+            Button { workspace.startAIChat(.cluster) } label: {
+                Label(studioText("新对话"), systemImage: "plus")
+            }.accessibilityIdentifier("pulseAINew")
+        }.fixedSize().controlSize(.small)
+    }
+
+    private func session(_ item: AIConversationSession) -> some View {
+        let status = item.activityStatus
+        let symbol = item.mode == .resource ? item.scope?.pod.kind.symbol : item.mode.symbol
+        return Button { workspace.resumeAIConversation(item) } label: {
+            HStack(spacing: 9) {
+                Image(systemName: item.isInspection ? "waveform.path.ecg" : symbol ?? item.mode.symbol)
+                    .foregroundStyle(palette.reference)
+                    .frame(width: 28, height: 28)
+                    .background(palette.reference.opacity(0.1), in: .rect(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.displayTitle).font(.callout.weight(.medium)).lineLimit(1)
+                        .truncationMode(.middle).help(item.displayTitle)
+                    if let scope = item.scope {
+                        Text(verbatim: scope.title).font(.caption).foregroundStyle(palette.muted)
+                            .lineLimit(1).truncationMode(.middle).help(scope.title)
+                    }
+                }
+                Spacer(minLength: 2)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { state(status); timestamp(item) }.fixedSize()
+                    VStack(alignment: .trailing, spacing: 2) { state(status); timestamp(item) }.fixedSize()
+                }
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.muted)
+            }
+            .padding(.vertical, 2).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("pulseAIResume")
+    }
+
+    private func state(_ status: (label: String, symbol: String, color: Color)) -> some View {
+        Label(status.label, systemImage: status.symbol).font(.caption).foregroundStyle(status.color)
+    }
+
+    private func timestamp(_ item: AIConversationSession) -> some View {
+        Group {
+            if let attempt = item.pending {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(verbatim: "\(attempt.started.duration(to: .now).components.seconds) s")
+                }
+            } else {
+                TimelineView(.periodic(from: .now, by: 15)) { tick in
+                    if tick.date.timeIntervalSince(item.touched) < 15 {
+                        Text(studioText("刚刚"))
+                    } else {
+                        Text(item.touched, format: .relative(presentation: .numeric, unitsStyle: .narrow))
+                    }
+                }
+            }
+        }
+        .font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
+    }
+}

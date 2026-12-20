@@ -261,6 +261,7 @@ elif cmd == "patch" and operand == "deployments/app":
     emit({"status": "Success"})
 elif cmd == "patch":
     assert dev and not namespace and operand == "nodes/shared-node"
+    assert r"\/" not in body, "Node JSON Patch must preserve literal JSON Pointer slashes"
     record = node()["metadata"]
     assert payload[:2] == [{"op": "test", "path": "/metadata/uid", "value": record["uid"]},
                            {"op": "test", "path": "/metadata/resourceVersion", "value": record["resourceVersion"]}]

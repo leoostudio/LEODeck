@@ -30,24 +30,33 @@ struct DesktopResourceSearch {
 
     var isInvalid: Bool { !text.isEmpty && mode == .regex && expression == nil }
 
+    func matches(_ field: String) -> Bool {
+        guard !text.isEmpty else { return true }
+        guard !isInvalid else { return false }
+        return containsMatch(field) != inverted
+    }
+
     func matches(_ fields: [String]) -> Bool {
         guard !text.isEmpty else { return true }
         guard !isInvalid else { return false }
-        let match = fields.contains { field in
-            switch mode {
-            case .contains: return field.localizedStandardContains(text)
-            case .regex:
-                return expression?.firstMatch(in: field, range: NSRange(field.startIndex..., in: field)) != nil
-            case .fuzzy:
-                var haystack = field.lowercased()[...]
-                for character in fuzzyText {
-                    guard let index = haystack.firstIndex(of: character) else { return false }
-                    haystack = haystack[haystack.index(after: index)...]
-                }
-                return true
+        return fields.contains(where: containsMatch) != inverted
+    }
+
+    private func containsMatch(_ field: String) -> Bool {
+        switch mode {
+        case .contains: return field.localizedStandardContains(text)
+        case .regex:
+            guard let expression else { return false }
+            let range = NSRange(location: 0, length: field.utf16.count)
+            return expression.rangeOfFirstMatch(in: field, range: range).location != NSNotFound
+        case .fuzzy:
+            var haystack = field.lowercased()[...]
+            for character in fuzzyText {
+                guard let index = haystack.firstIndex(of: character) else { return false }
+                haystack = haystack[haystack.index(after: index)...]
             }
+            return true
         }
-        return inverted ? !match : match
     }
 }
 
@@ -240,9 +249,24 @@ struct DesktopResourceSearchInventory: Sendable {
         var title: String { key + "=" + value }
     }
 
+    // The authorized inventory already retains the resource rows. Keep only the
+    // fields needed for matching, display and navigation in the sorted index.
+    struct Hit: Sendable {
+        let reference: DesktopResourceReference
+        let labels: [String: String]
+        let presentationStatus: StudioStatus
+        var namespace: String { reference.namespace }
+
+        init(_ row: DesktopResourceRow) {
+            reference = row.reference
+            labels = row.labels
+            presentationStatus = row.presentationStatus
+        }
+    }
+
     struct Group: Identifiable, Sendable {
         let kind: DesktopResourceKind
-        let rows: [DesktopResourceRow]
+        let rows: [Hit]
 
         var exact = false
 
@@ -250,36 +274,47 @@ struct DesktopResourceSearchInventory: Sendable {
     }
 
     struct KeyboardSelection: Sendable {
-        let active: DesktopResourceRow?
+        let active: Hit?
         let exactMatchCount: Int
 
-        init(rows: [DesktopResourceRow], name: String, highlighted: DesktopResourceReference?) {
+        init(rows: [Hit], name: String, highlighted: DesktopResourceReference?) {
             let name = name.trimmed.lowercased()
-            let exact = name.isEmpty ? [] : rows.filter { $0.reference.name == name }
-            active = highlighted.flatMap { target in rows.first { $0.reference == target } } ?? exact.first ?? rows.first
-            exactMatchCount = exact.count
+            var firstExact: Hit?
+            var count = 0
+            if !name.isEmpty {
+                for row in rows where row.reference.name == name {
+                    if firstExact == nil { firstExact = row }
+                    count += 1
+                }
+            }
+            active = highlighted.flatMap { target in rows.first { $0.reference == target } } ?? firstExact ?? rows.first
+            exactMatchCount = count
         }
     }
 
     let labelValues: [String: [String]]
     let labelKeys: [String]
-    private let rows: [DesktopResourceRow]
+    private let rows: [Hit]
 
     init(_ rows: [DesktopResourceRow]) {
-        self.rows = rows.sorted(by: Self.precedes)
+        var hits: [Hit] = []
+        hits.reserveCapacity(rows.count)
         var values: [String: Set<String>] = [:]
         for row in rows {
+            hits.append(Hit(row))
             for (key, value) in row.labels { values[key, default: []].insert(value) }
         }
+        hits.sort(by: Self.precedes)
+        self.rows = hits
         labelValues = values.mapValues { $0.sorted() }
         labelKeys = values.keys.sorted()
     }
 
-    func matches(name: String, labels: [Label]) -> [DesktopResourceRow] {
+    func matches(name: String, labels: [Label]) -> [Hit] {
         let name = name.trimmed.lowercased()
         guard !name.isEmpty || !labels.isEmpty else { return [] }
-        var exact: [DesktopResourceRow] = []
-        var partial: [DesktopResourceRow] = []
+        var exact: [Hit] = []
+        var partial: [Hit] = []
         for (index, row) in rows.enumerated() {
             if index.isMultiple(of: 256), Task.isCancelled { return [] }
             guard name.isEmpty || row.reference.name.contains(name) else { continue }
@@ -287,7 +322,7 @@ struct DesktopResourceSearchInventory: Sendable {
             if row.reference.name == name { exact.append(row) }
             else { partial.append(row) }
         }
-        return exact + partial
+        return exact.isEmpty ? partial : exact + partial
     }
 
     func groups(name: String, labels: [Label]) -> [Group] {
@@ -295,7 +330,7 @@ struct DesktopResourceSearchInventory: Sendable {
     }
 
     static func groups(in inventories: [Self], name: String, labels: [Label]) -> [Group] {
-        let matchesByKind = Dictionary(grouping: inventories.flatMap { $0.matches(name: name, labels: labels) }, by: \.reference.kind)
+        let matchesByKind = Dictionary(grouping: inventories.lazy.flatMap { $0.matches(name: name, labels: labels) }, by: \.reference.kind)
         let term = name.trimmed.lowercased()
         return supportedKinds.compactMap { kind in
             guard let matches = matchesByKind[kind], !Task.isCancelled else { return nil }
@@ -328,7 +363,7 @@ struct DesktopResourceSearchInventory: Sendable {
         return exact + partial
     }
 
-    private static func precedes(_ lhs: DesktopResourceRow, _ rhs: DesktopResourceRow) -> Bool {
+    private static func precedes(_ lhs: Hit, _ rhs: Hit) -> Bool {
         if lhs.reference.name != rhs.reference.name { return lhs.reference.name < rhs.reference.name }
         return lhs.namespace < rhs.namespace
     }

@@ -222,7 +222,12 @@ extension DesktopWorkspace {
         let ticket = inventoryAccess.ticket(for: access)
         let maxAge = kind == .events ? min(.seconds(3), freshFor) : freshFor
         let cached = cachedResources(kind, in: connection, namespace: namespace)
-        if let cached, cached.revision == revision, cached.isRecent(within: maxAge) { return cached }
+        // A live recheck may report a denial. An inspector must join it rather than
+        // return an older success from the normal five-second reuse window.
+        if let cached, cached.revision == revision, cached.isRecent(within: maxAge),
+           !observeInspectorCache || !listReads.isReading(query, revision: revision, ticket: ticket) {
+            return cached
+        }
 
         // Only a complete query from this exact connection may satisfy a supplementary read.
         // Never seed an inspector, a manually invalidated list or a Watch cursor from a summary.

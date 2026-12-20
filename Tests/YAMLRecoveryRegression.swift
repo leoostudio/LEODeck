@@ -113,8 +113,13 @@ extension MaintenanceSmoke {
         let expected = ["a": "3", "b": "4", "c": "5"]
         check(review.confirms(config(expected, version: "10")) && !review.confirms(config(expected)) &&
               !review.confirms(config(expected, uid: "other", version: "10")) &&
+              !review.confirms(config(expected, immutable: true, version: "10")) &&
               !review.confirms(config(["a": "3", "b": "4"], version: "10")),
               "configuration verification requires a new version, same UID and complete intended values")
+        let locked = KubernetesConfiguration.newDraft(for: .init(kind: .configMap, name: "config"), in: scope, immutable: true)
+        let creation = try locked.review(draft.entries, operation: .create)
+        check(creation.confirms(config(draft.data!, immutable: true)) && !creation.confirms(draft),
+              "a create response must preserve the reviewed immutable setting")
         let remove = try current.reviewRemoving(.init(section: .data, name: "b"))
         let add = try current.reviewEntry(.init(section: .binaryData, format: .base64, key: "d", value: "YQ=="),
                                           replacing: nil)
@@ -154,7 +159,11 @@ extension MaintenanceSmoke {
         let resolved = try conflict.resolve(.init(decisions: [key.id: .local]))
         check(resolved.first?.value == "private", "secret merge keeps the chosen bytes")
         let masked = try secret.review(resolved).hidingSecretValues()
+        let savedWithDifferentType = KubernetesConfiguration(kind: "Secret",
+            metadata: .init(name: "config", namespace: "qa", uid: "uid", resourceVersion: "10"),
+            type: "example.test/custom", data: ["key": Data("private".utf8).base64EncodedString()], binaryData: nil, immutable: nil)
         check(masked.confirms(config(["key": Data("private".utf8).base64EncodedString()], secret: true, version: "10")) &&
+              !masked.confirms(savedWithDifferentType) &&
               !masked.confirms(config(["key": "YQ=="], secret: true, version: "10")),
               "secret verification uses actual intended bytes even when the diff is masked")
         print("PASS repeated YAML conflicts, stale paste detection, field choices, configuration recovery and Secret masking")

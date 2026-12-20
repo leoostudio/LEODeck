@@ -65,15 +65,17 @@ struct DesktopResourceFinder: View {
         let versions: [DesktopInventoryAccess.Scope: UUID]
     }
 
+    private typealias Hit = DesktopResourceSearchInventory.Hit
+
     private struct SearchMatches: Sendable {
         let request: SearchRequest
         let tickets: [DesktopInventoryAccess.Scope: DesktopInventoryAccess.Ticket]
         let groups: [DesktopResourceSearchInventory.Group]
-        let rows: [DesktopResourceRow]
+        let rows: [Hit]
         let positions: [DesktopResourceReference: Int]
         let selection: DesktopResourceSearchInventory.KeyboardSelection
 
-        func active(highlighted: DesktopResourceReference?) -> DesktopResourceRow? {
+        func active(highlighted: DesktopResourceReference?) -> Hit? {
             highlighted.flatMap { positions[$0] }.map { rows[$0] } ?? selection.active
         }
     }
@@ -218,6 +220,7 @@ struct DesktopResourceFinder: View {
         .accessibilityIdentifier("desktopResourceFinder")
         .task {
             await Task.yield()
+            guard !Task.isCancelled, workspace.resourceFinder?.id == scope.id else { return }
             nameFocused = true
         }
         .task(id: loadRequest) { await load(loadRequest) }
@@ -269,6 +272,7 @@ struct DesktopResourceFinder: View {
         }
         .onChange(of: confirmed) { if confirmed == scopes.count { submittedIncompleteScope = false } }
         .onChange(of: showingResults) { if !showingResults { pendingSubmit = nil; openingResource = nil } }
+        .onReceive(scope.escape) { close() }
         .onExitCommand(perform: close)
     }
 
@@ -602,7 +606,7 @@ struct DesktopResourceFinder: View {
         }
     }
 
-    private func resultContent(_ matches: SearchMatches?, active: DesktopResourceRow?, presentation: DesktopFinderResultPresentation,
+    private func resultContent(_ matches: SearchMatches?, active: Hit?, presentation: DesktopFinderResultPresentation,
                                filtering: Bool, confirmed: Int, total: Int) -> some View {
         let groups = matches?.groups ?? []
         let hasQuery = presentation.query.isSearch
@@ -703,7 +707,7 @@ struct DesktopResourceFinder: View {
         #endif
     }
 
-    private func resultRow(_ row: DesktopResourceRow, highlighted: Bool, query: DesktopResourceSearchHistory.Query) -> some View {
+    private func resultRow(_ row: Hit, highlighted: Bool, query: DesktopResourceSearchHistory.Query) -> some View {
         let labelText = labels.isEmpty ? row.labels["app"].map { "app=" + $0 } : nil
         let resourceScope = [row.reference.kind.title, row.namespace].joined(separator: " · ")
         let description = [kind == nil ? resourceScope : row.namespace, labelText].compactMap { $0 }.joined(separator: " · ")
@@ -849,7 +853,7 @@ struct DesktopResourceFinder: View {
         namespaceEntry = ""
     }
 
-    private func open(_ row: DesktopResourceRow) {
+    private func open(_ row: Hit) {
         guard openingResource?.resource != row.reference, request.kinds.contains(row.reference.kind) else { return }
         let namespace = DesktopNamespace.named(row.namespace)
         guard request.namespaces.contains(namespace) else { return }
@@ -959,7 +963,7 @@ struct DesktopResourceFinder: View {
             let groups = DesktopResourceSearchInventory.rankedGroups(in: indexes.values.map(\.inventory),
                                                                name: request.query.name, labels: request.query.labels)
             let rows = groups.flatMap(\.rows)
-            let positions = Dictionary(rows.enumerated().map { ($0.element.reference, $0.offset) }, uniquingKeysWith: { first, _ in first })
+            let positions = Dictionary(rows.enumerated().lazy.map { ($0.element.reference, $0.offset) }, uniquingKeysWith: { first, _ in first })
             let selection = DesktopResourceSearchInventory.KeyboardSelection(rows: rows, name: request.query.name, highlighted: nil)
             return SearchMatches(request: request, tickets: indexes.mapValues(\.ticket), groups: groups, rows: rows,
                                  positions: positions, selection: selection)

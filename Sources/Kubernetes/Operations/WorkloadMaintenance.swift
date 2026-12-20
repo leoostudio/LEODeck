@@ -123,7 +123,7 @@ struct MaintenancePreview: Sendable {
 enum WorkloadMaintenance {
     struct WriteUnverified: LocalizedError {
         var message: String? = nil
-        var errorDescription: String? { message ?? studioText("提交超时，结果待确认。请刷新资源检查实际状态。") }
+        var errorDescription: String? { message ?? ConfigurationFailure.uncertainWrite.errorDescription }
     }
 
     private static let deploymentAnnotationsToKeep: Set<String> = [
@@ -301,7 +301,7 @@ enum WorkloadMaintenance {
                     .merging(selected.annotations.filter { !deploymentAnnotationsToKeep.contains($0.key) }) { current, _ in current }
                 changes.append(["op": "add", "path": "/metadata/annotations", "value": annotations])
             }
-            try await patch(target, preview: preview, changes: changes, verifyOnDisconnect: request.fromCrashLoop)
+            try await patch(target, preview: preview, changes: changes)
         case .forward:
             throw DesktopReadError(studioText("请通过端口转发会话启动连接。"))
         }
@@ -332,8 +332,9 @@ enum WorkloadMaintenance {
         let result = try await CommandRunner.runInMemory(target.command(arguments), timeout: 16)
         try Task.checkCancellation()
         let answer = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isWhitespace).first
+        guard !result.timedOut, !result.truncated, result.exitedNormally else { throw DesktopReadError(result: result) }
         if result.succeeded, answer == "yes" { return true }
-        if !result.timedOut, !result.truncated, answer == "no" { return false }
+        if answer == "no" { return false }
         throw DesktopReadError(result: result)
     }
 
@@ -417,46 +418,49 @@ enum WorkloadMaintenance {
     }
 
     private static func patch(_ target: MaintenanceTarget, preview: MaintenancePreview,
-                              changes: [[String: Any]], verifyOnDisconnect: Bool = false) async throws {
+                              changes: [[String: Any]]) async throws {
         let preconditions = [
             ["op": "test", "path": "/metadata/uid", "value": preview.uid],
             ["op": "test", "path": "/metadata/resourceVersion", "value": preview.version]
         ]
         // kubectl parses a JSON Patch array through its YAML decoder, which rejects escaped slashes.
         let data = try JSONSerialization.data(withJSONObject: preconditions + changes, options: .withoutEscapingSlashes)
-        try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]),
-                           input: data, verifyOnDisconnect: verifyOnDisconnect)
+        try await runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]), input: data)
     }
 
     // An explicit API rejection can itself quote a disconnected admission webhook.
-    static func lostWriteReply(_ message: String, includingTimeout: Bool = false) -> Bool {
+    static func lostWriteReply(_ message: String) -> Bool {
+        if message.isEmpty || message.contains("error from server (timeout)") ||
+            message.contains("error from server (servertimeout)") { return true }
         guard !message.contains("error from server ("), DesktopAccessDenial(diagnostic: message) == nil else { return false }
-        if includingTimeout, ["timed out", "timeout", "deadline exceeded"].contains(where: message.contains) { return true }
         return message == "eof" || message.hasSuffix(": eof") ||
-            ["unexpected eof", "connection reset", "connection lost", "broken pipe", "transport is closing",
+            ["timed out", "timeout", "deadline exceeded", "unexpected eof", "connection reset", "connection lost", "broken pipe", "transport is closing",
              "stream error:"].contains(where: message.contains)
     }
 
     @discardableResult
-    static func runWrite(_ command: Command, input: Data? = nil, verifyOnDisconnect: Bool = false) async throws -> Data {
+    static func runWrite(_ command: Command, input: Data, dryRun: Bool = false) async throws -> Data {
         try Task.checkCancellation()
-        let result = try await CommandRunner.runInMemory(command, input: input, timeout: 20)
-        guard !result.timedOut, !result.truncated else {
+        let result: CommandResult
+        do {
+            result = try await CommandRunner.runInMemory(command, input: input, timeout: 20)
+        } catch {
+            // Cancellation or failed capture can occur after the server accepted the request.
+            guard !dryRun, error is CancellationError || (error as? CocoaError)?.code == .fileReadUnknown else { throw error }
+            throw WriteUnverified()
+        }
+        guard !result.timedOut, !result.truncated, result.exitedNormally else {
+            if dryRun { throw DesktopReadError(result: result) }
+            if result.timedOut { throw WriteUnverified(message: studioText("提交超时，结果待确认。请刷新资源检查实际状态。")) }
             throw WriteUnverified()
         }
         guard result.succeeded else {
             let message = result.errorText.lowercased()
+            if !dryRun, lostWriteReply(message) { throw WriteUnverified() }
             if ["conflict", "object has been modified", "test failed", "test operation", "testing value", "precondition",
                 "expected resource version", "expected replicas"]
                 .contains(where: message.contains) {
                 throw DesktopReadError(studioText("资源在确认后已变更。请重新读取并核对目标。"))
-            }
-            if ["timed out waiting for the condition", "context deadline exceeded", "i/o timeout", "client.timeout exceeded"]
-                .contains(where: message.contains) {
-                throw WriteUnverified()
-            }
-            if verifyOnDisconnect, lostWriteReply(message) {
-                throw WriteUnverified()
             }
             throw DesktopReadError(result: result)
         }

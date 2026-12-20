@@ -97,7 +97,7 @@ extension MaintenanceSmoke {
         check(highlighted.active?.reference == service.reference,
               "an explicit keyboard choice preserves the selected type and namespace")
 
-        let stale = DesktopResourceSearchInventory.KeyboardSelection(rows: [pod], name: "api", highlighted: service.reference)
+        let stale = DesktopResourceSearchInventory.KeyboardSelection(rows: [.init(pod)], name: "api", highlighted: service.reference)
         check(stale.active?.reference == pod.reference && stale.exactMatchCount == 0,
               "a stale highlight falls back to the first partial result when no exact match exists")
 

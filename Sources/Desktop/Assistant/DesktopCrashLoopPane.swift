@@ -338,7 +338,9 @@ struct DesktopCrashLoopPane: View {
         guard workspace.crashLoop === session, workspace.matches(scope.connection, workbench: workbench),
               workspace.shows(.aiAssistant), workspace.namespace == scope.workspaceNamespace,
               workspace.inventoryAccess.authenticationIssue == nil, assistant.phase == .idle else { return }
-        assistant.open(scope, log: includeLog ? session.log : nil, comparison: session.comparison)
+        let result = assistant.open(scope, log: includeLog ? session.log : nil, comparison: session.comparison)
+        if result == .capacity { workspace.showAssistant(); return }
+        guard result.opened, assistant.scope == scope else { return }
         workspace.showAssistant()
         assistant.page = .evidence
     }
@@ -442,6 +444,11 @@ struct DesktopCrashLoopPane: View {
             Text(verbatim: turn.diagnosis.summary).textSelection(.enabled)
             if let missing = turn.diagnosis.missingInformation { warning(missing) }
             Button(studioText("查看对话与引用")) {
+                guard workspace.crashLoop === session, workspace.matches(scope.connection, workbench: workbench),
+                      let source = assistant.sessions.first(where: { $0.scope == scope && $0.turns.contains(where: { $0.id == turn.id }) })
+                else { return }
+                assistant.select(source)
+                guard assistant.current === source else { return }
                 workspace.showAssistant()
                 assistant.page = .conversation
             }.buttonStyle(.link)

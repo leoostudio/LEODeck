@@ -206,7 +206,8 @@ extension DesktopWorkspace {
             switch change {
             case .upsert(let row):
                 let updated = sharing ? row.sharedSummary : row
-                if let index = result.firstIndex(where: { $0.namespace == row.namespace && $0.name == row.name }) {
+                // Event display names are reasons (e.g. BackOff), not Kubernetes object names.
+                if let index = result.firstIndex(where: { $0.namespace == row.namespace && $0.reference.name == row.reference.name }) {
                     result[index] = updated
                 } else { result.append(updated) }
             case .delete(let row): result.removeAll { $0.id == row.id }
@@ -218,7 +219,7 @@ extension DesktopWorkspace {
         // Names identify a position in this resource list. A delete must also match the UID
         // so that a delayed delete for a replaced object cannot remove the new object.
         func key(_ row: DesktopResourceRow) -> String { row.namespace + "/" + row.reference.name }
-        var indices = Dictionary(rows.enumerated().map { (key($0.element), $0.offset) }, uniquingKeysWith: { first, _ in first })
+        var indices = Dictionary(rows.enumerated().lazy.map { (key($0.element), $0.offset) }, uniquingKeysWith: { first, _ in first })
         var removed: Set<Int> = []
         for change in changes {
             switch change {

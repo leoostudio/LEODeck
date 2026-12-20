@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import OSLog
 
@@ -225,6 +226,11 @@ final class DesktopResourceReads<Key: Hashable & Sendable, Value: Sendable> {
     }
 
     private var pending: [ReadKey: Pending] = [:]
+
+    func isReading(_ query: Key, revision: Int, ticket: DesktopInventoryAccess.Ticket) -> Bool {
+        pending[ReadKey(query: query, revision: revision, ticket: ticket)] != nil
+    }
+
     func read(_ query: Key, revision: Int, ticket: DesktopInventoryAccess.Ticket, publish: ((Response) -> Void)? = nil,
               operation: @escaping @Sendable () async throws -> Value) async throws -> Response {
         try Task.checkCancellation()
@@ -282,6 +288,7 @@ struct DesktopResourceFinderRequest: Identifiable {
     let id = UUID()
     let connection: DesktopConnection
     let namespace: DesktopNamespace
+    let escape = PassthroughSubject<Void, Never>()
 }
 
 struct DesktopRBACSubjectRequest: Identifiable, Equatable {

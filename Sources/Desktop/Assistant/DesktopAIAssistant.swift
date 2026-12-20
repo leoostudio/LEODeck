@@ -6,7 +6,20 @@ struct AIPodScope: Equatable, Sendable {
     let workspaceNamespace: DesktopNamespace
     let pod: DesktopResourceReference
 
-    var title: String { [connection.context.label, pod.namespace, pod.name].joined(separator: " / ") }
+    var mode: AIChatMode = .resource
+
+    // Non-resource scopes have no Kubernetes UID and can never authorize a resource read.
+    static func chat(_ mode: AIChatMode, connection: DesktopConnection, namespace: DesktopNamespace) -> Self {
+        .init(connection: connection, workspaceNamespace: namespace,
+              pod: .init(kind: .namespaces, name: "", namespace: "", uid: nil), mode: mode)
+    }
+
+    var title: String {
+        if mode == .general { return mode.title }
+        let components = mode == .cluster ? [connection.context.label, workspaceNamespace.name ?? studioText("节点")]
+            : [connection.context.label, pod.namespace, pod.name]
+        return components.filter { !$0.isEmpty }.joined(separator: " / ")
+    }
 }
 
 struct AIEvidence: Codable, Equatable, Identifiable, Sendable {
@@ -30,7 +43,14 @@ struct AIEvidence: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct AIDiagnosisTurn: Identifiable, Sendable {
-    let id = UUID()
+    var id = UUID()
+    var createdAt = Date()
+    var number = 0
+    var questionOrdinal = 0
+    var revision = 0
+    var allowedForMemory = true
+    var sources = Set<UUID>()
+    var relatedEvidence = false
     let configuration: AIProviderConfiguration
     let input: AIDiagnosisInput
     let diagnosis: AIDiagnosis
@@ -47,36 +67,53 @@ struct AIDiagnosisTurn: Identifiable, Sendable {
 final class DesktopAIAssistant: ObservableObject {
     enum Phase { case idle, collecting, sending }
     enum Page: CaseIterable, Identifiable {
-        case overview, conversation, evidence
+        case overview, conversation, evidence, timeline
 
         var id: Self { self }
     }
 
-    @Published private(set) var scope: AIPodScope?
-    @Published private(set) var log: AILogEvidence?
-    @Published private(set) var snapshot: AIPodSnapshot?
-    @Published private(set) var phase = Phase.idle
-    @Published private(set) var turns: [AIDiagnosisTurn] = []
-    @Published private(set) var expired = false
-    @Published private(set) var issue: String?
-    @Published var page = Page.overview
-    @Published var question = ""
-    @Published var excluded: Set<AIEvidence.Kind> = []
-    @Published var includeHistory = true
-
-    @Published private(set) var needsReview = false
-    @Published private(set) var progressText = ""
-    @Published private(set) var changes: [String] = []
-    @Published private(set) var savedReports: [AILocalReport] = []
-    private var revisionEvidence: AIEvidence?
-    private var revisionCapturedAt: Date?
-    var didDiagnose: ((AIDiagnosisTurn) -> Void)?
+    @Published private(set) var failedTarget: String?
+    @Published private(set) var current = AIConversationSession()
+    @Published private(set) var sessions: [AIConversationSession] = []
+    private(set) var scope: AIPodScope? { get { current.scope } set { current.scope = newValue } }
+    private(set) var log: AILogEvidence? { get { current.log } set { current.log = newValue } }
+    private(set) var snapshot: AIPodSnapshot? { get { current.snapshot } set { current.snapshot = newValue } }
+    private(set) var phase: Phase { get { current.phase } set { current.phase = newValue } }
+    private(set) var turns: [AIDiagnosisTurn] { get { current.turns } set { current.turns = newValue } }
+    private(set) var expired: Bool { get { current.expired } set { current.expired = newValue } }
+    private(set) var issue: String? { get { current.issue } set { current.issue = newValue } }
+    var page: Page { get { current.page } set { current.page = newValue } }
+    var question: String { get { current.question } set { current.question = newValue } }
+    var excluded: Set<AIEvidence.Kind> { get { current.excluded } set { current.excluded = newValue } }
+    var includeHistory: Bool { get { current.includeHistory } set { current.includeHistory = newValue } }
+    var remember: Bool { get { current.remember } set { current.remember = newValue } }
+    var reference: UUID? { get { current.reference } set { current.itemID = nil; current.reference = newValue } }
+    var comparisonVersion: Int? { get { current.comparisonVersion } set { current.comparisonVersion = newValue } }
+    var locked: Bool { get { current.locked } set { current.oneShot = false; current.locked = newValue } }
+    var compare: Bool { get { current.compare } set { current.compare = newValue } }
+    var pinnedTurns: Set<UUID> { get { current.pinnedTurns } set { current.pinnedTurns = newValue } }
+    var omitted: Set<UUID> { get { current.omitted } set { current.omitted = newValue } }
+    var related: [AIRelatedSnapshot] { get { current.related } set { current.related = newValue } }
+    private(set) var needsReview: Bool { get { current.needsReview } set { current.needsReview = newValue } }
+    private(set) var progressText: String { get { current.progressText } set { current.progressText = newValue } }
+    private(set) var changes: [String] { get { current.changes } set { current.changes = newValue } }
+    private(set) var savedReports: [AILocalReport] { get { current.savedReports } set { current.savedReports = newValue } }
+    private(set) var timeline: AIConversationTimeline { get { current.timeline } set { current.timeline = newValue } }
+    private(set) var pending: AIConversationAttempt? { get { current.pending } set { current.pending = newValue } }
+    private(set) var retry: AIConversationAttempt? { get { current.retry } set { current.retry = newValue } }
+    private(set) var priorSnapshot: AIPodSnapshot? { get { current.priorSnapshot } set { current.priorSnapshot = newValue } }
+    private(set) var revisionEvidence: AIEvidence? { get { current.revisionEvidence } set { current.revisionEvidence = newValue } }
+    private(set) var revisionCapturedAt: Date? { get { current.revisionCapturedAt } set { current.revisionCapturedAt = newValue } }
+    var didDiagnose: ((AIDiagnosisTurn, AIConversationSession, CrashLoopCase?) -> Void)?
     var activeInvestigation: (() -> CrashLoopCase?)?
-    private var priorSnapshot: AIPodSnapshot?
     private let defaults: UserDefaults
     private var privacyObserver: AnyCancellable?
     private var cached: (CacheKey, AIRequestPreview)?
+    private var previewRoute: (provider: AIProviderConfiguration, resolved: AIProviderConfiguration, at: ContinuousClock.Instant)?
     var providerForScope: ((AIPodScope) -> AIProviderConfiguration?)?
+    var readSummary: (() async throws -> AIClusterSummary)?
+    var validSummary: ((AIClusterSummary) -> Bool)?
+    var conversationVisible: (() -> Bool)?
     var metricForScope: ((AIPodScope) -> DesktopPodMetric?)?
 
     private struct CacheKey: Equatable {
@@ -89,22 +126,43 @@ final class DesktopAIAssistant: ObservableObject {
         let language: StudioLanguage
         let policy: AIPrivacyPolicy
         let customKeys: String
+        let session: UUID
+        let reference: UUID?
+        let omitted: Set<UUID>
+        let pinned: Set<UUID>
+        let remember: Bool
+        let historical: Bool
+        let compare: Bool
+        let comparisonVersion: Int?
+        let itemID: String?
+        let reviewDraft: Bool
+        let firstIncomplete: Bool
+        let unfinishedLimitReached: Bool
+        let related: [UUID]
+        let relationVersion: [Date]
     }
 
-    private var task: Task<Void, Never>?
-    private var generation = UUID()
-    private var sendingConfiguration: AIProviderConfiguration?
+    // Writes must outlive their windows. A new window or a normal quit waits for the same queue.
+    private static var archiveWrites: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+    private let archive: AIConversationArchive?
+    private var archiveObserver: AnyCancellable?
     private var isEnabled: Bool
+    private var chatNumber = 0
 
-    init(isEnabled: Bool, defaults: UserDefaults = .standard) {
+    init(isEnabled: Bool, defaults: UserDefaults = .standard, archive: AIConversationArchive? = nil) {
+        self.archive = archive ?? (defaults === UserDefaults.standard ? .shared : nil)
         self.isEnabled = isEnabled
         self.defaults = defaults
+        archiveObserver = NotificationCenter.default.publisher(for: AIConversationArchive.didChange)
+            .map { $0.object as? UUID }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] id in self?.pruneRestoredEntries(removed: id) }
         privacyObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.privacyChanged() }
     }
 
-    private var policy: AIPrivacyPolicy {
+    var policy: AIPrivacyPolicy {
         get { scope.map { .load($0.connection, from: defaults) } ?? .init() }
         set {
             guard let scope, !expired, policy != newValue else { return }
@@ -114,15 +172,30 @@ final class DesktopAIAssistant: ObservableObject {
         }
     }
 
-    private var customKeys: String { UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? "" }
+    var customKeys: String { defaults.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? "" }
 
     private func privacyChanged() {
-        if let scope, !savedReports.isEmpty, defaults.data(forKey: AILocalReport.key(for: scope)) == nil {
-            savedReports = []
+        pruneRestoredEntries()
+        for state in sessions {
+            guard let target = state.scope else { continue }
+            if !state.savedReports.isEmpty && defaults.data(forKey: AILocalReport.key(for: target)) == nil {
+                state.savedReports = []
+            }
+            if let frozen = state.sendPolicy,
+               frozen != AIPrivacyPolicy.load(target.connection, from: defaults) || state.sendKeys != customKeys {
+                state.cancel()
+            }
+            if state.failures.contains(where: { $0.preview.policy != AIPrivacyPolicy.load(target.connection, from: defaults) || $0.keys != customKeys }) {
+                state.clearFailures()
+            }
+            if let previous = state.turns.last,
+               previous.privacy != AIPrivacyPolicy.load(target.connection, from: defaults) || previous.customKeys != customKeys {
+                if state.locked { state.locked = false }
+                state.receipts.removeAll()
+            }
         }
         guard let key = cached?.0, key.policy != policy || key.customKeys != customKeys else { return }
         cached = nil
-        if phase == .sending { cancel() }
         objectWillChange.send()
     }
 
@@ -145,7 +218,7 @@ final class DesktopAIAssistant: ObservableObject {
         set { policy.confirmExternal = newValue }
     }
 
-    var isStale: Bool { snapshot.map { Date().timeIntervalSince($0.capturedAt) >= 30 } ?? false }
+    var isStale: Bool { current.mode != .general && (snapshot.map { Date().timeIntervalSince($0.capturedAt) >= 30 } ?? false) }
 
     func setEnabled(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
@@ -157,9 +230,18 @@ final class DesktopAIAssistant: ObservableObject {
     var questionPreview: String { questionTooLong ? "" : AIEvidenceText.redact(question).trimmed }
     var evidence: [AIEvidence] { snapshot?.evidence.filter { !excluded.contains($0.kind) } ?? [] }
 
-    func open(_ scope: AIPodScope, log: AILogEvidence? = nil, comparison: CrashComparison? = nil) {
-        guard isEnabled, scope.pod.kind.aiResourceTitle != nil, scope.isPod || log == nil else { return }
-        if let exit = log?.exit, exit.pod != scope.pod || exit.container != log?.container || log?.previous != true { return }
+    func dismissOpenFailure() {
+        failedTarget = nil
+        if issue == studioText("当前窗口已有 8 个会话，请删除不需要的会话后再新建。") { issue = nil }
+    }
+
+    @discardableResult
+    func open(_ scope: AIPodScope, log: AILogEvidence? = nil, comparison: CrashComparison? = nil,
+              resume: Bool = false) -> OpenResult {
+        dismissOpenFailure()
+        guard scope.mode == .resource, scope.pod.uid?.isEmpty == false else { return .unavailable }
+        guard isEnabled, scope.pod.kind.aiResourceTitle != nil, scope.isPod || log == nil else { return .unavailable }
+        if let exit = log?.exit, exit.pod != scope.pod || exit.container != log?.container || log?.previous != true { return .unavailable }
         let aggregate: AIEvidence?
         if let comparison, comparison.target.connection == scope.connection,
            comparison.target.resource.namespace == scope.pod.namespace, comparison.pod == scope.pod {
@@ -168,27 +250,40 @@ final class DesktopAIAssistant: ObservableObject {
                                    text: comparison.summary)
         } else { aggregate = nil }
         let revisionDate = aggregate == nil ? nil : comparison?.capturedAt
-        if self.scope == scope, !expired {
-            if self.log?.capturedAt != log?.capturedAt || revisionEvidence != aggregate || revisionCapturedAt != revisionDate {
-                cancel()
-                if question.trimmed.isEmpty || question == defaultQuestion(for: self.log) {
-                    question = defaultQuestion(for: log)
-                }
-                self.log = log
-                revisionEvidence = aggregate
-                revisionCapturedAt = revisionDate
-                if log != nil { excluded.remove(.log) }
-                refresh()
-            } else if snapshot == nil && phase == .idle { refresh() }
-            return
+        if let previous = self.scope, !expired && (previous.connection != scope.connection || previous.workspaceNamespace != scope.workspaceNamespace) {
+            close()
         }
-        close()
-        self.scope = scope
+        if let existing = sessions.first(where: { $0.scope == scope && !$0.archived && !$0.expired }) {
+            if resume {
+                select(existing)
+                if snapshot == nil && phase == .idle { refresh() }
+                return .restored
+            }
+            guard existing.phase != .sending else {
+                issue = studioText("目标会话仍在请求模型，请等待完成后再重新诊断。")
+                return .unavailable
+            }
+            select(existing)
+            if phase == .collecting { current.cancel() }
+            if question.trimmed.isEmpty || question == defaultQuestion(for: self.log) {
+                question = defaultQuestion(for: log)
+            }
+            if log == nil, let old = self.log { current.detachedLog = old }
+            if log != nil { current.detachedLog = nil; excluded.remove(.log) }
+            self.log = log
+            revisionEvidence = aggregate
+            revisionCapturedAt = revisionDate
+            current.related.removeAll()
+            refresh()
+            return .restored
+        }
+        guard create(scope) else { return .capacity }
         revisionEvidence = aggregate
         revisionCapturedAt = revisionDate
         self.log = log
         question = defaultQuestion(for: log)
         refresh()
+        return .created
     }
 
     private func defaultQuestion(for log: AILogEvidence?) -> String {
@@ -204,175 +299,447 @@ final class DesktopAIAssistant: ObservableObject {
 
     func refresh() {
         guard isEnabled, let scope, !expired, phase == .idle else { return }
-        issue = nil
-        needsReview = false
-        if let snapshot { priorSnapshot = snapshot }
-        changes = []
+        let state = current
+        if scope.mode == .cluster { state.clusterSummary = nil }
+        if let restored = state.restoredQuestion, let failed = failures.first(where: { $0.turnID == restored }) {
+            state.reviewDraft = true
+            state.recoverySource = failed
+        }
+        state.issue = nil
+        state.needsReview = false
+        state.locked = false
+        state.oneShot = false
+        state.compare = false
+        state.comparisonVersion = nil
+        state.retry = nil
+        if let snapshot {
+            state.priorSnapshot = snapshot
+            state.revisions[state.revision] = snapshot
+            if state.revisions.count > 8, let oldest = state.revisions.keys.min() {
+                state.revisions[oldest] = nil
+            }
+        }
+        state.refreshSummary = nil
+        state.changes = []
         cached = nil
-        snapshot = nil
+        state.snapshot = nil
         let generation = UUID()
-        self.generation = generation
-        phase = .collecting
-        progressText = studioText("正在采集资源状态和告警事件…")
-        let log = self.log
-        let revisionEvidence = self.revisionEvidence
+        state.generation = generation
+        state.phase = .collecting
+        state.progressText = studioText("正在采集资源状态和告警事件…")
+        if scope.mode == .general {
+            state.installChatSnapshot(nil)
+            return
+        }
+        if scope.mode == .cluster { state.progressText = studioText("正在汇总集群概览…") }
         let metric = metricForScope?(scope)
-        task = Task { [weak self] in
+        state.task = Task { [weak self, weak state] in
+            guard let state else { return }
             do {
+                if scope.mode == .cluster {
+                    guard let read = self?.readSummary else { throw CancellationError() }
+                    let summary = try await read()
+                    guard state.generation == generation, !Task.isCancelled else { return }
+                    state.installChatSnapshot(summary)
+                    return
+                }
                 let snapshot: AIPodSnapshot
                 if scope.isPod {
-                    snapshot = try await AIPodSnapshot.read(scope, log: log, metric: metric, revisionEvidence: revisionEvidence)
+                    snapshot = try await AIPodSnapshot.read(scope, log: state.log, metric: metric, revisionEvidence: state.revisionEvidence)
                 } else {
                     snapshot = try await AIResourceDiagnosis.read(scope)
                 }
-                guard let self, self.generation == generation, !Task.isCancelled else { return }
-                self.snapshot = snapshot
-                self.savedReports = self.localReports(for: scope)
-                if let previous = self.priorSnapshot { self.changes = snapshot.changes(since: previous) }
-                self.finish()
+                guard let self, state.generation == generation, !Task.isCancelled else { return }
+                state.snapshot = snapshot
+                state.revision += 1
+                state.timeline.snapshot(snapshot.capturedAt, revision: state.revision)
+                state.savedReports = self.localReports(for: scope)
+                if let previous = state.priorSnapshot {
+                    state.changes = snapshot.changes(since: previous)
+                    state.refreshSummary = snapshot.changes(since: previous, differencesOnly: true)
+                }
+                state.finish()
             } catch {
-                guard let self, self.generation == generation, !Task.isCancelled else { return }
-                self.issue = studioText("无法读取原资源。它可能已被替换，或当前身份无权读取。")
-                self.finish()
+                guard state.generation == generation, !Task.isCancelled else { return }
+                if case ResourceMutationFailure.targetChanged = error {
+                    state.issue = studioText("资源身份已变化或无法核实。请重新选择资源，原对话保留供参考。")
+                    state.finish()
+                    return
+                }
+                state.issue = scope.mode == .cluster ? studioText("无法读取集群概览，请检查连接和读取权限。")
+                    : studioText("无法读取原资源。它可能已被替换，或当前身份无权读取。")
+                state.finish()
             }
         }
     }
 
-    func history(for configuration: AIProviderConfiguration, honoringPreference: Bool = true) -> [AIDiagnosisTurn] {
-        guard !turns.isEmpty, !honoringPreference || includeHistory, let snapshot else { return [] }
-        guard let scope else { return [] }
-        let currentPolicy = policy
-        let keys = customKeys
-        let evidence = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: currentPolicy).sanitized(self.evidence)
-        return Array(turns.lazy.filter {
-            $0.configuration == configuration && $0.privacy == currentPolicy && $0.customKeys == keys
-                && $0.input.evidence == evidence && $0.input.logCapturedAt == (evidence.contains { $0.kind == .log } ? self.log?.capturedAt : nil)
-        }.suffix(2))
+    private func plan(for configuration: AIProviderConfiguration, history: Bool, historical: Bool) -> AIMemoryPlan {
+        let selection = Set(evidence.map(\.kind))
+        var result = AIMemoryPlan(turns: turns, configuration: configuration, policy: policy, keys: customKeys,
+            selected: selection, logTime: selection.contains(.log) ? log?.capturedAt : nil,
+            omitted: omitted, enabled: history, pinned: pinnedTurns, reference: reference, question: question,
+            captured: snapshot?.capturedAt ?? .distantPast, itemID: current.itemID,
+            original: current.firstQuestion, firstIncomplete: current.firstIncomplete)
+        result.revision = current.revision
+        result.sessionID = current.id
+        result.historical = historical
+        result.remember = remember
+        result.related = related.map { $0.scope.pod }
+        result.relationVersion = related.map { $0.snapshot.capturedAt }
+        return result
     }
 
-    func preview(for configuration: AIProviderConfiguration) -> AIRequestPreview? {
-        guard let scope, let snapshot, isEnabled, !expired else { return nil }
+    func history(for configuration: AIProviderConfiguration, honoringPreference: Bool = true) -> [AIDiagnosisTurn] {
+        guard !turns.isEmpty, let resolved = try? configuration.resolvedForConversation() else { return [] }
+        let eligible = plan(for: resolved, history: !honoringPreference || includeHistory, historical: locked).included
+        return turns.filter { eligible.contains($0.id) }
+    }
+
+    private func allows(_ link: AIRelatedSnapshot, for scope: AIPodScope) -> Bool {
+        guard scope.mode == .resource, link.scope.mode == .resource, scope != link.scope, scope.connection == link.scope.connection,
+              scope.workspaceNamespace == link.scope.workspaceNamespace else { return false }
+        return sessions.contains { source in
+            source.id == link.id && source.scope == link.scope && !source.expired && !source.archived &&
+            source.snapshot?.capturedAt == link.snapshot.capturedAt && !source.excluded.contains(.status)
+        }
+    }
+
+    var historicalMode: Bool { current.mode != .general && (locked || oneShot) }
+
+    func preview(for requested: AIProviderConfiguration, historical: Bool? = nil) -> AIRequestPreview? {
+        guard let scope, let snapshot, isEnabled, !expired, failedTarget == nil else { return nil }
+        let configuration: AIProviderConfiguration
+        // Coalesce view updates while typing. Every send reopens and compares the configuration.
+        do {
+            if let route = previewRoute, route.provider == requested, route.at.duration(to: .now) < .milliseconds(400) {
+                configuration = route.resolved
+            } else {
+                configuration = try requested.resolvedForConversation()
+                previewRoute = (requested, configuration, .now)
+            }
+        }
+        catch {
+            return AIRequestPreview(configuration: requested, policy: policy,
+                input: .init(question: "", namespace: "", pod: "", capturedAt: snapshot.capturedAt,
+                             logCapturedAt: nil, evidence: [], notices: []),
+                messages: [], byteCount: 0, historyCount: 0, reduced: false, notices: [], issue: error.localizedDescription)
+        }
         let key = CacheKey(configuration: configuration, question: question, captured: snapshot.capturedAt,
                            excluded: excluded, includeHistory: includeHistory, latest: turns.last?.id,
-                           language: StudioLanguage.preference.resolved(), policy: policy, customKeys: customKeys)
+                           language: StudioLanguage.preference.resolved(), policy: policy, customKeys: customKeys,
+                           session: current.id, reference: reference, omitted: omitted, pinned: pinnedTurns,
+                           remember: remember, historical: historical ?? historicalMode, compare: compare,
+                           comparisonVersion: comparisonVersion, itemID: current.itemID,
+                           reviewDraft: current.reviewDraft, firstIncomplete: current.firstIncomplete,
+                           unfinishedLimitReached: current.unfinishedLimitReached, related: related.map(\.id),
+                           relationVersion: related.map { $0.snapshot.capturedAt })
         if let cached, cached.0 == key { return cached.1 }
         let builder = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: key.policy)
+        let memory = plan(for: configuration, history: includeHistory, historical: key.historical)
+        let included = memory.included
         let comparison: [String]
-        // Never forward earlier answer text when the evidence set changed. Only deterministic
-        // differences from the last approved, same-provider snapshot can cross that boundary.
         if includeHistory, let priorSnapshot, !excluded.contains(.status),
-           let last = turns.last, last.configuration == configuration, last.privacy == key.policy,
-           last.customKeys == key.customKeys, last.input.capturedAt == priorSnapshot.capturedAt,
-           last.input.evidence.contains(where: { $0.kind == .status }) {
-            let includeEvents = !excluded.contains(.event) && last.input.evidence.contains { $0.kind == .event }
-            comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents)
+           compare || turns.last.map({ included.contains($0.id) && $0.input.capturedAt == priorSnapshot.capturedAt &&
+                                        $0.input.evidence.contains(where: { $0.kind == .status }) }) == true {
+            let includeEvents = !excluded.contains(.event) && (compare || turns.last?.input.evidence.contains { $0.kind == .event } == true)
+            if compare {
+                let first = comparisonVersion ?? (current.revision - 1)
+                var versions = current.revisions.filter { $0.key >= first }
+                versions[current.revision] = snapshot
+                let ordered = versions.keys.sorted()
+                var changes = [String]()
+                for (a, b) in zip(ordered, ordered.dropFirst()) {
+                    guard let before = versions[a], let after = versions[b] else { continue }
+                    let delta = after.changes(since: before, includingEvents: includeEvents)
+                    changes.append("V\(a) \(before.capturedAt.ISO8601Format()) → V\(b) \(after.capturedAt.ISO8601Format()) · " + delta.joined(separator: " · "))
+                }
+                comparison = changes
+            } else { comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents) }
         } else { comparison = [] }
+        var items = evidence
+        guard scope.mode == .resource || related.isEmpty else { return nil }
+        if !excluded.contains(.status) {
+            for (index, link) in related.enumerated() {
+                guard let status = link.snapshot.evidence.first(where: { $0.kind == .status }) else { continue }
+                let relatedBuilder = AIRequestBuilder(scope: link.scope, snapshot: link.snapshot, policy: key.policy)
+                let alias = key.policy.strict ? "[RESOURCE_\(index + 2)]" : link.scope.pod.name
+                items.append(.init(id: "A\(index + 1)", kind: .status,
+                    title: link.scope.resourceTitle + " · " + alias + " · " + link.snapshot.capturedAt.ISO8601Format(),
+                    text: relatedBuilder.mask(status.text), truncated: status.truncated))
+            }
+        }
         guard var preview = try? builder.build(configuration: configuration, question: questionTooLong ? "" : question,
-            evidence: evidence, notices: (excluded.contains(.event) ? [] : snapshot.notices)
+            evidence: items, notices: (excluded.contains(.event) ? [] : snapshot.notices)
                 + (excluded.contains(.log) ? [] : snapshot.logNotices),
-            logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: history(for: configuration),
-            changes: comparison, language: key.language) else { return nil }
+            logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: turns.filter { included.contains($0.id) },
+            changes: comparison, language: key.language, plan: memory,
+            comparing: compare && includeHistory && !excluded.contains(.status) && priorSnapshot != nil) else { return nil }
+        preview.reviewDraft = current.reviewDraft
+        preview.notices += recoveryNotices(for: preview)
+        if let log, !excluded.contains(.log), log.capturedAt < (priorSnapshot?.capturedAt ?? .distantPast) {
+            preview.notices.append(studioText("刷新未更新已附加的日志，请核对日志时间。"))
+        }
+        if key.historical, Self.requiresLiveEvidence(question) {
+            preview.issue = studioText("判断当前状态请先更新证据，原快照只能用于解释历史。")
+        }
+        if !related.isEmpty && excluded.contains(.status) {
+            preview.issue = studioText("关联分析需要附加资源状态。")
+        }
         if let log, !excluded.contains(.log),
            (key.policy.strict && !log.strictAtCapture) || key.customKeys != log.customKeysAtCapture {
             preview.issue = studioText("脱敏设置已变化，请重新附加日志或取消勾选。")
+        }
+        if key.unfinishedLimitReached {
+            preview.issue = studioText("已有 100 个未完成的问题。请先完成或放弃其中一个，当前草稿已保留。")
         }
         cached = (key, preview)
         return preview
     }
 
     func send(configuration: AIProviderConfiguration) {
-        start(configuration, historical: false)
+        start(configuration, historical: historicalMode)
     }
 
-    func sendHistorical(configuration: AIProviderConfiguration) {
-        start(configuration, historical: true)
-    }
-
-    func sendConfirmed(configuration: AIProviderConfiguration, historical: Bool, preview: AIRequestPreview) {
-        start(configuration, historical: historical, approved: preview)
+    func sendConfirmed(configuration: AIProviderConfiguration, historical: Bool, preview: AIRequestPreview,
+                       client: (any AIModelClient)? = nil) {
+        start(configuration, historical: historical, client: client, approved: preview)
     }
 
     func send(configuration: AIProviderConfiguration, client: any AIModelClient, historical: Bool = false) {
-        start(configuration, historical: historical, client: client)
+        start(configuration, historical: historical || historicalMode, client: client)
+    }
+
+    /// A retry uses the reviewed, frozen payload. The next draft is never reused or cleared.
+    func retryFailed(_ attempt: UUID, configuration: AIProviderConfiguration, client: (any AIModelClient)? = nil) {
+        guard let retry, retry.id == attempt else { return }
+        start(configuration, historical: retry.historical, client: client, approved: retry.preview, retrying: retry)
     }
 
     private func start(_ configuration: AIProviderConfiguration, historical: Bool,
-                       client suppliedClient: (any AIModelClient)? = nil, approved: AIRequestPreview? = nil) {
-        let selectedExclusions = excluded
-        let revisionDate = revisionCapturedAt
-        guard isEnabled, let scope, let snapshot, !expired, phase == .idle,
-              let draft = preview(for: configuration), !questionTooLong, !historical || needsReview else { return }
-        guard draft.canSend else { issue = draft.issue; return }
-        if suppliedClient == nil, let providerForScope, providerForScope(scope) != configuration {
-            issue = studioText("发送内容已变化，请重新预览。")
+                       client suppliedClient: (any AIModelClient)? = nil, approved: AIRequestPreview? = nil,
+                       retrying: AIConversationAttempt? = nil) {
+        let state = current
+        guard isEnabled, let scope, let snapshot, !expired, failedTarget == nil, phase == .idle,
+              retrying != nil || !questionTooLong, !historical || historicalMode || needsReview || retrying != nil else { return }
+        guard sessions.filter({ $0.phase == .sending }).count < 2 else {
+            issue = studioText("已有两个会话正在请求模型。请稍后再发，草稿已保留。")
             return
         }
+        let changed = studioText("发送内容已变化，请重新预览。")
+        previewRoute = nil
+        guard let draft = retrying?.preview ?? preview(for: configuration, historical: historical) else { return }
+        guard draft.canSend else { issue = draft.issue; return }
+        guard draft.plan.sessionID == state.id, draft.plan.historical == historical, draft.policy == policy,
+              (try? configuration.resolvedForConversation()) == draft.configuration,
+              suppliedClient != nil || providerForScope == nil || providerForScope?(scope) == configuration else {
+            issue = changed
+            return
+        }
+        if let retrying {
+            guard retrying.keys == customKeys, retrying.excluded == excluded,
+                  retrying.preview.input.capturedAt == snapshot.capturedAt,
+                  retrying.preview.plan.included.isDisjoint(with: omitted), retrying.preview.plan.related == related.map({ $0.scope.pod }),
+                  retrying.preview.plan.relationVersion == related.map({ $0.snapshot.capturedAt }) else {
+                issue = changed
+                return
+            }
+        }
         if let approved {
-            guard approved.configuration == configuration, approved.policy == policy,
+            guard approved.configuration == draft.configuration, approved.policy == policy,
+                  approved.plan.sessionID == state.id, approved.plan.remember == draft.plan.remember,
+                  approved.plan.historical == historical, approved.plan.included == draft.plan.included,
+                  approved.plan.related == draft.plan.related, approved.plan.relationVersion == draft.plan.relationVersion,
                   approved.input.capturedAt == snapshot.capturedAt,
                   approved.messages.elementsEqual(draft.messages, by: { $0.role == $1.role && $0.content == $1.content }) else {
-                issue = studioText("发送内容已变化，请重新预览。")
+                issue = changed
                 return
             }
         } else if draft.requiresConfirmation {
             issue = studioText("请先预览并确认发送。")
             return
         }
-        let client: any AIModelClient
-        do { client = try suppliedClient ?? configuration.makeClient() }
-        catch { issue = error.localizedDescription; return }
+        launch(state, scope: scope, snapshot: snapshot, configuration: configuration, draft: draft,
+               retrying: retrying, suppliedClient: suppliedClient)
+    }
+
+    private func launch(_ state: AIConversationSession, scope: AIPodScope, snapshot: AIPodSnapshot,
+                        configuration: AIProviderConfiguration, draft: AIRequestPreview,
+                        retrying: AIConversationAttempt? = nil, suppliedClient: (any AIModelClient)? = nil) {
+        let historical = draft.plan.historical
+        let selectedExclusions = state.excluded
+        let revisionDate = state.revisionCapturedAt
+        let changed = studioText("发送内容已变化，请重新预览。")
         let input = draft.input
-        let sourceLog = input.logCapturedAt == nil ? nil : log
+        let automatic = state.automaticAnalysis
+        // Retention starts with the question, even if the user opts in while the model is running.
+        let submittedAt = Date()
+        let sourceLog = input.logCapturedAt == nil ? nil : state.log
         let keys = customKeys
         let generation = UUID()
-        self.generation = generation
-        sendingConfiguration = configuration
-        issue = nil
-        progressText = studioText("正在验证资源身份和证据时效…")
-        phase = .sending
-        task = Task { [weak self] in
+        let continuing = retrying ?? state.continuingFailure
+        if continuing == nil { state.questionCount += 1 }
+        let attempt = AIConversationAttempt(id: generation, turnID: continuing?.turnID ?? UUID(),
+            configuration: draft.configuration, preview: draft, historical: historical, keys: keys, excluded: selectedExclusions,
+            ordinal: continuing?.ordinal ?? state.questionCount)
+        if state.firstQuestion == nil { state.firstQuestion = attempt.turnID }
+        let activeCase = activeInvestigation?()
+        let investigation = activeCase.flatMap { $0.scope == scope && input.capturedAt >= $0.started ? $0 : nil }
+        let links = state.related
+        state.timeline.begin(id: generation, turnID: attempt.turnID, provider: draft.configuration,
+            historical: historical, snapshot: snapshot.capturedAt, bytes: draft.byteCount,
+            evidence: input.evidence.count, full: draft.plan.full, summarized: draft.plan.summarized,
+            excluded: draft.plan.excluded, question: attempt.ordinal, revision: state.revision,
+            sourceNumbers: Dictionary(uniqueKeysWithValues: state.turns.map { ($0.id, $0.number) }))
+        state.generation = generation
+        state.refreshSummary = nil
+        state.pending = attempt
+        state.failures.removeAll { $0.turnID == attempt.turnID }
+        state.retry = nil
+        state.oneShot = false
+        state.reviewDraft = false
+        state.recoverySource = nil
+        state.sendingConfiguration = configuration
+        state.sendPolicy = draft.policy
+        state.sendKeys = keys
+        state.issue = nil
+        state.progressText = scope.mode == .resource ? studioText("正在验证资源身份和证据时效…") : studioText("正在核对上下文与目标服务…")
+        state.phase = .sending
+        if retrying == nil {
+            state.preflightDraft = state.question
+            state.question = ""
+        }
+        state.task = Task { [weak self, weak state] in
+            guard let state else { return }
+            @MainActor func block(_ reason: String, review: Bool = false) {
+                state.issue = reason
+                state.needsReview = review
+                state.retainFailure(reason)
+                state.unread = self?.isReading(state) != true
+                state.timeline.finish(id: generation, outcome: state.timeline.attempts.last?.wasCalled == true ? .failed : .blocked)
+                state.finish()
+            }
             do {
-                let current = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
-                guard let self, self.generation == generation, !Task.isCancelled else { return }
-                guard self.policy == draft.policy, self.customKeys == keys,
-                      suppliedClient != nil || self.providerForScope == nil || self.providerForScope?(scope) == configuration else {
-                    self.issue = studioText("发送内容已变化，请重新预览。")
-                    self.finish()
+                var changedResource = false
+                if scope.mode == .resource {
+                    let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
+                    guard state.generation == generation, !Task.isCancelled else { return }
+                    if let exit = sourceLog?.exit, !historical, PreviousExit(row, container: exit.container) != exit {
+                        block(studioText("容器又发生了变化。可分析原快照，或重新采集上次日志。"), review: true)
+                        return
+                    }
+                    changedResource = snapshot.differs(from: row)
+                }
+                guard let self, state.generation == generation, !Task.isCancelled else { return }
+                if scope.mode != .general && !historical && (Date().timeIntervalSince(snapshot.capturedAt) >= 30 || changedResource) {
+                    block(studioText("资源已变化或快照超过 30 秒，请更新证据或明确选择分析原快照。"), review: true)
                     return
                 }
-                if let exit = sourceLog?.exit, !historical, PreviousExit(current, container: exit.container) != exit {
-                    self.needsReview = true
-                    self.issue = studioText("容器又发生了变化。可分析原快照，或重新采集上次日志。")
-                    self.finish()
+                state.pending?.stage = .preparing
+                state.timeline.advance(id: generation, to: .preparing)
+                state.progressText = studioText("正在核对上下文与目标服务…")
+                for link in links {
+                    guard self.allows(link, for: scope) else {
+                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"))
+                        return
+                    }
+                    let linked = try await DesktopResourceReader.row(link.scope.pod, in: scope.connection)
+                    guard state.generation == generation, !Task.isCancelled else { return }
+                    guard link.scope.connection == scope.connection, !link.snapshot.differs(from: linked),
+                          Date().timeIntervalSince(link.snapshot.capturedAt) < 30 else {
+                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"))
+                        return
+                    }
+                }
+                @MainActor func authorized() -> Bool {
+                    state.generation == generation && !state.expired && !Task.isCancelled &&
+                        AIPrivacyPolicy.load(scope.connection, from: self.defaults) == draft.policy &&
+                        self.customKeys == keys && state.excluded == selectedExclusions &&
+                        (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&
+                        (scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
+                        links.allSatisfy { self.allows($0, for: scope) } &&
+                        (suppliedClient != nil || self.providerForScope == nil || self.providerForScope?(scope) == configuration)
+                }
+                guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
+                    block(changed)
                     return
                 }
-                if !historical && (self.isStale || snapshot.differs(from: current)) {
-                    self.needsReview = true
-                    self.issue = studioText("资源已变化或快照超过 30 秒，请更新证据或明确选择分析原快照。")
-                    self.finish()
+                let client: any AIModelClient = try suppliedClient ?? draft.configuration.makeClient(frozen: true)
+                state.needsReview = false
+
+                if state.page != .timeline { state.page = .conversation }
+                if retrying == nil {
+                    state.preflightDraft = nil
+                    state.reference = nil
+                    state.includeHistory = true
+                    state.remember = true
+                }
+                let response = try await client.complete(draft.messages) { event in
+                    await state.advance(event, generation: generation)
+                }
+                guard state.generation == generation, !Task.isCancelled else {
+                    state.timeline.discarded(id: generation)
                     return
                 }
-                self.needsReview = false
-                self.page = .conversation
-                self.progressText = studioText("正在等待模型生成诊断…")
-                let response = try await client.complete(draft.messages)
-                guard self.generation == generation, !Task.isCancelled else { return }
-                self.progressText = studioText("正在核对诊断结论与证据…")
+                guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
+                    block(changed)
+                    return
+                }
+                state.pending?.stage = .validating
+                state.timeline.advance(id: generation, to: .validating)
+                state.progressText = studioText("正在核对诊断结论与证据…")
                 let builder = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: draft.policy)
                 let diagnosis = try AIDiagnosis.decode(response, allowedIDs: Set(input.evidence.map(\.id)),
-                                                       evidence: input.evidence, mask: builder.mask)
-                let turn = AIDiagnosisTurn(configuration: configuration, input: input, diagnosis: diagnosis, log: sourceLog,
-                                           historical: historical, privacy: draft.policy, customKeys: keys,
-                                           failure: snapshot.failure, revisionCapturedAt: revisionDate, excluded: selectedExclusions)
-                self.turns = Array((self.turns + [turn]).suffix(40))
-                self.didDiagnose?(turn)
-                self.question = ""
-                self.finish()
+                                                       evidence: input.evidence, general: scope.mode == .general) { text in
+                    let redacted = builder.mask(text)
+                    return historical ? Self.historicalText(redacted) : redacted
+                }
+                var stored = input
+                stored.priorTurns = nil
+                let included = draft.plan.included
+                var sources = included
+                for turn in state.turns where included.contains(turn.id) { sources.formUnion(turn.sources) }
+                state.number += 1
+                let turn = AIDiagnosisTurn(id: attempt.turnID, createdAt: submittedAt, number: state.number,
+                    questionOrdinal: attempt.ordinal, revision: state.revision,
+                    allowedForMemory: draft.plan.remember, sources: sources, relatedEvidence: !links.isEmpty,
+                    configuration: draft.configuration, input: stored, diagnosis: diagnosis, log: sourceLog,
+                    historical: historical, privacy: draft.policy, customKeys: keys,
+                    failure: snapshot.failure, revisionCapturedAt: revisionDate, excluded: selectedExclusions)
+                state.related.removeAll()
+                if turn.allowedForMemory && !turn.relatedEvidence { state.receipts[turn.id] = draft }
+                state.turns.append(turn)
+                if state.turns.count > 100 {
+                    // Always display the newly accepted answer, even when all older answers are pinned.
+                    let index = state.turns.dropLast().firstIndex { !state.pinnedTurns.contains($0.id) } ?? 0
+                    let evicted = state.turns.remove(at: index)
+                    state.collapsedTurns.remove(evicted.id)
+                    state.expandedTurns.remove(evicted.id)
+                    state.pinnedTurns.remove(evicted.id)
+                    state.receipts[evicted.id] = nil
+                    self.pruneAncestry()
+                }
+                state.timeline.finish(id: generation, outcome: .success, answer: turn.number)
+                state.touched = Date()
+                state.finish()
+                self.persist(state)
+                state.unread = !self.isReading(state)
+                self.didDiagnose?(turn, state, investigation)
             } catch {
-                guard let self, self.generation == generation, !Task.isCancelled else { return }
-                self.issue = (error as? AIModelError)?.localizedDescription
-                    ?? studioText("无法验证资源身份。请重新打开该资源后再试。")
-                self.finish()
+                guard state.generation == generation, !Task.isCancelled else { return }
+                let cause = error as? AIModelError
+                if case .agentCLI(let cli) = configuration, cli.tool == .codex, let cause {
+                    let help = AICodexDiagnostics(cause)
+                    let reason = cause.localizedDescription
+                    state.issue = "\(help.code) · " + reason + (help.advice == reason ? "" : "\n" + help.advice)
+                } else {
+                    state.issue = cause?.localizedDescription
+                        ?? studioText("无法验证资源身份。请重新打开该资源后再试。")
+                }
+                let invoked = state.timeline.attempts.last?.wasCalled == true
+                state.timeline.finish(id: generation, outcome: invoked ? .failed : .blocked, error: cause)
+                state.retainFailure(state.issue)
+                state.unread = self?.isReading(state) != true
+                state.finish()
             }
         }
     }
@@ -385,21 +752,29 @@ final class DesktopAIAssistant: ObservableObject {
         return evaluate(turn, exit: exit, stale: turn.revisionCapturedAt != nil, now: now)
     }
 
-    fileprivate func evaluate(_ turn: AIDiagnosisTurn, exit: CrashExit, stale: Bool, now: Date) -> CrashLoopCrossCheck {
-        let outdated = stale || expired || needsReview || turn.failure != exit || snapshot?.failure != exit
-            || snapshot?.capturedAt != turn.input.capturedAt || turn.privacy != policy
-            || turn.customKeys != customKeys || turn.excluded != excluded
-            || (turn.input.logCapturedAt != nil && turn.input.logCapturedAt != log?.capturedAt)
-        let alias = snapshot?.containerNames.firstIndex(of: exit.container).map { "[CONTAINER_\($0 + 1)]" }
+    fileprivate func evaluate(_ turn: AIDiagnosisTurn, exit: CrashExit, stale: Bool,
+                              in state: AIConversationSession? = nil, now: Date) -> CrashLoopCrossCheck {
+        let session = state ?? current
+        let expected = session.scope.map { AIPrivacyPolicy.load($0.connection, from: defaults) }
+        let outdated = stale || session.expired || session.needsReview || turn.historical || turn.failure != exit
+            || session.snapshot?.failure != exit || session.snapshot?.capturedAt != turn.input.capturedAt
+            || turn.privacy != expected || turn.customKeys != customKeys || turn.excluded != session.excluded
+            || (turn.input.logCapturedAt != nil && turn.input.logCapturedAt != session.log?.capturedAt)
+        let alias = session.snapshot?.containerNames.firstIndex(of: exit.container).map { "[CONTAINER_\($0 + 1)]" }
         return CrashLoopCrossCheck(turn: turn, exit: exit, stale: outdated, now: now, containerAlias: alias,
-                                   eventTimes: snapshot?.eventTimes ?? [:])
+                                   eventTimes: session.snapshot?.eventTimes ?? [:])
     }
 
-    func report() -> String? {
-        guard let latest = turns.last else { return nil }
+    func report(for turn: AIDiagnosisTurn? = nil, summaryOnly: Bool = false) -> String? {
+        guard let latest = turn ?? turns.last, turns.contains(where: { $0.id == latest.id }), !omitted.contains(latest.id), latest.sources.isDisjoint(with: omitted) else { return nil }
         let result = latest.diagnosis
+        if summaryOnly {
+            guard let snapshot, let scope else { return AIEvidenceText.strictRedact(result.summary) }
+            return AIRequestBuilder(scope: scope, snapshot: snapshot, policy: policy).mask(result.summary)
+        }
         var lines = ["# " + studioText("AI 诊断"), latest.input.capturedAt.ISO8601Format(), "", result.summary,
                      "", studioText("证据") + " · " + result.evidenceIDs.joined(separator: ", ")]
+        if latest.historical { lines.insert(studioText("历史快照，仅用于解释当时的状态，当前状态尚未核验。"), at: 1) }
         if let check = crossCheck(latest) {
             lines += ["", "## " + studioText("证据核对"), check.report]
             lines += check.items.map { "- " + $0.kind.label + " " + String($0.index + 1) + " · " + $0.verdict.label + " · " + $0.reason }
@@ -424,7 +799,7 @@ final class DesktopAIAssistant: ObservableObject {
     }
 
     func saveLatestReport() {
-        guard !expired, phase == .idle, let scope, let latest = turns.last, let snapshot, let text = report() else { return }
+        guard !expired, phase == .idle, let scope, scope.mode == .resource, let latest = turns.last, let snapshot, let text = report() else { return }
         let strict = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: .init(strict: true))
         let report = AILocalReport(id: latest.id, capturedAt: latest.input.capturedAt, text: strict.mask(text))
         let reports = [report] + localReports(for: scope).filter { $0.id != latest.id }.prefix(9)
@@ -442,58 +817,381 @@ final class DesktopAIAssistant: ObservableObject {
         savedReports = reports
     }
 
+    func logSourceClosed(_ id: UUID) {
+        for state in sessions {
+            if state.detachedLog?.sessionID == id { state.detachedLog = nil }
+            guard state.log?.sessionID == id else { continue }
+            state.cancel()
+            state.log = nil
+            state.snapshot = nil
+            state.clearFailures()
+            state.issue = studioText("日志来源已关闭，请重新附加日志或更新资源状态。")
+        }
+        cached = nil
+    }
+
     func cancel() {
-        generation = UUID()
-        task?.cancel()
-        finish()
+        current.cancel(allowRetry: true)
     }
 
     func providerChanged(to configuration: AIProviderConfiguration?) {
-        if phase == .sending, sendingConfiguration != configuration { cancel() }
+        previewRoute = nil
+        for state in sessions where state.failures.contains(where: { $0.configuration != configuration }) {
+            state.clearFailures()
+        }
+        for state in sessions where state.locked && state.turns.last?.configuration != (try? configuration?.resolvedForConversation()) {
+            state.locked = false
+        }
+        for state in sessions where state.phase == .sending && state.sendingConfiguration != configuration {
+            state.cancel(allowRetry: true)
+            state.retry = nil
+            state.issue = studioText("发送内容已变化，请重新预览。")
+        }
     }
 
     func expire() {
-        guard scope != nil else { return }
-        cancel()
-        expired = true
+        guard scope != nil || !sessions.isEmpty else { return }
+        // Preserve only the visible diagnosis for read-only review, as in the original inspector.
+        for state in sessions {
+            state.cancel()
+            state.retry = nil
+            state.related = []
+            state.receipts.removeAll()
+            state.revisions.removeAll()
+            state.clearFailures()
+            state.detachedLog = nil
+            state.restoredEntries = []
+            state.expired = true
+            state.notify = nil
+        }
+        sessions = []
+        current.question = ""
+        current.expired = current.scope != nil
+        cached = nil
+        previewRoute = nil
+        objectWillChange.send()
     }
 
     func close() {
-        cancel()
-        scope = nil
-        revisionEvidence = nil
-        revisionCapturedAt = nil
-        log = nil
-        snapshot = nil
-        priorSnapshot = nil
-        changes = []
+        for state in sessions {
+            state.cancel()
+            state.notify = nil
+        }
+        failedTarget = nil
+        sessions = []
+        current = AIConversationSession()
         cached = nil
-        needsReview = false
-        turns = []
-        savedReports = []
-        page = .overview
-        expired = false
-        issue = nil
-        question = ""
-        excluded = []
-        includeHistory = true
+        previewRoute = nil
     }
 
-    private func finish() {
-        task = nil
-        sendingConfiguration = nil
-        progressText = ""
-        phase = .idle
+    private func isReading(_ state: AIConversationSession) -> Bool {
+        current === state && state.page == .conversation && state.reading == nil && (conversationVisible?() ?? true)
     }
+
+    func stopAutomaticAnalysis() {
+        for state in sessions where state.automaticAnalysis { state.cancel() }
+    }
+
+    /// Keep the operator's selection, draft, attachments and approved request untouched.
+    func postInspection(_ scope: AIPodScope, summary: AIClusterSummary, analysis: String) -> Bool {
+        guard isEnabled, scope.mode == .cluster, sessions.count < 7, validSummary?(summary) == true,
+              !summary.alerts.isEmpty, !summary.evidence.isEmpty else { return false }
+        let state = insertSession(scope)
+        state.title = studioText("自动巡检") + " · " + summary.alerts.joined(separator: " / ")
+        state.inspectionAnalysis = analysis
+        state.unread = true
+        state.page = .conversation
+        state.installChatSnapshot(summary)
+        guard let configuration = providerForScope?(scope), configuration.isReady,
+              AIAutoInspection.allowsOffline(configuration, defaults: defaults),
+              sessions.count(where: { $0.phase == .sending }) < 2, let capture = state.snapshot else { return true }
+        let builder = AIRequestBuilder(scope: scope, snapshot: capture, policy: .load(scope.connection, from: defaults))
+        var plan = AIMemoryPlan()
+        plan.sessionID = state.id
+        plan.revision = state.revision
+        let prompt = studioText("当前有哪些异常迹象？应优先检查什么？")
+        guard let draft = try? builder.build(configuration: configuration.resolvedForConversation(),
+            question: prompt, evidence: capture.evidence, notices: capture.notices, logTime: nil,
+            history: [], changes: [], language: StudioLanguage.preference.resolved(), plan: plan),
+            draft.canSend, !draft.requiresConfirmation else { return true }
+        state.question = prompt
+        state.automaticAnalysis = true
+        launch(state, scope: scope, snapshot: capture, configuration: configuration, draft: draft)
+        return true
+    }
+
+    @discardableResult func create(_ scope: AIPodScope) -> Bool {
+        guard sessions.count < 8 else {
+            failedTarget = scope.mode == .resource ? scope.pod.name : scope.mode.title
+            issue = studioText("当前窗口已有 8 个会话，请删除不需要的会话后再新建。")
+            return false
+        }
+        select(insertSession(scope))
+        return true
+    }
+
+    private func insertSession(_ scope: AIPodScope, id: UUID = UUID()) -> AIConversationSession {
+        let state = AIConversationSession(id: id)
+        state.scope = scope
+        if scope.mode != .resource {
+            chatNumber += 1
+            state.chatNumber = chatNumber
+            state.page = .conversation
+        }
+        state.notify = { [weak self] in self?.objectWillChange.send() }
+        sessions.insert(state, at: 0)
+        return state
+    }
+
+    func togglePin(_ id: UUID) {
+        if !pinnedTurns.insert(id).inserted { pinnedTurns.remove(id) }
+    }
+
+    func select(_ state: AIConversationSession) {
+        guard !state.expired, sessions.contains(where: { $0 === state }) else { return }
+        if failedTarget != nil { dismissOpenFailure() }
+        if current !== state { state.anchor = state.reading }
+        current = state
+        state.unread = false
+        state.archived = false
+        state.touched = Date()
+        cached = nil
+        sessions.sort { $0.touched > $1.touched }
+    }
+
+    func newConversation() {
+        guard let scope, !expired, create(scope) else { return }
+        page = .conversation
+        refresh()
+    }
+
+    func beginRelatedAnalysis(_ link: AIRelatedSnapshot) {
+        guard let scope, !expired, allows(link, for: scope), create(scope) else { return }
+        current.title = studioText("关联分析") + " · " + scope.pod.name
+        current.page = .conversation
+        current.related = [link]
+        current.remember = false
+        refresh()
+    }
+
+    func fork(at turn: AIDiagnosisTurn, editing: Bool = false) {
+        guard let scope, !expired, let index = turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        let source = current
+        guard create(scope) else { return }
+        current.clusterSummary = source.clusterSummary
+        current.parent = source.id
+        current.parentTurn = turn.number
+        current.title = studioText("分支") + " · " + source.displayTitle + " #" + String(turn.number)
+        current.turns = Array(source.turns.prefix(index + (editing ? 0 : 1)))
+        if let last = current.turns.last {
+            current.timeline = source.timeline
+            current.timeline.fork(through: last.id)
+            current.number = last.number
+        }
+        current.revision = turn.revision
+        current.questionCount = current.turns.map { max($0.questionOrdinal, $0.number) }.max() ?? 0
+        if !current.turns.isEmpty { current.firstQuestion = source.firstQuestion }
+        current.verification = source.verification
+        let copied = Set(current.turns.map(\.id))
+        current.verification.retain(copied)
+        current.receipts = source.receipts.filter { copied.contains($0.key) }
+        omitted = source.omitted
+        pinnedTurns = source.pinnedTurns.intersection(copied)
+        excluded = source.excluded
+        page = .conversation
+        question = editing ? turn.input.question : ""
+        remember = !editing || turn.allowedForMemory
+        if source.snapshot?.capturedAt == turn.input.capturedAt {
+            current.revisions = source.revisions
+            current.priorSnapshot = source.priorSnapshot
+            current.log = source.log
+            current.snapshot = source.snapshot
+            current.revisionEvidence = source.revisionEvidence
+            current.revisionCapturedAt = source.revisionCapturedAt
+            current.timeline.snapshot(turn.input.capturedAt, revision: current.revision)
+            locked = source.locked
+        } else { refresh() }
+    }
+
+    func deleteSession(_ state: AIConversationSession) {
+        guard let scope = state.scope, sessions.contains(where: { $0 === state }) else { return }
+        for branch in sessions.filter({ $0.parent == state.id }) { deleteSession(branch) }
+        for dependent in sessions where dependent.related.contains(where: { $0.id == state.id }) {
+            dependent.cancel()
+            dependent.related.removeAll { $0.id == state.id }
+            dependent.clearFailures()
+            dependent.issue = studioText("发送内容已变化，请重新预览。")
+        }
+        state.cancel()
+        state.notify = nil
+        sessions.removeAll { $0 === state }
+        pruneAncestry()
+        persist(state, removing: true)
+        if current === state {
+            if let next = sessions.first(where: { !$0.archived }) ?? sessions.first { select(next) }
+            else if create(scope) { refresh() }
+        }
+    }
+
+    func excludeTurn(_ id: UUID, remove: Bool = false) {
+        let revoked = Set(sessions.flatMap { $0.turns }.filter { $0.id == id || $0.sources.contains(id) }.map(\.id)).union([id])
+        for state in sessions where state.turns.contains(where: { revoked.contains($0.id) })
+            || state.recoverySource?.preview.plan.included.isDisjoint(with: revoked) == false
+            || state.failures.contains(where: { !$0.preview.plan.included.isDisjoint(with: revoked) }) {
+            state.preflightDraft = nil
+            state.cancel()
+            let affectedIDs = revoked
+            state.failures.removeAll { !$0.preview.plan.included.isDisjoint(with: affectedIDs) }
+            if let retry = state.retry, !retry.preview.plan.included.isDisjoint(with: affectedIDs) { state.retry = nil }
+            if let source = state.recoverySource, !source.preview.plan.included.isDisjoint(with: affectedIDs) {
+                state.recoverySource = nil
+                state.reviewDraft = false
+            }
+            state.expandedTurns.subtract(affectedIDs)
+            state.collapsedTurns.subtract(affectedIDs)
+            for turn in affectedIDs {
+                state.receipts[turn] = nil
+                state.pinnedTurns.remove(turn)
+                if state.reference == turn { state.reference = nil; state.itemID = nil }
+            }
+            state.omitted.insert(id)
+            if remove {
+                let affected = state.turns.filter { $0.id == id || $0.sources.contains(id) }
+                for item in affected {
+                    state.timeline.remove(turnID: item.id)
+                    state.pinnedTurns.remove(item.id)
+                    if state.reference == item.id { state.reference = nil }
+                }
+                state.turns.removeAll { affectedIDs.contains($0.id) }
+                state.omitted.subtract(affectedIDs)
+            }
+            state.verification.retain(Set(state.turns.map(\.id)))
+            persist(state)
+        }
+        cached = nil
+    }
+
+    func receipt(for turn: AIDiagnosisTurn) -> AIRequestPreview? {
+        guard !expired, turn.privacy == policy, turn.customKeys == customKeys,
+              !omitted.contains(turn.id), turn.sources.isDisjoint(with: omitted) else { return nil }
+        return current.receipts[turn.id]
+    }
+
+    static var pendingArchiveWrites: [Task<Void, Never>] { archiveWrites.values.map(\.task) }
+
+    static func finishArchiveWrites() async {
+        for task in pendingArchiveWrites { await task.value }
+    }
+
+    var archiveEnabled: Bool { archive != nil && AIConversationArchive.enabled(in: defaults) }
+
+    private func pruneRestoredEntries(removed: UUID? = nil) {
+        for state in sessions where !state.restoredEntries.isEmpty {
+            guard archiveEnabled, state.id != removed, let scope = state.scope,
+                  state.restoredPolicy == AIPrivacyPolicy.load(scope.connection, from: defaults),
+                  state.restoredKeys == customKeys else {
+                state.restoredEntries = []
+                continue
+            }
+            let retained = state.restoredEntries.filter { $0.retained(in: defaults) }
+            if retained.count != state.restoredEntries.count { state.restoredEntries = retained }
+        }
+    }
+
+    func persist(_ state: AIConversationSession, removing: Bool = false) {
+        guard archiveEnabled, let archive, let target = state.scope else { return }
+        let id = state.id
+        let previous = Self.archiveWrites[id]?.task
+        let token = UUID()
+        let allowed = state.turns.filter { $0.allowedForMemory && !state.omitted.contains($0.id)
+            && $0.sources.isDisjoint(with: state.omitted) }
+        let liveIDs = state.archivedLiveIDs.union(state.turns.map(\.id))
+        let completed: @MainActor @Sendable (String?) -> Void = { [weak state, weak self] error in
+            guard Self.archiveWrites[id]?.token == token else { return }
+            Self.archiveWrites[id] = nil
+            if let error { (removing ? self?.current : state)?.issue = error }
+            else { state?.archivedLiveIDs = Set(allowed.map(\.id)) }
+        }
+        // Termination can run a nested AppKit event loop inside a main-queue callback.
+        // Neither the encrypted write nor its predecessor may depend on that queue.
+        let task = Task.detached {
+            await previous?.value
+            let message: String?
+            do {
+                if removing { try await archive.remove(id, for: target) }
+                else { try await archive.save(allowed, for: target, sessionID: id, replacing: liveIDs) }
+                message = nil
+            } catch { message = error.localizedDescription }
+            Task { @MainActor in completed(message) }
+        }
+        state.archivedLiveIDs = liveIDs
+        Self.archiveWrites[id] = (token, task)
+    }
+
+    func archiveScope(for mode: AIChatMode) -> AIPodScope? {
+        guard isEnabled, !expired, let scope else { return nil }
+        if mode == .resource { return scope.mode == .resource ? scope : nil }
+        if mode == .cluster && scope.connection == DesktopWorkspace.standaloneAI { return nil }
+        return .chat(mode, connection: scope.connection, namespace: scope.workspaceNamespace)
+    }
+
+    func archivedSessions(for mode: AIChatMode? = nil) async throws -> [AIConversationArchive.Session] {
+        guard archiveEnabled, let archive, let target = archiveScope(for: mode ?? current.mode) else { return [] }
+        let state = current
+        let expectedPolicy = policy
+        let expectedKeys = customKeys
+        await Self.finishArchiveWrites()
+        guard current === state, !expired, !Task.isCancelled else { return [] }
+        if target.mode == .resource {
+            _ = try await DesktopResourceReader.row(target.pod, in: target.connection)
+        }
+        let result = try await archive.load(for: target)
+        guard current === state, archiveScope(for: target.mode) == target, expectedPolicy == policy,
+              expectedKeys == customKeys, archiveEnabled, !Task.isCancelled else { return [] }
+        return result
+    }
+
+    func removeArchive(_ id: UUID, for mode: AIChatMode) async throws {
+        guard archiveEnabled, let archive, let target = archiveScope(for: mode) else { return }
+        try await archive.remove(id, for: target)
+        pruneRestoredEntries(removed: id)
+    }
+
+    /// Only an explicit restore can create a live chat. Recheck the archive after any time
+    /// spent in the picker, then fetch new evidence rather than trusting historical claims.
+    func restoreArchive(_ id: UUID, for mode: AIChatMode) async throws -> Bool {
+        guard mode != .resource, let target = archiveScope(for: mode),
+              let record = try await archivedSessions(for: mode).first(where: { $0.id == id }),
+              !Task.isCancelled, archiveScope(for: mode) == target else { return false }
+        if let live = sessions.first(where: { $0.id == id }) {
+            guard live.scope == target, !live.expired else { return false }
+            select(live)
+            page = .conversation
+            return true
+        }
+        guard sessions.count < 8 else { throw DesktopReadError(studioText("当前窗口已有 8 个会话，请删除不需要的会话后再新建。")) }
+        let state = insertSession(target, id: id)
+        state.restoredPolicy = policy
+        state.restoredKeys = customKeys
+        state.restoredEntries = record.entries
+        state.number = record.entries.count
+        state.questionCount = state.number
+        select(state)
+        refresh()
+        return true
+    }
+
 }
 
 extension CrashLoopCase {
-    func crossCheck(_ turn: AIDiagnosisTurn, assistant: DesktopAIAssistant, now: Date = Date()) -> CrashLoopCrossCheck? {
-        guard exit.status == "CrashLoopBackOff", assistant.scope == scope, turn.input.capturedAt >= started,
-              assistant.turns.contains(where: { $0.id == turn.id }) else { return nil }
+    func crossCheck(_ turn: AIDiagnosisTurn, assistant: DesktopAIAssistant,
+                    in state: AIConversationSession? = nil, now: Date = Date()) -> CrashLoopCrossCheck? {
+        let source = state ?? assistant.current
+        guard exit.status == "CrashLoopBackOff", source.scope == scope, turn.input.capturedAt >= started,
+              source.turns.contains(where: { $0.id == turn.id }) else { return nil }
         let stale = submittedAt != nil || external || verificationStartedAt != nil || operation != nil
             || comparison?.capturedAt != turn.revisionCapturedAt
             || (turn.input.logCapturedAt != nil && turn.input.logCapturedAt != log?.capturedAt)
-        return assistant.evaluate(turn, exit: exit, stale: stale, now: now)
+        return assistant.evaluate(turn, exit: exit, stale: stale, in: source, now: now)
     }
 }

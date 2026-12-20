@@ -30,6 +30,13 @@ struct MaintenanceSmoke {
             }
             return
         }
+        if let path = ProcessInfo.processInfo.environment["LEODECK_INSPECT_CODEX"], !path.isEmpty {
+            do { try await CodexEnvironmentRegression.inspect(path, in: root) }
+            catch {
+                print("FAIL signed Codex inspection: \(error.localizedDescription)")
+                exit(EXIT_FAILURE)
+            }
+        }
         if let path = ProcessInfo.processInfo.environment["LEODECK_INSPECT_CLAUDE"], !path.isEmpty {
             do {
                 try await ClaudeCLIRegression.inspectInstallation(in: root, path: path)
@@ -73,6 +80,12 @@ struct MaintenanceSmoke {
         try CrashLoopTimelineRegression.run()
         try CrashLoopCrossCheckRegression.run()
         try await CrashLoopRegression.run()
+        try await AIConversationArchiveRegression.run()
+        try AIConversationTimelineRegression.run()
+        try AIVerificationRegression.run()
+        try AIFollowUpRegression.run()
+        try AIAutoInspectionRegression.run()
+        try await AIChatRegression.run()
         try await AIDiagnosisFlowRegression.run()
         try await AIAssistantRegression.verifyLocalCLI(in: root)
         try await AIAssistantRegression.verifyAgentCLI(in: root)

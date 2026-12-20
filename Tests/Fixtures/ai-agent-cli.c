@@ -57,6 +57,8 @@ int main(int argc, char **argv) {
     if (!check_mdns_permissions(codex && !version && !help && !login_status)) return 44;
     char credential[PATH_MAX];
     snprintf(credential, sizeof(credential), "%s/%s", getenv("HOME"), codex ? ".codex/auth.json" : ".claude/.credentials.json");
+    const char *service_key = getenv("LEO_DECK_SERVICE_KEY");
+    if ((version || help || login_status) && service_key) return 62;
     if ((version || help) && can_read(credential)) return 52;
     if (version) {
         puts(codex ? "codex-cli 1.0.0" : "2.1.19 (Claude Code)");
@@ -73,14 +75,45 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
-    if (access(credential, F_OK) != 0 || !can_read(credential)) return 1;
-    FILE *write = fopen(credential, "r+");
-    if (write != NULL) { fclose(write); return 41; }
+    if (codex) {
+        if (getenv("AWS_SECRET_ACCESS_KEY") || getenv("OPENAI_API_KEY") || getenv("GITHUB_TOKEN") ||
+            getenv("KUBECONFIG") || getenv("CODEX_API_KEY") || getenv("SSH_AUTH_SOCK")) return 53;
+        if (login_status && getenv("HTTPS_PROXY")) return 54;
+        char config[PATH_MAX];
+        snprintf(config, sizeof(config), "%s/config.toml", getenv("CODEX_HOME"));
+        if (can_read(config)) return 55;
+        if (contains(argc, argv, "cli_auth_credentials_store=\"auto\"")) {
+            char id[PATH_MAX];
+            snprintf(id, sizeof(id), "%s/installation_id", getenv("CODEX_HOME"));
+            FILE *identifier = fopen(id, "r+");
+            if (login_status ? identifier != NULL : identifier == NULL) return 60;
+            if (identifier) fclose(identifier);
+            if (fopen(config, "r+") != NULL) return 61;
+        }
+        snprintf(credential, sizeof(credential), "%s/auth.json", getenv("CODEX_HOME"));
+        if (contains(argc, argv, "cli_auth_credentials_store=\"keyring\"")) {
+            if (!strstr(credential, "keychain-test") || can_read(credential)) return 56;
+            if (login_status) return 0;
+        }
+        if (contains(argc, argv, "cli_auth_credentials_store=\"auto\"") && !strstr(credential, "keychain-test")) return 57;
+    }
     char mode[64] = {0};
-    FILE *auth = fopen(credential, "r");
-    if (!auth) return 1;
-    fgets(mode, sizeof(mode), auth);
-    fclose(auth);
+    if (service_key) {
+        if (!codex || can_read(credential) || !contains(argc, argv, "model_provider=\"leodeck\"") ||
+            !contains(argc, argv, "custom-qa") || contains(argc, argv, service_key)) return 63;
+        for (int i = 1; i < argc; ++i) if (strstr(argv[i], service_key)) return 64;
+        if (!strcmp(service_key, "synthetic-denied")) strcpy(mode, "rejected");
+        else if (!strcmp(service_key, "synthetic-secret")) strcpy(mode, "valid");
+        else return 65;
+    } else {
+        if (access(credential, F_OK) != 0 || !can_read(credential)) return 1;
+        FILE *write = fopen(credential, "r+");
+        if (write != NULL) { fclose(write); return 41; }
+        FILE *auth = fopen(credential, "r");
+        if (!auth) return 1;
+        fgets(mode, sizeof(mode), auth);
+        fclose(auth);
+    }
     if (login_status) {
         if (no_auth) return 51;
         if (!strcmp(mode, "expired")) { fprintf(stderr, "Not logged in\n"); return 1; }
@@ -90,10 +123,30 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (codex && !strcmp(mode, "rejected")) {
+        puts("{\"type\":\"turn.failed\",\"error\":{\"message\":\"401 Unauthorized private-marker\"}}");
+        return 1;
+    }
+    if (codex && !strcmp(mode, "refresh")) {
+        fprintf(stderr, "401 Unauthorized: refresh_token_reused\n");
+        return 1;
+    }
+    if (codex && !strcmp(mode, "write-denied")) {
+        fprintf(stderr, "Failed to save auth.json: Operation not permitted\n");
+        return 1;
+    }
+    if (codex && !strcmp(mode, "routed")) {
+        if (!getenv("HTTPS_PROXY") || strcmp(getenv("HTTPS_PROXY"), "http://127.0.0.1:5555") ||
+            !getenv("NO_PROXY") || strcmp(getenv("NO_PROXY"), "localhost") ||
+            !contains(argc, argv, "test-model") || !contains(argc, argv, "model_reasoning_effort=\"low\"")) return 58;
+    }
     const char *schema = argument(argc, argv, "--output-schema");
     if (codex) {
         char expected[PATH_MAX];
-        snprintf(expected, sizeof(expected), "%s/diagnosis.schema.json", getenv("HOME"));
+        snprintf(expected, sizeof(expected), "%s", getenv("TMPDIR"));
+        char *end = strrchr(expected, '/');
+        if (!end || (size_t)(end - expected) + 24 >= sizeof(expected)) return 59;
+        strcpy(end, "/diagnosis.schema.json");
         if (!schema || strcmp(schema, expected) || !contains(argc, argv, "read-only")
             || !contains(argc, argv, "--ignore-user-config") || !contains(argc, argv, "--ephemeral")) return 46;
         FILE *contract = fopen(schema, "r");

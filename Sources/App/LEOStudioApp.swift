@@ -7,6 +7,31 @@ import UniformTypeIdentifiers
 @MainActor
 enum LEOStudioApp {
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--send-codex-key" {
+            do {
+                try AICodexKeyImport.send(Array(CommandLine.arguments.dropFirst(2)),
+                                          environment: ProcessInfo.processInfo.environment) { variable, host in
+                    guard isatty(STDIN_FILENO) == 1, isatty(STDERR_FILENO) == 1 else { return false }
+                    let prompt = studioText("只在目标服务和变量名与 LEO Deck 一致时输入 YES 授权导入。")
+                    FileHandle.standardError.write(Data("\(variable) → \(host)\n\(prompt)\n".utf8))
+                    return readLine() == "YES"
+                }
+            } catch {
+                let issue = error as? AIModelError ?? .codex(.transfer)
+                FileHandle.standardError.write(Data("LEO Deck: \(issue.localizedDescription)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--send-codex-settings" {
+            guard CommandLine.arguments.count == 3 else { exit(EXIT_FAILURE) }
+            do { try AICodexImport.send(CommandLine.arguments[2]) }
+            catch {
+                FileHandle.standardError.write(Data("LEO Deck: \(error.localizedDescription)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         let application = NSApplication.shared
         #if DESKTOP_GUI_REGRESSION
         let delegate = DesktopGUIRegression.makeDelegate()
@@ -62,11 +87,19 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         CommandHistory.install(in: model.files.directory)
+        if AIConversationArchive.enabled { Task { await AIConversationArchive.shared.sweep() } }
         appearanceUpdates = model.$preferences
             .map { $0.theme ?? .dark }
             .removeDuplicates()
             .sink { NSApp.appearance = $0.appearance }
         installMainMenu()
+        betaPreferences.$enabled.map { $0.contains(.aiAssistant) }
+            .combineLatest(model.$preferences.map { $0.desktopSearchShortcut })
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.installMainMenu() }
+            .store(in: &monitoring)
         installMonitoring()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
@@ -153,6 +186,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationDidBecomeActive(_ notification: Notification) {
         updates.applicationDidBecomeActive()
+        if AIConversationArchive.enabled { Task { await AIConversationArchive.shared.retrySweepIfNeeded() } }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -164,7 +198,17 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let drafts = desktopWindows.count { $0.workspace.dialogs.editorSession.hasDraft } + (menuEditor.hasDraft ? 1 : 0)
         guard StudioEditorSession.confirmDiscard(count: drafts, quitting: true) else { return .terminateCancel }
         let sessions = desktopWindows.flatMap { $0.workspace.runningTerminalTitles }
-        return DesktopTerminalInteraction.confirmClose(sessions, quitting: true) ? .terminateNow : .terminateCancel
+        guard DesktopTerminalInteraction.confirmClose(sessions, quitting: true) else { return .terminateCancel }
+        let writes = DesktopAIAssistant.pendingArchiveWrites
+        guard !writes.isEmpty else { return .terminateNow }
+        Task.detached {
+            for write in writes { await write.value }
+            // AppKit waits in a modal run loop even if terminate() was called from a main queue task.
+            RunLoop.main.perform(inModes: [.modalPanel, .default]) {
+                MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -406,6 +450,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func desktopFind() { activeDesktop?.findInWorkspace() }
     @objc private func desktopSidebar() { activeDesktop?.toggleSidebar() }
     @objc private func desktopInspector() { activeDesktop?.workspace.toggleInspector() }
+    @objc private func desktopAssistant() { activeDesktop?.toggleAssistant() }
+    @objc private func desktopAIConversations() { activeDesktop?.workspace.showAIConversationCenter() }
     @objc private func desktopOpenLocalTerminal() { activeDesktop?.workspace.openLocalTerminal() }
 
     @objc func togglePanel() {
@@ -636,6 +682,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(.separator())
         viewMenu.addItem(menuItem(studioText("切换侧边栏"), #selector(desktopSidebar), ""))
         viewMenu.addItem(menuItem(studioText("切换资源视图"), #selector(desktopInspector), ""))
+        if betaPreferences.enabled.contains(.aiAssistant) {
+            let assistant = menuItem(studioText("切换 AI 助手"), #selector(desktopAssistant),
+                                     DesktopWindowController.assistantShortcut(for: model.desktopSearchShortcut))
+            assistant.keyEquivalentModifierMask = [.command, .shift]
+            viewMenu.addItem(assistant)
+            viewMenu.addItem(menuItem(studioText("AI 会话中心…"), #selector(desktopAIConversations), ""))
+        }
         let localTerminal = menuItem(studioText("打开本地终端"), #selector(desktopOpenLocalTerminal), "T")
         localTerminal.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(localTerminal)
@@ -684,6 +737,8 @@ extension LEOStudioDelegate: NSMenuItemValidation {
         switch menuItem.action {
         case #selector(desktopFindResources): activeDesktop?.workspace.connection != nil
         case #selector(desktopInspector): activeDesktop?.workspace.canShowInspector == true
+        case #selector(desktopAssistant), #selector(desktopAIConversations):
+            activeDesktop?.workspace.shows(.aiAssistant) == true && activeDesktop?.window?.attachedSheet == nil
         case #selector(desktopRefresh), #selector(desktopFind),
              #selector(desktopSidebar), #selector(desktopOpenLocalTerminal): activeDesktop != nil
         case #selector(closeActiveWindow): NSApp.keyWindow != nil

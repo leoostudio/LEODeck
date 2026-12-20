@@ -38,6 +38,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private var finderOverlay: DesktopResourceFinderOverlay?
     private var finderQuery: DesktopResourceSearchHistory.Query?
     private weak var finderPreviousResponder: NSView?
+    private var finderOpenedFromFilter = false
     private var finderScreenChanges: AnyCancellable?
     private var scopeControls: DesktopScopeControls?
     private var layout: DesktopSplitLayout?
@@ -80,6 +81,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         super.init(window: window)
+        let paneVisible = workspace.aiAssistant.conversationVisible
+        workspace.aiAssistant.conversationVisible = { [weak self] in
+            guard let self, let window = self.window, window.isKeyWindow, window.attachedSheet == nil,
+                  !self.isShowingQuickStart, self.finderOverlay == nil else { return false }
+            return paneVisible?() == true
+        }
         window.title = DeckBrand.name
         window.titleVisibility = .hidden
         window.toolbarStyle = .unified
@@ -106,6 +113,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         layoutUpdates = Publishers.MergeMany([
             workspace.$panes.removeDuplicates().changed(),
             workspace.$connection.changed(),
+            workspace.$logs.map(\.isEmpty).removeDuplicates().changed(),
             workspace.$batchMode.changed(),
             workspace.$batchArchiveVisible.changed(),
             workspace.$batchArchiveSelection.changed(),
@@ -200,6 +208,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         window.contentViewController = workspaceContent
         installToolbar()
         if window.frame != frame { window.setFrame(frame, display: true) }
+        markVisibleConversationRead()
     }
 
     private func openQuickStartPods(connection: DesktopConnection, namespace: String) -> Bool {
@@ -286,7 +295,19 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidMiniaturize(_ notification: Notification) { workspace.windowMinimized = true }
 
-    func windowDidDeminiaturize(_ notification: Notification) { workspace.windowMinimized = false }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        workspace.windowMinimized = false
+        markVisibleConversationRead()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { markVisibleConversationRead() }
+
+    private func markVisibleConversationRead() {
+        let assistant = workspace.aiAssistant
+        guard assistant.current.unread, assistant.page == .conversation, assistant.current.reading == nil,
+              assistant.conversationVisible?() == true else { return }
+        assistant.current.unread = false
+    }
 
     func windowDidResize(_ notification: Notification) {
         updateToolbarGeometry()
@@ -340,8 +361,16 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             return false
         }
 
-        // Finder and the resource table now share a window. Let Finder consume its own input.
-        guard finderOverlay == nil else { return false }
+        if finderOverlay != nil {
+            // AppKit's field editor can consume Escape before SwiftUI's exit command.
+            // Let the input method finish composing and let Finder unwind its own subpanels.
+            guard event.type == .keyDown, event.keyCode == 53,
+                  event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+                  (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                  let finder = workspace.resourceFinder else { return false }
+            if !event.isARepeat { finder.escape.send() }
+            return true
+        }
         if event.modifierFlags.contains(.control), DesktopTerminalInteraction.takesControlKey(window.firstResponder) {
             doubleShift.reset()
             return false
@@ -367,6 +396,26 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
                 }
             case .disabled:
                 doubleShift.reset()
+            }
+        }
+        if event.type == .keyDown, workspace.isAssistantVisible, !event.isARepeat,
+           (window.firstResponder as? NSTextView)?.hasMarkedText() != true,
+           !DesktopTerminalInteraction.takesControlKey(window.firstResponder) {
+            let flags = event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers)
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            let command: DesktopWorkspace.AssistantKey.Command?
+            if flags.isEmpty && event.keyCode == 126 { command = .recall }
+            else if flags.isEmpty && event.keyCode == 53 { command = .back }
+            else if flags == .command && key == "k" { command = .search }
+            else if flags == [.shift, .command] && key == "e" { command = .evidence }
+            else if flags == [.shift, .command] && key == "f" { command = .focus }
+            else { command = nil }
+            if let command {
+                if !flags.isEmpty, let shortcut = DesktopSearchShortcut.Key(event: event),
+                   let menu = NSApp.mainMenu, shortcut.conflicts(with: menu) { return false }
+                let request = DesktopWorkspace.AssistantKey(command)
+                workspace.assistantKeys.send(request)
+                if request.handled { return true }
             }
         }
         return event.type == .keyDown && handleBatchKey(event)
@@ -524,6 +573,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
               event.window == nil || event.window === window,
               window.attachedSheet == nil, !event.isARepeat,
               workspace.batchMode, !workspace.readOnly, !workspace.resourceSearchActive,
+              !(workspace.panes.compactResourceLayout && workspace.isInspectorVisible),
               workspace.resourceFinder == nil, workspace.hasResourceBrowser, !workspace.panes.sessionPaneExpanded,
               !(window.firstResponder is NSTextView), !(window.firstResponder is NSTextField),
               !(window.firstResponder is DesktopToolbarButton) else { return false }
@@ -549,10 +599,18 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func toggleSessions() { workspace.toggleSessions() }
 
+    // ⇧⌘A marks visible batch rows. Preserve any existing custom finder shortcut.
+    static func assistantShortcut(for search: DesktopSearchShortcut) -> String {
+        if case .key(let key) = search, key.character.lowercased() == "i",
+           NSEvent.ModifierFlags(rawValue: key.modifierMask) == [.command, .shift] { return "J" }
+        return "I"
+    }
+
     @objc func toggleAssistant() {
-        guard workspace.shows(.aiAssistant) else { return }
+        guard workspace.shows(.aiAssistant), !isShowingQuickStart, window?.attachedSheet == nil else { return }
+        closeResourceFinder()
         if workspace.isAssistantVisible { workspace.hideAssistant() }
-        else { workspace.showAssistant() }
+        else { workspace.openGlobalAI() }
     }
 
     @objc private func toggleResourceFinder() {
@@ -562,6 +620,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
     fileprivate var toolbarEnvironmentColor: DesktopScopeColor? { workspace.environmentColor(in: workbench) }
     fileprivate var assistantProvider: AIProviderConfiguration? { workbench.preferences.aiProvider(for: workspace.connection) }
+    fileprivate var assistantKey: String { Self.assistantShortcut(for: workbench.desktopSearchShortcut) }
 
     fileprivate var toolbarButtonChanges: some Publisher<Void, Never> {
         Publishers.MergeMany([
@@ -595,6 +654,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         lastResourceClick = nil
         lastGroupClick = nil
         inspectorClick?.cancel()
+        finderOpenedFromFilter = workspace.resourceSearchActive && window.firstResponder is NSTextView
         if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
             finderPreviousResponder = editor.delegate as? NSView
         } else {
@@ -615,7 +675,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         if !overlay.position(in: window, content: content) { closeResourceFinder() }
     }
 
-    private func closeResourceFinder(openedResult: Bool = false) {
+    func closeResourceFinder(openedResult: Bool = false) {
         guard let overlay = finderOverlay else { return }
         finderOverlay = nil
         finderScreenChanges = nil
@@ -632,12 +692,18 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             // In a compact layout the opened inspector replaces the list and its filter.
             if openedResult && workspace.panes.compactResourceLayout {
                 window.makeFirstResponder(nil)
+            } else if !openedResult && finderOpenedFromFilter && workspace.hasResourceBrowser && window.attachedSheet == nil {
+                // SwiftUI may replace the field while Finder is open. Ask its current
+                // owner for focus after removing the overlay and its shared field editor.
+                workspace.findRequest += 1
             } else if previous?.window !== window || previous?.isHiddenOrHasHiddenAncestor != false ||
                 !window.makeFirstResponder(previous) {
                 window.makeFirstResponder(finderButton)
             }
         }
         finderPreviousResponder = nil
+        finderOpenedFromFilter = false
+        markVisibleConversationRead()
     }
 
     @objc func refreshResources() {
@@ -1368,11 +1434,10 @@ private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
 
 private final class DesktopToolbarGroup: NSView {
     private let buttons: [DesktopToolbarButton]
-    private let buttonSize = NSSize(width: 36, height: 32)
-    private var buttonsWidth: CGFloat { buttonSize.width * CGFloat(buttons.count) }
+    private var buttonsWidth: CGFloat { buttons.reduce(0) { $0 + $1.toolbarWidth } }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: buttonsWidth + 8, height: buttonSize.height + 4)
+        NSSize(width: buttonsWidth + 8, height: 36)
     }
 
     init(buttons: [DesktopToolbarButton]) {
@@ -1386,11 +1451,74 @@ private final class DesktopToolbarGroup: NSView {
 
     override func layout() {
         super.layout()
-        let start = bounds.midX - buttonsWidth / 2
-        for (index, button) in buttons.enumerated() {
-            button.frame = NSRect(x: start + CGFloat(index) * buttonSize.width, y: bounds.midY - buttonSize.height / 2,
-                                  width: buttonSize.width, height: buttonSize.height)
+        var x = bounds.midX - buttonsWidth / 2
+        for button in buttons {
+            button.frame = NSRect(x: x, y: bounds.midY - 16, width: button.toolbarWidth, height: 32)
+            x += button.toolbarWidth
         }
+    }
+}
+
+private final class DesktopAIActivityBadge: NSView {
+    struct Status: Equatable {
+        let running: Int
+        let unread: Int
+
+        @MainActor init(_ assistant: DesktopAIAssistant) {
+            let visible = assistant.sessions.filter { !$0.archived && !$0.expired }
+            running = visible.count { $0.phase != .idle }
+            unread = visible.count { $0.unread }
+        }
+
+        var details: [String] {
+            var labels = [String]()
+            if running > 0 { labels.append(studioText("分析中 \(running)")) }
+            if unread > 0 { labels.append(studioText("未读会话 \(unread)")) }
+            return labels
+        }
+    }
+
+    private let label = NSTextField(labelWithString: studioText("AI 助手"))
+    private let count = NSTextField(labelWithString: "")
+    private let progress = NSProgressIndicator()
+    var preferredWidth: CGFloat { 30 + ceil(label.intrinsicContentSize.width) + 20 }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(false)
+        label.setAccessibilityElement(false)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        addSubview(label)
+        count.setAccessibilityElement(false)
+        count.alignment = .center
+        count.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        count.textColor = .white
+        count.wantsLayer = true
+        count.layer?.cornerRadius = 8
+        count.layer?.backgroundColor = NSColor.systemBlue.cgColor
+        progress.setAccessibilityElement(false)
+        progress.style = .spinning
+        progress.controlSize = .small
+        progress.isDisplayedWhenStopped = false
+        addSubview(count)
+        addSubview(progress)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func apply(_ status: Status, selected: Bool) {
+        label.textColor = selected ? .controlAccentColor : .labelColor
+        count.stringValue = String(status.unread)
+        count.isHidden = status.unread == 0
+        if status.running > 0 { progress.startAnimation(nil) }
+        else { progress.stopAnimation(nil) }
+    }
+
+    override func layout() {
+        super.layout()
+        label.frame = NSRect(x: 30, y: bounds.midY - 8, width: bounds.width - 50, height: 16)
+        count.frame = NSRect(x: bounds.maxX - 19, y: bounds.midY - 8, width: 16, height: 16)
+        progress.frame = NSRect(x: 9, y: bounds.midY - 8, width: 16, height: 16)
     }
 }
 
@@ -1398,6 +1526,15 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
     enum Pane { case sessions, assistant }
 
     private var updates: AnyCancellable?
+    private var activityUpdates: AnyCancellable?
+    private var activity: DesktopAIActivityBadge?
+
+    override var toolbarWidth: CGFloat { activity?.preferredWidth ?? super.toolbarWidth }
+    override var symbolFrame: NSRect {
+        var frame = super.symbolFrame
+        if activity != nil { frame.origin.x = 5 }
+        return frame
+    }
 
     init(controller: DesktopWindowController, pane: Pane) {
         let symbol: String
@@ -1411,7 +1548,12 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
         self.action = action
         switch pane {
         case .sessions: setAccessibilityIdentifier("desktopSessionsToggle")
-        case .assistant: setAccessibilityIdentifier("desktopAssistantToggle")
+        case .assistant:
+            setAccessibilityIdentifier("desktopAssistantToggle")
+            let badge = DesktopAIActivityBadge(frame: bounds)
+            badge.autoresizingMask = [.width, .height]
+            addSubview(badge)
+            activity = badge
         }
         let update = { [weak self, weak controller] in
             guard let self, let controller else { return }
@@ -1426,20 +1568,34 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
                 let visible = workspace.isAssistantVisible
                 let provider = controller.assistantProvider
                 setProviderBrand(provider?.brand)
-                present(label: provider?.providerName ?? studioText("AI 助手"), selected: visible, environmentColor: tint)
+                present(label: studioText("AI 助手"), selected: visible, environmentColor: tint)
+                let status = DesktopAIActivityBadge.Status(workspace.aiAssistant)
+                activity?.apply(status, selected: visible)
+                symbolView.isHidden = status.running > 0
+                toolTip = ([studioText("切换 AI 助手") + " ⇧⌘" + controller.assistantKey, provider?.providerName]
+                    .compactMap { $0 } + status.details).joined(separator: " · ")
                 setAccessibilityHelp(toolTip)
                 setAccessibilityExpanded(visible)
             }
         }
         update()
         updates = controller.toolbarButtonChanges.sink { _ in update() }
+        if pane == .assistant {
+            let assistant = controller.workspace.aiAssistant
+            activityUpdates = assistant.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .compactMap { [weak assistant] _ in assistant.map { DesktopAIActivityBadge.Status($0) } }
+                .removeDuplicates()
+                .sink { _ in update() }
+        }
     }
 
     required init?(coder: NSCoder) { nil }
 }
 
 private class DesktopToolbarButton: NSButton {
-    private let symbolView = NSImageView()
+    fileprivate let symbolView = NSImageView()
+    var toolbarWidth: CGFloat { 36 }
     private var symbol: String
     private(set) var symbolColor: DesktopScopeColor?
     private var providerBrand: AIProviderBrand?

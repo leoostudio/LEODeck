@@ -196,11 +196,11 @@ struct KubernetesConfiguration: Decodable {
         } else {
             guard !changes.isEmpty else { throw ConfigurationFailure.unchanged }
             guard immutable != true else { throw ConfigurationFailure.immutable }
-            type = nil
+            type = self.type
             input = try PatchOperation.encoded(operations)
         }
-        return ConfigurationReview(changes: changes, operation: operation, secretType: type,
-                                   kind: kind, metadata: metadata, input: input,
+        return ConfigurationReview(changes: changes, operation: operation, expectedType: type,
+                                   immutable: immutable == true, kind: kind, metadata: metadata, input: input,
                                    expected: try ConfigurationReview.digest(maps[.data], maps[.binaryData]),
                                    secretPatch: operation == .edit ? secretPatchTemplate(for: changes) : nil)
     }
@@ -264,7 +264,7 @@ struct KubernetesConfiguration: Decodable {
         // Preserve the operation in the review while keeping Secret values out of the diff.
         let diff = ConfigurationChange(section: entry.section, key: entry.key,
                                        old: isSecret ? oldValue.map { _ in "" } : oldValue, new: isSecret ? "" : newValue)
-        return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
+        return ConfigurationReview(changes: [diff], operation: .edit, expectedType: type, immutable: false, kind: kind,
                                    metadata: metadata, input: try PatchOperation.encoded(operations),
                                    expected: try ConfigurationReview.digest(updatedData, updatedBinaryData),
                                    secretPatch: secretPatchTemplate(for: [diff]))
@@ -280,7 +280,7 @@ struct KubernetesConfiguration: Decodable {
         var updatedBinaryData = binaryData
         if key.section == .data { updatedData?[key.name] = nil }
         else { updatedBinaryData?[key.name] = nil }
-        return ConfigurationReview(changes: [diff], operation: .edit, secretType: nil, kind: kind,
+        return ConfigurationReview(changes: [diff], operation: .edit, expectedType: type, immutable: false, kind: kind,
                                    metadata: metadata, input: try PatchOperation.encoded(operations),
                                    expected: try ConfigurationReview.digest(updatedData, updatedBinaryData),
                                    secretPatch: isSecret ? operations : nil)
@@ -327,7 +327,9 @@ struct ConfigurationReview {
     let id = UUID()
     let changes: [ConfigurationChange]
     let operation: ConfigurationOperation
-    let secretType: String?
+    var secretType: String? { operation == .create ? expectedType : nil }
+    fileprivate let expectedType: String?
+    fileprivate let immutable: Bool
     fileprivate let kind: String
     fileprivate let metadata: KubernetesConfiguration.Metadata
     fileprivate let input: Data
@@ -343,14 +345,13 @@ struct ConfigurationReview {
     }
 
     func confirms(_ saved: KubernetesConfiguration) -> Bool {
-        guard saved.kind == kind, saved.metadata.name == metadata.name,
+        guard saved.kind == kind, saved.type == expectedType, (saved.immutable ?? false) == immutable,
+              saved.metadata.name == metadata.name,
               saved.metadata.namespace == metadata.namespace,
               !saved.metadata.uid.isEmpty, !saved.metadata.resourceVersion.isEmpty else { return false }
         if operation == .edit {
             guard saved.metadata.uid == metadata.uid, saved.metadata.resourceVersion != metadata.resourceVersion else { return false }
-        } else if operation == .create {
-            guard secretType == nil || secretType == saved.type else { return false }
-        } else { return false }
+        } else if operation != .create { return false }
         return (try? Self.digest(saved.data, saved.binaryData)) == expected
     }
 
@@ -380,8 +381,8 @@ struct ConfigurationReview {
     func hidingSecretValues() -> Self {
         .init(changes: changes.map {
             .init(section: $0.section, key: $0.key, old: $0.old.map { _ in "" }, new: $0.new.map { _ in "" })
-        }, operation: operation, secretType: secretType, kind: kind, metadata: metadata, input: input,
-              expected: expected, secretPatch: secretPatch)
+        }, operation: operation, expectedType: expectedType, immutable: immutable, kind: kind, metadata: metadata,
+              input: input, expected: expected, secretPatch: secretPatch)
     }
 }
 
@@ -834,9 +835,7 @@ extension WorkbenchModel {
             let message = result.errorText.lowercased()
             if message.contains("denied"), message.contains("admission webhook") || message.contains("validatingadmissionpolicy")
                 || message.contains("validating admission policy") { throw ConfigurationFailure.admissionDenied }
-            if message.isEmpty || message.contains("error from server (timeout)") ||
-                message.contains("error from server (servertimeout)") ||
-                WorkloadMaintenance.lostWriteReply(message, includingTimeout: true) {
+            if WorkloadMaintenance.lostWriteReply(message) {
                 throw ConfigurationFailure.uncertainWrite
             }
             if let failure = configurationConnectionFailure(message) { throw failure }

@@ -1,0 +1,84 @@
+import SwiftUI
+
+extension DesktopAIAssistantPane {
+    func freshness(_ snapshot: AIPodSnapshot) -> some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            let seconds = max(0, Int(context.date.timeIntervalSince(snapshot.capturedAt)))
+            let old = seconds >= 30 || assistant.historicalMode || assistant.needsReview || assistant.expired
+            let time = seconds < 60 ? "\(seconds)s" : snapshot.capturedAt.formatted(date: .omitted, time: .shortened)
+            Label(old ? studioText("历史") + " · " + time : time,
+                  systemImage: old ? "clock.badge.exclamationmark" : "clock")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(assistant.needsReview ? palette.warning : palette.muted)
+                .lineLimit(1).help(snapshot.capturedAt.formatted())
+        }
+    }
+
+    func openFailure(_ target: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(studioText("未打开") + " " + target + " · " + studioText("8 个会话都在使用"),
+                  systemImage: "exclamationmark.triangle").foregroundStyle(palette.warning)
+            HStack {
+                Button(studioText("管理会话")) { showingSessions = true }
+                Button(studioText("返回原会话"), action: assistant.dismissOpenFailure)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+        .background(palette.warning.opacity(0.08)).padding(.bottom, 4)
+    }
+
+    func logChoice(_ log: AILogEvidence) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(studioText("旧日志未附加") + " · " + log.container + " · " + log.capturedAt.formatted(),
+                  systemImage: "paperclip").font(.caption)
+            HStack {
+                Button(studioText("重新附加"), action: assistant.restoreDetachedLog)
+                Button(studioText("丢弃旧日志"), action: assistant.discardDetachedLog)
+            }.disabled(assistant.phase != .idle)
+        }
+    }
+
+    func failureCard(_ attempt: AIConversationAttempt) -> some View {
+        let retryable = assistant.retry?.id == attempt.id
+        return VStack(alignment: .leading, spacing: 6) {
+            questionBubble(attempt.preview.input.question)
+            Label(attempt.statusLabel, systemImage: "exclamationmark.circle")
+                .font(.callout.weight(.semibold)).foregroundStyle(palette.warning)
+                .accessibilityIdentifier("aiAssistantIssue")
+            if let reason = attempt.reason { Text(verbatim: reason).textSelection(.enabled) }
+            Text(verbatim: attempt.configuration.selectionLabel + " · " + attempt.preview.input.capturedAt.formatted())
+                .font(.caption).foregroundStyle(.secondary)
+            if !assistant.question.isEmpty && assistant.current.restoredQuestion != attempt.turnID {
+                Text(studioText("编辑将在新会话中打开，保留当前草稿。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            WorkloadFilterLayout {
+                if retryable {
+                    Button(studioText("预览并重试")) { reviewRetry(attempt.id) }
+                } else {
+                    Button(studioText("更新证据并预览")) { assistant.recoverFailure(attempt.id, refresh: true) }
+                }
+                Button(studioText("检查服务"), action: openSettings)
+                Menu {
+                    Button(studioText("编辑问题")) { assistant.recoverFailure(attempt.id) }
+                    if retryable {
+                        Button(studioText("更新证据并预览")) { assistant.recoverFailure(attempt.id, refresh: true) }
+                    }
+                    if assistant.snapshot?.capturedAt == attempt.preview.input.capturedAt {
+                        Button(studioText("分析原快照一次")) { assistant.recoverFailure(attempt.id, historical: true) }
+                    }
+                    Button(studioText("时间线")) { timelineFocus = attempt.id; assistant.page = .timeline }
+                    Divider()
+                    Button(studioText("放弃这条问题"), role: .destructive) { assistant.discardFailure(attempt.id) }
+                } label: { Label(studioText("更多"), systemImage: "ellipsis.circle") }
+                .fixedSize()
+            }.disabled(assistant.phase != .idle || assistant.expired || assistant.failedTarget != nil)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.warning.opacity(0.07), in: .rect(cornerRadius: 8))
+        #if DESKTOP_GUI_REGRESSION
+        .background { DesktopGUIRegression.probe(.aiFailure, message: attempt.id.uuidString) }
+        #endif
+    }
+}

@@ -136,6 +136,7 @@ extension MaintenanceSmoke {
         check(changes.count == 3 && changes[0].hasPrefix("dev-stream-event=")
             && changes[1] == "web=Pending" && changes[2] == "delete:dev-baseline",
               "Watch delivers all events in order before EOF")
+        try await verifyEventWatch(in: root)
 
         var screen = DesktopTerminalScreen()
         screen.receive(Data("command\r\u{1B}[2Kresult".utf8))
@@ -163,6 +164,43 @@ extension MaintenanceSmoke {
         check(coloredScreen.display.text == "plain" && coloredScreen.display.styledRuns.isEmpty,
               "erasing and redrawing a line removes its former colors")
         print("PASS XRay, UsedBy, Pod/Container metrics, RBAC subjects, Watch events and terminal screen")
+    }
+
+    private static func verifyEventWatch(in root: URL) async throws {
+        // Force an event across multiple pipe reads, then send an empty line, a
+        // second record and a final update without a trailing newline.
+        let file = root.appendingPathComponent("watch-events")
+        let executable = root.appendingPathComponent("watch-events.sh")
+        try "#!/bin/sh\nexec /bin/cat \"${0%/*}/watch-events\"\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let connection = DesktopConnection(context: .init(name: "fixture", context: .init(cluster: "fixture", user: "test", namespace: "qa")),
+                                           executable: executable.path, environment: ["PATH": fixturePath])
+        let source = DesktopWatchSource(.init(connection: connection, namespace: .named("qa"), kind: .events,
+                                              selector: "", owner: nil))!
+        func event(_ name: String, version: String, message: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "type": "MODIFIED",
+                "object": ["metadata": ["namespace": "qa", "name": name, "uid": name, "resourceVersion": version],
+                           "reason": "BackOff", "message": message]
+            ])
+        }
+        let large = String(repeating: "测试", count: 32_768)
+        var data = try event("pod.a", version: "1", message: large)
+        data.append(contentsOf: [10, 10])
+        data.append(try event("pod.b", version: "2", message: "second"))
+        data.append(10)
+        data.append(try event("pod.b", version: "3", message: "updated"))
+        try data.write(to: file)
+        let subscription = try source.subscribe(version: "0")
+        defer { subscription.stop() }
+        var changes: [DesktopWatchSource.Event.Change] = []
+        for try await event in subscription.events { changes.append(event.change) }
+        let single = changes.reduce([DesktopResourceRow]()) { DesktopWorkspace.updatingInventory($0, with: [$1]) }
+        let batch = DesktopWorkspace.updatingInventory([], with: changes)
+        check(changes.count == 3 && single.map(\.id) == ["pod.a", "pod.b"]
+              && single.map(\.resourceVersion) == ["1", "3"] && single.map(\.reference) == batch.map(\.reference)
+              && single.first?.summary == large && single.last?.summary == "updated",
+              "Watch preserves long records, same-reason Events and final object updates in both publication modes")
     }
 
     static func verifyCronJobTiming() {
@@ -225,6 +263,9 @@ extension MaintenanceSmoke {
 
         check(DesktopResourceSearchInventory.supportedKinds == [.pods, .deployments, .services],
               "resource finder supports Pods, Deployments, and Services")
+        func resourcePath(_ row: DesktopResourceSearchInventory.Hit) -> String {
+            row.namespace + "/" + row.reference.name
+        }
         let app = DesktopResourceSearchInventory.Label(key: "app", value: "api")
         let tier = DesktopResourceSearchInventory.Label(key: "tier", value: "backend")
         let empty = DesktopResourceSearchInventory.Label(key: "empty", value: "")
@@ -246,19 +287,34 @@ extension MaintenanceSmoke {
             allRows += rows
             let inventory = DesktopResourceSearchInventory(rows)
             check(inventory.matches(name: "", labels: []).isEmpty, "no results before a \(kind) search")
-            check(inventory.matches(name: " API ", labels: [app, tier]).map(\.id) == ["dev/api", "staging/api", "dev/00-api-canary"],
+            check(inventory.matches(name: " API ", labels: [app, tier]).map(resourcePath) == ["dev/api", "staging/api", "dev/00-api-canary"],
                   "\(kind) name and every label must match, with exact names first and same-name namespaces retained")
             check(inventory.matches(name: "api", labels: [app]).count == 5 && inventory.matches(name: "api", labels: []).count == 6,
                   "removing a label broadens \(kind) results while preserving the name filter")
             check(inventory.matches(name: "", labels: [app, tier]).count == 4 && inventory.labelValues["app"] == ["api", "worker"],
                   "\(kind) label-only search and deduplicated label suggestions")
-            check(inventory.matches(name: "", labels: [tier, empty]).map(\.id) == ["dev/api-worker"],
+            check(inventory.matches(name: "", labels: [tier, empty]).map(resourcePath) == ["dev/api-worker"],
                   "empty \(kind) label values match only resources carrying the label")
         }
         let allTypes = DesktopResourceSearchInventory(allRows)
+        for direction in [SortOrder.forward, .reverse] {
+            let comparator = DesktopTableSort(order: direction)
+            let expected = allRows.sorted { comparator.compare($0, $1) == .orderedAscending }
+            let sorted = DesktopTableSort.sorted(allRows, by: [comparator]) { _ in
+                fatalError("name sorting must not load metrics")
+            }
+            check(sorted.map(\.reference) == expected.map(\.reference),
+                  "name sorting preserves localized ordering and input order for equal names in both directions")
+        }
+        let unicode = DesktopResourceSearch("🙂$", mode: .regex, inverted: false)
+        let inverted = DesktopResourceSearch("🙂$", mode: .regex, inverted: true)
+        check(unicode.matches("资源🙂") && !inverted.matches(["other", "资源🙂"]) && inverted.matches("other")
+              && !DesktopResourceSearch("[", mode: .regex, inverted: true).matches("other")
+              && DesktopResourceSearch("", mode: .regex, inverted: true).matches("other"),
+              "single and multi-field filters respect UTF-16 ranges, invalid expressions and inversion")
         let groups = allTypes.groups(name: "api", labels: [app, tier])
         check(groups.map(\.kind) == [.pods, .deployments, .services] && groups.allSatisfy { group in
-            group.rows.map(\.id) == ["dev/api", "staging/api", "dev/00-api-canary"]
+            group.rows.map(resourcePath) == ["dev/api", "staging/api", "dev/00-api-canary"]
                 && group.rows.allSatisfy { $0.reference.kind == group.kind }
         }, "all-types search groups same-name resources and preserves exact-match ordering within each type")
         let serviceOnly = DesktopResourceSearchInventory.Label(key: "kind", value: "services")

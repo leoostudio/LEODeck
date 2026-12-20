@@ -50,16 +50,26 @@ extension DesktopWorkspace {
 
     var isWorkspaceInspectorVisible: Bool { isCatalogInspectorVisible || isInspectorVisible }
 
-    var isAssistantOpen: Bool { panes.showingAssistant && shows(.aiAssistant) && !panes.sessionPaneExpanded && !showingCommandHistory }
+    var isAssistantOpen: Bool { panes.showingAssistant && shows(.aiAssistant) && !showingCommandHistory }
 
-    var isAssistantVisible: Bool { isAssistantOpen && (!panes.compactSessionLayout || panes.assistantTabSelected) }
+    var isAssistantVisible: Bool { isAssistantOpen && (!panes.tabbedAssistant || panes.assistantTabSelected) }
 
-    var isConsoleVisible: Bool { !showingCommandHistory && (panes.sessionsVisible || isAssistantOpen) }
+    // Never displace the resource inspector or a working log console.
+    var showsAssistantSidebar: Bool {
+        guard isAssistantOpen, !panes.compactSessionLayout, !panes.sessionsVisible,
+              !panes.sessionPaneExpanded, !panes.assistantFocused, !isWorkspaceInspectorVisible else { return false }
+        if isShowingPulse { return pulseScope != nil }
+        return hasResourceBrowser && !batchMode && !isShowingBatchArchive && logs.isEmpty
+    }
 
-    var isSessionContentVisible: Bool { isConsoleVisible && !(isAssistantVisible && panes.compactSessionLayout) }
+    var showsPulseAssistant: Bool { isShowingPulse && showsAssistantSidebar }
+
+    var isConsoleVisible: Bool { !showingCommandHistory && (panes.sessionsVisible || (isAssistantOpen && !showsAssistantSidebar)) }
+
+    var isSessionContentVisible: Bool { isConsoleVisible && !(isAssistantVisible && panes.tabbedAssistant) }
 
     func updateSessionLayout(width: CGFloat) {
-        let compact = width < 760
+        let compact = width < (panes.compactSessionLayout ? 900 : 860)
         if panes.compactSessionLayout != compact { panes.compactSessionLayout = compact }
     }
 
@@ -203,16 +213,27 @@ extension DesktopWorkspace {
     private func readResourceDetail(_ resource: DesktopResourceReference, in connection: DesktopConnection,
                                     remainsRelevant: () -> Bool) async throws -> DesktopResourceRow {
         let identity = inventoryAccess.identity
+        let revision = self.revision
         func isCurrent() -> Bool {
-            !closed && !Task.isCancelled && self.connection == connection && inventoryAccess.identity == identity && remainsRelevant()
+            !closed && !Task.isCancelled && self.connection == connection && inventoryAccess.identity == identity
+                && self.revision == revision && remainsRelevant()
         }
         guard isCurrent(), inventoryAccess.authenticationIssue == nil else { throw CancellationError() }
         let scope = DesktopInventoryAccess.Scope.list(resource.kind, namespace: .named(resource.namespace))
         let ticket = inventoryAccess.ticket(for: scope)
         do {
-            let row = try await DesktopResourceReader.row(resource, in: connection)
+            let query = InspectionQuery(connection: connection, target: resource, namespace: scope.namespace)
+            let result = try await detailReads.read(query, revision: revision, ticket: ticket) {
+                try await DesktopResourceReader.row(resource, in: connection)
+            }
+            // Each caller checks its own navigation state and source authorization after joining.
             guard isCurrent() else { throw CancellationError() }
-            return row
+            // A scoped LIST denial may leave the detail open. Finish its loading state
+            // without publishing an older GET or changing the independent GET permission.
+            guard inventoryAccess.ticket(for: scope) == ticket else {
+                throw DesktopReadError(studioText("权限不足"))
+            }
+            return result.value
         } catch {
             if isCurrent() {
                 recordInventoryError(error, scope: scope, ticket: ticket, in: connection, includeForbidden: false)
@@ -515,6 +536,8 @@ extension DesktopWorkspace {
         let request = DesktopXRayRequest(connection: connection, namespace: namespace, root: row.reference)
         xrayRequest = request
         xraySelection = row.reference
+        xrayRowRevision = nil
+        xrayPinnedTarget = row.reference
         xrayRow = row
         xrayIssue = nil
         panes.showingInspector = true
@@ -529,24 +552,40 @@ extension DesktopWorkspace {
         if panes.compactResourceLayout { inspectSelection() }
         guard xraySelection != resource else { return }
         xraySelection = resource
+        xrayPinnedTarget = resource
+        xrayRowRevision = nil
         xrayRow = nil
         xrayIssue = nil
         inspectorTab = .overview
     }
 
-    func loadXRaySelection(_ resource: DesktopResourceReference?, request: DesktopXRayRequest?) async {
-        guard let resource, let request, xrayRow == nil else { return }
-        func isCurrent() -> Bool {
-            !Task.isCancelled && xrayRequest == request && xraySelection == resource
+    func readXRayBranch(_ target: DesktopResourceReference, request: DesktopXRayRequest, revision: Int) async throws -> DesktopResourceRow {
+        try await readResourceDetail(target, in: request.connection) {
+            xrayRequest == request && self.revision == revision
         }
+    }
+
+    func loadXRaySelection(_ resource: DesktopResourceReference?, request: DesktopXRayRequest?) async {
+        guard let resource, let request, xrayRow == nil || xrayRowRevision != revision else { return }
+        let revision = self.revision
+        func isCurrent() -> Bool {
+            !Task.isCancelled && xrayRequest == request && xraySelection == resource && self.revision == revision
+        }
+        guard isCurrent() else { return }
+        // A name-only link must not silently move to a replacement during a refresh.
+        let target = xrayPinnedTarget ?? resource
         do {
-            let row = try await readResourceDetail(resource, in: request.connection, remainsRelevant: isCurrent)
+            let row = try await readResourceDetail(target, in: request.connection, remainsRelevant: isCurrent)
             guard isCurrent() else { return }
+            xrayRowRevision = revision
+            xrayPinnedTarget = row.reference
+            xrayIssue = nil
             xrayRow = row
         } catch is CancellationError {
             return
         } catch {
             guard isCurrent() else { return }
+            xrayRow = nil
             xrayIssue = error.localizedDescription
         }
     }
@@ -556,6 +595,8 @@ extension DesktopWorkspace {
         dismissRelationInspection()
         xrayRequest = nil
         xraySelection = nil
+        xrayPinnedTarget = nil
+        xrayRowRevision = nil
         xrayRow = nil
         xrayIssue = nil
         panes.compactInspectorOpen = false

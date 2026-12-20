@@ -353,7 +353,8 @@ final class CommandLogProcess: @unchecked Sendable {
             let boundary = bytes.index(bytes.startIndex, offsetBy: excess)
             // Drop complete old lines where possible. Keep a suffix for oversized lines.
             let search = bytes[boundary...].prefix(4096)
-            let start = search.firstIndex(of: 10).map { bytes.index(after: $0) } ?? boundary
+            let start = bytes[bytes.index(before: boundary)] == 10 ? boundary
+                : search.firstIndex(of: 10).map { bytes.index(after: $0) } ?? boundary
             discardedBytes += bytes.distance(from: bytes.startIndex, to: start)
             bytes = Data(bytes[start...])
             truncated = true

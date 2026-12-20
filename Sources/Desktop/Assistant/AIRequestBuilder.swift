@@ -32,12 +32,14 @@ struct AIRequestPreview: Sendable {
     let byteCount: Int
     let historyCount: Int
     let reduced: Bool
-    let notices: [String]
+    var notices: [String]
     var issue: String?
+    var plan = AIMemoryPlan()
 
+    var reviewDraft = false
     var fits: Bool { byteCount <= AIModelLimits.request }
-    var requiresConfirmation: Bool { reduced || (policy.confirmExternal && configuration.mode != .cli) }
-    var canSend: Bool { fits && issue == nil && !input.evidence.isEmpty && !input.question.trimmed.isEmpty }
+    var requiresConfirmation: Bool { reviewDraft || reduced || (policy.confirmExternal && configuration.mode != .cli) }
+    var canSend: Bool { fits && issue == nil && (input.chatMode == AIChatMode.general.rawValue || !input.evidence.isEmpty) && !input.question.trimmed.isEmpty }
 }
 
 struct AIRequestBuilder {
@@ -69,9 +71,23 @@ struct AIRequestBuilder {
 
     func build(configuration: AIProviderConfiguration, question: String, evidence: [AIEvidence],
                notices: [String], logTime: Date?, history: [AIDiagnosisTurn], changes: [String],
-               language: StudioLanguage) throws -> AIRequestPreview {
+               language: StudioLanguage, plan initialPlan: AIMemoryPlan? = nil, comparing: Bool = false) throws -> AIRequestPreview {
         var items = sanitized(evidence)
-        var context = history
+        var selection = initialPlan ?? AIMemoryPlan()
+        var context = initialPlan == nil ? history : history.filter { selection.full.contains($0.id) }
+        var compact = history.filter { selection.summarized.contains($0.id) }
+        var compacted = false
+        var notesByID = [UUID: AIHistoricNote]()
+        func note(_ turn: AIDiagnosisTurn) -> AIHistoricNote {
+            func clip(_ text: String) -> String { AIEvidenceText.clip(mask(text), bytes: 240) }
+            if let cached = notesByID[turn.id] { return cached }
+            let result = AIHistoricNote(turn: turn.number, revision: turn.revision, capturedAt: turn.input.capturedAt,
+                         question: clip(turn.input.question), assessment: clip(turn.diagnosis.summary),
+                         outstanding: turn.diagnosis.missingInformation.map(clip),
+                         suggestedChecks: turn.diagnosis.nextSteps.prefix(2).map(clip))
+            notesByID[turn.id] = result
+            return result
+        }
         var notes = [String]()
         if !changes.isEmpty { notes.append(studioText("包含上次快照与本次状态的对比。")) }
         if let logTime, snapshot.capturedAt.timeIntervalSince(logTime) > 30 {
@@ -81,12 +97,19 @@ struct AIRequestBuilder {
         let previous = changes.map(mask)
         let safeNotices = notices.map(mask)
         let namespace = policy.strict && !scope.pod.namespace.isEmpty ? "[NAMESPACE]" : mask(scope.pod.namespace)
-        let name = policy.strict ? "[RESOURCE]" : mask(scope.pod.name)
+        let name = scope.mode != .resource ? "" : (policy.strict ? "[RESOURCE]" : mask(scope.pod.name))
         while true {
             var input = AIDiagnosisInput(question: adjusted, namespace: namespace, pod: name, capturedAt: snapshot.capturedAt,
                                          logCapturedAt: logTime, evidence: items, notices: safeNotices)
             input.previousObservations = previous
             input.resourceKind = scope.resourceTitle
+            if scope.mode != .resource { input.chatMode = scope.mode.rawValue }
+            if !compact.isEmpty { input.priorTurns = compact.map(note) }
+            if let ref = selection.reference { input.focusTurn = context.first { $0.id == ref }?.number }
+            if let item = selection.item { input.focusItem = mask(item.label + " · " + item.text) }
+            if selection.revision > 0 { input.revision = selection.revision }
+            if selection.historical { input.historicalSnapshot = true }
+            if comparing { input.comparison = true }
             let messages = try input.messages(history: context, language: language)
             let count: Int
             switch configuration {
@@ -96,8 +119,21 @@ struct AIRequestBuilder {
                 count = Self.cliData(messages).count
             }
             if count > AIModelLimits.request {
-                if !context.isEmpty {
-                    context.removeFirst()
+                if let index = context.firstIndex(where: { !selection.required.contains($0.id) }),
+                   initialPlan != nil, context.count > 2, compact.count < 24 {
+                    let turn = context.remove(at: index)
+                    selection.reasons[turn.id] = .summary
+                    compact.append(turn)
+                    compact.sort { $0.number < $1.number }
+                    compacted = true
+                    continue
+                }
+                if !compact.isEmpty {
+                    selection.reasons[compact.removeFirst().id] = .budget
+                    continue
+                }
+                if let index = context.firstIndex(where: { !selection.required.contains($0.id) }) {
+                    selection.reasons[context.remove(at: index).id] = .budget
                     continue
                 }
                 // Preserve the user's log selection and at least one item of each selected kind.
@@ -107,20 +143,31 @@ struct AIRequestBuilder {
                     continue
                 }
             }
-            if context.count < history.count {
-                notes.append(studioText("受容量限制，已省略较早的 \(history.count - context.count) 轮问答。"))
+            selection.full = context.map(\.id)
+            selection.summarized = compact.map(\.id)
+            let dropped = initialPlan == nil ? history.count - context.count : selection.reasons.values.filter { $0 == .budget }.count
+            if compacted { notes.append(studioText("容量有限，部分较早问答已改用摘要。")) }
+            if dropped > 0 {
+                notes.append(studioText("受容量限制，已省略较早的问答。") + " (" + String(dropped) + ")")
             }
             if items.count < evidence.count {
                 notes.append(studioText("受容量限制，已省略 \(evidence.count - items.count) 条事件，请核对预览。"))
             }
             var issue: String?
-            if policy.offlineOnly && configuration.mode != .cli {
+            if !selection.choices.isEmpty && selection.item == nil {
+                issue = studioText("请选择要追问的具体内容。")
+            } else if selection.incompleteOriginal {
+                issue = studioText("最初的问题尚未完成。可选择引用第 1 轮已完成的回答。")
+            } else if selection.invalidReference {
+                issue = studioText("引用的问答不可用或已排除。请检查上下文或取消引用。")
+            } else if policy.offlineOnly && configuration.mode != .cli {
                 issue = studioText("此集群只允许离线诊断，请在 AI 设置中选择离线 CLI。")
             } else if count > AIModelLimits.request {
                 issue = AIModelError.requestTooLarge.localizedDescription
             } else { issue = nil }
             return .init(configuration: configuration, policy: policy, input: input, messages: messages, byteCount: count, historyCount: context.count,
-                         reduced: context.count < history.count || items.count < evidence.count, notices: notes, issue: issue)
+                         reduced: dropped > 0 || compacted || items.count < evidence.count || !selection.related.isEmpty,
+                         notices: notes, issue: issue, plan: selection)
         }
     }
 }

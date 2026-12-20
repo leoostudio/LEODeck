@@ -31,6 +31,7 @@ enum WorkspaceP2Regression {
         try await verifyPVCWorkbench(in: root)
         try await verifyDeploymentWorkbench(workspace, fixture: fixture)
         try await verifySharedInventories(workspace, fixture: fixture)
+        try await verifyInspectionReads(in: root)
         try await verifyInspectorCacheObservation(in: root)
         try await verifyResourceListCache(workspace, fixture: fixture)
         try await verifyWatchBurst(in: root)
@@ -112,6 +113,135 @@ enum WorkspaceP2Regression {
         try check(desktop.selection == nil && desktop.clusterListHasMatches == true,
                   "filtering out a Node must not switch the inspector to a different Node")
         print("PASS cluster filters preserve matching targets and never move actions to another row")
+    }
+
+    private static func verifyInspectionReads(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "inspection-reads", in: workspace)
+        let request = try require(workspace.request, "inspection fixture")
+        let connection = request.connection
+        let namespace = DesktopNamespace.named("qa")
+        let revision = workspace.revision
+        func commands(_ name: String) throws -> Int {
+            try String(contentsOf: fixture.directory.appendingPathComponent(name + "-audit"), encoding: .utf8)
+                .split(separator: "\n").count
+        }
+        try fixture.writePods([pod("web", uid: "web-id", version: "1", phase: "Running")])
+        await workspace.load(request, revision: revision)
+        let row = try require(workspace.rows.first, "inspected Pod")
+        let target = row.reference
+        let source = workspace.inventoryAccess.stamp(for: .list(.pods, namespace: namespace))
+        workspace.openXRay(row)
+        let tree = try require(workspace.xrayRequest, "open dependency tree")
+        try fixture.delay("pod-detail")
+        let branch = Task { try await workspace.readXRayBranch(target, request: tree, revision: revision) }
+        try await fixture.waitForGate("pod-detail")
+        // Queue release on the main actor, after the second caller has joined and suspended.
+        let release = Task { @MainActor in try fixture.release("pod-detail") }
+        await workspace.loadXRaySelection(target, request: tree)
+        try await release.value
+        let first = try await branch.value
+        let detailCount = try commands("detail")
+        try check(first.reference == target && workspace.xrayRow?.reference == target && workspace.xrayRowRevision == revision
+                  && detailCount == 1, "expanding a branch and selecting it must share a single live GET")
+
+        try fixture.writePods([pod("web", uid: "web-id", version: "2", phase: "Pending")])
+        workspace.refresh()
+        await workspace.loadXRaySelection(target, request: tree)
+        try check(workspace.xrayRow?.resourceVersion == "2", "manual refresh verifies the active dependency detail")
+        try fixture.writePods([pod("web", uid: "replacement", version: "3", phase: "Running")])
+        workspace.refresh()
+        await workspace.loadXRaySelection(target, request: tree)
+        let refreshedCount = try commands("detail")
+        try check(refreshedCount == 3 && workspace.xrayRow == nil && workspace.xrayIssue != nil,
+                  "a same-name replacement cannot inherit the inspected UID")
+        workspace.closeXRay()
+        print("PASS Inspector branch + detail share 1 GET for 2 consumers, fresh refresh and UID replacement rejection")
+
+        let current = workspace.revision
+        try fixture.writeAIWarning(for: target)
+        try fixture.delay("events")
+        let leaving = Task { try await workspace.readInspectionEvents(for: target, in: connection, revision: current) }
+        try await fixture.waitForGate("events")
+        let finish = Task { @MainActor in
+            leaving.cancel()
+            try fixture.release("events")
+        }
+        let events = try await workspace.readInspectionEvents(for: target, in: connection, revision: current)
+        try await finish.value
+        do {
+            _ = try await leaving.value
+            throw Failure(message: "cancelled inspector received raw events")
+        } catch is CancellationError {}
+        let count = try commands("events")
+        try check(count == 1 && events.raw.contains("fixture-warning-message"),
+                  "losing one inspector must not cancel the shared Events read")
+        try fixture.denyEventList()
+        do {
+            _ = try await workspace.readInspectionEvents(for: target, in: connection, revision: current)
+            throw Failure(message: "completed event data was reused across permission revocation")
+        } catch let error as DesktopReadError {
+            let deniedCount = try commands("events")
+            try check(error.accessDenial == .forbidden && deniedCount == 2 && source.isVisible(in: workspace.inventoryAccess),
+                      "an immediate subsequent Events request must recheck access independently of Pods")
+        }
+        try fixture.writeAIWarning(for: target)
+        try fixture.delay("events")
+        let stale = Task { try await workspace.readInspectionEvents(for: target, in: connection, revision: current) }
+        try await fixture.waitForGate("events")
+        workspace.rejectInventory(.list(.events, namespace: namespace), denial: .forbidden, issue: "revoked")
+        try fixture.release("events")
+        do {
+            _ = try await stale.value
+            throw Failure(message: "old events escaped a permission change")
+        } catch is CancellationError {}
+        let recovered = try await workspace.readInspectionEvents(for: target, in: connection, revision: current)
+        try check(recovered.rows.count == 1 && workspace.inventoryAccess.allows(.list(.events, namespace: namespace)),
+                  "a new authorized Events read can restore access")
+        print("PASS Inspector 2 Events readers share 1 command, isolated cancellation, immediate 403, late result and recovery")
+
+        let seed = try await workspace.sharedResources(.pods, in: connection, namespace: namespace, revision: current)
+        try check(seed.isRecent(within: .seconds(5)), "warm recent list")
+        let replacement = try require(seed.value.first, "replacement Pod")
+        workspace.openXRay(replacement)
+        let reopened = try require(workspace.xrayRequest, "reopened dependency tree")
+        try fixture.delay("pod-detail")
+        let delayedDetail = Task { await workspace.loadXRaySelection(replacement.reference, request: reopened) }
+        try await fixture.waitForGate("pod-detail")
+        try fixture.delay("pods-permission")
+        try fixture.setPodListError("Error from server (Forbidden): lost Pod permission")
+        let recheck = Task { try await workspace.readResourceRows(.pods, in: connection, namespace: namespace) }
+        try await fixture.waitForGate("pods-permission")
+        let unblock = Task { @MainActor in try fixture.release("pods-permission") }
+        do {
+            _ = try await workspace.sharedResources(.pods, in: connection, namespace: namespace, revision: current,
+                                                     observeInspectorCache: true)
+            throw Failure(message: "a warm inspector snapshot masked a live authorization check")
+        } catch let error as DesktopReadError {
+            try check(error.accessDenial == .forbidden, "inspector shares live denial")
+        }
+        try await unblock.value
+        do {
+            _ = try await recheck.value
+            throw Failure(message: "Pod recheck unexpectedly succeeded")
+        } catch let error as DesktopReadError {
+            try check(error.accessDenial == .forbidden && !source.isVisible(in: workspace.inventoryAccess)
+                      && workspace.cachedResources(.pods, in: connection, namespace: namespace) == nil,
+                      "a joined denial must purge warm snapshots")
+        }
+        print("PASS Inspector joins a live authorization check even with a warm list")
+        try fixture.release("pod-detail")
+        await delayedDetail.value
+        try check(workspace.xrayRow == nil && workspace.xrayIssue == studioText("权限不足"),
+                  "a late GET must end loading without showing a pre-denial detail")
+        await workspace.loadXRaySelection(replacement.reference, request: reopened)
+        try check(workspace.xrayRow?.reference == replacement.reference && workspace.xrayIssue == nil
+                  && !workspace.inventoryAccess.allows(.list(.pods, namespace: namespace)),
+                  "a fresh authorized GET must not restore denied LIST access")
+        print("PASS Inspector rejects late detail, ends loading and retries GET independently of LIST")
     }
 
     private static func verifyInspectorCacheObservation(in root: URL) async throws {
@@ -2845,7 +2975,26 @@ enum WorkspaceP2Regression {
         workspace.dismissSessionIssue()
         try check(!workspace.sessionIssues.contains { $0.target == logIssue }, "correcting the search clears its warning")
         try check(!workspace.canAttachLogToAssistant(logSession), "log attachments cannot open AI")
+        for width: CGFloat in [759, 760, 761, 859, 860, 899] {
+            workspace.updateSessionLayout(width: width)
+            try check(workspace.panes.tabbedAssistant, "No squeezing into unusable half-width panes around 760 pt")
+        }
+        workspace.updateSessionLayout(width: 900)
+        workspace.updateSessionLayout(width: 860)
+        try check(!workspace.panes.tabbedAssistant && workspace.panes.logPaneWidth(860) == 400,
+                  "Split layout keeps the minimum width and avoids flickering near the breakpoint")
         workspace.updateSessionLayout(width: 1000)
+        workspace.panes.resizeAssistant(width: 1000, logs: 999)
+        try check(workspace.panes.logPaneWidth(1000) == 540, "A divider drag cannot starve the assistant")
+        workspace.panes.resizeAssistant(width: 1000, logs: 1)
+        try check(workspace.panes.logPaneWidth(1000) == 400, "The log pane keeps its minimum width")
+        workspace.panes.assistantShare = 0.52
+        var layout = DesktopPaneState()
+        try check(layout.assistantWidth(in: 860) == 420 && layout.assistantWidth(in: 1400) == 480,
+                  "AI sidebar preserves the resource area and bounds its default width")
+        layout.preferredAssistantWidth = 900
+        try check(layout.assistantWidth(in: 950) == 510 && layout.assistantWidth(in: 1450) == 640,
+                  "Dragging the sidebar cannot squeeze the resource list")
         workspace.showAssistant()
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         try check(workspace.isAssistantVisible && workspace.isInspectorVisible && assistant.scope?.pod == target,
@@ -2875,7 +3024,21 @@ enum WorkspaceP2Regression {
                   "the model receives only the redacted question and approved evidence")
         try check(assistant.turns.first?.diagnosis.evidenceIDs == [preview.id], "diagnosis cites the captured evidence")
         let scope = try require(assistant.scope, "AI scope")
+        let peer = DesktopResourceReference(kind: .pods, name: "peer", namespace: "qa", uid: "peer-uid")
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "1", phase: "Pending"),
+                               pod(peer.name, uid: "peer-uid", version: "1", phase: "Running")])
+        try await AIConversationRegression.run(scope: scope, peer: peer, defaults: fixture.defaults, configuration: configuration)
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "1", phase: "Pending")])
         assistant.question = "Follow-up draft"
+        workspace.panes.assistantFocused = true
+        try check(workspace.isAssistantVisible && !workspace.isSessionContentVisible && workspace.activeLog == logSession.id,
+                  "Focus mode keeps the log session mounted")
+        workspace.panes.assistantFocused = false
+        workspace.panes.sessionPaneExpanded = true
+        try check(workspace.isAssistantVisible && workspace.isConsoleVisible && workspace.panes.tabbedAssistant
+                  && !workspace.isSessionContentVisible && assistant.question == "Follow-up draft",
+                  "Expanding a chat keeps the selected assistant and its draft")
+        workspace.panes.sessionPaneExpanded = false
         let opened = await workspace.revealAIPod(scope, tab: .events)
         try check(opened && workspace.isInspectorVisible && workspace.isAssistantVisible && workspace.inspectorTab == .events,
                   "event citation opens the scoped Pod inspector while leaving AI visible")
@@ -3002,7 +3165,13 @@ enum WorkspaceP2Regression {
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         try check(assistant.evidence.contains(where: { $0.kind == .log }), "log diagnosis carries the selected lines")
         let logClient = AIAssistantRegression.ModelFixture(citesLog: true)
+        let restoredLogDraft = try require(assistant.preview(for: configuration), "log preview after rejected Pod identity")
+        try check(restoredLogDraft.requiresConfirmation && restoredLogDraft.input.logCapturedAt != nil,
+                  "a restored question with newly attached log evidence requires confirmation")
         assistant.send(configuration: configuration, client: logClient)
+        let unapproved = await logClient.requests
+        try check(assistant.phase == .idle && unapproved.isEmpty, "no log excerpt is sent without reviewing the recovered question")
+        assistant.sendConfirmed(configuration: configuration, historical: false, preview: restoredLogDraft, client: logClient)
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         let savedLog = try require(assistant.turns.last?.log, "saved log citation")
         logSession.search = "fixture-end"
@@ -3154,6 +3323,7 @@ enum WorkspaceP2Regression {
                             *) read_pods ;;
                         esac ;;
                     pods)
+                        wait_for_gate pods-permission
                         printf '%s\n' "$* $scope_arguments" >> "${0%/*}/pod-list-audit"
                         if [ -f "${0%/*}/pod-list-error-$namespace" ]; then
                             /bin/cat "${0%/*}/pod-list-error-$namespace" >&2; exit 1
@@ -3229,6 +3399,7 @@ enum WorkspaceP2Regression {
                         elif [ "$3" = 'jsonpath={.metadata.uid}' ]; then
                             exec python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["uid"])' "${0%/*}/${1#*/}.json"
                         else
+                            printf '%s\n' "$1 $scope_arguments" >> "${0%/*}/detail-audit"
                             wait_for_gate pod-detail
                             if [ -f "${0%/*}/pod-detail-error" ]; then
                                 /bin/cat "${0%/*}/pod-detail-error" >&2; exit 1
@@ -3268,6 +3439,8 @@ enum WorkspaceP2Regression {
                         fi
                         printf '%s\n' '{"items":[]}' ;;
                     events)
+                        printf '%s\n' "$* $scope_arguments" >> "${0%/*}/events-audit"
+                        wait_for_gate events
                         if [ -f "${0%/*}/events.json" ]; then exec /bin/cat "${0%/*}/events.json"; fi
                         printf '%s\n' 'Error from server (Forbidden): fixture events denied' >&2; exit 1 ;;
                     *) exit 99 ;;

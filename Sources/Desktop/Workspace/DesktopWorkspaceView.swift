@@ -5,6 +5,7 @@ struct DesktopWorkspaceView: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     let openToolsSettings: (ConnectionFocus) -> Void
+    let openAISettings: () -> Void
     @Environment(\.colorScheme) private var scheme
     @AppStorage("desktop.showResourceStatus") private var showStatus = true
     @AppStorage("desktop.showResourceDetails") private var showDetails = true
@@ -19,6 +20,7 @@ struct DesktopWorkspaceView: View {
     @State private var podDisclosure: [DesktopResourceReference: Bool] = [:]
     @State private var filteredPodDisclosure: [DesktopResourceReference: Bool] = [:]
     @State private var podHoverHelp = DesktopResourceTable.PodHoverHelpController()
+    @State private var assistantResizeOrigin: CGFloat?
     @State private var pulseScrollSection: String?
     @State private var pulseCommandFilter = CommandHistory.Filter(includeBackground: false)
     @State private var reviewedMenuBarTarget: MaintenanceRequest?
@@ -134,6 +136,12 @@ struct DesktopWorkspaceView: View {
               warningsOnly: workspace.warningsOnly, statuses: workspace.podStatusFilters)
     }
 
+    private struct XRaySelection: Equatable {
+        let tree: UUID?
+        let resource: DesktopResourceReference?
+        let revision: Int
+    }
+
     private var showingCompactDetails: Bool {
         workspace.panes.compactResourceLayout && workspace.isInspectorVisible
     }
@@ -148,7 +156,21 @@ struct DesktopWorkspaceView: View {
         let supplement = supplementPlan
         let metrics = metricsPlan
         ZStack(alignment: .topTrailing) {
-            resourceArea
+            GeometryReader { proxy in
+                HStack(spacing: 0) {
+                    resourceArea.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if workspace.showsAssistantSidebar {
+                        let width = workspace.panes.assistantWidth(in: proxy.size.width)
+                        DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
+                                               openSettings: openAISettings, sidebar: true)
+                            .frame(width: width)
+                            .overlay(alignment: .leading) { assistantDivider(width: width, available: proxy.size.width) }
+                            #if DESKTOP_GUI_REGRESSION
+                            .background(DesktopGUIRegression.probe(.pulseAssistant))
+                            #endif
+                    }
+                }
+            }
                 .opacity(showingCompactDetails ? 0 : 1)
                 .accessibilityHidden(showingCompactDetails)
                 .allowsHitTesting(!showingCompactDetails)
@@ -184,7 +206,10 @@ struct DesktopWorkspaceView: View {
         .onChange(of: podFilters) { filteredPodDisclosure = [:] }
         .onChange(of: workspace.pulseHomeRevision) { pulseScrollSection = DesktopPulse.topSection }
         .onChange(of: workspace.labelSelector) { labels = workspace.labelSelector }
-        .onChange(of: workspace.findRequest) { resourceSearchFocused = true }
+        .onChange(of: workspace.findRequest) {
+            if showingCompactDetails && workspace.hasResourceBrowser { workspace.closeRightPane() }
+            resourceSearchFocused = true
+        }
         .onChange(of: workspace.batchScheduleFocusRequest) {
             if showingCompactDetails { workspace.closeRightPane() }
             if workspace.visibleRows.isEmpty { resourceSearchFocused = true }
@@ -194,7 +219,7 @@ struct DesktopWorkspaceView: View {
         .task(id: list) { await refresh(list) }
         .task(id: supplement) { await refreshSupplement(supplement) }
         .task(id: metrics) { await refreshSupplement(metrics) }
-        .task(id: workspace.xraySelection) {
+        .task(id: XRaySelection(tree: workspace.xrayRequest?.id, resource: workspace.xraySelection, revision: workspace.revision)) {
             await workspace.loadXRaySelection(workspace.xraySelection, request: workspace.xrayRequest)
         }
         .sheet(item: $columnEdit) { edit in
@@ -300,6 +325,32 @@ struct DesktopWorkspaceView: View {
                 } catch { issue = error.localizedDescription }
             }
         }
+    }
+
+    private func assistantDivider(width: CGFloat, available: CGFloat) -> some View {
+        let resize: (CGFloat) -> Void = { next in
+            workspace.panes.preferredAssistantWidth = min(max(420, next), min(640, available - 440))
+        }
+        return Rectangle().fill(palette.border)
+            .frame(width: 1).frame(width: 9).contentShape(Rectangle()).offset(x: -4)
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    if assistantResizeOrigin == nil { assistantResizeOrigin = width }
+                    resize((assistantResizeOrigin ?? width) - value.translation.width)
+                }
+                .onEnded { _ in assistantResizeOrigin = nil; workspace.panes.rememberAssistantWidth() })
+            .onTapGesture(count: 2) {
+                workspace.panes.preferredAssistantWidth = nil
+                workspace.panes.rememberAssistantWidth()
+            }
+            .onDisappear { assistantResizeOrigin = nil }
+            .accessibilityElement()
+            .accessibilityLabel(studioText("调整助手宽度"))
+            .accessibilityValue("\(Int(width)) pt")
+            .accessibilityAdjustableAction { direction in
+                resize(width + (direction == .increment ? 24 : -24))
+                workspace.panes.rememberAssistantWidth()
+            }
     }
 
     @ViewBuilder private var resourceArea: some View {

@@ -117,6 +117,14 @@ struct DesktopTableSort: SortComparator {
     static func sorted(_ rows: [DesktopResourceRow], by order: [Self],
                        metrics: (DesktopResourceRow) -> DesktopCompute?) -> [DesktopResourceRow] {
         guard rows.count > 1, !order.isEmpty else { return rows }
+        // The default sort only needs display names. Keep comparisons on a
+        // compact buffer instead of traversing two full resource rows per pair.
+        if order.count == 1, order[0].column == nil {
+            let names = rows.map { $0.name }
+            let before: ComparisonResult = order[0].order == .forward ? .orderedAscending : .orderedDescending
+            let indices = names.indices.sorted { names[$0].localizedStandardCompare(names[$1]) == before }
+            return indices.map { rows[$0] }
+        }
         let needsCPU = order.contains { $0.column?.kind == .cpu }
         let needsMemory = order.contains { $0.column?.kind == .memory }
         let usage: [Usage] = needsCPU || needsMemory ? rows.map { row in

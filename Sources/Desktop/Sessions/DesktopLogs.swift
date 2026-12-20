@@ -227,12 +227,35 @@ private struct DesktopGroupCapacityNotice: View {
     }
 }
 
+enum LogAction: CaseIterable {
+    case explain, attach, diagnose, compare, followUp
+
+    var title: String {
+        switch self {
+        case .explain: studioText("用 AI 解释所选日志")
+        case .attach: studioText("添加到当前诊断")
+        case .diagnose: studioText("分析相关 Pod")
+        case .compare: studioText("对比上次实例日志")
+        case .followUp: studioText("根据错误继续追问")
+        }
+    }
+}
+
 struct DesktopLogView<SessionTabs: View>: View {
     @ObservedObject var session: DesktopLogSession
     @Binding var colorMode: PodLogColorMode
     let findRequest: Int
     let searchFocusChanged: (Bool) -> Void
     let attachLog: ((AILogEvidence) -> Void)?
+    var logAction: ((AILogEvidence, LogAction) -> Void)? = nil
+    var canAppend = false
+    @AppStorage(AIEvidenceText.customKeysDefaultsKey) private var logPrivacyKeys = ""
+    @State private var comparison: LogComparison?
+    private struct LogComparison: Identifiable {
+        let id = UUID()
+        let selection: AILogEvidence
+        let previous: AILogEvidence
+    }
     let aiBrand: AIProviderBrand?
     var strictPrivacy = false
     var issueToReveal: DesktopLogSession.Issue?
@@ -320,7 +343,8 @@ struct DesktopLogView<SessionTabs: View>: View {
                                 restoreScrollOrigin: session.consoleOrigin, saveScrollOrigin: { origin in
                     guard session.outputID == outputID, session.citation?.id == citationID else { return }
                     session.consoleOrigin = origin
-                }, openLogPod: session.isGroup ? openGroupPod : nil) {
+                }, openLogPod: session.isGroup ? openGroupPod : nil,
+                   selectionCommands: logCommands(source, shown: shown, lines: filtering ? presentation.matchingLines : nil)) {
                     session.followTail = false
                 }
                 .accessibilityIdentifier("desktopLogOutput")
@@ -337,6 +361,21 @@ struct DesktopLogView<SessionTabs: View>: View {
             .padding(8)
         }
         .controlSize(.small)
+        .sheet(item: $comparison) { pair in
+            VStack(alignment: .leading, spacing: 10) {
+                Text(studioText("对比上次实例日志")).font(.headline)
+                Text(verbatim: pair.selection.container + " · " + (pair.previous.exit?.finished ?? ""))
+                HStack {
+                    logExcerpt(studioText("所选日志"), pair.selection)
+                    logExcerpt(studioText("上次实例"), pair.previous)
+                }
+                HStack {
+                    Text(studioText("只在本机对比，不发送给模型。")).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(studioText("完成")) { comparison = nil }.keyboardShortcut(.cancelAction)
+                }
+            }.padding().frame(minWidth: 540, idealWidth: 720, minHeight: 310, idealHeight: 420)
+        }
         .onChange(of: session.search) {
             cancelAttachment()
             session.clearCitation()
@@ -354,6 +393,7 @@ struct DesktopLogView<SessionTabs: View>: View {
         .onChange(of: session.outputID) { cancelAttachment(); selection = nil }
         .onChange(of: attachLog == nil) { cancelAttachment() }
         .onChange(of: strictPrivacy) { cancelAttachment() }
+        .onChange(of: logPrivacyKeys) { cancelAttachment() }
         .onDisappear { searchFocusChanged(false); cancelAttachment() }
         .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
                       defaultFilename: session.exportName) { result in
@@ -713,6 +753,48 @@ struct DesktopLogView<SessionTabs: View>: View {
         }
     }
 
+    private func logExcerpt(_ title: String, _ log: AILogEvidence) -> some View {
+        VStack(alignment: .leading) {
+            Text(title).font(.callout.bold())
+            ConsoleTextView(text: log.evidence.text, search: "", wraps: true)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private func logCommands(_ source: AILogSource, shown: String, lines: [Int]?) -> [ConsoleTextView.SelectionCommand] {
+        guard let logAction, !session.isGroup, !shown.isEmpty else { return [] }
+        return LogAction.allCases.compactMap { action in
+            if (action == .attach || action == .followUp) && !canAppend { return nil }
+            if action == .compare && (session.previous || session.container.isEmpty) { return nil }
+            return .init(title: action.title) { selected in
+                guard let range = Range(selected.range, in: shown), shown[range] == selected.text else { return }
+                prepare(.init(source: source, portion: .selection, shown: shown, matchingLines: lines,
+                              selection: (selected.text, selected.range), strict: strictPrivacy)) { log in
+                    if action == .compare { comparePrevious(log) }
+                    else { logAction(log, action) }
+                }
+            }
+        }
+    }
+
+    private func comparePrevious(_ selection: AILogEvidence) {
+        guard session.isInScope, !session.previous, selection.customKeysAtCapture == logPrivacyKeys else { return }
+        let connection = session.connection, target = session.target, id = session.outputID
+        preparing = Task {
+            defer { if !Task.isCancelled { preparing = nil } }
+            do {
+                let previous = try await CrashReader.comparisonLog(for: target, in: connection,
+                                                                   container: selection.container, strict: strictPrivacy)
+                guard !Task.isCancelled, session.outputID == id, session.isInScope, session.container == selection.container,
+                      selection.customKeysAtCapture == previous.customKeysAtCapture,
+                      selection.customKeysAtCapture == (UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? "")
+                      else { return }
+                comparison = .init(selection: selection, previous: previous)
+            } catch {
+                if !Task.isCancelled { attachmentIssue = studioText("上次实例不可用或身份已变化，请重新核对容器。") }
+            }
+        }
+    }
+
     private func prepare(_ request: AILogRequest, _ attachLog: @escaping (AILogEvidence) -> Void) {
         cancelAttachment()
         preparing = Task {
@@ -729,6 +811,7 @@ struct DesktopLogView<SessionTabs: View>: View {
     }
 
     private func cancelAttachment() {
+        comparison = nil
         preparing?.cancel()
         preparing = nil
         attachmentIssue = nil

@@ -53,6 +53,13 @@ enum AIPodDiagnosisRegression {
         let normal = try pod()
         let original = try AIPodSnapshot.pod(row: normal, warnings: [])
         let metadataOnly = try pod(version: "2")
+        let identical = try AIPodSnapshot.pod(row: metadataOnly, warnings: [])
+        MaintenanceSmoke.check(identical.changes(since: original, differencesOnly: true).isEmpty,
+                               "unchanged evidence does not show misleading changes")
+        let increment = try AIPodSnapshot.pod(row: pod(restarts: 2), warnings: [])
+        let delta = increment.changes(since: original, differencesOnly: true)
+        MaintenanceSmoke.check(delta.contains { $0.contains("0 → 2") } && !delta.contains { $0.contains("0/1 → 0/1") },
+                               "show changed restart count and omit unchanged readiness")
         MaintenanceSmoke.check(!original.differs(from: metadataOnly), "a version-only change does not invalidate Pod evidence")
         for changed in try [pod("Pending"), pod(ready: true), pod(restarts: 1), pod(lastExit: "Error"),
                             pod(reason: "DifferentReason"), pod(waiting: "ImagePullBackOff")] {
@@ -104,7 +111,7 @@ enum AIPodDiagnosisRegression {
             let events = try scenario.event.map { [try warning(scenario.message, reason: $0)] }
             let snapshot = try AIPodSnapshot.pod(row: row, warnings: events)
             let label = [scenario.phase, scenario.waiting, scenario.event, scenario.message].compactMap { $0 }.joined(separator: " ")
-            MaintenanceSmoke.check(snapshot.guide?.issue == scenario.issue && !snapshot.suggestedQuestions.isEmpty,
+            MaintenanceSmoke.check(snapshot.guide?.issue == scenario.issue && Set(snapshot.suggestedQuestions).count == 3,
                                    "local guidance for \(label)")
             if let event = scenario.event {
                 MaintenanceSmoke.check(snapshot.evidence.contains { $0.title == event && $0.text.contains(scenario.message) },

@@ -49,6 +49,7 @@ struct DesktopInspector: View {
         let overviewWarning: Bool
         let inlineEvents: Bool
         let podRelations: Bool
+        let podController: DesktopResourceReference?
         let jobPods: Bool
         let lastCronSchedule: Date?
         let jobVersion: String?
@@ -61,6 +62,7 @@ struct DesktopInspector: View {
         func keepsContent(from previous: Self) -> Bool {
             [.overview, .relations, .events].contains(tab) && tab == previous.tab && resource == previous.resource
                 && connection == previous.connection && inventoryIdentity == previous.inventoryIdentity
+                && podController == previous.podController
                 && pvcVolumeName == previous.pvcVolumeName && pvcNeedsInventory == previous.pvcNeedsInventory
                 && serviceUsesEndpoints == previous.serviceUsesEndpoints
         }
@@ -112,6 +114,7 @@ struct DesktopInspector: View {
                 inlineEvents: tab == .overview && row.reference.kind.hasReplicaWorkbench || showsBatchEvents
                     || row.pod != nil && (podDetail.showsEvents || row.presentationStatus.needsAttention),
                 podRelations: row.pod != nil && podDetail.showsRelations,
+                podController: row.pod == nil ? nil : row.controllerOwner,
                 jobPods: showsJobPods,
                 lastCronSchedule: tab == .overview ? row.cronTiming?.lastScheduled : nil,
                 jobVersion: showsJobPods ? row.resourceVersion : nil,
@@ -182,8 +185,9 @@ struct DesktopInspector: View {
                 }
                 Divider()
             }
-            if activeContent?.isPreview == true && activeContent?.error != nil {
-                Text(studioText("显示上次结果"))
+            if let content = activeContent, content.isPreview {
+                let pending = content.error == nil && content.inlineEventsError == nil && content.relations.issue == nil
+                Text(pending ? studioText("显示上次结果") + " · " + studioText("正在读取…") : studioText("显示上次结果"))
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
             }
@@ -220,6 +224,14 @@ struct DesktopInspector: View {
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(palette.ink)
         .background(Color(nsColor: .windowBackgroundColor))
+        #if DESKTOP_GUI_REGRESSION
+        .background {
+            if matchesLoadedRequest, let content = activeContent, !content.isPreview,
+               content.error == nil, content.inlineEventsError == nil, content.serviceEndpointsError == nil {
+                DesktopGUIRegression.probe(.inspectorLoaded, message: row.reference.uid)
+            }
+        }
+        #endif
         .onChange(of: row.reference) { batchArchiveRun = nil }
         .task(id: request) { [request = request] in
             if !Task.isCancelled, self.request == request, activeContent == nil,
@@ -532,6 +544,7 @@ struct DesktopInspector: View {
         .menuIndicator(.hidden)
         .help(selected?.title ?? studioText("更多详情页签"))
         .accessibilityLabel(selected?.title ?? studioText("更多详情页签"))
+        .accessibilityAddTraits(selected != nil ? .isSelected : [])
         .accessibilityIdentifier("desktopInspectorMoreTabs")
     }
 
@@ -1069,10 +1082,19 @@ struct DesktopInspector: View {
                         }
                     }
                     if !isListSelection {
-                        if previous?.request.revision == request.revision, let deployment = previous?.podDeployment {
+                        if request.podRelations {
+                            // An expanded relation has just checked the ReplicaSet. Never overwrite that
+                            // answer (including denial or a missing owner) with the previous deployment.
+                            value.podDeployment = value.relations.links.first {
+                                $0.label == "上级资源" && $0.target.kind == .deployments
+                            }?.target
+                        } else if previous?.request.revision == request.revision, let deployment = previous?.podDeployment {
                             value.podDeployment = deployment
-                        } else if !request.podRelations, row.controllerOwner?.kind == .replicasets {
-                            value.podDeployment = try? await DesktopResourceRelations.deploymentOwner(of: row, in: request.connection)
+                        } else if request.podController?.kind == .replicasets {
+                            do { value.podDeployment = try await DesktopResourceRelations.deploymentOwner(of: row, in: request.connection) }
+                            catch is CancellationError { return }
+                            catch let error as DesktopReadError where error.accessDenial == .unauthorized { throw error }
+                            catch { value.podDeployment = nil }
                         }
                         do {
                             let metrics = try await workspace.sharedPodMetrics(in: request.connection, namespace: .named(resource.namespace),

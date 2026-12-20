@@ -12,7 +12,7 @@ xcodebuild -project "$project_root/LEODeck.xcodeproj" -scheme LEODeck -configura
     PRODUCT_BUNDLE_IDENTIFIER=com.github.leoostudio.leodeck.desktop-gui-tests \
     'PRODUCT_NAME=LEO Deck Desktop UI Tests' CODE_SIGNING_ALLOWED=NO -quiet build
 
-test_app="$derived_data/Build/Products/Debug/LEO Deck Desktop UI Tests.app/Contents/MacOS/LEO Deck Desktop UI Tests"
+test_app="$derived_data/Build/Products/Debug/LEO Deck Desktop UI Tests.app"
 for language in simplifiedChinese english; do
     fixture="$fixture_root/$language"
     mkdir -- "$fixture"
@@ -21,5 +21,30 @@ for language in simplifiedChinese english; do
     cp "$fixture/codex" "$fixture/claude"
     xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$fixture/ai-local-cli"
     printf '\nDesktop UI regression (%s)\n' "$language"
-    PATH="$fixture:$PATH" LEODECK_DESKTOP_GUI_FIXTURE="$fixture" "$test_app" -studioLanguage "$language"
+    phases=(normal)
+    if [[ "${LEODECK_TEST_ARCHIVE_RESTART_ONLY:-0}" == 1 ]]; then phases=(save resume); fi
+    # A fresh fixture-only key spans the two test processes without using the login Keychain.
+    archive_key="$(openssl rand -hex 16)"
+    for phase in "${phases[@]}"; do
+        # LaunchServices activates the app even when the invoking shell has no foreground window.
+        # open -W reports launch failures, but does not propagate the app's exit status.
+        output="$fixture_root/$language.$phase.stdout"
+        errors="$fixture_root/$language.$phase.stderr"
+        /usr/bin/open -W -n --stdout "$output" --stderr "$errors" \
+            --env "PATH=$fixture:$PATH" --env "LEODECK_DESKTOP_GUI_FIXTURE=$fixture" \
+            --env "LEODECK_TEST_ARCHIVE_PHASE=$phase" --env "LEODECK_TEST_ARCHIVE_KEY=$archive_key" \
+            --env "LEODECK_TEST_GROUP_LOGS_ONLY=${LEODECK_TEST_GROUP_LOGS_ONLY:-0}" \
+            --env "LEODECK_TEST_HEALTH_ONLY=${LEODECK_TEST_HEALTH_ONLY:-0}" \
+            --env "LEODECK_TEST_AI_LAYOUT_ONLY=${LEODECK_TEST_AI_LAYOUT_ONLY:-0}" \
+            --env "LEODECK_TEST_AI_ONLY=${LEODECK_TEST_AI_ONLY:-0}" \
+            --env "LEODECK_TEST_AI_EXPIRY=${LEODECK_TEST_AI_EXPIRY:-0}" \
+            --env "LEODECK_REVIEW_FIXTURES=${LEODECK_REVIEW_FIXTURES:-}" \
+            "$test_app" --args -studioLanguage "$language"
+        cat "$errors" >&2
+        cat "$output"
+        if grep -q '^FAIL Desktop UI:' "$errors" || ! grep -Fxq "COMPLETE Desktop UI $language" "$output"; then
+            echo "Desktop UI regression did not complete ($language)." >&2
+            exit 1
+        fi
+    done
 done

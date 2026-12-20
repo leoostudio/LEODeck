@@ -24,18 +24,18 @@ extension DesktopWorkspace {
     var filteredRows: [DesktopResourceRow] {
         let search = resourceSearch
         if search.text.isEmpty && !warningsOnly && (kind != .services || serviceTypeFilter == nil) { return rows }
-        return rows.filter { matchesResourceFilters($0, search: search) }
+        let onlyWarnings = warningsOnly
+        return rows.filter { matchesResourceFilters($0, search: search, warningsOnly: onlyWarnings) }
     }
 
     var clusterStatusCandidates: [DesktopResourceRow] {
         guard kind == .events, warningsOnly else { return visibleRows }
         let search = resourceSearch
-        return rows.filter { matchesResourceFilters($0, search: search, includesWarningsFilter: false) }
+        return rows.filter { matchesResourceFilters($0, search: search, warningsOnly: false) }
     }
 
-    private func matchesResourceFilters(_ row: DesktopResourceRow, search: DesktopResourceSearch,
-                                        includesWarningsFilter: Bool = true) -> Bool {
-        if kind == .services {
+    private func matchesResourceFilters(_ row: DesktopResourceRow, search: DesktopResourceSearch, warningsOnly: Bool) -> Bool {
+        if row.reference.kind == .services {
             if let type = serviceTypeFilter, row.service?.kind != type { return false }
             if warningsOnly {
                 let endpointWarning = serviceReadiness(for: row).map { $0.total == 0 || $0.ready < $0.total } ?? false
@@ -43,7 +43,7 @@ extension DesktopWorkspace {
             }
             return search.text.isEmpty || search.matches([row.name] + (row.service?.searchableAddresses ?? []))
         }
-        if warningsOnly && includesWarningsFilter {
+        if warningsOnly {
             let abnormal = row.reference.kind.hasReplicaWorkbench
                 ? row.workloadStatus.severity.rawValue >= StudioStatusSeverity.attention.rawValue
                 : row.presentationStatus.needsAttention || row.warning || row.restarts > 0 || row.namespaceTerminating
@@ -62,7 +62,7 @@ extension DesktopWorkspace {
             return search.matches([row.name, row.namespace, row.autoscaler?.targetDisplay ?? ""]
                 + (row.autoscaler?.metrics.map(\.name) ?? []))
         default:
-            return search.matches([row.name])
+            return search.matches(row.name)
         }
     }
 
@@ -148,15 +148,15 @@ extension DesktopWorkspace {
                 result.matches = entries.filter { matchesPVC($0, search: query) }
                     .sorted { DesktopPVCEntry.ordered($0, $1, by: pvcSort) }.map(\.row)
                 result.sorted = true
-            } else if kind == .pods {
-                for row in rows where matchesResourceFilters(row, search: query) {
+            } else if filters.kind == .pods {
+                for row in rows where matchesResourceFilters(row, search: query, warningsOnly: filters.warningsOnly) {
                     let state = DesktopPodState(row)
                     result.podCounts[state, default: 0] += 1
                     if filters.pods.isEmpty || filters.pods.contains(state) { result.matches.append(row) }
                 }
-            } else if kind.hasReplicaWorkbench {
-                for row in rows where matchesResourceFilters(row, search: query) {
-                    if kind == .replicasets, let owner = filters.owner, replicaOwnership(of: row) != owner { continue }
+            } else if filters.kind.hasReplicaWorkbench {
+                for row in rows where matchesResourceFilters(row, search: query, warningsOnly: filters.warningsOnly) {
+                    if filters.kind == .replicasets, let owner = filters.owner, replicaOwnership(of: row) != owner { continue }
                     let state = row.workloadStatus
                     result.workloadCounts[state, default: 0] += 1
                     if filters.workloads.isEmpty || filters.workloads.contains(state) { result.matches.append(row) }
@@ -382,7 +382,7 @@ extension DesktopWorkspace {
               matchingPodRows.isEmpty else { return false }
         let query = resourceSearch
         return rows.contains {
-            matchesResourceFilters($0, search: query, includesWarningsFilter: false)
+            matchesResourceFilters($0, search: query, warningsOnly: false)
                 && (podStatusFilters.isEmpty || podStatusFilters.contains(DesktopPodState($0)))
         }
     }
@@ -403,7 +403,7 @@ extension DesktopWorkspace {
             if !matchesPVC(pvcEntry(for: row), search: resourceSearch) { selection = nil }
             return
         }
-        if !matchesResourceFilters(row, search: resourceSearch)
+        if !matchesResourceFilters(row, search: resourceSearch, warningsOnly: warningsOnly)
             || (kind == .pods && !podStatusFilters.isEmpty && !podStatusFilters.contains(DesktopPodState(row)))
             || (kind.hasReplicaWorkbench && !workloadStatusFilters.isEmpty && !workloadStatusFilters.contains(row.workloadStatus))
             || (kind == .replicasets && replicaOwnershipFilter.map { replicaOwnership(of: row) != $0 } == true) {

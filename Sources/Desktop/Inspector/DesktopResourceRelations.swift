@@ -312,6 +312,8 @@ struct DesktopResourceRelations: Sendable {
                 if let owner = try await deployment { links.append(.init(label: "上级资源", target: owner)) }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as DesktopReadError where error.accessDenial == .unauthorized {
+                throw error
             } catch {
                 issues.append(error.localizedDescription)
             }

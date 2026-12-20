@@ -238,7 +238,7 @@ struct ClusterNamespaceCreation: Equatable, Sendable {
         if !team.isEmpty { metadata["labels"] = ["team": team] }
         let manifest = try JSONSerialization.data(withJSONObject: ["apiVersion": "v1", "kind": "Namespace", "metadata": metadata])
         let arguments = ["create", "-f", "-", "-o", "json"] + (dryRun ? ["--dry-run=server"] : [])
-        let data = try await WorkloadMaintenance.runWrite(target.command(arguments), input: manifest)
+        let data = try await WorkloadMaintenance.runWrite(target.command(arguments), input: manifest, dryRun: dryRun)
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["kind"] as? String == "Namespace", object["apiVersion"] as? String == "v1",
               let row = DesktopResourceRow(kind: .namespaces, object: object),

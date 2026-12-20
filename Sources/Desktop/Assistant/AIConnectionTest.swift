@@ -1,15 +1,52 @@
 import Combine
+import CryptoKit
 import Foundation
+
+/// Opaque equality key for a complete draft. Never include text entered into a secure field.
+/// Editing a secret instead invalidates the in-memory receipt. Persist only the digest and time.
+struct AIConnectionIdentity: Equatable {
+    let digest: String
+
+    init(_ provider: AIProviderConfiguration) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var bytes = try encoder.encode(provider)
+        switch provider {
+        case .agentCLI(let cli):
+            try cli.validate()
+        case .api(let api):
+            try api.validate()
+        case .cli(let cli):
+            // Offline profiles store URLs. Bind a test to the actual binary and GGUF as well.
+            for file in [cli.executable, cli.modelFile].compactMap({ $0 }) {
+                var info = stat()
+                guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+                    throw AIModelError.invalidCLIExecutable
+                }
+                bytes.append(try encoder.encode([Int64(info.st_dev), Int64(bitPattern: info.st_ino),
+                    info.st_size, Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)]))
+            }
+        }
+        digest = Data(SHA256.hash(data: bytes)).base64EncodedString()
+    }
+
+    func matches(_ provider: AIProviderConfiguration) -> Bool {
+        (try? AIConnectionIdentity(provider)) == self
+    }
+}
 
 /// A failed probe never replaces the active provider. Only a passed diagnosis can be retried at the save stage.
 @MainActor
 final class AIConnectionTest: ObservableObject {
     enum Stage: Int, CaseIterable {
-        case installation, login, response, diagnosis, save
+        case installation, capabilities, environment, login, network, response, diagnosis, save
 
         var title: String {
             switch self {
-            case .installation: studioText("检查签名和版本")
+            case .installation: studioText("验证签名和架构")
+            case .capabilities: studioText("检查版本和功能")
+            case .environment: studioText("检查认证目录")
+            case .network: studioText("检查网络配置")
             case .login: studioText("检查登录")
             case .response: studioText("等待模型响应")
             case .diagnosis: studioText("校验诊断和引用")
@@ -19,7 +56,9 @@ final class AIConnectionTest: ObservableObject {
 
         var failureTitle: String {
             switch self {
-            case .installation: studioText("CLI 检查未通过")
+            case .installation, .capabilities: studioText("CLI 检查未通过")
+            case .environment: studioText("认证环境不可用")
+            case .network: studioText("网络配置检查未通过")
             case .login: studioText("登录检查未通过")
             case .response: studioText("模型请求失败")
             case .diagnosis: studioText("已连接，诊断校验未通过")
@@ -33,7 +72,17 @@ final class AIConnectionTest: ObservableObject {
     }
 
     @Published private(set) var state = State.idle
+    private(set) var verifiedIdentity: AIConnectionIdentity?
+    private(set) var finishedAt: Date?
     private(set) var version: String?
+    private(set) var loginKind: AIAgentCLIClient.LoginKind?
+    private(set) var resolvedStore: AICodexEnvironment.Store?
+    private(set) var nestedExecutable: Bool?
+    private(set) var passed: [Stage] = []
+    private func advance(_ next: Stage) {
+        guard !Task.isCancelled, case .running(let stage) = state else { return }
+        if stage != next { passed.append(stage); state = .running(next) }
+    }
     private var started = ContinuousClock.now
     private(set) var elapsed = 0
     private var checked: AIAgentCLIConfiguration?
@@ -51,7 +100,7 @@ final class AIConnectionTest: ObservableObject {
                 ?? native.first { $0.tool == saved.tool && $0.executable == saved.executable }
         }
         let codex = native.filter { $0.tool == .codex }
-        return codex.count == 1 ? codex[0] : (native.count == 1 ? native[0] : nil)
+        return codex.first ?? (native.count == 1 ? native[0] : nil)
     }
 
     static func sample() -> AIDiagnosisInput {
@@ -65,6 +114,12 @@ final class AIConnectionTest: ObservableObject {
         task?.cancel()
         task = nil
         checked = nil
+        verifiedIdentity = nil
+        finishedAt = nil
+        passed = []
+        loginKind = nil
+        resolvedStore = nil
+        nestedExecutable = nil
         version = nil
         elapsed = 0
         state = .idle
@@ -76,8 +131,30 @@ final class AIConnectionTest: ObservableObject {
         state = .cancelled
     }
 
+    func checkNetwork(_ installation: AIAgentCLIInstallation, options: AICodexEnvironment) {
+        guard !busy else { return }
+        reset()
+        started = .now
+        state = .running(.network)
+        task = Task { [self] in
+            do {
+                let config = try AIAgentCLIConfiguration(installation: installation, options: options)
+                try await AIAgentCLIClient(configuration: config).checkNetwork()
+                try Task.checkCancellation()
+                passed = [.network]
+                elapsed = seconds; finishedAt = Date()
+                state = .verified
+            } catch {
+                guard !Task.isCancelled else { return }
+                elapsed = seconds; finishedAt = Date()
+                state = .failed(.network, error as? AIModelError ?? .connectionFailed)
+            }
+            task = nil
+        }
+    }
+
     /// Testing a draft never activates it or persists the supplied key.
-    func testDraft(_ client: any AIModelClient, passed: @escaping () -> Void) {
+    func testDraft(_ client: any AIModelClient, identity: AIConnectionIdentity? = nil, passed: @escaping () -> Void) {
         guard !busy else { return }
         reset()
         started = .now
@@ -85,12 +162,14 @@ final class AIConnectionTest: ObservableObject {
         task = Task { [self] in
             do {
                 try await diagnose(client)
-                elapsed = seconds
+                try Task.checkCancellation()
+                elapsed = seconds; finishedAt = Date()
+                verifiedIdentity = identity
                 state = .verified
                 passed()
             } catch {
                 guard !Task.isCancelled, case .running(let stage) = state else { return }
-                elapsed = seconds
+                elapsed = seconds; finishedAt = Date()
                 state = .failed(stage, error as? AIModelError ?? .invalidResponse)
             }
             if !Task.isCancelled { task = nil }
@@ -104,35 +183,44 @@ final class AIConnectionTest: ObservableObject {
         let messages = try input.messages(history: [], language: StudioLanguage.preference.resolved())
         let response = try await client.complete(messages)
         try Task.checkCancellation()
-        state = .running(.diagnosis)
+        advance(.diagnosis)
         _ = try AIDiagnosis.decode(response, allowedIDs: Set(input.evidence.map(\.id)), evidence: input.evidence)
     }
 
-    func start(_ installation: AIAgentCLIInstallation, save: @escaping (AIAgentCLIConfiguration) -> Bool) {
+    func start(_ installation: AIAgentCLIInstallation, options: AICodexEnvironment = .init(), draftKey: String? = nil,
+               localOnly: Bool = false, testOnly: Bool = false, save: @escaping (AIAgentCLIConfiguration) -> Bool) {
         guard !busy else { return }
         do {
-            let client = AIAgentCLIClient(configuration: try .init(installation: installation))
-            run(client, save: save)
+            let client = AIAgentCLIClient(configuration: try .init(installation: installation, options: options), frozen: true, draftKey: draftKey)
+            run(client, localOnly: localOnly, testOnly: testOnly, save: save)
         } catch {
             reset()
             state = .failed(.installation, .agentCLIChanged)
         }
     }
 
-    func run(_ client: AIAgentCLIClient, save: @escaping (AIAgentCLIConfiguration) -> Bool) {
+    /// Only Retry Save reuses the previous response. Test Only still calls the model.
+    private func retriesSave(testOnly: Bool) -> Bool {
+        !testOnly && state == .failed(.save, .agentSave)
+    }
+
+    func needsOfficialConfirmation(options: AICodexEnvironment, home: URL, customService: Bool, testOnly: Bool) -> Bool {
+        guard options.service == nil, options.store != .dedicated, !retriesSave(testOnly: testOnly) else { return false }
+        return customService || options.hints(home).customProvider
+    }
+
+    func run(_ client: AIAgentCLIClient, localOnly: Bool = false, testOnly: Bool = false,
+             save: @escaping (AIAgentCLIConfiguration) -> Bool) {
         guard !busy else { return }
         let config = client.configuration
-        let saveOnly = state == .failed(.save, .agentSave)
+        let saveOnly = !localOnly && retriesSave(testOnly: testOnly)
         // A save-only click must never silently send a new request after an installation change.
         if saveOnly && checked != config {
             reset()
             state = .failed(.installation, .agentCLIChanged)
             return
         }
-        if !saveOnly {
-            checked = nil
-            version = nil
-        }
+        if !saveOnly { reset() }
         started = .now
         elapsed = 0
         state = .running(saveOnly ? .save : .installation)
@@ -140,38 +228,89 @@ final class AIConnectionTest: ObservableObject {
             do {
                 try Task.checkCancellation()
                 if !saveOnly {
-                    try await client.verify { [weak self] version in
+                    let kind = try await client.verify(onEnvironment: { [weak self] store, nested in
+                        await self?.recordEnvironment(store, nested)
+                    }, progress: { [weak self] stage in
+                        await self?.advance(stage)
+                    }, onLogin: { [weak self] version in
                         await self?.checkingLogin(version)
+                    })
+                    try Task.checkCancellation()
+                    loginKind = kind
+                    if localOnly {
+                        if case .running(let stage) = state { passed.append(stage) }
+                        elapsed = seconds; finishedAt = Date()
+                        state = .verified
+                        task = nil
+                        return
                     }
+                    advance(.response)
                     try await diagnose(client)
+                    try Task.checkCancellation()
+                    guard try config.refreshedForConversation() == config else { throw AIModelError.codex(.followChanged) }
+                    verifiedIdentity = try AIConnectionIdentity(.agentCLI(config))
+                    finishedAt = Date()
                     checked = config
+                    if testOnly {
+                        passed.append(.diagnosis)
+                        elapsed = seconds; finishedAt = Date()
+                        state = .verified
+                        task = nil
+                        return
+                    }
                 }
                 try Task.checkCancellation()
-                state = .running(.save)
+                advance(.save)
                 try config.validate()
+                guard try config.refreshedForConversation() == config else { throw AIModelError.codex(.followChanged) }
                 guard save(config) else { throw AIModelError.agentSave }
                 checked = nil
-                elapsed = seconds
+                elapsed = seconds; finishedAt = Date()
+                passed.append(.save)
                 state = .enabled
             } catch {
                 guard !Task.isCancelled, case .running(let phase) = state else { return }
                 let issue = error as? AIModelError ?? .agentOutput
                 let failedStage: Stage = switch issue {
-                case .agentCLIChanged, .agentCLIUntrusted, .agentCLIUnsupported, .agentSchemaUnavailable: .installation
-                case .agentCLILogin: .login
+                case .agentCLIChanged, .agentCLIUntrusted, .agentCLIUnsupported, .codex(.standalone): .installation
+                case .agentSchemaUnavailable: config.tool == .claude ? .installation : phase
+                case .agentCLILogin(.claude): .login
+                case .codex(.proxy), .codex(.pac), .codex(.certificate), .codex(.dns): phase == .response ? .response : .network
                 case .invalidDiagnosis, .agentProtocolError: .diagnosis
                 default: phase
                 }
-                elapsed = seconds
+                elapsed = seconds; finishedAt = Date()
                 state = .failed(failedStage, issue)
             }
             if !Task.isCancelled { task = nil }
         }
     }
 
+    /// Applying an earlier test is deliberately synchronous. No network request or CLI launch is allowed.
+    func applyVerifiedAgent(_ current: AIAgentCLIConfiguration, save: (AIAgentCLIConfiguration) -> Bool) {
+        guard !busy, state == .verified, checked == current,
+              verifiedIdentity?.matches(.agentCLI(current)) == true,
+              (try? current.refreshedForConversation()) == current else {
+            if !busy { reset(); state = .failed(.installation, .agentCLIChanged) }
+            return
+        }
+        // Keep both explicit destinations available after a failed apply. A retry must never
+        // turn a failed cluster-only write into a default-provider change.
+        guard save(current) else { return }
+        checked = nil
+        passed.append(.save)
+        state = .enabled
+    }
+
+    private func recordEnvironment(_ store: AICodexEnvironment.Store, _ nested: Bool) {
+        guard !Task.isCancelled else { return }
+        resolvedStore = store
+        nestedExecutable = nested
+    }
+
     private func checkingLogin(_ version: String?) {
         guard !Task.isCancelled else { return }
         self.version = version
-        state = .running(.login)
+        advance(.login)
     }
 }

@@ -253,14 +253,18 @@ private enum WatchProcess {
                 if error == EINTR { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
             }
+            // The retained prefix was already scanned. A large record can span
+            // hundreds of pipe reads, so search only the newly received bytes.
+            var unscanned = buffer.endIndex
             buffer.append(contentsOf: chunk.prefix(count))
             var start = buffer.startIndex
-            while let end = buffer[start...].firstIndex(of: 10) {
+            while let end = buffer[unscanned...].firstIndex(of: 10) {
                 guard buffer.distance(from: start, to: end) <= limit else {
                     throw DesktopReadError(studioText("集群响应过大"))
                 }
                 if start != end { try send(Data(buffer[start..<end])) }
                 start = buffer.index(after: end)
+                unscanned = start
             }
             if start != buffer.startIndex { buffer.removeSubrange(..<start) }
             guard buffer.count <= limit else { throw DesktopReadError(studioText("集群响应过大")) }

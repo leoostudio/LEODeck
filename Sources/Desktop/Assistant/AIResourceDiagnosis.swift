@@ -2,7 +2,7 @@ import Foundation
 
 extension AIPodScope {
     var isPod: Bool { pod.kind == .pods }
-    var resourceTitle: String { pod.kind.aiResourceTitle ?? pod.kind.title }
+    var resourceTitle: String { mode == .resource ? (pod.kind.aiResourceTitle ?? pod.kind.title) : mode.title }
 }
 
 extension DesktopResourceKind {

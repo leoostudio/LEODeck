@@ -26,6 +26,11 @@ struct ConsoleTextView: NSViewRepresentable {
     var restoreScrollOrigin: CGPoint? = nil
     var saveScrollOrigin: ((CGPoint) -> Void)? = nil
     var openLogPod: ((String) -> Void)? = nil
+    struct SelectionCommand {
+        let title: String
+        let perform: (Selection) -> Void
+    }
+    var selectionCommands: [SelectionCommand] = []
     var scrolledAway: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
 
@@ -71,6 +76,7 @@ struct ConsoleTextView: NSViewRepresentable {
         coordinator.selectionChanged = selectionChanged
         coordinator.saveScrollOrigin = saveScrollOrigin
         coordinator.openLogPod = openLogPod
+        coordinator.selectionCommands = selectionCommands
         let firstUpdate = !coordinator.initialized
         coordinator.initialized = true
         if coordinator.wraps != wraps {
@@ -353,6 +359,35 @@ struct ConsoleTextView: NSViewRepresentable {
         var selectionChanged: ((Selection?) -> Void)?
         var openLogPod: ((String) -> Void)?
         var observer: NSObjectProtocol?
+        var selectionCommands: [SelectionCommand] = []
+
+        private final class SelectionAction {
+            let run: () -> Void
+            init(_ run: @escaping () -> Void) { self.run = run }
+        }
+
+        @objc private func performSelection(_ sender: NSMenuItem) {
+            (sender.representedObject as? SelectionAction)?.run()
+        }
+
+        func textView(_ view: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+            let range = view.selectedRange()
+            guard !selectionCommands.isEmpty, range.length > 0,
+                  let selected = Range(range, in: view.string) else { return menu }
+            let selection = Selection(text: String(view.string[selected]), range: range)
+            menu.insertItem(.separator(), at: 0)
+            for command in selectionCommands.reversed() {
+                let item = NSMenuItem(title: command.title, action: #selector(performSelection(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = SelectionAction { [weak view] in
+                    guard let view, view.selectedRange() == range, let current = Range(range, in: view.string),
+                          view.string[current] == selection.text else { return }
+                    command.perform(selection)
+                }
+                menu.insertItem(item, at: 0)
+            }
+            return menu
+        }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
             guard let openLogPod else { return false }

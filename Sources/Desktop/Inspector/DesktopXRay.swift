@@ -43,7 +43,16 @@ private struct XRayBranch: View {
     let label: String?
     let ancestors: [DesktopResourceReference]
     @State var expanded = false
-    @State private var loaded: DesktopResourceRelations?
+    @State private var result: DesktopResourceRelations?
+    @State private var resultAccess: DesktopInventoryAccess.Stamp?
+    @State private var resolvedTarget: DesktopResourceReference?
+    private var loaded: DesktopResourceRelations? {
+        guard loadedRevision == workspace.revision, let result else { return nil }
+        guard resultAccess?.isVisible(in: workspace.inventoryAccess) != false else {
+            return .init(issue: studioText("权限不足"))
+        }
+        return result
+    }
     @State private var loadedRevision: Int?
     @State private var failure: Error?
     @State private var loading = false
@@ -152,15 +161,31 @@ private struct XRayBranch: View {
             loading = true
             defer { if !Task.isCancelled { loading = false } }
             do {
-                let row = try await DesktopResourceReader.row(target, in: request.connection)
+                let row = try await workspace.readXRayBranch(resolvedTarget ?? target, request: request, revision: revision)
+                resolvedTarget = row.reference
                 let scope = request.namespace.configuredNames == nil ? .all : request.namespace
-                let result = try await DesktopResourceRelations.load(for: row, in: request.connection, tree: true, crossNamespaceScope: scope)
-                guard !Task.isCancelled, workspace.xrayRequest == request else { return }
-                loaded = result
+                // Tree-mode Pods use only direct links, without a Services LIST.
+                let access = target.kind == .pods ? nil : DesktopResourceRelations.inventoryScope(
+                    for: target, crossNamespaceScope: scope).map(workspace.inventoryAccess.stamp)
+                let tree = try await DesktopResourceRelations.load(for: row, in: request.connection, tree: true,
+                    crossNamespaceScope: scope) { [workspace, request] kind, namespace in
+                        // Join an identical live LIST, never reuse a completed inventory for a tree refresh.
+                        try await workspace.readResourceRows(kind, in: request.connection, namespace: namespace, revision: revision)
+                    }
+                guard !Task.isCancelled, workspace.xrayRequest == request, workspace.revision == revision else { return }
+                if let access {
+                    if case .denied(let error) = tree.inventoryFailure {
+                        workspace.recordInventoryError(error, scope: access.scope, ticket: access.ticket, in: request.connection)
+                    } else if tree.inventoryFailure == nil && [.nodes, .services].contains(target.kind) {
+                        workspace.confirmInventoryAccess(access.scope, ticket: access.ticket, in: request.connection)
+                    }
+                }
+                resultAccess = access
+                result = tree
                 loadedRevision = revision
             } catch {
-                guard !Task.isCancelled, workspace.xrayRequest == request else { return }
-                loaded = nil
+                guard !Task.isCancelled, workspace.xrayRequest == request, workspace.revision == revision else { return }
+                result = nil
                 loadedRevision = nil
                 failure = error
             }

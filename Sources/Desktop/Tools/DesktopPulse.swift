@@ -28,11 +28,13 @@ private enum PulseSection: String, Identifiable {
 
     func rows(_ rows: [DesktopResourceRow], at now: Date) -> [DesktopResourceRow] {
         guard self == .events else { return rows }
-        let cutoff = now.addingTimeInterval(-30 * 60)
-        return rows.filter {
-            guard $0.warning, let time = $0.eventDetail?.lastObserved else { return false }
-            return time >= cutoff && time <= now
-        }.sorted { ($0.eventDetail?.lastObserved ?? .distantPast) > ($1.eventDetail?.lastObserved ?? .distantPast) }
+        return rows.filter { Self.recentWarning($0, at: now) }
+            .sorted { ($0.eventDetail?.lastObserved ?? .distantPast) > ($1.eventDetail?.lastObserved ?? .distantPast) }
+    }
+
+    static func recentWarning(_ row: DesktopResourceRow, at now: Date) -> Bool {
+        guard row.warning, let time = row.eventDetail?.lastObserved else { return false }
+        return (0...1800).contains(now.timeIntervalSince(time))
     }
 
     var buckets: [PulseBucket] {
@@ -245,6 +247,15 @@ struct DesktopPulse: View {
                     Image(systemName: "lock").foregroundStyle(.secondary).help(studioText("只读模式"))
                         .accessibilityLabel(studioText("只读模式"))
                 }
+                if workspace.shows(.aiAssistant), detail == nil {
+                    Button { scrollSection = "ai-conversations" } label: {
+                        Label(studioText("AI 会话"), systemImage: "sparkles")
+                    }
+                    .accessibilityIdentifier("desktopPulseShowAI")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.pulseShowAI))
+                    #endif
+                }
                 Toggle(studioText("自动刷新"), isOn: $workspace.autoRefresh).toggleStyle(.checkbox)
                 Button(action: workspace.refresh) { Image(systemName: "arrow.clockwise") }
                     .help(studioText("刷新资源（⌘R）"))
@@ -407,12 +418,34 @@ struct DesktopPulse: View {
             resourceDistribution(scope, now: now)
             priorities(issues, in: scope)
         }.id("distribution")
+        if workspace.shows(.aiAssistant) {
+            DesktopPulseAI(workspace: workspace, assistant: workspace.aiAssistant,
+                           suggestions: aiQuestions(in: scope, issues: issues, now: now))
+                .id(workspace.namespace)
+                .id(workspace.connectionGeneration)
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.pulseSessions))
+                #endif
+                .id("ai-conversations")
+        }
         if scope.namespace != nil {
             DesktopPulseGrid(minimumColumnWidth: 320, columnOptions: [1, 2]) {
                 workloads(scope, now: now)
                 schedules(scope, now: now)
             }.id("workloads")
         }
+    }
+
+    // Keep recommended prompts independent of resource names, log lines and event text.
+    private func aiQuestions(in scope: DesktopPulseScope, issues: [PulseIssue], now: Date) -> [String] {
+        var categories = Set(issues.map { $0.section.kind })
+        if let events = result(.events, in: scope), isFresh(events, now: now),
+           events.rows.contains(where: { PulseSection.recentWarning($0, at: now) }) {
+            categories.insert(.events)
+        }
+        let metrics = result(.nodeMetrics, in: scope)
+        let hasMetrics = metrics.map { isFresh($0, now: now) && !$0.samples.isEmpty } ?? false
+        return AIClusterSummary.recommendedQuestions(categories: categories, hasMetrics: hasMetrics)
     }
 
     private var namespacePrompt: some View {
@@ -430,14 +463,22 @@ struct DesktopPulse: View {
             guard let result = result(section, in: scope), isFresh(result, now: now) else { return true }
             return result.rows.contains { section.bucket($0) == .unknown }
         }
-        let severity: StudioStatusSeverity = issues.first?.severity ?? (limited.isEmpty ? .healthy : .neutral)
+        let metrics = result(.nodeMetrics, in: scope)
+        let hasUsage = metrics.map { value in
+            isFresh(value, now: now) && value.samples.contains { sample in
+                guard let date = DesktopCronJobTiming.timestamp(sample.timestamp),
+                      (-10...120).contains(now.timeIntervalSince(date)) else { return false }
+                return sample.usage.cpu != nil && sample.usage.memory != nil
+            }
+        } ?? false
+        let severity: StudioStatusSeverity = issues.first?.severity ?? (limited.isEmpty && hasUsage ? .healthy : .neutral)
         let (title, icon) = switch severity {
         case .failure: (studioText("发现故障"), "xmark.octagon.fill")
         case .attention: (studioText("需关注"), "exclamationmark.triangle.fill")
         case .healthy: (studioText("未发现异常"), "checkmark.circle.fill")
-        case .neutral: (studioText("状态待确认"), "questionmark.circle")
+        case .neutral: (limited.isEmpty && !hasUsage ? studioText("已检查项未见异常，节点用量未知") : studioText("状态待确认"), "questionmark.circle")
         }
-        let color = palette.color(for: severity)
+        let color = severity == .neutral ? palette.warning : palette.color(for: severity)
         return panel(fill: color.opacity(0.075)) {
             Label(scope.namespace == nil ? studioText("节点 · \(title)") : title, systemImage: icon)
                 .font(.headline).foregroundStyle(color)

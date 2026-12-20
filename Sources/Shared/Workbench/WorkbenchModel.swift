@@ -1196,18 +1196,57 @@ final class WorkbenchModel: ObservableObject {
             }
             next.aiModel = api
         case .cli(let cli): next.aiLocalCLI = cli
-        case .agentCLI(let cli): next.aiAgentCLI = cli
+        case .agentCLI(let cli):
+            // Keep a cluster pinned to the same service when switching the global default.
+            if let service = cli.options.service {
+                let live = cli.options.follow.map { pin in
+                    service.profileID != nil && pin.address == service.address &&
+                    [.environment, .approvedEnvironment, .approvedFile, .providerToken].contains(pin.source)
+                } ?? false
+                guard cli.tool == .codex, service.credentialID != nil || live,
+                      (try? service.configuration(model: cli.options.model)) != nil else { return false }
+            }
+            let id = configuration.selectionID
+            var others = (next.aiAlternateAgents ?? []).filter { AIProviderConfiguration.agentCLI($0).selectionID != id }
+            if let old = next.aiAgentCLI, AIProviderConfiguration.agentCLI(old).selectionID != id,
+               old.options.service != nil || cli.options.service != nil {
+                others.append(old)
+            }
+            next.aiAlternateAgents = others.isEmpty ? nil : others
+            next.aiAgentCLI = cli
         }
         if activate { next.aiConnectionMode = configuration.mode }
         return persist(next)
     }
 
+    /// Write the profile and destination in one transaction without changing the global default.
+    @discardableResult
+    func applyAIProvider(_ provider: AIProviderConfiguration, to connection: DesktopConnection) -> Bool {
+        guard provider.isReady else { return false }
+        if case .agentCLI(let cli) = provider, let service = cli.options.service {
+            guard cli.tool == .codex, (try? service.configuration(model: cli.options.model)) != nil,
+                  service.credentialID != nil || (service.profileID != nil && cli.options.follow?.address == service.address &&
+                  [.environment, .approvedEnvironment, .approvedFile, .providerToken].contains(cli.options.follow?.source)) else { return false }
+        }
+        let scope = AIPrivacyPolicy.key(connection)
+        var next = preferences
+        var snapshots = next.aiClusterOverrides ?? [:]
+        var assignments = next.aiClusterProviders ?? [:]
+        snapshots[scope] = provider
+        assignments[scope] = Preferences.aiClusterOverrideID
+        next.aiClusterOverrides = snapshots
+        next.aiClusterProviders = assignments
+        return persist(next)
+    }
+
     @discardableResult
     func selectAIProvider(_ id: String, for connection: DesktopConnection) -> Bool {
-        guard id.isEmpty || preferences.aiChoices.contains(where: { $0.selectionID == id }) else { return false }
+        let scope = AIPrivacyPolicy.key(connection)
+        guard id.isEmpty || preferences.aiChoices.contains(where: { $0.selectionID == id }) ||
+              (id == Preferences.aiClusterOverrideID && preferences.aiClusterOverrides?[scope] != nil) else { return false }
         var next = preferences
         var assignments = next.aiClusterProviders ?? [:]
-        assignments[AIPrivacyPolicy.key(connection)] = id.isEmpty ? nil : id
+        assignments[scope] = id.isEmpty ? nil : id
         next.aiClusterProviders = assignments
         return persist(next)
     }

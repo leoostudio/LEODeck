@@ -161,6 +161,7 @@ struct DesktopCustomResourceInspector: View {
     let onEdit: (DesktopResourceRow, CustomResourceEditMode) -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.locale) private var locale
     @State private var detail: Loaded<InstanceRequest, DesktopCustomResourceDetail>?
     @State private var events: Loaded<EventRequest, [DesktopResourceRow]>?
     @State private var definitionYAML: Loaded<DefinitionRequest, String>?
@@ -451,7 +452,7 @@ struct DesktopCustomResourceInspector: View {
                     StudioStatusLabel(row.presentationStatus, prominent: true).font(.caption)
                     Text(event?.reason?.isEmpty == false ? event?.reason ?? row.name : row.name)
                         .font(.callout.bold()).textSelection(.enabled)
-                    let time = event?.lastObserved?.formatted(date: .abbreviated, time: .shortened) ?? row.created
+                    let time = event?.lastObserved?.formatted(.dateTime.year().month().day().hour().minute().locale(locale)) ?? row.created
                     let metadata = [event?.source ?? "", time].filter { !$0.isEmpty }.joined(separator: " · ")
                     if !metadata.isEmpty { Text(metadata).font(.caption).foregroundStyle(.secondary) }
                     if let message = event?.message, !message.isEmpty { Text(message).textSelection(.enabled) }

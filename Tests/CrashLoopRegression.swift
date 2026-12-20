@@ -159,6 +159,11 @@ enum CrashLoopRegression {
         guard let log = session.log else { throw DesktopReadError(session.issue ?? "Missing previous log") }
         MaintenanceSmoke.check(log.exit == exit.previous && log.exit != nil && log.evidence.text.contains("REDIS_URL") && !log.evidence.text.contains("private-fixture"),
                                "previous logs are redacted and tied to the original exit")
+        let localComparison = try await CrashReader.comparisonLog(for: scope.pod, in: scope.connection,
+                                                                  container: "web", strict: true)
+        MaintenanceSmoke.check(localComparison.previous && localComparison.exit == log.exit && localComparison.strictAtCapture
+                               && !localComparison.evidence.text.contains("private-fixture"),
+                               "local comparison verifies identity and masks the previous log")
         MaintenanceSmoke.check(session.supportedReferences == [removed], "only the missing reference corroborated by this exit is offered")
         guard let cause = session.evidence.hypotheses.first else { throw DesktopReadError("Missing candidate") }
         session.confirmCause(cause)
@@ -191,6 +196,12 @@ enum CrashLoopRegression {
         MaintenanceSmoke.check(assistant.evidence.contains { $0.id == "R1" && !$0.text.contains("REDIS_URL") } &&
                                assistant.turns.isEmpty, "revision context is aggregate only and opening never sends")
         try save(pod("pod-id", 5), "race")
+        do {
+            _ = try await CrashReader.comparisonLog(for: scope.pod, in: scope.connection, container: "web", strict: true)
+            throw DesktopReadError("Compared logs from a replaced instance")
+        } catch ResourceMutationFailure.conflict {}
+        try save(broken, "pod")
+        print("PASS local previous-log comparison with redaction and restart race rejection")
         session.collectLog(strict: false)
         try await MaintenanceSmoke.wait { !session.busy }
         session.confirmCause(cause)

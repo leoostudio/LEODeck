@@ -395,25 +395,34 @@ enum CrashReader {
                      replicaSetCreatedAt: current.createdAt)
     }
 
-    static func previousLog(_ scope: AIPodScope, exit: CrashExit, strict: Bool) async throws -> AILogEvidence {
-        func check() async throws {
-            let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
-            guard CrashExit(row, container: exit.container) == exit, exit.previous != nil else {
-                throw ResourceMutationFailure.conflict
-            }
+    static func comparisonLog(for pod: DesktopResourceReference, in connection: DesktopConnection,
+                              container: String, strict: Bool, expected: CrashExit? = nil) async throws -> AILogEvidence {
+        guard pod.kind == .pods, pod.uid?.isEmpty == false, !container.isEmpty else { throw ResourceMutationFailure.targetChanged }
+        let row = try await DesktopResourceReader.row(pod, in: connection)
+        guard let exit = PreviousExit(row, container: container),
+              expected.map({ $0.previous == exit && CrashExit(row, container: container) == $0 }) ?? true else {
+            throw ResourceMutationFailure.conflict
         }
-        try await check()
-        let command = scope.connection.command(["logs", scope.pod.name, "-c", exit.container, "--previous=true",
-                                                 "--tail=100", "--timestamps=true"],
-                                                namespace: DesktopNamespace.named(scope.pod.namespace).listArguments)
+        try Task.checkCancellation()
+        let command = connection.command(["logs", pod.name, "-c", container, "--previous=true", "--tail=100", "--timestamps=true"],
+                                         namespace: DesktopNamespace.named(pod.namespace).listArguments)
         let data = try await DesktopResourceReader.read(command, outputLimit: 512 * 1024)
-        try await check()
+        let confirmed = try await DesktopResourceReader.row(pod, in: connection)
+        guard PreviousExit(confirmed, container: container) == exit,
+              expected.map({ CrashExit(confirmed, container: container) == $0 }) ?? true else {
+            throw ResourceMutationFailure.conflict
+        }
+        try Task.checkCancellation()
         let source = AILogSource(output: String(decoding: data, as: UTF8.self), bufferID: UUID(), offset: 0,
-                                 truncated: true, sessionID: UUID(), container: exit.container, previous: true)
+                                 truncated: true, sessionID: UUID(), container: container, previous: true)
         guard var log = AILogRequest(source: source, portion: .original, shown: "", matchingLines: nil, strict: strict).prepare()
         else { throw DesktopReadError(studioText("上次日志不可用。")) }
-        log.exit = exit.previous
+        log.exit = exit
         return log
+    }
+
+    static func previousLog(_ scope: AIPodScope, exit: CrashExit, strict: Bool) async throws -> AILogEvidence {
+        try await comparisonLog(for: scope.pod, in: scope.connection, container: exit.container, strict: strict, expected: exit)
     }
 }
 

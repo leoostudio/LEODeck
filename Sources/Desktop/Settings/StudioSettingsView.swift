@@ -21,6 +21,14 @@ struct StudioSettingsView: View {
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     var body: some View {
+        // Measure outside NavigationSplitView. Multiline sidebar labels can otherwise size
+        // both columns to the entire list, placing the pinned actions outside the window.
+        GeometryReader { bounds in
+            splitView(height: bounds.size.height)
+        }
+    }
+
+    private func splitView(height: CGFloat) -> some View {
         NavigationSplitView {
             List(selection: Binding<StudioSettingsSection?>(
                 get: { navigation.section }, set: { if let value = $0 { navigation.request(.section(value)) } }
@@ -37,8 +45,9 @@ struct StudioSettingsView: View {
             }
             .listStyle(.sidebar)
             .environment(\.defaultMinListRowHeight, 27)
-            .navigationSplitViewColumnWidth(min: 146, ideal: 157, max: 184)
             .safeAreaPadding(.top, 5)
+            .frame(height: height)
+            .navigationSplitViewColumnWidth(min: 146, ideal: 157, max: 184)
         } detail: {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -75,6 +84,7 @@ struct StudioSettingsView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
             .safeAreaPadding(.top, 5)
+            .frame(height: height)
         }
     }
 

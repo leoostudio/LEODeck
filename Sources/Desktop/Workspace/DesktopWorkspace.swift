@@ -11,6 +11,14 @@ final class DesktopWorkspace: ObservableObject {
     @Published var panes = DesktopPaneState()
     let maintenance: MaintenanceSessions
     let aiAssistant: DesktopAIAssistant
+    final class AssistantKey {
+        enum Command { case recall, back, search, focus, evidence }
+        let command: Command
+        var handled = false
+        init(_ command: Command) { self.command = command }
+    }
+    let assistantKeys = PassthroughSubject<AssistantKey, Never>()
+    let autoInspection = AIAutoInspection()
     @Published var crashLoop: CrashLoopCase?
     @Published var showingCrashLoop = false
     @Published private(set) var betaFeatures: Set<DesktopBetaFeature>
@@ -94,6 +102,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published var xrayRequest: DesktopXRayRequest?
     @Published var xraySelection: DesktopResourceReference?
     @Published var xrayRow: DesktopResourceRow?
+    var xrayRowRevision: Int?
+    var xrayPinnedTarget: DesktopResourceReference?
     @Published var xrayIssue: String?
     @Published var rbacSubjectRequest: DesktopRBACSubjectRequest?
     @Published var foundInspection: DesktopResourceInspection?
@@ -217,6 +227,14 @@ final class DesktopWorkspace: ObservableObject {
     var displayedRequest: DesktopListRequest?
     let listReads = DesktopResourceReads<DesktopListRequest, DesktopResourceList>()
     let metricReads = DesktopResourceReads<MetricScope, [String: DesktopPodMetric]>()
+    // Share only active commands. Raw event messages and details never enter the list cache.
+    struct InspectionQuery: Hashable, Sendable {
+        let connection: DesktopConnection
+        let target: DesktopResourceReference
+        let namespace: DesktopNamespace
+    }
+    let detailReads = DesktopResourceReads<InspectionQuery, DesktopResourceRow>()
+    let eventReads = DesktopResourceReads<InspectionQuery, (rows: [DesktopResourceRow], raw: String)>()
     var inspectorCacheObservation = DesktopInspectorCacheObservation()
     var listSnapshots: [DesktopListRequest: ListSnapshot] = [:]
     var sharedLists = DesktopInventoryCache<DesktopListRequest, [DesktopResourceRow]>(
@@ -379,10 +397,19 @@ final class DesktopWorkspace: ObservableObject {
         showingPulse = startsOnPulse
         betaFeatures = betaPreferences.enabled
         aiAssistant = DesktopAIAssistant(isEnabled: betaPreferences.enabled.contains(.aiAssistant))
+        if let width = UserDefaults.standard.object(forKey: DesktopPaneState.assistantWidthKey) as? Double,
+           (420...640).contains(width) { panes.preferredAssistantWidth = width }
+        aiAssistant.readSummary = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return try await self.aiClusterSummary()
+        }
+        aiAssistant.validSummary = { [weak self] in self?.validAISummary($0) == true }
+        aiAssistant.conversationVisible = { [weak self] in self?.isAssistantVisible == true && self?.windowMinimized == false }
         aiAssistant.activeInvestigation = { [weak self] in self?.crashLoop }
-        aiAssistant.didDiagnose = { [weak self] turn in
+        aiAssistant.didDiagnose = { [weak self] turn, state, investigation in
             guard let self, let session = self.crashLoop,
-                  let check = session.crossCheck(turn, assistant: self.aiAssistant) else { return }
+                  session === investigation,
+                  let check = session.crossCheck(turn, assistant: self.aiAssistant, in: state) else { return }
             session.recordCrossCheck(check, turn: turn)
         }
         aiAssistant.metricForScope = { [weak self] scope in
@@ -407,8 +434,13 @@ final class DesktopWorkspace: ObservableObject {
         updateGroupLogAccess()
 
         aiAssistant.setEnabled(enabled.contains(.aiAssistant))
+        if enabled.contains(.aiAssistant), connection != nil { autoInspection.start(self) }
+        else { autoInspection.stop() }
         if disabled.contains(.aiAssistant) { hideAssistant() }
-        if let target = aiAssistant.scope?.pod, !showsResource(target.kind) { aiAssistant.expire() }
+        if aiAssistant.sessions.contains(where: { session in
+            guard session.mode == .resource, let target = session.scope?.pod else { return false }
+            return !showsResource(target.kind)
+        }) { aiAssistant.expire() }
         if disabled.contains(.tools), !isShowingCustomResources {
             closeAuxiliary()
         }
@@ -539,7 +571,9 @@ final class DesktopWorkspace: ObservableObject {
 
     func synchronize(with workbench: WorkbenchModel) {
         guard !closed else { return }
-        aiAssistant.providerForScope = { [weak workbench] scope in workbench?.preferences.aiProvider(for: scope.connection) }
+        aiAssistant.providerForScope = { [weak workbench] scope in
+            workbench?.preferences.aiProvider(for: scope.connection == Self.standaloneAI ? nil : scope.connection)
+        }
         aiAssistant.providerChanged(to: workbench.preferences.aiProvider(for: connection))
         let intervals = workbench.preferences.desktopRefreshIntervals ?? .init()
         if refreshIntervals != intervals { refreshIntervals = intervals }
@@ -580,8 +614,7 @@ final class DesktopWorkspace: ObservableObject {
         if configuredNamespaces != configured {
             configuredNamespaces = configured
             revision &+= 1
-            listReads.cancelAll()
-            metricReads.cancelAll()
+            cancelInventoryReads()
             if namespace.isAggregate || namespace.name.map({ !configured.contains($0) }) == true {
                 if namespace.name != nil { namespacesByContext.removeValue(forKey: scope) }
                 applySavedNamespace(for: context, workbench: workbench)
@@ -632,6 +665,13 @@ final class DesktopWorkspace: ObservableObject {
                                                  configuredNamespaces: configuredNamespaces)
     }
 
+    private func cancelInventoryReads() {
+        listReads.cancelAll()
+        metricReads.cancelAll()
+        detailReads.cancelAll()
+        eventReads.cancelAll()
+    }
+
     private func replaceConnection(with updated: DesktopConnection?) {
         // A connection can change without changing the Context's identity or chosen namespace.
         clearCatalogInspection()
@@ -641,8 +681,7 @@ final class DesktopWorkspace: ObservableObject {
         aiAssistant.expire()
         connectionGeneration = UUID()
         revision &+= 1
-        listReads.cancelAll()
-        metricReads.cancelAll()
+        cancelInventoryReads()
         listSnapshots.removeAll()
         sharedLists.removeAll()
         sharedMetrics.removeAll()
@@ -650,6 +689,7 @@ final class DesktopWorkspace: ObservableObject {
         watchUnavailableUntil.removeAll()
         pagePositions.removeAll()
         connection = updated
+        resetAIInspection()
         unverifiedCronSchedules.removeAll()
         deniedCronScheduleChanges.removeAll()
         workloadPageFilters.removeAll()
@@ -719,6 +759,7 @@ final class DesktopWorkspace: ObservableObject {
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
         namespace = value
+        resetAIInspection()
         cancelPendingPodTerminal()
         dialogs.podActionError = nil
         workloadPageFilters.removeAll()
@@ -927,12 +968,14 @@ final class DesktopWorkspace: ObservableObject {
         let scope = DesktopInventoryAccess.Scope.list(.events, namespace: namespace)
         let ticket = inventoryAccess.ticket(for: scope)
         do {
-            let result = try await DesktopResourceReader.eventOutput(for: resource, in: connection,
-                                                                     crossNamespaceScope: crossNamespaceScope)
+            let query = InspectionQuery(connection: connection, target: resource, namespace: namespace)
+            let result = try await eventReads.read(query, revision: revision, ticket: ticket) {
+                try await DesktopResourceReader.eventOutput(for: resource, in: connection, crossNamespaceScope: crossNamespaceScope)
+            }
             guard !closed, !Task.isCancelled, self.connection == connection, self.revision == revision,
                   inventoryAccess.ticket(for: scope) == ticket else { throw CancellationError() }
             confirmInventoryAccess(scope)
-            return result
+            return result.value
         } catch {
             if !Task.isCancelled, self.revision == revision { recordInventoryError(error, scope: scope, ticket: ticket, in: connection) }
             throw error
@@ -953,8 +996,7 @@ final class DesktopWorkspace: ObservableObject {
             clearCatalogInspection()
             catalogGuide = nil
             resetSavedCatalogOrigin()
-            listReads.cancelAll()
-            metricReads.cancelAll()
+            cancelInventoryReads()
             watchVersion = nil
             stopWatch()
             listSnapshots.removeAll()
@@ -1103,6 +1145,7 @@ final class DesktopWorkspace: ObservableObject {
         closed = true
         cancelPendingPodTerminal()
         endCrashLoop()
+        autoInspection.stop()
         aiAssistant.close()
         clearCatalogInspection()
         clearRelationInspection()
@@ -1111,8 +1154,7 @@ final class DesktopWorkspace: ObservableObject {
         betaUpdates?.cancel()
         watchVersion = nil
         stopWatch()
-        listReads.cancelAll()
-        metricReads.cancelAll()
+        cancelInventoryReads()
         listSnapshots.removeAll()
         sharedLists.removeAll()
         sharedMetrics.removeAll()

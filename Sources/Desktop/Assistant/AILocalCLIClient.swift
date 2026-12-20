@@ -93,10 +93,16 @@ struct AILocalCLIClient: AIModelClient {
     let configuration: AILocalCLIConfiguration
 
     func complete(_ messages: [AIModelMessage]) async throws -> String {
+        try await complete(messages, progress: { _ in })
+    }
+
+    func complete(_ messages: [AIModelMessage], progress: AIModelProgressHandler) async throws -> String {
         try Task.checkCancellation()
         let input = AIRequestBuilder.cliData(messages)
         guard input.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
         let command = try sandboxedCommand()
+        await progress(.invoking)
+        try Task.checkCancellation()
         let result: CommandResult
         do {
             result = try await CommandRunner.runInMemory(command, input: input, timeout: 180, outputLimit: AIModelLimits.response)

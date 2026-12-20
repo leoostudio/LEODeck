@@ -183,7 +183,7 @@ enum NodeMaintenance {
             ["op": "add", "path": "/spec/unschedulable", "value": cordoned],
         ]
         try await WorkloadMaintenance.runWrite(target.command(["patch", target.argument, "--type=json", "--patch-file=/dev/stdin"]),
-                                               input: try JSONSerialization.data(withJSONObject: changes))
+                                               input: try JSONSerialization.data(withJSONObject: changes, options: .withoutEscapingSlashes))
     }
 
     private static func readPods(_ target: MaintenanceTarget) async throws -> [DrainPod] {

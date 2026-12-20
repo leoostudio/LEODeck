@@ -214,7 +214,7 @@ extension DesktopInspector {
         let expansion = expansion ?? $expandedEvents
         let detail = event.eventDetail
         let message = detail?.message ?? event.summary
-        let time = detail?.lastObserved?.formatted(date: .abbreviated, time: .standard) ?? event.created
+        let time = detail?.lastObserved?.formatted(.dateTime.year().month().day().hour().minute().second().locale(locale)) ?? event.created
         let metadata = [
             time,
             detail?.count.map { studioText("发生 \($0.formatted()) 次") } ?? "",

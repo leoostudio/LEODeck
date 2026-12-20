@@ -11,13 +11,13 @@ enum ClaudeCLIRegression {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
         let client = AIAgentCLIClient(configuration: try .init(installation: installation), home: home)
         let inspection = Task {
-            try await client.verify { version in
+            try await client.verify(onLogin: { version in
                 print("PASS installed Claude Code \(version ?? "unknown") signature, isolated startup and required flags")
                 withUnsafeCurrentTask { $0?.cancel() }
-            }
+            })
         }
         do {
-            try await inspection.value
+            _ = try await inspection.value
             throw DesktopReadError("Expected inspection to stop before sign-in")
         } catch is CancellationError where inspection.isCancelled {}
     }

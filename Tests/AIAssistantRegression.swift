@@ -62,8 +62,8 @@ enum AIAssistantRegression {
     @MainActor
     static func verifyTransport() async throws {
         let url = "https://model.example.invalid/v1/chat/completions"
-        MaintenanceSmoke.check((try? AIModelConfiguration(address: "http://model.example.invalid", model: "fixture")) == nil,
-                               "AI endpoint requires HTTPS")
+        MaintenanceSmoke.check((try? AIModelConfiguration(address: "http://model.example.invalid", model: "fixture")) != nil,
+                               "HTTP custom endpoints are allowed with a warning")
         MaintenanceSmoke.check((try? AIModelConfiguration(address: url + "?key=value", model: "fixture")) == nil,
                                "AI endpoint rejects URL-embedded query credentials")
         let configuration = try AIModelConfiguration(address: url, model: "fixture")
@@ -174,6 +174,7 @@ enum AIAssistantRegression {
         let configuration = try AILocalCLIConfiguration(executablePath: fixture.path,
                                                         arguments: ["one argument; $literal", "{model}", restrictedFile.path],
                                                         modelPath: model.path)
+        try await AIChatRegression.automaticCLI(configuration)
         let rejectedModel = try? AILocalCLIConfiguration(executablePath: fixture.path, arguments: [],
                                                           modelPath: restrictedFile.path)
         let missingModel = try? AILocalCLIConfiguration(executablePath: fixture.path, arguments: ["{model}"])
@@ -194,6 +195,24 @@ enum AIAssistantRegression {
         stored = try files.load()
         MaintenanceSmoke.check(stored.aiProvider == .api(api) && stored.aiLocalCLI == configuration,
                                "API settings persist while retaining the CLI configuration")
+        let cluster = DesktopConnection(context: .init(name: "fixture", context: .init(cluster: "fixture", user: "fixture")),
+                                        executable: "/usr/bin/false", environment: [:])
+        let alternate = try AIModelConfiguration(address: api.endpoint.absoluteString, model: "alternate",
+                                                 credentialID: api.credentialID, streaming: true)
+        let identity = try AIConnectionIdentity(.api(api))
+        MaintenanceSmoke.check(identity.matches(.api(api)) && !identity.matches(.api(alternate)),
+                               "profile ID alone cannot verify a different model or transport")
+        MaintenanceSmoke.check(workbench.applyAIProvider(.api(alternate), to: cluster),
+                               "persist only the cluster override")
+        stored = try files.load()
+        MaintenanceSmoke.check(stored.aiProvider == .api(api) && stored.aiProvider(for: cluster) == .api(alternate),
+                               "cluster-specific model does not replace a global profile with the same credential")
+        MaintenanceSmoke.check(workbench.selectAIProvider("", for: cluster)
+            && workbench.preferences.aiProvider(for: cluster) == .api(api), "return to global default")
+        let offline = try AIConnectionIdentity(.cli(configuration))
+        try Data("GGUF fixture only".utf8).write(to: model, options: .atomic)
+        MaintenanceSmoke.check(!offline.matches(.cli(configuration)), "replaced GGUF invalidates the test result")
+        print("PASS isolated cluster settings, global default, model and offline file verification")
 
         let probe = Command(executable: "/usr/bin/sandbox-exec",
                             arguments: ["-p", "(version 3) (allow default)", "/usr/bin/true"], environment: [:])
@@ -235,6 +254,7 @@ enum AIAssistantRegression {
         let discovered = candidates.filter { $0.executable.path.hasPrefix(physicalRoot + "/") }
         MaintenanceSmoke.check(discovered.map(\.tool) == [.codex, .claude] && discovered.allSatisfy(\.canConnect),
                                "Finder-style PATH finds bundled Codex and user-local Claude, deduplicating aliases")
+        try await CodexEnvironmentRegression.run(root: home, binary: codex)
         let configurations = try discovered.map(AIAgentCLIConfiguration.init(installation:))
         MaintenanceSmoke.check(AIConnectionTest.choice(discovered, selection: nil, saved: nil) == discovered[0]
             && AIConnectionTest.choice(discovered, selection: discovered[1], saved: nil) == discovered[1]
@@ -298,6 +318,7 @@ enum AIAssistantRegression {
                 let diagnosis = try AIDiagnosis.decode(output, allowedIDs: ["S1"])
                 MaintenanceSmoke.check(diagnosis.evidenceIDs == ["S1"], "sandboxed provider receives stdin and returns validated diagnosis")
                 if configuration.tool == .codex {
+                    try await CodexEnvironmentRegression.isolation(home: home, cli: discovered[0], https: testHTTPS)
                     let test = AIConnectionTest()
                     var saves = 0
                     func attempt(_ mode: String, save: Bool = false) throws {
@@ -306,6 +327,9 @@ enum AIAssistantRegression {
                     }
                     for (mode, stage, issue) in [
                         ("expired", AIConnectionTest.Stage.login, AIModelError.agentCLILogin(.codex)),
+                        ("rejected", .response, .codex(.rejected)),
+                        ("refresh", .response, .codex(.refresh)),
+                        ("write-denied", .response, .codex(.writeDenied)),
                         ("malformed", .diagnosis, .agentProtocolError), ("invalid", .diagnosis, .invalidDiagnosis),
                         ("limited", .response, .rateLimited)
                     ] {
@@ -314,6 +338,28 @@ enum AIAssistantRegression {
                         MaintenanceSmoke.check(test.state == .failed(stage, issue) && saves == 0 &&
                             test.version == "1.0.0", "failed \(mode) probe never saves")
                     }
+                    try Data("valid".utf8).write(to: credential)
+                    test.run(client, testOnly: true) { _ in saves += 1; return true }
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    MaintenanceSmoke.check(test.state == .verified && saves == 0 && test.finishedAt != nil,
+                                           "test-only validates a diagnosis and never enables or saves")
+                    for changed in [AICodexEnvironment(store: .keyring), .init(route: .direct),
+                                    .init(model: "changed"), .init(effort: "high"), .init(certificateDigest: "changed")] {
+                        let different = try AIAgentCLIConfiguration(installation: discovered[0], options: changed)
+                        MaintenanceSmoke.check(test.verifiedIdentity?.matches(.agentCLI(different)) == false,
+                                               "changed CLI options invalidate a verified draft")
+                    }
+                    test.applyVerifiedAgent(configurations[1]) { _ in saves += 1; return true }
+                    MaintenanceSmoke.check(saves == 0 && test.state == .failed(.installation, .agentCLIChanged),
+                                           "test-only cannot activate another executable")
+                    test.run(client, testOnly: true) { _ in saves += 1; return true }
+                    try await MaintenanceSmoke.wait { !test.busy }
+                    try Data("invalid".utf8).write(to: credential)
+                    var applied = 0
+                    test.applyVerifiedAgent(configuration) { _ in applied += 1; return true }
+                    MaintenanceSmoke.check(test.state == .enabled && saves == 0 && applied == 1,
+                                           "explicit apply reuses the verified result without another request")
+                    print("PASS CLI test-only, scope-safe activation and stale verification rejection")
                     try attempt("slow")
                     try await MaintenanceSmoke.wait { test.state == .running(.response) }
                     test.cancel()
@@ -321,6 +367,10 @@ enum AIAssistantRegression {
                     try attempt("valid")
                     try await MaintenanceSmoke.wait { !test.busy }
                     MaintenanceSmoke.check(test.state == .failed(.save, .agentSave) && saves == 1, "isolated save failure")
+                    MaintenanceSmoke.check(
+                        test.needsOfficialConfirmation(options: .init(), home: home, customService: true, testOnly: true) &&
+                        !test.needsOfficialConfirmation(options: .init(), home: home, customService: true, testOnly: false),
+                        "after save failure only a fresh test needs official service confirmation")
                     // Sending this response to the validator would fail. A save retry must not call the model again.
                     try attempt("invalid", save: true)
                     try await MaintenanceSmoke.wait { !test.busy }

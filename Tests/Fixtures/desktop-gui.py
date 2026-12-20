@@ -506,7 +506,9 @@ def kubectl(args):
                 return
             emit(inventory([]))
             return
-        if custom and resource == "events" and flag("--field-selector").startswith("involvedObject.uid=desktop-"):
+        if custom and resource == "events" and flag("--field-selector").startswith(
+            f"involvedObject.uid=desktop-{namespace}-Certificate-"
+        ):
             uid = flag("--field-selector").split("=", 1)[1]
             record(root, "certificate-events", namespace, uid=uid)
             emit(inventory([{

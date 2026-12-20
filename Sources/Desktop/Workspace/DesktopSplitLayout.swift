@@ -29,7 +29,7 @@ final class DesktopSplitLayout {
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
                                                           openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openToolsSettings: openToolsSettings), protecting: workspace.dialogs.editorSession)
+                                                       openToolsSettings: openToolsSettings, openAISettings: openAISettings), protecting: workspace.dialogs.editorSession)
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
         let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
                                                        maintenance: workspace.maintenance, openAISettings: openAISettings))

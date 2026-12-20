@@ -19,6 +19,26 @@ struct DesktopLogPane: View {
                 DesktopLogView(session: session, colorMode: $colorMode, findRequest: workspace.logFindRequest,
                                searchFocusChanged: { workspace.logSearchFocused = $0 },
                                attachLog: canAttach ? { log in workspace.attachLogToAssistant(session, log: log) } : nil,
+                               logAction: canAttach ? { log, action in
+                                   guard workspace.canStartLogDiagnosis(session), workspace.activeLog == session.id,
+                                         workspace.logs.contains(where: { $0 === session }), log.sessionID == session.id,
+                                         log.previous == session.previous, log.container == session.container else { return }
+                                   if action == .diagnose { workspace.openAIResource(session.target); return }
+                                   if action == .attach || action == .followUp {
+                                       guard workspace.canAttachLogToAssistant(session) else { return }
+                                   }
+                                   workspace.attachLogToAssistant(session, log: log)
+                                   guard assistant.log?.capturedAt == log.capturedAt, assistant.scope?.pod == session.target,
+                                         action == .explain || action == .followUp else { return }
+                                   let prompt = action == .explain ? studioText("请解释所选日志中的错误、依据和下一步检查。")
+                                       : studioText("结合所选错误，上一轮判断需要如何调整？")
+                                   if assistant.question.trimmed.isEmpty || assistant.question == studioText("这段容器日志说明了什么？下一步先检查什么？") {
+                                       assistant.question = prompt
+                                   } else if !assistant.question.contains(prompt) {
+                                       assistant.question += "\n" + prompt
+                                   }
+                               } : nil,
+                               canAppend: workspace.canAttachLogToAssistant(session),
                                aiBrand: aiBrand, strictPrivacy: assistant.strictPrivacy(for: session.connection),
                                issueToReveal: revealedIssue(for: session), dismissIssue: workspace.dismissSessionIssue,
                                manageGroupUsage: { presentingUsage = true },

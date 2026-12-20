@@ -274,9 +274,12 @@ extension DesktopInspector {
     }
 
     private var podWorkload: DesktopResourceReference? {
-        let grouped = DesktopPodGroup.owner(for: row, replicaSets: workspace.podReplicaSets)
-        let discovered = activeContent?.relations.links.first { $0.label == "上级资源" && $0.target.kind == .deployments }?.target
-        return activeContent?.podDeployment ?? discovered ?? grouped
+        let content = activeContent
+        if content?.request.podRelations == true {
+            let discovered = content?.relations.links.first { $0.label == "上级资源" && $0.target.kind == .deployments }?.target
+            return discovered ?? row.controllerOwner
+        }
+        return content?.podDeployment ?? DesktopPodGroup.owner(for: row, replicaSets: isListSelection ? workspace.podReplicaSets : [:])
     }
 
     private func podLocation(_ pod: PodResult) -> some View {

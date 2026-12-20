@@ -453,9 +453,7 @@ enum ResourceMutations {
         let message = result.errorText.lowercased()
         if DesktopAccessDenial(diagnostic: message) != nil { throw DesktopReadError(result: result) }
         if message.contains("(notfound)") { throw ResourceMutationFailure.targetChanged }
-        if !dryRun, message.isEmpty || message.contains("error from server (timeout)") ||
-            message.contains("error from server (servertimeout)") ||
-            WorkloadMaintenance.lostWriteReply(message, includingTimeout: true) {
+        if !dryRun, WorkloadMaintenance.lostWriteReply(message) {
             throw WorkloadMaintenance.WriteUnverified()
         }
         // Some API servers report a failed JSON Patch test as a generic 422.
@@ -594,8 +592,7 @@ enum ResourceMutations {
             let path = "/apis/batch/v1/namespaces/" + target.resource.namespace + "/jobs"
             let output: Data
             do {
-                output = try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]),
-                                                                 input: job, verifyOnDisconnect: true)
+                output = try await WorkloadMaintenance.runWrite(target.command(["create", "--raw", path, "-f", "-"]), input: job)
             } catch is WorkloadMaintenance.WriteUnverified {
                 throw ResourceMutationFailure.jobUnverified
             }

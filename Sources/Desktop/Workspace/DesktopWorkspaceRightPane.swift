@@ -50,18 +50,38 @@ struct DesktopWorkspaceRightPane: View {
         if isVisible {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
-                    if let backToResources, workspace.relationBackTarget == nil {
-                        Button(action: backToResources) {
-                            Label(studioText(workspace.xrayRequest == nil ? "返回资源列表" : "返回依赖树"), systemImage: "chevron.left")
+                    if let backToResources {
+                        let source = workspace.relationBackTarget
+                        let title = source != nil ? studioText("返回上一级")
+                            : studioText(workspace.xrayRequest == nil ? "返回资源列表" : "返回依赖树")
+                        // Keep one focusable back button mounted throughout a compact drill-down.
+                        Button {
+                            if source != nil { workspace.navigateBackInInspector() }
+                            else { backToResources() }
+                        } label: {
+                            Label(title, systemImage: "chevron.left")
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                         .focusable()
                         .focused($backFocused)
-                        .onAppear { backFocused = true }
-                        .accessibilityIdentifier("desktopBackToResources")
+                        .onChange(of: workspace.foundInspection?.id, initial: true) { backFocused = true }
+                        .onChange(of: workspace.relationInspection?.id) { backFocused = true }
+                        .keyboardShortcut(source == nil ? nil : KeyboardShortcut("[", modifiers: .command))
+                        .accessibilityLabel(source.map { studioText("返回 \($0.name)") } ?? title)
+                        .accessibilityIdentifier(source == nil ? "desktopBackToResources" : "desktopRelationDetailBack")
                         #if DESKTOP_GUI_REGRESSION
-                        .background { DesktopGUIRegression.probe(.compactBack, message: backFocused ? "focused" : nil) }
+                        .background {
+                            DesktopGUIRegression.probe(source == nil ? .compactBack : .relationBack,
+                                                       message: backFocused ? "focused" : nil).id(source)
+                        }
                         #endif
+                        if source != nil {
+                            let path = workspace.relationPath.map(\.name).joined(separator: " › ")
+                            Text(path).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle).help(path)
+                                .accessibilityIdentifier("desktopRelationDetailPath")
+                        }
                     } else {
                         Text(studioText("检查器"))
                     }
@@ -92,10 +112,10 @@ struct DesktopWorkspaceRightPane: View {
                         }
                         .buttonStyle(.link).padding(8)
                         Divider()
-                        DesktopInspectorPane(workspace: workspace, workbench: workbench)
+                        DesktopInspectorPane(workspace: workspace, workbench: workbench, showsRelationBar: backToResources == nil)
                     }
                 } else {
-                    DesktopInspectorPane(workspace: workspace, workbench: workbench)
+                    DesktopInspectorPane(workspace: workspace, workbench: workbench, showsRelationBar: backToResources == nil)
                 }
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -123,11 +143,12 @@ struct DesktopWorkspaceRightPane: View {
 struct DesktopInspectorPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     let workbench: WorkbenchModel
+    let showsRelationBar: Bool
 
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 0) {
-                if !workspace.isShowingBatchArchive, let source = workspace.relationBackTarget {
+                if showsRelationBar, !workspace.isShowingBatchArchive, let source = workspace.relationBackTarget {
                     relationBackBar(source)
                 }
                 content(width: max(0, geometry.size.width))
