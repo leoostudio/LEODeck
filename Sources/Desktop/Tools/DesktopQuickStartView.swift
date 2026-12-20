@@ -64,7 +64,7 @@ struct DesktopQuickStartView: View {
                         feature(studioText("排查问题"),
                                 studioText("查看 Pod 日志、事件和容器状态，按需打开容器终端或端口转发。"),
                                 icon: "waveform.path.ecg", color: palette.configuration)
-                        feature(studioText("快操作"),
+                        feature(studioText("快捷操作"),
                                 studioText("按 ⌘K 查找资源，或从 macOS 菜单栏访问常用操作。"),
                                 icon: "bolt", color: palette.network)
                     }

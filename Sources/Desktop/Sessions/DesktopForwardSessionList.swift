@@ -18,7 +18,7 @@ struct DesktopForwardSessionList: View {
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var visibleDetailID: ForwardSession.ID? {
-        workspace.panes.sessionsVisible && !workspace.showingCommandHistory ? workspace.forwardDetailID : nil
+        workspace.visibleSessionTab == .forwards ? workspace.forwardDetailID : nil
     }
 
     var body: some View {

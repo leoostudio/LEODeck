@@ -77,6 +77,8 @@ struct DesktopSnapshotSheet: View {
 }
 
 struct DesktopSnapshotHistory: View {
+    static var title: String { StudioLanguage.preference.resolved() == .english ? "Snapshots" : "快照" }
+
     @ObservedObject var workspace: DesktopWorkspace
     let store: DesktopSnapshotStore
     @State private var loaded: Result<[DesktopResourceSnapshot], Error>?
@@ -126,7 +128,7 @@ struct DesktopSnapshotHistory: View {
                 Button { workspace.closeAuxiliary() } label: {
                     Label(studioText("返回资源列表"), systemImage: "chevron.left")
                 }
-                Text(studioText("资源快照")).font(.title2.bold())
+                Text(Self.title).font(.title2.bold())
                 Spacer()
                 Button(studioText("导出 YAML…")) {
                     if let artifact {

@@ -16,12 +16,12 @@ enum DesktopGUIRegression {
         case trendIncident, trendGroupFirst, incidentDetail
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
-        case aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiFocus
+        case aiDiscoveredAgent, aiConnectAgent, aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiFocus
         case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
         case aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale
-        case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
-        case aiConversationLists, aiRestoreConversation, aiRestoredAnswer
-        case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiOpenEvidence, aiNextStep, aiSuggestion, aiSidebarFocus, aiConsoleExpand, aiPreview
+        case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
+        case aiConversationLists, aiRestoreConversation, aiRestoredAnswer, aiLastSuggestion, aiMoreSuggestions
+        case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiConsoleExpand, aiPreview
         case crashEntry, crashPane, crashRead, crashRollback, crashTimeline, aiCitation(UUID, String), aiCitationDetail
         case crashCause(String), crashFacts, crashMissing
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
@@ -46,10 +46,17 @@ enum DesktopGUIRegression {
     private static var observations: [Element: Observation] = [:]
     private static var actions: [Element: () -> Void] = [:]
 
-    private static func captureFixture(_ window: NSWindow, _ name: String) throws {
+    private static func captureFixture(_ window: NSWindow, _ name: String, toolbar: Bool = false, topHeight: CGFloat? = nil) throws {
         guard let directory = ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"], !directory.isEmpty,
-              let view = window.contentView, let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
-        view.cacheDisplay(in: view.bounds, to: image)
+              let view = toolbar ? window.contentView?.superview : window.contentView else { return }
+        var rect = view.bounds
+        if toolbar || topHeight != nil {
+            let height = topHeight ?? (window.frame.height - window.contentLayoutRect.height)
+            if !view.isFlipped { rect.origin.y = rect.maxY - height }
+            rect.size.height = height
+        }
+        guard let image = view.bitmapImageRepForCachingDisplay(in: rect) else { return }
+        view.cacheDisplay(in: rect, to: image)
         // The content view can be transparent over the window, especially in XRay.
         // Include its backing color so exported text remains legible in any viewer.
         if let context = NSGraphicsContext(bitmapImageRep: image)?.cgContext {
@@ -1215,6 +1222,45 @@ enum DesktopGUIRegression {
         }
     }
 
+    private static func verifyAgentDiscovery(_ window: NSWindow, _ assistant: DesktopAIAssistant, _ model: WorkbenchModel) async throws {
+        let draft = assistant.question
+        let baseline = assistant.defaultProvider
+        let global = model.preferences.aiProvider
+        try await wait("installed Codex and Claude without configuration") {
+            observations[.aiDiscoveredAgent]?.message == "codex,claude"
+        }
+        guard let installation = assistant.newAgents.first(where: { $0.tool == .claude }) else {
+            throw DesktopReadError("Missing discovered Claude fixture")
+        }
+        let home = model.files.directory.appendingPathComponent("quick-connect")
+        let auth = home.appendingPathComponent(".claude/.credentials.json")
+        try FileManager.default.createDirectory(at: auth.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let config = try AIAgentCLIConfiguration(installation: installation)
+        agentFixture = AIAgentCLIClient(configuration: config, home: home, isTrusted: { $0 == config })
+        defer { agentFixture = nil }
+        actions[.aiDiscoveredAgent]?()
+        try await wait("explicit consent before first connection") {
+            window.attachedSheet != nil && observations[.agentResult]?.message == "idle" && actions[.aiConnectAgent] != nil
+        }
+        if let sheet = window.attachedSheet { try captureFixture(sheet, "first-connection") }
+        try Data("expired".utf8).write(to: auth)
+        actions[.aiConnectAgent]?()
+        try await wait("first connection needs login") { observations[.agentResult]?.message == "failed-login" }
+        try require(assistant.provider(for: assistant.current) == baseline && !model.preferences.aiChoices.contains(.agentCLI(config)),
+                    "Failed verification replaced a provider")
+        try Data("valid".utf8).write(to: auth)
+        actions[.aiConnectAgent]?()
+        try await wait("verified service in composer") {
+            window.attachedSheet == nil && observations[.aiServiceMenu]?.message == "Claude Code"
+        }
+        try require(assistant.question == draft && assistant.timeline.attempts.isEmpty && assistant.defaultProvider == baseline &&
+                    model.preferences.aiProvider == global && model.preferences.aiChoices.contains(.agentCLI(config)) &&
+                    assistant.newAgents.map(\.tool) == [.codex], "First connection changed defaults, sent the draft or duplicated Claude")
+        assistant.switchProvider(to: nil)
+        try await wait("return from discovered service") { assistant.provider(for: assistant.current) == baseline }
+        print("PASS local CLI discovery, login failure, retry, remembered service and unchanged defaults")
+    }
+
     private static func verifyDiagnosis(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel,
                                         row: DesktopResourceRow, connection: DesktopConnection) async throws {
         let assistant = workspace.aiAssistant
@@ -1254,8 +1300,18 @@ enum DesktopGUIRegression {
         try await wait("fill without sending") { assistant.question == assistant.current.suggestedQuestions.first }
         try require(assistant.phase == .idle && assistant.timeline.attempts.isEmpty, "Selecting a suggestion submitted a request")
         try await focus(window, before: "AI evidence navigation")
-        try await wait("evidence button") { observations[.aiOpenEvidence]?.frame.isEmpty == false }
-        try clickButton(.aiOpenEvidence, in: window)
+        try await wait("service menu") { observations[.aiServiceMenu]?.message == "example.invalid" }
+        try await verifyAgentDiscovery(window, assistant, model)
+        let unchangedDraft = assistant.question
+        assistant.switchProvider(to: .api(alternate))
+        try await wait("session service label") { observations[.aiServiceMenu]?.message == "other.invalid" }
+        try require(model.preferences.aiProvider(for: connection) == .api(api) && model.preferences.aiProvider == .api(alternate)
+                    && assistant.question == unchangedDraft && assistant.timeline.attempts.isEmpty
+                    && assistant.preview(for: .api(alternate))?.requiresConfirmation == true,
+                    "Switch must preserve defaults and draft, and require review before sharing evidence")
+        assistant.switchProvider(to: nil)
+        try await wait("restore cluster service") { observations[.aiServiceMenu]?.message == "example.invalid" }
+        workspace.assistantKeys.send(.init(.evidence))
         try await wait("AI evidence options") { assistant.page == .evidence && observations[.aiEvidence] != nil }
         try captureFixture(window, "evidence")
         assistant.question = "fixture api_key=hidden-value"
@@ -1268,7 +1324,10 @@ enum DesktopGUIRegression {
         try require(assistant.turns.isEmpty && assistant.question.contains("fixture"), "Tab switch lost the draft")
         focusedResources = nil
         observations[.aiWaitingCard] = nil
-        assistant.send(configuration: .api(api), client: SlowCheck())
+        guard let preview else { throw DesktopReadError("Missing reviewed request") }
+        assistant.sendConfirmed(configuration: .api(api), historical: false, preview: preview, client: SlowCheck())
+        assistant.switchProvider(to: .api(alternate))
+        try require(assistant.provider(for: assistant.current) == .api(api), "Cannot switch during a request")
         try require(assistant.question.isEmpty && assistant.pending?.preview.input.question.contains("hidden-value") == false,
                     "Pending request must be masked and release the editor immediately")
         assistant.question = "next draft during preflight"
@@ -1328,14 +1387,16 @@ enum DesktopGUIRegression {
         }
         observations[.aiConsoleExpand] = nil
         observations[.aiSessions] = nil
+        observations[.aiMemory] = nil
         try clickButton(.aiSidebarFocus, in: window)
         try await wait("expanded AI assistant") {
             workspace.panes.sessionPaneExpanded && workspace.isAssistantVisible &&
-            observations[.aiConsoleExpand] != nil && observations[.aiSessions] != nil
+            observations[.aiConsoleExpand] != nil && observations[.aiSessions]?.message == "3" &&
+            observations[.aiMemory]?.message == "3"
         }
         window.appearance = NSAppearance(named: .aqua)
         observations[.aiSessionsPanel] = nil
-        observations[.aiMemory] = nil
+        // Opening the left panel no longer moves the trailing controls in a full-width composer.
         try clickButton(.aiSessions, in: window)
         try await wait("docked sessions") { observations[.aiSessionsPanel] != nil && observations[.aiMemory] != nil }
         observations[.aiMemoryPanel] = nil
@@ -1687,6 +1748,110 @@ enum DesktopGUIRegression {
     }
 
     // The interactive suite separately exercises native focus, mouse and keyboard input.
+    private static func toolbarButton(_ id: String, in window: NSWindow) throws -> NSButton {
+        func find(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.accessibilityIdentifier() == id { return button }
+            for child in view.subviews {
+                if let match = find(in: child) { return match }
+            }
+            return nil
+        }
+        for accessory in window.titlebarAccessoryViewControllers {
+            if let button = find(in: accessory.view) { return button }
+        }
+        throw DesktopReadError("Missing toolbar button \(id)")
+    }
+
+    private static func verifyResourceSidebar(_ workspace: DesktopWorkspace, _ model: WorkbenchModel) throws {
+        let suite = "sidebar-review-" + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Missing sidebar fixture defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let features = DesktopBetaPreferences(defaults: defaults)
+        for feature in [DesktopBetaFeature.cluster, .rbac, .tools] { features.setEnabled(true, for: feature) }
+        let preview = DesktopWorkspace(maintenance: workspace.maintenance, betaPreferences: features)
+        let sidebar = DesktopResourceSidebar(workspace: preview, workbench: model, openQuickCommands: {})
+        let english = StudioLanguage.preference.resolved() == .english
+        let cases: [(String, String, [String])] = [
+            ("desktopOpenPulse", english ? "Overview" : "概览", ["Home", "集群概览", "Cluster Overview"]),
+            ("desktopResourceBatch", "Jobs & CronJobs", ["批处理", "Batch Workloads", "jobs", "cronjobs", "cj"]),
+            ("desktopResource-nodes", english ? "Nodes" : "节点", ["节点", "Node", "no"]),
+            ("desktopResource-namespaces", english ? "Namespaces" : "命名空间", ["命名空间", "Namespace", "ns"]),
+            ("desktopResource-horizontalpodautoscalers", "HPA", ["自动伸缩", "Autoscaling", "hpa", "horizontalpodautoscaler"]),
+            ("desktopCommandHistory", english ? "Command History" : "命令历史", ["命令记录", "命令执行记录", "Command History"]),
+            ("desktopOpenQuickCommands", english ? "Quick Actions" : "快捷操作", ["快操作", "Quick Commands", "Quick Actions"]),
+            ("desktopOpenSnapshots", english ? "Snapshots" : "快照", ["资源快照", "Resource Snapshots"]),
+            ("desktopResourceCatalog", english ? "Custom Resources" : "自定义资源", ["CRD", "浏览 API 资源", "Browse API Resources"])
+        ]
+        for (id, title, aliases) in cases {
+            for query in aliases + [title] {
+                try require(sidebar.catalogTitles(matching: query)[id] == title, "Missing sidebar match for \(query) → \(title)")
+            }
+        }
+        print("PASS localized sidebar names and legacy search aliases")
+        guard ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"]?.isEmpty == false else { return }
+        preview.panes.sidebarHasRoom = true
+        for dark in [false, true] {
+            preview.setKind(dark ? .services : .clusterrolebindings)
+            let frame = NSRect(x: 0, y: 0, width: DesktopResourceSidebar.expandedWidth, height: 1050)
+            let panel = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.contentView = NSHostingView(rootView: sidebar.defaultAppStorage(defaults))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            try captureFixture(panel, dark ? "sidebar-dark" : "sidebar-light")
+        }
+        preview.showSessions(.activity)
+        for width: CGFloat in [780, 490, 320] {
+            let frame = NSRect(x: 0, y: 0, width: width, height: 260)
+            let panel = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: width == 320 ? .accessibilityHighContrastAqua : width == 490 ? .darkAqua : .aqua)
+            let pane = DesktopSessionPane(workspace: preview, workbench: model, maintenance: preview.maintenance, openAISettings: {})
+            panel.contentView = NSHostingView(rootView: pane)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            try captureFixture(panel, "console-\(Int(width))", topHeight: 38)
+        }
+    }
+
+    private static func verifyToolbar(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
+        let sidebar = try toolbarButton("desktopToggleSidebarLabels", in: window)
+        let console = try toolbarButton("desktopSessionsToggle", in: window)
+        let context = try toolbarButton("desktopContext", in: window)
+        let finder = try toolbarButton("desktopResourceFinderButton", in: window)
+        let assistant = try toolbarButton("desktopAssistantToggle", in: window)
+        try await wait("wide toolbar") { sidebar.isEnabled && workspace.showsSidebarLabels && finder.frame.width > 0 }
+        let original = sidebar.convert(sidebar.bounds, to: nil)
+        let scope = context.convert(context.bounds, to: nil)
+        try require(original.width > 0 && original.maxX <= scope.minX && abs(original.midY - scope.midY) <= 1,
+                    "Sidebar toggle must precede the environment controls: \(original), \(scope)")
+        try require(assistant.frame.width == finder.frame.width && assistant.accessibilityLabel() == studioText("AI 助手"),
+                    "AI toolbar icon lost its compact width or accessibility label")
+        sidebar.performClick(nil)
+        try await wait("collapse sidebar labels") { !workspace.showsSidebarLabels && workspace.panes.showingSidebar }
+        try require(sidebar.convert(sidebar.bounds, to: nil) == original, "Sidebar toggle moved when collapsed")
+        sidebar.performClick(nil)
+        try await wait("restore sidebar labels") { workspace.showsSidebarLabels }
+        let initiallyVisible = workspace.isConsoleVisible
+        for visible in [!initiallyVisible, initiallyVisible] {
+            console.performClick(nil)
+            try await wait("console toggle and localized toolbar help") {
+                workspace.isConsoleVisible == visible &&
+                    console.toolTip == (visible ? studioText("隐藏控制台") : studioText("显示控制台"))
+            }
+        }
+        try require(finder.toolTip == studioText("查找资源… ⌘K"), "Resource search shortcut hint changed")
+        let items = NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []
+        let assistantKey = DesktopWindowController.assistantShortcut(for: model.desktopSearchShortcut).lowercased()
+        for (title, key) in [(studioText("查找资源…"), "k"), (studioText("刷新资源"), "r"),
+                             (studioText("打开本地终端"), "t"), (studioText("切换 AI 助手"), assistantKey)] {
+            let modifiers: NSEvent.ModifierFlags = key == "k" || key == "r" ? .command : [.command, .shift]
+            try require(items.contains { $0.title == title && $0.keyEquivalent.lowercased() == key && $0.keyEquivalentModifierMask == modifiers },
+                        "Unexpected shortcut for \(title)")
+        }
+        try require(NSImage(systemSymbolName: QuickAction.sessions.decoration.icon, accessibilityDescription: nil) != nil,
+                    "Missing Console quick action icon")
+        print("PASS console visibility, localized titles and menu shortcuts")
+        print("PASS titlebar sidebar toggle and icon-only assistant")
+    }
+
     private static func verifyAILayout(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
         try verifyLogSelectionMenu()
         try await prepareConnection(workspace: workspace, model: model)
@@ -1700,12 +1865,41 @@ enum DesktopGUIRegression {
         try require(model.saveAIProvider(.api(api)), "Missing fixture provider")
         workspace.panes.showingInspector = false
         window.setFrame(NSRect(x: 0, y: 0, width: 1440, height: 760), display: true)
+        try verifyResourceSidebar(workspace, model)
+        try await verifyToolbar(window, workspace, model)
         workspace.diagnose(row, in: connection)
         let assistant = workspace.aiAssistant
         try await wait("layout sidebar") {
             assistant.snapshot != nil && workspace.showsAssistantSidebar &&
-            observations[.aiOverview] != nil && observations[.aiPreview] != nil
+            observations[.aiOverview] != nil && observations[.aiPreview] != nil && observations[.aiSend] != nil
         }
+        let button = try toolbarButton("desktopAssistantToggle", in: window)
+        let badgeViews = button.subviews.flatMap(\.subviews)
+        guard let count = badgeViews.compactMap({ $0 as? NSTextField }).first,
+              let progress = badgeViews.compactMap({ $0 as? NSProgressIndicator }).first,
+              let icon = button.subviews.compactMap({ $0 as? NSImageView }).first else {
+            throw DesktopReadError("Missing AI toolbar icon or activity indicators")
+        }
+        let sendFrame = try bounds(of: .aiSend)
+        assistant.current.phase = .sending
+        assistant.current.unread = true
+        try await wait("AI toolbar activity and unread count") {
+            icon.isHidden && !progress.isHidden && !count.isHidden && count.stringValue == "1" && observations[.aiStop] != nil
+        }
+        let stopFrame = try bounds(of: .aiStop)
+        try require(stopFrame.size == sendFrame.size && abs(stopFrame.midX - sendFrame.midX) <= 1,
+                    "Send and Stop should occupy the same space: \(sendFrame) vs \(stopFrame)")
+        // Compare in window coordinates because NSButton's local y-axis is flipped.
+        let frame = button.convert(button.bounds, to: nil)
+        let badge = count.convert(count.bounds, to: nil)
+        let spinner = progress.convert(progress.bounds, to: nil)
+        try require(frame.contains(badge) && badge.midX > spinner.midX && badge.midY > spinner.midY
+                    && abs(spinner.midX - frame.midX) <= 1 && abs(spinner.midY - frame.midY) <= 1,
+                    "Misplaced AI toolbar indicators: \(badge), \(spinner)")
+        assistant.current.phase = .idle
+        assistant.current.unread = false
+        try await wait("idle AI toolbar icon") { !icon.isHidden && count.isHidden && !progress.isDisplayedWhenStopped }
+        print("PASS centered AI activity and upper-right unread count")
         assistant.question = "Check the last restart"
         assistant.send(configuration: .api(api), client: SuggestedCheck())
         try await wait("layout answer") { observations[.aiNextStep] != nil && assistant.turns.count == 1 }
@@ -1713,13 +1907,22 @@ enum DesktopGUIRegression {
         assistant.question = draft
         workspace.panes.preferredAssistantWidth = 420
         try await wait("minimum sidebar width") { observations[.pulseAssistant]?.frame.width == 420 }
-        try checkControls([.aiPreview, .aiMemory, .aiOpenEvidence, .aiSidebarFocus, .aiComposer], in: window)
+        try checkControls([.aiPreview, .aiMemory, .aiServiceMenu, .aiSidebarFocus, .aiComposer], in: window)
         let focusButton = try bounds(of: .aiSidebarFocus)
         try require(focusButton.width >= 24 && focusButton.height >= 24,
                     "The focus button has a small hit area: \(focusButton)")
         try await wait("expandable draft") { observations[.aiExpandDraft]?.frame.width ?? 0 >= 22 }
         try checkControls([.aiExpandDraft], in: window)
+        try checkComposerRow(in: window, longDraft: true)
         try captureFixture(window, "sidebar-long-draft")
+        assistant.locked = true
+        try await wait("original snapshot action in the narrow composer") {
+            observations[.aiSend]?.message == studioText("分析原快照")
+        }
+        try checkComposerRow(in: window, longDraft: true)
+        try captureFixture(window, "sidebar-original-snapshot")
+        assistant.locked = false
+        try await wait("restore normal send action") { observations[.aiSend]?.message == studioText("发送") }
         let original = assistant.current
         guard let other = workspace.rows.first(where: { $0.reference != row.reference && workspace.canDiagnose($0) }) else {
             throw DesktopReadError("Missing second Pod for resource handoff")
@@ -1758,6 +1961,7 @@ enum DesktopGUIRegression {
         let editor = try bounds(of: .aiComposer)
         try require(left.maxX <= editor.minX && editor.maxX <= right.minX, "Overlapping AI panels")
         try captureFixture(window, "layout-three-columns")
+        try captureFixture(window, "toolbar-light", toolbar: true)
         window.appearance = NSAppearance(named: .darkAqua)
         try command(.focus)
         workspace.panes.preferredAssistantWidth = nil
@@ -1766,15 +1970,19 @@ enum DesktopGUIRegression {
             workspace.isConsoleVisible && observations[.aiSessions]?.message == "1" &&
                 (observations[.aiPreview]?.frame.maxX ?? .infinity) <= window.frame.width
         }
-        try checkControls([.aiComposer, .aiOpenEvidence, .aiMemory, .aiPreview], in: window)
+        try checkControls([.aiComposer, .aiServiceMenu, .aiMemory, .aiPreview], in: window)
         try captureFixture(window, "layout-compact")
+        try captureFixture(window, "toolbar-dark", toolbar: true)
+        let sidebar = try toolbarButton("desktopToggleSidebarLabels", in: window)
+        try require(!sidebar.isEnabled && !workspace.showsSidebarLabels && workspace.panes.prefersSidebarLabels,
+                    "The compact toolbar should preserve the wide sidebar preference")
         try require(assistant.question == draft && assistant.turns.count == 1, "Layout change lost the draft or reply")
         print("PASS native AI sidebar, long draft, light three-column focus and compact dark layout")
         if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_EXPIRY"] == "1" {
             guard let capture = assistant.snapshot?.capturedAt else { throw DesktopReadError("No active snapshot") }
             try await Task.sleep(for: .seconds(max(0, capture.addingTimeInterval(30).timeIntervalSinceNow)))
             try await wait("stale evidence refresh action") { assistant.isStale && actions[.aiRefreshStale] != nil }
-            try checkControls([.aiRefreshStale, .aiComposer, .aiPreview, .aiOpenEvidence], in: window)
+            try checkControls([.aiRefreshStale, .aiComposer, .aiPreview, .aiServiceMenu], in: window)
             try captureFixture(window, "expired-snapshot")
             actions[.aiRefreshStale]?()
             try await wait("refreshed snapshot without an extra model request") {
@@ -1785,6 +1993,123 @@ enum DesktopGUIRegression {
             try captureFixture(window, "refreshed-snapshot")
             print("PASS native 30-second expiry and refresh preserving the draft without calling the model")
         }
+        workspace.hideSessions()
+        workspace.panes.sessionsVisible = true
+        window.setFrame(NSRect(x: 0, y: 0, width: 1330, height: 785), display: true)
+        observations[.aiSuggestion] = nil
+        observations[.aiLastSuggestion] = nil
+        observations[.aiMoreSuggestions] = nil
+        try require(workspace.startAIChat(.general), "Could not open a general conversation")
+        try await wait("full-width conversation without logs") {
+            !workspace.isSessionContentVisible && workspace.isAssistantVisible && workspace.showsAssistantTab
+                && (observations[.aiConversation]?.frame.width ?? 0) > 1100
+                && (observations[.aiComposerRow]?.frame.width ?? 0) > 1100
+                && observations[.aiComposer]?.frame.isEmpty == false
+                && observations[.aiSuggestion]?.message == "3" && observations[.aiLastSuggestion] != nil
+        }
+        try checkControls([.aiSuggestion, .aiLastSuggestion, .aiComposer, .aiMemory, .aiPreview], in: window)
+        let suggestion = try bounds(of: .aiSuggestion)
+        let last = try bounds(of: .aiLastSuggestion)
+        let conversation = try bounds(of: .aiConversation)
+        try require(abs(suggestion.minY - conversation.minY) <= 1,
+                    "General chat should start with the question buttons without reserving a heading row")
+        try require(suggestion.height >= 24 && last.height >= 24 && suggestion.maxX < last.minX
+                    && abs(suggestion.midY - last.midY) <= 1 && observations[.aiMoreSuggestions] == nil,
+                    "All three questions should fit on one row without an overflow menu")
+        try checkComposerRow(in: window)
+        try captureFixture(window, "general-full-width")
+        let service = try bounds(of: .aiServiceMenu)
+        let history = try bounds(of: .aiMemory)
+        let preview = try bounds(of: .aiPreview)
+        try require(service.width > 44 && history.width <= 26 && preview.width <= 26,
+                    "Expected service name, icon-only empty history and preview: \(service), \(history), \(preview)")
+        let conversationWidth = conversation.width
+        let inputWidth = try bounds(of: .aiComposer).width
+        try require(inputWidth >= conversationWidth * 0.6, "Inline actions left too little space to type: \(inputWidth) of \(conversationWidth)")
+        let wideFrame = window.frame
+        var resized = wideFrame
+        resized.size.width -= 140
+        window.setFrame(resized, display: true)
+        try await wait("conversation and input follow wide window resizing") {
+            guard let chat = observations[.aiConversation]?.frame, let input = observations[.aiComposer]?.frame else { return false }
+            return abs(conversationWidth - chat.width - 140) <= 1 && abs(inputWidth - input.width - 140) <= 1
+        }
+        window.setFrame(wideFrame, display: true)
+        try await wait("conversation and input grow back") {
+            observations[.aiConversation]?.frame.width == conversationWidth && observations[.aiComposer]?.frame.width == inputWidth
+        }
+        print("PASS conversation and composer track the full width beyond 920 pt")
+        func checkDraft(_ text: String, stacked: Bool) async throws {
+            assistant.question = text
+            try await wait("draft (\(text.utf8.count) bytes) with tools \(stacked ? "below" : "inline")") {
+                guard let editor = observations[.aiComposer], editor.message == String(text.utf8.count),
+                      let send = observations[.aiSend]?.frame else { return false }
+                return stacked ? editor.frame.maxY <= send.minY : abs(editor.frame.midY - send.midY) <= 1
+            }
+            try checkComposerRow(in: window, longDraft: stacked)
+        }
+        try await checkDraft(String(repeating: "inline ", count: 12), stacked: false)
+        try await checkDraft("Pod\n日志", stacked: true)
+        let chinese = String(repeating: "检查容器日志", count: 8)
+        try await checkDraft(chinese, stacked: false)
+        window.setFrame(resized, display: true)
+        try await wait("hide the service name before moving actions below the draft") {
+            guard let button = observations[.aiServiceMenu]?.frame, let editor = observations[.aiComposer]?.frame else { return false }
+            return button.width <= 44 && abs(button.midY - editor.midY) <= 1
+        }
+        try checkComposerRow(in: window)
+        try captureFixture(window, "inline-service-icon")
+        resized.size.width -= 260
+        window.setFrame(resized, display: true)
+        try await wait("narrower editor moves tools below the same Chinese draft") {
+            guard let editor = observations[.aiComposer]?.frame, let send = observations[.aiSend]?.frame else { return false }
+            return editor.maxY <= send.minY
+        }
+        try checkComposerRow(in: window, longDraft: true)
+        try captureFixture(window, "wrapped-draft")
+        window.setFrame(wideFrame, display: true)
+        try await wait("wider editor restores inline controls without editing") {
+            observations[.aiComposer]?.frame.width == inputWidth && observations[.aiServiceMenu]?.frame.width == service.width
+        }
+        try checkComposerRow(in: window)
+        try require(assistant.question == chinese, "Resizing changed the draft")
+        try captureFixture(window, "inline-draft")
+        try await checkDraft("", stacked: false)
+        print("PASS service name collapses before wrapping and returns when the draft fits")
+        try clickButton(.aiLastSuggestion, in: window)
+        let selectedQuestion = assistant.current.suggestedQuestions.last
+        try await wait("last inline question fills the draft") { assistant.question == selectedQuestion }
+        let share = workspace.panes.assistantShare
+        workspace.panes.assistantShare = 0.35
+        workspace.openLog(row)
+        guard let log = workspace.logs.first else { throw DesktopReadError("Missing split console log") }
+        try await wait("log beside AI") {
+            guard let editor = observations[.aiComposer]?.frame, let send = observations[.aiSend]?.frame else { return false }
+            return workspace.isSessionContentVisible && workspace.isAssistantVisible && !workspace.showsAssistantTab
+                && (observations[.aiConversation]?.frame.width ?? .infinity) < 460
+                && abs(editor.midY - send.midY) <= 1
+                && observations[.aiMoreSuggestions] != nil && observations[.aiSuggestion]?.message != "3"
+        }
+        let more = try bounds(of: .aiMoreSuggestions)
+        let first = try bounds(of: .aiSuggestion)
+        let chat = try bounds(of: .aiConversation)
+        try require(first.maxX < more.minX && more.maxX <= chat.maxX + 1 && more.height >= 24,
+                    "The overflow menu should fit next to the visible questions")
+        try checkComposerRow(in: window)
+        try captureFixture(window, "general-split")
+        try await checkDraft(String(repeating: "日志", count: 12), stacked: true)
+        try await checkDraft(selectedQuestion ?? "", stacked: false)
+        workspace.closeLog(log)
+        workspace.panes.assistantShare = share
+        try await wait("restore full-width AI after closing the last log") {
+            workspace.isAssistantVisible && !workspace.isSessionContentVisible && workspace.showsAssistantTab
+                && observations[.aiConversation]?.frame.width == conversationWidth
+                && observations[.aiComposer]?.frame.width == inputWidth
+                && observations[.aiSuggestion]?.message == "3"
+        }
+        try require(assistant.question == selectedQuestion && assistant.timeline.attempts.isEmpty,
+                    "Choosing or resizing suggestions lost or sent the draft")
+        print("PASS adaptive suggestions, overflow menu and draft preservation across log layouts")
     }
 
     private static func prepareConnection(workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
@@ -2881,6 +3206,30 @@ enum DesktopGUIRegression {
         try checkControls([element], in: window)
         guard let action = actions[element] else { throw DesktopReadError("No inspector action for \(element).") }
         action()
+    }
+
+    private static func checkComposerRow(in window: NSWindow, longDraft: Bool = false) throws {
+        let row = try bounds(of: .aiComposerRow)
+        let editor = try bounds(of: .aiComposer)
+        try require(editor.width >= 120 && row.insetBy(dx: -1, dy: -1).contains(editor),
+                    "Composer text field is too narrow or clipped: \(editor) in \(row)")
+        let controls: [Element] = [.aiServiceMenu, .aiMemory, .aiPreview, .aiSend]
+        try checkControls(controls, in: window)
+        let send = try bounds(of: .aiSend)
+        try require(send.width == send.height && (26...32).contains(send.width) && row.maxX - send.maxX <= 8,
+                    "Expected a round icon button at the trailing edge of the composer: \(send) in \(row)")
+        var previous = editor
+        if longDraft {
+            previous = try bounds(of: .aiExpandDraft)
+            try require(editor.width >= row.width - 26 && editor.maxY <= previous.minY && row.contains(previous),
+                        "The long draft should use the entire width above its controls: \(editor) in \(row)")
+        }
+        for control in controls {
+            let frame = try bounds(of: control)
+            try require(previous.maxX <= frame.minX && row.contains(frame) && abs(previous.midY - frame.midY) <= 1,
+                        "Expected \(control) inside the input row: \(frame) after \(previous) in \(row)")
+            previous = frame
+        }
     }
 
     private static func checkControls(_ elements: [Element], in window: NSWindow, footer: Bool = false) throws {

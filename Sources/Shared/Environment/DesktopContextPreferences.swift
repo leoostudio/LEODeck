@@ -109,6 +109,7 @@ enum DesktopScopeColor: String, CaseIterable, Codable, Sendable {
 enum DesktopScopeIcon: String, CaseIterable, Codable, Sendable {
     case server = "server.rack"
     case grid = "square.grid.2x2"
+    case folder = "folder"
     case warning = "exclamationmark.shield"
     case flask = "flask"
     case shippingBox = "shippingbox"
@@ -118,6 +119,7 @@ enum DesktopScopeIcon: String, CaseIterable, Codable, Sendable {
         switch self {
         case .server: studioText("服务器")
         case .grid: studioText("方格")
+        case .folder: studioText("文件夹")
         case .warning: studioText("警示盾牌")
         case .flask: studioText("烧瓶")
         case .shippingBox: studioText("箱子")

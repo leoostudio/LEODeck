@@ -52,7 +52,12 @@ extension DesktopWorkspace {
 
     var isAssistantOpen: Bool { panes.showingAssistant && shows(.aiAssistant) && !showingCommandHistory }
 
-    var isAssistantVisible: Bool { isAssistantOpen && (!panes.tabbedAssistant || panes.assistantTabSelected) }
+    // The console only needs a second column when there is a log session to show.
+    var showsAssistantTab: Bool {
+        isAssistantOpen && !showsAssistantSidebar && (panes.tabbedAssistant || logs.isEmpty)
+    }
+
+    var isAssistantVisible: Bool { isAssistantOpen && (!showsAssistantTab || panes.assistantTabSelected) }
 
     // Never displace the resource inspector or a working log console.
     var showsAssistantSidebar: Bool {
@@ -66,7 +71,10 @@ extension DesktopWorkspace {
 
     var isConsoleVisible: Bool { !showingCommandHistory && (panes.sessionsVisible || (isAssistantOpen && !showsAssistantSidebar)) }
 
-    var isSessionContentVisible: Bool { isConsoleVisible && !(isAssistantVisible && panes.tabbedAssistant) }
+    var isSessionContentVisible: Bool { isConsoleVisible && !(showsAssistantTab && panes.assistantTabSelected) }
+
+    // The previous tab stays mounted behind AI to preserve its state, but must not handle input.
+    var visibleSessionTab: DesktopSessionTab? { isSessionContentVisible ? sessionTab : nil }
 
     func updateSessionLayout(width: CGFloat) {
         let compact = width < (panes.compactSessionLayout ? 900 : 860)

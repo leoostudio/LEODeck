@@ -33,6 +33,13 @@ struct AIConnectionIdentity: Equatable {
     func matches(_ provider: AIProviderConfiguration) -> Bool {
         (try? AIConnectionIdentity(provider)) == self
     }
+
+    func record(in data: Data, at time: Date) -> Data {
+        var entries = (try? JSONDecoder().decode([String: Date].self, from: data)) ?? [:]
+        entries[digest] = time
+        if entries.count > 64, let oldest = entries.min(by: { $0.value < $1.value })?.key { entries[oldest] = nil }
+        return (try? JSONEncoder().encode(entries)) ?? data
+    }
 }
 
 /// A failed probe never replaces the active provider. Only a passed diagnosis can be retried at the save stage.

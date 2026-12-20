@@ -33,7 +33,7 @@ final class StudioQuickActionWindowController: NSWindowController, NSWindowDeleg
 
     required init?(coder: NSCoder) { nil }
 
-    func updateLocalizedLabels() { window?.title = studioText("快操作布局") }
+    func updateLocalizedLabels() { window?.title = studioText("快捷操作布局") }
 
     func windowWillClose(_ notification: Notification) { didClose() }
 }

@@ -68,7 +68,7 @@ struct DesktopConfigurationValueSheet: View {
                         HStack(spacing: 8) {
                             Text(edit.connection.context.name)
                             if let reference = edit.reference {
-                                DesktopScopeLabel(title: reference.namespace, appearance: appearance.namespace, defaultIcon: .grid)
+                                DesktopScopeLabel(title: reference.namespace, appearance: appearance.namespace, defaultIcon: .folder)
                                 Text(reference.name)
                             }
                             Text(entry.configurationKey.syntax.title)

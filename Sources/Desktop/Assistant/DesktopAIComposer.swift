@@ -4,7 +4,9 @@ extension DesktopAIAssistantPane {
     var draftEditor: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(verbatim: assistant.current.displayTitle).font(.headline).lineLimit(1)
-            TextEditor(text: $assistant.question).font(.body).frame(minHeight: 175)
+            TextEditor(text: $assistant.question)
+                .font(Typography.message).lineSpacing(Typography.lineSpacing)
+                .frame(minHeight: 175)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.border))
             HStack {
                 Text(verbatim: "\(assistant.question.utf8.count) / 2048 B")
@@ -15,8 +17,61 @@ extension DesktopAIAssistantPane {
         }.padding().frame(minWidth: 400, idealWidth: 520, idealHeight: 310)
     }
 
+    // Measure the editor and current controls in one layout pass. Moving the controls
+    // to another row must not change the width used to decide whether they fit.
+    private struct ComposerLayout: Layout {
+        let draftWidth: CGFloat
+        private let gap: CGFloat = 6
+
+        init(question: String, font: NSFont) {
+            // A hard line break always needs the full-width editor. Reserve space for the caret.
+            draftWidth = question.contains(where: \.isNewline) ? .infinity
+                : ceil((question as NSString).size(withAttributes: [.font: font]).width) + 2
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = proposal.width ?? 0
+            let frames = arrange(width: width.isFinite ? width : 0, subviews: subviews)
+            return frames.editor.union(frames.tools).size
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let frames = arrange(width: bounds.width, subviews: subviews)
+            for (view, frame) in zip(subviews, [frames.editor, frames.accessory, frames.service, frames.tools]) {
+                view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: .init(frame.size))
+            }
+        }
+
+        private func arrange(width: CGFloat, subviews: Subviews) -> (editor: CGRect, accessory: CGRect, service: CGRect, tools: CGRect) {
+            let tools = subviews[3].sizeThatFits(.unspecified)
+            let serviceEnd = width - tools.width - gap
+            let required = max(120, draftWidth)
+            let inlineBudget = serviceEnd - required - 2 * gap - 1
+            func serviceSize(_ budget: CGFloat) -> CGSize {
+                subviews[2].sizeThatFits(.init(width: max(0, budget), height: 28))
+            }
+            // Give up the service name before moving the controls below the draft.
+            let inlineService = serviceSize(inlineBudget)
+            let stacked = inlineService.width > inlineBudget
+            let service = stacked ? serviceSize(serviceEnd - 24 - gap) : inlineService
+            let serviceX = serviceEnd - service.width
+            let editorWidth = max(120, stacked ? width - 8 : serviceX - 2 * gap - 1)
+            let editor = subviews[0].sizeThatFits(.init(width: editorWidth, height: nil))
+            let toolsY = stacked ? editor.height + 2 : (editor.height - tools.height) / 2
+            let accessory = stacked
+                ? CGRect(x: 0, y: toolsY, width: 24, height: 28)
+                : CGRect(x: editorWidth + gap, y: (editor.height - 16) / 2, width: 1, height: 16)
+            return (CGRect(origin: .zero, size: editor), accessory,
+                    CGRect(x: serviceX, y: toolsY + (tools.height - service.height) / 2, width: service.width, height: service.height),
+                    CGRect(x: max(0, width - tools.width), y: toolsY, width: tools.width, height: tools.height))
+        }
+    }
+
     func composer(_ scroll: ScrollViewProxy) -> some View {
         let draft = preview
+        let inputFont = Typography.inputFont
+        let placeholder = assistant.phase == .sending ? studioText("先写下一问…") : questionPlaceholder
+        let inputShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
             if unreadBelow {
                 Button(assistant.failures.isEmpty ? studioText("查看新回复 ↓") : studioText("查看新动态 ↓")) {
@@ -55,7 +110,7 @@ extension DesktopAIAssistantPane {
                     if !assistant.related.isEmpty {
                         Label(studioText("关联资源") + " \(assistant.related.count)", systemImage: "link")
                     }
-                }.font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }.font(Typography.detail).foregroundStyle(.secondary).lineLimit(1)
             }
             if assistant.current.mode != .general && assistant.phase == .idle && (assistant.needsReview || assistant.historicalMode || assistant.isStale || (staleCapture != nil && assistant.snapshot?.capturedAt == staleCapture)) {
                 WorkloadFilterLayout {
@@ -77,7 +132,7 @@ extension DesktopAIAssistantPane {
                     } else {
                         Toggle(studioText("分析原快照一次"), isOn: $assistant.oneShot)
                     }
-                }.font(.caption)
+                }.font(Typography.detail)
             }
             if let delta = assistant.current.refreshSummary, assistant.phase == .idle, !assistant.isStale {
                 HStack(spacing: 6) {
@@ -97,50 +152,81 @@ extension DesktopAIAssistantPane {
                     Button { assistant.current.refreshSummary = nil } label: {
                         Label(studioText("关闭"), systemImage: "xmark").labelStyle(.iconOnly).frame(width: 22,height: 22)
                     }
-                }.font(.caption).foregroundStyle(palette.muted).buttonStyle(.borderless)
+                }.font(Typography.detail).foregroundStyle(palette.muted).buttonStyle(.borderless)
             }
             if let warning = composerWarning(draft) {
                 Button { assistant.page = .evidence } label: {
                     Label(warning, systemImage: "exclamationmark.triangle").lineLimit(2)
                         .multilineTextAlignment(.leading).foregroundStyle(palette.warning)
                 }
-                .font(.caption).buttonStyle(.plain).help(warning)
+                .font(Typography.detail).buttonStyle(.plain).help(warning)
                 .accessibilityIdentifier("aiRequestWarning")
             }
-            HStack(alignment: .bottom, spacing: 6) {
-                TextField(assistant.phase == .sending ? studioText("先写下一问…") : questionPlaceholder, text: $assistant.question, axis: .vertical)
+            ComposerLayout(question: assistant.question, font: inputFont) {
+                TextField(placeholder, text: $assistant.question,
+                          prompt: Text(verbatim: placeholder).foregroundStyle(palette.muted), axis: .vertical)
                     .lineLimit(1...(shortPane ? 2 : 5))
-                    .font(.body).textFieldStyle(.plain)
-                    .padding(.vertical, 3)
+                    .font(Font(inputFont)).lineSpacing(Typography.lineSpacing)
+                    .textFieldStyle(.plain)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, minHeight: 28)
                     .focused($questionFocused)
                     .accessibilityIdentifier("aiQuestion")
                     #if DESKTOP_GUI_REGRESSION
-                    .background(DesktopGUIRegression.probe(.aiComposer))
+                    .background(DesktopGUIRegression.probe(.aiComposer, message: String(assistant.question.utf8.count)))
                     #endif
-                if assistant.question.contains("\n") || assistant.question.count > 60 {
+                ViewThatFits(in: .horizontal) {
                     Button { expandedEditor = true } label: {
                         Label(studioText("展开输入框"), systemImage: "arrow.up.left.and.arrow.down.right")
-                            .labelStyle(.iconOnly).frame(width: 24, height: 24).contentShape(Rectangle())
+                            .labelStyle(.iconOnly).frame(width: 24, height: 28).contentShape(Rectangle())
                     }.buttonStyle(.plain).help(studioText("展开输入框")).accessibilityIdentifier("aiExpandDraft")
                     #if DESKTOP_GUI_REGRESSION
                     .background(DesktopGUIRegression.probe(.aiExpandDraft))
                     #endif
+                    Rectangle().fill(palette.border).frame(width: 1, height: 16)
                 }
-                if assistant.phase != .idle {
-                    Button(studioText("停止等待"), action: assistant.cancel)
-                } else if let configuration, configuration.isReady, !(assistant.offlineOnly && configuration.mode != .cli) {
-                    sendButton(configuration, draft: draft)
-                } else {
-                    Button(studioText("前往 AI 设置"), action: openSettings).buttonStyle(.borderedProminent)
-                }
+                serviceButton(draft?.configuration ?? configuration)
+                composerActions(draft)
             }
-            .padding(.leading, 9).padding(.trailing, 5).padding(.vertical, shortPane ? 4 : 6)
-            .background(palette.surface, in: .rect(cornerRadius: 8))
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(questionFocused ? palette.reference : palette.border) }
-            contextBar(draft)
+            .controlSize(.regular)
+            .font(Typography.control)
+            .padding(.leading, 13).padding(.trailing, 5).padding(.vertical, 5)
+            .background(scheme == .dark ? palette.well : palette.surface, in: inputShape)
+            .overlay { inputShape.strokeBorder(questionFocused ? palette.reference : palette.border) }
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.aiComposerRow))
+            #endif
         }
         .padding(.horizontal, 12).padding(.vertical, shortPane ? 4 : 8)
         .background(palette.background)
+    }
+
+    private func composerActions(_ draft: AIRequestPreview?) -> some View {
+        HStack(spacing: 6) {
+            contextControls(draft).frame(height: 28)
+            if assistant.phase != .idle {
+                Button(action: assistant.cancel) {
+                    Label(studioText("停止等待"), systemImage: "stop.fill").font(.system(size: 11))
+                }
+                .buttonStyle(ComposerActionStyle(palette: palette))
+                .help(studioText("停止等待"))
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiStop))
+                #endif
+            } else if let configuration, configuration.isReady, !(assistant.offlineOnly && configuration.mode != .cli) {
+                sendButton(configuration, draft: draft)
+            } else {
+                Button(action: openSettings) {
+                    ViewThatFits(in: .horizontal) {
+                        Text(studioText("前往 AI 设置")).fixedSize()
+                        Label(studioText("前往 AI 设置"), systemImage: "gearshape").labelStyle(.iconOnly)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .help(studioText("前往 AI 设置"))
+                .layoutPriority(1)
+            }
+        }
     }
 
     private func toggleContextPanel() {
@@ -149,49 +235,43 @@ extension DesktopAIAssistantPane {
         else { rightPanel.toggle() }
     }
 
-    private func contextBar(_ draft: AIRequestPreview?) -> some View {
+    private func contextControls(_ draft: AIRequestPreview?) -> some View {
         let count = draft?.input.evidence.count ?? assistant.evidence.count
         let pairs = draft?.plan.full.count ?? 0
         let summaries = draft?.plan.summarized.count ?? 0
         let revision = assistant.current.mode == .general ? "" : studioText("快照") + " V\(assistant.current.revision) · "
         let info = revision + "\(pairs) " + studioText("轮原文") + " · \(summaries) " + studioText("条摘要")
-        return HStack(spacing: 8) {
-            Button { assistant.page = .evidence } label: {
-                if let provider = draft?.configuration ?? configuration {
-                    HStack(spacing: 4) { destination(provider) }
-                } else {
-                    Label(studioText("尚未配置模型"), systemImage: "gearshape")
-                }
-            }
-            .foregroundStyle(palette.ink)
-            .help(studioText("证据与隐私") + " · " + (configuration?.selectionLabel ?? ""))
-            .accessibilityIdentifier("aiOpenEvidence")
-            #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiOpenEvidence))
-            #endif
-            Spacer(minLength: 0)
+        let history = assistant.includeHistory ? studioText("历史 \(pairs + summaries) 轮") : studioText("不附带历史")
+        let total = pairs + summaries
+        return HStack(spacing: 6) {
             if assistant.current.mode != .general {
                 Button { showingAttachments.toggle() } label: {
-                    Label(studioText("\(count) 项证据"), systemImage: "paperclip")
+                    contextIcon(Image(systemName: "paperclip"), count: "\(count)")
                 }
+                .accessibilityLabel(studioText("\(count) 项证据"))
+                .help(studioText("\(count) 项证据"))
                 .disabled(assistant.snapshot == nil)
                 .popover(isPresented: $showingAttachments, arrowEdge: .top) { attachments }
                 .accessibilityIdentifier("aiAttachments")
                 .fixedSize()
             }
             if draft?.input.logCapturedAt != nil || (draft == nil && assistant.log != nil && !assistant.excluded.contains(.log)) {
-                Label(studioText("日志") + " ×1", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(palette.warning).fixedSize()
+                Label {
+                    Text(studioText("日志") + " ×1").font(Typography.chatDetail)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .foregroundStyle(palette.warning).fixedSize()
             }
             Button(action: toggleContextPanel) {
-                Label(assistant.includeHistory ? studioText("历史 \(pairs + summaries) 轮") : studioText("不附带历史"), systemImage: assistant.locked ? "lock" : "brain")
-                    .frame(minHeight: 20)
+                contextIcon(assistant.locked ? Image(systemName: "lock") : Image("AIMemory"),
+                            count: assistant.includeHistory ? (total > 0 ? String(total) : nil) : "–")
             }
             .fixedSize()
             .accessibilityLabel(studioText("本轮上下文"))
-            .accessibilityValue(info)
+            .accessibilityValue(assistant.includeHistory ? info : history)
             .accessibilityIdentifier("aiMemory")
-            .help(studioText("本轮上下文") + " · " + info)
+            .help(studioText("本轮上下文") + " · " + history + " · " + info)
             #if DESKTOP_GUI_REGRESSION
             .background(DesktopGUIRegression.probe(.aiMemory, message: String(columns), action: toggleContextPanel))
             #endif
@@ -199,8 +279,18 @@ extension DesktopAIAssistantPane {
                 previewButton(configuration, preview: draft, compact: true)
             }
         }
-        .buttonStyle(.borderless).font(.caption).lineLimit(1)
+        .buttonStyle(.borderless).font(Typography.detail).lineLimit(1)
         .foregroundStyle(palette.reference)
+        .fixedSize()
+    }
+
+    private func contextIcon(_ icon: Image, count: String?) -> some View {
+        HStack(spacing: 3) {
+            icon
+            if let count { Text(count).font(Typography.chatDetail).monospacedDigit() }
+        }
+        .frame(minWidth: 24, minHeight: 24)
+        .contentShape(Rectangle())
     }
 
     private var questionPlaceholder: String {
@@ -230,6 +320,21 @@ extension DesktopAIAssistantPane {
         return nil
     }
 
+    private struct ComposerActionStyle: ButtonStyle {
+        let palette: WorkbenchPalette
+        @Environment(\.isEnabled) private var enabled
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .labelStyle(.iconOnly)
+                .frame(width: 28, height: 28)
+                .foregroundStyle(palette.filledText)
+                .background(palette.ink, in: Circle())
+                .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.36)
+                .contentShape(Circle())
+        }
+    }
+
     func sendButton(_ configuration: AIProviderConfiguration, draft: AIRequestPreview?) -> some View {
         let historical = assistant.historicalMode
         let title = historical ? studioText("分析原快照")
@@ -243,14 +348,16 @@ extension DesktopAIAssistantPane {
                 assistant.sendConfirmed(configuration: configuration, historical: historical, preview: draft)
             }
         } label: {
-            AIProviderLabel(title: title, brand: configuration.brand, fallback: "arrow.up")
-                .lineLimit(1).fixedSize()
+            Label(title, systemImage: "arrow.up").font(.system(size: 15, weight: .semibold))
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(ComposerActionStyle(palette: palette))
         .help(historical ? title : title + " · ⌘↩")
         .keyboardShortcut(historical ? nil : KeyboardShortcut(.return, modifiers: .command))
         .disabled(draft?.canSend != true || assistant.questionTooLong || ((assistant.needsReview || assistant.isStale) && !historical))
         .accessibilityIdentifier("aiSend")
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiSend, message: title))
+        #endif
     }
 
     func previewButton(_ configuration: AIProviderConfiguration, preview: AIRequestPreview, compact: Bool = false) -> some View {
@@ -259,10 +366,14 @@ extension DesktopAIAssistantPane {
             showingAttachments = false
             request = .init(configuration: configuration, preview: preview, historical: assistant.historicalMode, confirmation: false)
         } label: {
-            Label(compact ? studioText("预览") : studioText("预览完整请求"), systemImage: "eye")
-                .lineLimit(1).monospacedDigit()
-                .foregroundStyle(preview.fits ? palette.reference : palette.critical)
+            if compact {
+                Image(systemName: "eye").frame(width: 24, height: 24)
+            } else {
+                Label(studioText("预览完整请求"), systemImage: "eye")
+                    .lineLimit(1).monospacedDigit()
+            }
         }
+        .foregroundStyle(preview.fits ? palette.reference : palette.critical)
         .buttonStyle(.borderless)
         .fixedSize()
         .help(studioText("预览完整请求") + " · " + budget)
@@ -345,41 +456,167 @@ extension DesktopAIAssistantPane {
         }
     }
 
-    @ViewBuilder func destination(_ configuration: AIProviderConfiguration?) -> some View {
-        if usesHTTP(configuration) {
-            Label("HTTP", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                .help(AICodexIssue.httpNotice).fixedSize()
+    private func connectAgent(_ installation: AIAgentCLIInstallation, previous: AIAgentCLIConfiguration? = nil) {
+        guard assistant.canConnectAgent else { return }
+        agentConnection = AIQuickConnection(installation: installation, sessionID: assistant.current.id, previous: previous)
+    }
+
+    @ViewBuilder private func serviceMenu() -> some View {
+        let choices = assistant.providerChoices
+        let discovered = assistant.newAgents
+        let selected = assistant.current
+        let active = configuration
+        let baseline = assistant.defaultProvider
+        ForEach(AIConnectionMode.allCases) { mode in
+            let group = choices.filter { $0.mode == mode }
+            if !group.isEmpty || (mode == .agentCLI && !discovered.isEmpty) {
+                Section(mode.title + " · " + studioText("仅当前会话")) {
+                    ForEach(group.indices, id: \.self) { index in
+                        let choice = group[index]
+                        let suffix = assistant.changedAgents.contains(choice) ? " · " + studioText("重新验证…")
+                            : choice == baseline ? "  (" + studioText("默认") + ")" : ""
+                        Toggle(isOn: Binding(get: { active == choice }, set: { _ in
+                            guard assistant.current === selected else { return }
+                            if case .agentCLI(let cli) = choice, (try? cli.validate()) == nil {
+                                let samePath = AIAgentCLIInstallation(tool: cli.tool, path: cli.path)
+                                let fallback = assistant.discoveredAgents?.first { $0.tool == cli.tool }
+                                if let item = samePath?.canConnect == true ? samePath : fallback {
+                                    connectAgent(item, previous: cli)
+                                } else { openSettings() }
+                                return
+                            }
+                            assistant.switchProvider(to: choice)
+                            questionFocused = true
+                        })) { Text(verbatim: choice.menuTitle + suffix) }
+                        .disabled(!assistant.canSelectProvider(choice))
+                    }
+                    if mode == .agentCLI {
+                        ForEach(discovered) { installation in
+                            let state = loginRequired.contains(installation.tool) ? studioText("需要登录…") : studioText("首次连接…")
+                            Button(installation.tool.title + " · " + state) {
+                                guard assistant.current === selected else { return }
+                                connectAgent(installation)
+                            }
+                            .disabled(!assistant.canConnectAgent)
+                        }
+                    }
+                }
+            }
         }
-        switch configuration {
+        if selected.providerOverride != nil {
+            Divider()
+            Button(studioText("跟随默认设置")) { assistant.switchProvider(to: nil) }
+                .disabled(!assistant.canFollowDefault)
+            if let active, assistant.canSelectProvider(active), active != baseline {
+                Menu(studioText("更改默认服务")) {
+                    if let connection = workspace.connection {
+                        Button(studioText("设为本集群默认")) {
+                            guard assistant.current === selected, configuration == active, workspace.connection == connection else { return }
+                            if workbench.preferences.aiChoices.contains(active) {
+                                selectionFailed = !workbench.selectAIProvider(active.selectionID, for: connection)
+                            } else {
+                                selectionFailed = !workbench.applyAIProvider(active, to: connection)
+                            }
+                            if selectionFailed { assistant.page = .evidence }
+                            else { assistant.switchProvider(to: nil) }
+                        }
+                    }
+                    Button(studioText("设为全局默认")) {
+                        guard assistant.current === selected, configuration == active else { return }
+                        selectionFailed = !workbench.saveAIProvider(active, retainAPI: true)
+                        if selectionFailed { assistant.page = .evidence }
+                        else if assistant.defaultProvider == active { assistant.switchProvider(to: nil) }
+                    }.disabled(workbench.preferences.aiProvider == active)
+                }
+            }
+        }
+        Divider()
+        Button { assistant.scanAgents(refresh: true) } label: {
+            Label(studioText(assistant.scanningAgents ? "正在检测 CLI…" : "重新检测本机 CLI"), systemImage: "arrow.clockwise")
+        }
+        .disabled(assistant.scanningAgents)
+        Button { assistant.page = .evidence } label: {
+            Label(studioText("证据与隐私"), systemImage: "lock.shield")
+        }
+        Button(action: openSettings) {
+            Label(studioText(choices.isEmpty ? "添加 AI 服务…" : "管理 AI 服务…"), systemImage: "gearshape")
+        }
+    }
+
+    private func serviceButton(_ provider: AIProviderConfiguration?) -> some View {
+        let title = provider?.shortTitle ?? (assistant.current.providerOverride == nil
+            ? studioText("尚未配置模型") : studioText("原配置已不可用"))
+        let details: String
+        let fallback: String
+        switch provider {
         case .api(let api):
-            let address = api.origin.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init) ?? api.origin
-            AIProviderLabel(title: studioText("联网") + " · " + address,
-                            brand: configuration?.brand, fallback: "network")
-                .lineLimit(1).truncationMode(.middle)
-                .help(configuration?.selectionLabel ?? api.model).accessibilityIdentifier("aiDestination")
-        case .cli(let cli):
-            Label(studioText("离线 CLI"), systemImage: "terminal")
-                .help(cli.executable.path).accessibilityIdentifier("aiDestination")
+            details = studioText("联网") + " · " + api.origin + " · " + api.model
+            fallback = "network"
         case .agentCLI(let cli):
-            AIProviderLabel(title: cli.options.service == nil ? studioText("通过 \(cli.tool.title) 联网") :
-                                AIProviderConfiguration.agentCLI(cli).selectionLabel, brand: cli.tool.brand)
-                .help(configuration?.selectionLabel ?? cli.tool.title).accessibilityIdentifier("aiDestination")
-        case nil: EmptyView()
+            details = [studioText("通过 \(cli.tool.title) 联网"), cli.options.service?.origin, cli.options.model]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            fallback = "network"
+        case .cli(let cli):
+            details = [title, cli.executable.path, cli.modelFile?.lastPathComponent].compactMap { $0 }.joined(separator: " · ")
+            fallback = "terminal"
+        case nil:
+            details = title
+            fallback = "gearshape"
         }
+        let insecure = usesHTTP(provider)
+        let help = studioText("切换 AI 服务") + " · " + studioText("仅当前会话") + "\n" + details
+            + (insecure ? "\n" + AICodexIssue.httpNotice : "")
+        return Menu { serviceMenu() } label: {
+            HStack(spacing: 4) {
+                if insecure {
+                    Label("HTTP", systemImage: "exclamationmark.triangle").foregroundStyle(palette.warning).fixedSize()
+                }
+                ViewThatFits(in: .horizontal) {
+                    Label {
+                        Text(title).font(Typography.chatDetail)
+                    } icon: {
+                        AIProviderMark(brand: provider?.brand, fallback: fallback)
+                    }
+                    .fixedSize()
+                    AIProviderMark(brand: provider?.brand, fallback: fallback).frame(width: 24, height: 24)
+                }
+                .accessibilityIdentifier("aiDestination")
+                Image(systemName: "chevron.down").imageScale(.small).fixedSize()
+            }
+            .frame(minHeight: 24).contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .font(Typography.detail).foregroundStyle(palette.muted)
+        .disabled(assistant.phase != .idle)
+        .help(help).accessibilityLabel(details).accessibilityHint(studioText("切换 AI 服务"))
+        .accessibilityIdentifier("aiServiceMenu")
+        .onAppear { assistant.scanAgents() }
+        .sheet(item: $agentConnection) { target in
+            AIQuickConnectionSheet(target: target, assistant: assistant, workbench: workbench,
+                                   loginRequired: $loginRequired, openSettings: openSettings)
+        }
+        .onChange(of: assistant.canConnectAgent) {
+            if !assistant.canConnectAgent { agentConnection = nil }
+        }
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiServiceMenu, message: title))
+        .background(DesktopGUIRegression.probe(.aiDiscoveredAgent, message: assistant.newAgents.map(\.tool.rawValue).joined(separator: ",")) {
+            if let claude = assistant.newAgents.first(where: { $0.tool == .claude }) { connectAgent(claude) }
+        })
+        #endif
     }
 
     @ViewBuilder func destinationDetails(_ configuration: AIProviderConfiguration) -> some View {
         switch configuration {
         case .api(let api):
-            AIProviderLabel(title: studioText("发送至 \(api.endpoint.absoluteString) · \(api.model)"),
-                            brand: configuration.brand, fallback: "network").textSelection(.enabled)
+            Label(studioText("发送至 \(api.endpoint.absoluteString) · \(api.model)"), systemImage: "network").textSelection(.enabled)
         case .cli(let cli):
             Text(studioText("交给本地 CLI \(cli.executable.path)")).textSelection(.enabled)
             if let model = cli.modelFile {
                 Text(studioText("本地模型 \(model.lastPathComponent)")).help(model.path)
             }
         case .agentCLI(let cli):
-            AIProviderLabel(title: studioText("通过 \(cli.tool.title) 发送给模型服务"), brand: cli.tool.brand)
+            Label(studioText("通过 \(cli.tool.title) 发送给模型服务"), systemImage: "network")
             if let service = cli.options.service {
                 Text(verbatim: service.address + " · " + cli.options.model).textSelection(.enabled)
             }
@@ -438,5 +675,128 @@ extension DesktopAIAssistantPane {
                 .accessibilityIdentifier("aiPreviewEvidence.\(kind.rawValue)")
             }
         }
+    }
+}
+
+struct AIQuickConnection: Identifiable {
+    let id = UUID()
+    let installation: AIAgentCLIInstallation
+    let sessionID: UUID
+    let previous: AIAgentCLIConfiguration?
+
+    var destination: String {
+        if let service = previous?.options.service { return service.origin }
+        return installation.tool == .codex ? studioText("OpenAI 官方服务") : "Anthropic"
+    }
+}
+
+struct AIQuickConnectionSheet: View {
+    let target: AIQuickConnection
+    @ObservedObject var assistant: DesktopAIAssistant
+    let workbench: WorkbenchModel
+    @Binding var loginRequired: Set<AIAgentCLI>
+    let openSettings: () -> Void
+    @StateObject private var test = AIConnectionTest()
+    @AppStorage("aiVerifiedConnections.v1") private var verificationData = Data()
+    @State private var remember = true
+    @Environment(\.dismiss) private var dismiss
+
+    private var tool: AIAgentCLI { target.installation.tool }
+    private var canStart: Bool {
+        assistant.current.id == target.sessionID && assistant.canConnectAgent && !test.busy
+    }
+    private var actionTitle: String {
+        switch test.state {
+        case .failed(.save, _): studioText("重试保存")
+        case .failed: studioText("重试")
+        default: studioText("连接并切换")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(studioText("连接 \(tool.title)"), systemImage: "terminal").font(.headline)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: target.destination).fontWeight(.medium)
+                Text(verbatim: target.installation.executable.path)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .help(target.installation.executable.path)
+            }
+            Text(studioText("将使用模拟数据验证连接，可能消耗额度。不会发送当前草稿、历史消息或集群数据。"))
+                .fixedSize(horizontal: false, vertical: true)
+            if target.previous?.options.service?.address.hasPrefix("http://") == true {
+                StudioHTTPWarning()
+            }
+            if tool == .codex && target.previous?.options.service == nil {
+                Text(studioText("将使用 Codex 官方登录。如需自定义服务，请前往 AI 设置。"))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if target.previous == nil {
+                Toggle(studioText("记住此服务"), isOn: $remember).toggleStyle(.checkbox).disabled(test.busy)
+                Text(studioText("验证通过后仅切换当前会话，不更改默认服务。"))
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                Text(studioText("CLI 安装已变化，重新验证后仅用于当前会话。"))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            switch test.state {
+            case .running(let stage):
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(stage.title)
+                }
+            case .failed(let stage, let error):
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(stage.failureTitle, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text(error.localizedDescription).font(.callout).textSelection(.enabled)
+                }.fixedSize(horizontal: false, vertical: true)
+            default: EmptyView()
+            }
+            HStack {
+                Button(studioText("前往 AI 设置")) { dismiss(); openSettings() }
+                    .buttonStyle(.link).disabled(test.busy)
+                Spacer()
+                Button(studioText("取消")) { test.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
+                Button(actionTitle, action: start)
+                    .keyboardShortcut(.defaultAction).disabled(!canStart)
+                    .accessibilityIdentifier("aiConnectAgent")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.aiConnectAgent, message: tool.rawValue, action: start))
+                    #endif
+            }
+        }
+        .padding(20).frame(width: 430)
+        .interactiveDismissDisabled(test.busy)
+        .onDisappear { test.cancel() }
+        .onChange(of: test.state) {
+            switch test.state {
+            case .enabled:
+                if remember, target.previous == nil, let identity = test.verifiedIdentity {
+                    verificationData = identity.record(in: verificationData, at: test.finishedAt ?? Date())
+                }
+                loginRequired.remove(tool)
+                dismiss()
+            case .failed(.login, _), .failed(_, .codex(.missing)), .failed(_, .codex(.rejected)):
+                loginRequired.insert(tool)
+            default: break
+            }
+        }
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.agentStatusProbe(test.state))
+        #endif
+    }
+
+    private func start() {
+        guard canStart else { return }
+        let persist = remember && target.previous == nil
+        let save: (AIAgentCLIConfiguration) -> Bool = { config in
+            assistant.useVerifiedAgent(config, sessionID: target.sessionID, remember: persist, workbench: workbench)
+        }
+        #if DESKTOP_GUI_REGRESSION
+        guard let fixture = DesktopGUIRegression.agentFixture, fixture.configuration.path == target.installation.path else { return }
+        test.run(fixture, save: save)
+        #else
+        test.start(target.installation, options: target.previous?.options ?? .init(), save: save)
+        #endif
     }
 }

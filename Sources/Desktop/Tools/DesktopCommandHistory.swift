@@ -36,7 +36,7 @@ struct DesktopCommandHistory: View {
 
     private var guide: DesktopInspectorGuidance {
         .init(title: studioText("选择命令记录"), icon: "clock.arrow.circlepath",
-              what: studioText("命令记录汇总工作台执行的操作和后台读取。"),
+              what: studioText("命令历史汇总工作台执行的操作和后台读取。"),
               can: studioText("按条件查找记录，查看执行目标、耗时、状态和诊断。"),
               start: studioText("选择一条记录查看执行详情。"))
     }
@@ -114,7 +114,7 @@ struct DesktopCommandHistory: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(studioText("命令执行记录")).font(.title2.weight(.semibold))
+            Text(studioText("命令历史")).font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
             Picker(studioText("时间范围"), selection: $range) {

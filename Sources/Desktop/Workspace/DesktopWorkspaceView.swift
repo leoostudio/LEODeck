@@ -442,10 +442,10 @@ struct DesktopWorkspaceView: View {
     }
 
     private var clusterSetupTitle: String {
-        if workspace.showingPulse { return studioText("集群概览") }
+        if workspace.showingPulse { return studioText("概览") }
         switch workspace.auxiliaryPage {
         case .helm: return "Helm"
-        case .snapshots: return studioText("资源快照")
+        case .snapshots: return DesktopSnapshotHistory.title
         case .customResources: return studioText("自定义资源")
         case nil: return workspace.resourceTitle
         }

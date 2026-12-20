@@ -412,12 +412,17 @@ struct DesktopSessionStatusMark: View {
     let title: String
     let tint: Color
     var symbol: String?
+    var icon: ImageResource?
     var count: Int?
     var compact = false
 
     var body: some View {
         HStack(spacing: 3) {
-            if let symbol { Image(systemName: symbol) }
+            if let icon {
+                Image(icon).resizable().frame(width: compact ? 12 : 16, height: compact ? 12 : 16)
+            } else if let symbol {
+                Image(systemName: symbol)
+            }
             if let count { Text(count, format: .number).monospacedDigit() }
         }
         .font(.system(size: compact ? 10 : 13, weight: .semibold))

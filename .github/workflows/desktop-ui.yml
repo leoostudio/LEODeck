@@ -22,3 +22,7 @@ jobs:
           }
       - name: Run Simplified Chinese and English desktop checks
         run: ./scripts/test-desktop-ui.command
+      - name: Check sidebar, console and AI composer layouts in both languages
+        env:
+          LEODECK_TEST_AI_LAYOUT_ONLY: '1'
+        run: ./scripts/test-desktop-ui.command

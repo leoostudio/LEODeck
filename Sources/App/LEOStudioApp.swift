@@ -390,7 +390,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 showQuickCommands(context: context, namespace: namespace)
             } else if let window = desktopWindows.first(where: { $0.workspace === workspace })?.window {
                 let alert = NSAlert()
-                alert.messageText = studioText("为快操作选择命名空间")
+                alert.messageText = studioText("为快捷操作选择命名空间")
                 let choices = NSComboBox(frame: NSRect(x: 0, y: 0, width: 270, height: 25))
                 choices.addItems(withObjectValues: workspace.namespaceChoices)
                 choices.completes = true
@@ -425,7 +425,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func showQuickCommands(context: KubernetesContext, namespace: String) {
         guard model.selectDesktopScope(context: context, namespace: namespace) else {
             let alert = NSAlert()
-            alert.messageText = studioText("无法同步快操作环境")
+            alert.messageText = studioText("无法同步快捷操作环境")
             alert.informativeText = model.storageIssue ?? studioText("请检查设置存储。")
             if let window = activeDesktop?.window { alert.beginSheetModal(for: window) }
             return
@@ -680,7 +680,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         viewMenu.addItem(menuItem(studioText("查找资源…"), #selector(desktopFindResources), "k"))
         viewMenu.addItem(menuItem(studioText("刷新资源"), #selector(desktopRefresh), "r"))
         viewMenu.addItem(.separator())
-        viewMenu.addItem(menuItem(studioText("切换侧边栏"), #selector(desktopSidebar), ""))
+        viewMenu.addItem(menuItem(studioText("切换侧栏"), #selector(desktopSidebar), ""))
         viewMenu.addItem(menuItem(studioText("切换资源视图"), #selector(desktopInspector), ""))
         if betaPreferences.enabled.contains(.aiAssistant) {
             let assistant = menuItem(studioText("切换 AI 助手"), #selector(desktopAssistant),

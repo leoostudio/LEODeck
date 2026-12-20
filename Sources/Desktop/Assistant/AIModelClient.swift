@@ -91,6 +91,27 @@ enum AIProviderConfiguration: Codable, Equatable, Sendable {
         }
     }
 
+    var shortTitle: String {
+        switch self {
+        case .api(let api): providerName ?? api.endpoint.host ?? api.origin
+        case .agentCLI(let cli): cli.tool.title
+        case .cli: mode.title
+        }
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .api(let api):
+            return [providerName ?? api.origin, api.model].joined(separator: " · ")
+        case .agentCLI(let agent):
+            return [agent.tool.title, agent.options.service?.origin, agent.options.model]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        case .cli(let cli):
+            return [cli.executable.lastPathComponent, cli.modelFile?.lastPathComponent]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
     var isReady: Bool {
         switch self {
         case .api(let configuration): configuration.credentialID != nil && (try? configuration.validate()) != nil

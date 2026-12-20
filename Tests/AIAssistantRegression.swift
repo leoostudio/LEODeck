@@ -294,6 +294,38 @@ enum AIAssistantRegression {
         let stored = try environment.load()
         MaintenanceSmoke.check(stored.aiProvider == .agentCLI(configurations[0]) && stored.aiModel == api,
                                "CLI activation preserves the saved API configuration")
+        let suite = "test.discoveredAgents." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Missing fixture defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let assistant = DesktopAIAssistant(isEnabled: true, defaults: defaults)
+        assistant.savedProviders = { workbench.preferences.aiChoices }
+        assistant.providerForScope = { _ in workbench.preferences.aiProvider }
+        let chat = AIPodScope.chat(.general, connection: DesktopWorkspace.standaloneAI, namespace: .named("default"))
+        _ = assistant.create(chat)
+        let first = assistant.current
+        let claudeConfig = configurations[1]
+        MaintenanceSmoke.check(assistant.useVerifiedAgent(claudeConfig, sessionID: first.id, remember: false, workbench: workbench)
+                               && assistant.provider(for: first) == .agentCLI(claudeConfig)
+                               && !workbench.preferences.aiChoices.contains(.agentCLI(claudeConfig)), "temporary CLI is session-only")
+        assistant.newConversation()
+        MaintenanceSmoke.check(!assistant.providerChoices.contains(.agentCLI(claudeConfig)) &&
+                               !assistant.useVerifiedAgent(claudeConfig, sessionID: first.id, remember: true, workbench: workbench),
+                               "a late verification cannot change a different chat")
+        assistant.offlineOnly = true
+        MaintenanceSmoke.check(!assistant.useVerifiedAgent(claudeConfig, sessionID: assistant.current.id, remember: true, workbench: workbench),
+                               "offline-only policy cannot activate discovered agents")
+        assistant.offlineOnly = false
+        MaintenanceSmoke.check(assistant.useVerifiedAgent(claudeConfig, sessionID: assistant.current.id, remember: true, workbench: workbench),
+                               "verified Claude can be remembered")
+        let remembered = try environment.load()
+        MaintenanceSmoke.check(remembered.aiProvider == stored.aiProvider && remembered.aiChoices.contains(.agentCLI(claudeConfig)),
+                               "remembering a CLI never replaces the active CLI")
+        print("PASS temporary and remembered CLI services, late verification, offline policy and default isolation")
+        MaintenanceSmoke.check(workbench.saveAIProvider(.agentCLI(configurations[1])) &&
+                               workbench.preferences.aiChoices.contains(.agentCLI(configurations[0])) &&
+                               workbench.saveAIProvider(.agentCLI(configurations[0])) &&
+                               workbench.preferences.aiChoices.filter { $0.mode == .agentCLI }.count == 2,
+                               "retain tested Codex and Claude providers without duplicates")
 
         let probe = Command(executable: "/usr/bin/sandbox-exec",
                             arguments: ["-p", "(version 3) (allow default)", "/usr/bin/true"], environment: [:])

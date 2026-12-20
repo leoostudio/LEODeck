@@ -132,7 +132,7 @@ extension DesktopInspector {
     }
 
     private var configurationNamespaceLabel: some View {
-        DesktopScopeLabel(title: row.namespace, appearance: configurationAppearance.namespace, defaultIcon: .grid)
+        DesktopScopeLabel(title: row.namespace, appearance: configurationAppearance.namespace, defaultIcon: .folder)
             .lineLimit(1).truncationMode(.middle).help(row.namespace)
     }
 

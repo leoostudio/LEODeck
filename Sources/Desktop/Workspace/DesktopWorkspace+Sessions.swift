@@ -3,6 +3,7 @@ import SwiftUI
 
 extension DesktopWorkspace {
     func showSessions(_ tab: DesktopSessionTab) {
+        closeCommandHistory()
         sessionTab = tab
         panes.sessionsVisible = true
     }
@@ -56,7 +57,6 @@ extension DesktopWorkspace {
     @discardableResult
     func showSessionIssue(_ target: DesktopSessionIssueTarget) -> Bool {
         guard !closed, sessionIssues.contains(where: { $0.target == target }) else { return false }
-        closeCommandHistory()
         switch target {
         case .log(let id, _): activeLog = id
         case .container(let id): activeContainerSession = id
@@ -157,7 +157,7 @@ extension DesktopWorkspace {
         closeCommandHistory()
         if !panes.showingAssistant {
             panes.sessionPaneExpanded = false
-            sessionTab = .logs
+            if !logs.isEmpty { sessionTab = .logs }
             panes.showingAssistant = true
         }
         selectAssistantTab()
@@ -200,7 +200,6 @@ extension DesktopWorkspace {
             $0.id == log.sessionID && $0.connection == scope.connection && $0.target == scope.pod
                 && $0.isInScope && $0.container == log.container && $0.previous == log.previous
         }), let anchor = log.anchor, session.reveal(anchor) else { return false }
-        closeCommandHistory()
         panes.sessionPaneExpanded = false
         activeLog = session.id
         showSessions(.logs)
@@ -208,9 +207,10 @@ extension DesktopWorkspace {
     }
 
     func toggleSessions() {
-        if panes.sessionsVisible || (isAssistantOpen && !showsAssistantSidebar) {
+        if isConsoleVisible {
             hideSessions()
         } else {
+            closeCommandHistory()
             panes.sessionsVisible = true
         }
     }
@@ -543,6 +543,7 @@ extension DesktopWorkspace {
         session.stop()
         logs.removeAll { $0.id == session.id }
         if activeLog == session.id { activeLog = logs.last?.id }
+        if logs.isEmpty && sessionTab == .logs { selectAssistantTab() }
     }
 
     func updateLogScopes() {

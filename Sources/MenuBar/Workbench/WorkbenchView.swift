@@ -256,7 +256,7 @@ struct WorkbenchView: View {
         let appearance = model.activeContext.map {
             model.preferences.namespaceAppearance(for: current?.name, in: model.contextScope(for: $0))
         }
-        return scopeControl("Namespace", value: value, appearance: appearance ?? .init(), defaultIcon: .grid,
+        return scopeControl("Namespace", value: value, appearance: appearance ?? .init(), defaultIcon: .folder,
                             id: "quickNamespace", help: current?.help) {
             let menu = model.makeMenuBarNamespaceMenu { name in
                 guard name != model.activeNamespace else { return }
@@ -515,7 +515,7 @@ struct WorkbenchView: View {
     }
 
     private func resourceTile(_ kind: DesktopResourceKind) -> some View {
-        commandTile(kind.clusterTitle, icon: kind.symbol, indicator: "arrow.up.right") { openResourceKind(kind) }
+        commandTile(kind.navigationTitle, icon: kind.symbol, indicator: "arrow.up.right") { openResourceKind(kind) }
             .disabled(model.kubernetesLookupScope == nil)
             .accessibilityIdentifier("quickResource-" + kind.rawValue)
     }
@@ -628,7 +628,7 @@ struct WorkbenchView: View {
 
     private var matchesNamespaces: Bool {
         clusterRoutesAvailable && MenuBarCommandSearch.matches(commandSearch,
-            in: ["Namespace", "namespaces", "ns", DesktopResourceKind.namespaces.clusterTitle])
+            in: DesktopResourceKind.namespaces.navigationAliases)
     }
 
     private func searchTerms(_ action: QuickAction) -> [String] {
@@ -645,7 +645,7 @@ struct WorkbenchView: View {
             default: []
             }
             let kind = MenuBarResourceRoute(query)?.kind
-            return terms + [query.rawValue, kind?.title ?? "", kind?.clusterTitle ?? ""] + (kind?.aliases ?? []) + aliases
+            return terms + [query.rawValue, kind?.title ?? "", kind?.navigationTitle ?? ""] + (kind?.navigationAliases ?? []) + aliases
         case .preset(let preset):
             let aliases: [String] = switch preset {
             case .forward: ["port-forward", "forward", "转发"]
@@ -659,7 +659,7 @@ struct WorkbenchView: View {
             return terms + [model.preferences.favorites.first(where: { $0.id == id })?.command ?? ""]
         case .configuration:
             return terms + ["configmaps", "secrets", "配置"]
-        case .sessions: return terms
+        case .sessions: return terms + ["日志与会话", "Logs & Sessions", "控制台", "Console"]
         }
     }
 
@@ -837,15 +837,15 @@ struct WorkbenchView: View {
                 let count = maintenance.forwards.count { session in
                     session.state.isActive && scope.map { session.target.connection == $0.connection && session.target.resource.namespace == $0.namespace } == true
                 }
-                let title = count == 0 ? studioText("会话") : studioText("会话") + " " + count.formatted()
-                Button(title, systemImage: "rectangle.bottomthird.inset", action: openSessions)
+                let title = count == 0 ? studioText("控制台") : studioText("控制台") + " " + count.formatted()
+                Button(title, systemImage: QuickAction.sessions.decoration.icon, action: openSessions)
                     .buttonStyle(.borderless).accessibilityIdentifier("quickOpenSessions")
             }
             Menu {
                 Button(studioText("设置…"), action: openSettings)
                 Button(studioText("监控与通知"), action: openMonitoringSettings)
                 Divider()
-                if let openCommandHistory { Button(studioText("命令记录"), action: openCommandHistory) }
+                if let openCommandHistory { Button(studioText("命令历史"), action: openCommandHistory) }
                 if let editQuickActions { Button(studioText("编辑完整布局…"), action: editQuickActions) }
                 Button(studioText("状态栏显示字段…"), action: openMenuBarSettings)
                 Divider()
@@ -860,10 +860,7 @@ struct WorkbenchView: View {
     }
 
     private var namespaceValid: Bool {
-        let value = namespace.trimmed
-        return value.count <= 63 && value.range(
-            of: "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", options: .regularExpression
-        ) != nil
+        KubernetesResourceKind.validNamespace(namespace.trimmed)
     }
 
     private func applyNamespace() {
@@ -965,11 +962,15 @@ struct WorkbenchView: View {
 extension WorkbenchModel {
     func makeMenuBarNamespaceMenu(onSelection: ((String?) -> Void)? = nil) -> NSMenu {
         let menu = NSMenu()
-        let select = onSelection ?? { self.selectNamespace($0) }
         menu.autoenablesItems = false
         guard let context = activeContext, let current = menuBarNamespacePresentation else { return menu }
         menu.addNamespaceHeader(current)
         let scope = contextScope(for: context)
+        func select(_ name: String?) {
+            guard activeContext.map(contextScope(for:)) == scope else { return }
+            if let onSelection { onSelection(name) }
+            else { selectNamespace(name) }
+        }
         let aliases = namespaceDisplayNames(in: scope)
         let defaultName = menuBarDefaultNamespace
         let target = defaultName.flatMap { name in
@@ -978,16 +979,15 @@ extension WorkbenchModel {
         let reset = NativeMenuActionItem(NamespacePresentation.resetTitle(target: target)) {
             select(nil)
         }
-        reset.setScopeAppearance(preferences.namespaceAppearance(for: defaultName, in: scope), defaultIcon: .grid)
+        reset.setScopeAppearance(preferences.namespaceAppearance(for: defaultName, in: scope), defaultIcon: .folder)
         menu.addItem(reset)
         menu.addItem(.separator())
-        let choices = Set(namespaceChoices).union(preferences.styledNamespaceNames(in: scope))
-        for name in choices.sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+        for name in namespaceChoices {
             let title = NamespacePresentation(name: name, alias: aliases[name], source: nil).title
             let item = NativeMenuActionItem(title, checked: current.name == name) {
                 select(name)
             }
-            item.setScopeAppearance(preferences.namespaceAppearance(for: name, in: scope), defaultIcon: .grid)
+            item.setScopeAppearance(preferences.namespaceAppearance(for: name, in: scope), defaultIcon: .folder)
             menu.addItem(item)
         }
         return menu

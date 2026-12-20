@@ -111,6 +111,10 @@ final class DesktopAIAssistant: ObservableObject {
     private var cached: (CacheKey, AIRequestPreview)?
     private var previewRoute: (provider: AIProviderConfiguration, resolved: AIProviderConfiguration, at: ContinuousClock.Instant)?
     var providerForScope: ((AIPodScope) -> AIProviderConfiguration?)?
+    var savedProviders: () -> [AIProviderConfiguration] = { [] }
+    @Published private(set) var discoveredAgents: [AIAgentCLIInstallation]?
+    private(set) var changedAgents: [AIProviderConfiguration] = []
+    @Published private(set) var scanningAgents = false
     var readSummary: (() async throws -> AIClusterSummary)?
     var validSummary: ((AIClusterSummary) -> Bool)?
     var conversationVisible: (() -> Bool)?
@@ -136,6 +140,7 @@ final class DesktopAIAssistant: ObservableObject {
         let comparisonVersion: Int?
         let itemID: String?
         let reviewDraft: Bool
+        let reviewProviderChange: Bool
         let firstIncomplete: Bool
         let unfinishedLimitReached: Bool
         let related: [UUID]
@@ -430,7 +435,8 @@ final class DesktopAIAssistant: ObservableObject {
                            session: current.id, reference: reference, omitted: omitted, pinned: pinnedTurns,
                            remember: remember, historical: historical ?? historicalMode, compare: compare,
                            comparisonVersion: comparisonVersion, itemID: current.itemID,
-                           reviewDraft: current.reviewDraft, firstIncomplete: current.firstIncomplete,
+                           reviewDraft: current.reviewDraft, reviewProviderChange: current.reviewProviderChange,
+                           firstIncomplete: current.firstIncomplete,
                            unfinishedLimitReached: current.unfinishedLimitReached, related: related.map(\.id),
                            relationVersion: related.map { $0.snapshot.capturedAt })
         if let cached, cached.0 == key { return cached.1 }
@@ -474,7 +480,12 @@ final class DesktopAIAssistant: ObservableObject {
             logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: turns.filter { included.contains($0.id) },
             changes: comparison, language: key.language, plan: memory,
             comparing: compare && includeHistory && !excluded.contains(.status) && priorSnapshot != nil) else { return nil }
-        preview.reviewDraft = current.reviewDraft
+        preview.reviewDraft = key.reviewDraft
+        if key.reviewProviderChange, configuration.mode != .cli,
+           !preview.input.evidence.isEmpty || preview.historyCount > 0 {
+            preview.reviewDraft = true
+            preview.notices.append(studioText("已切换 AI 服务，请核对接收方和发送内容。"))
+        }
         preview.notices += recoveryNotices(for: preview)
         if let log, !excluded.contains(.log), log.capturedAt < (priorSnapshot?.capturedAt ?? .distantPast) {
             preview.notices.append(studioText("刷新未更新已附加的日志，请核对日志时间。"))
@@ -531,7 +542,7 @@ final class DesktopAIAssistant: ObservableObject {
         guard draft.canSend else { issue = draft.issue; return }
         guard draft.plan.sessionID == state.id, draft.plan.historical == historical, draft.policy == policy,
               (try? configuration.resolvedForConversation()) == draft.configuration,
-              suppliedClient != nil || providerForScope == nil || providerForScope?(scope) == configuration else {
+              suppliedClient != nil || providerForScope == nil || provider(for: state) == configuration else {
             issue = changed
             return
         }
@@ -597,6 +608,7 @@ final class DesktopAIAssistant: ObservableObject {
         state.retry = nil
         state.oneShot = false
         state.reviewDraft = false
+        state.reviewProviderChange = false
         state.recoverySource = nil
         state.sendingConfiguration = configuration
         state.sendPolicy = draft.policy
@@ -657,7 +669,7 @@ final class DesktopAIAssistant: ObservableObject {
                         (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&
                         (scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
                         links.allSatisfy { self.allows($0, for: scope) } &&
-                        (suppliedClient != nil || self.providerForScope == nil || self.providerForScope?(scope) == configuration)
+                        (suppliedClient != nil || self.providerForScope == nil || self.provider(for: state) == configuration)
                 }
                 guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
                     block(changed)
@@ -834,18 +846,125 @@ final class DesktopAIAssistant: ObservableObject {
         current.cancel(allowRetry: true)
     }
 
-    func providerChanged(to configuration: AIProviderConfiguration?) {
+    var defaultProvider: AIProviderConfiguration? { scope.flatMap { providerForScope?($0) } }
+
+    func scanAgents(refresh: Bool = false) {
+        guard !scanningAgents, refresh || discoveredAgents == nil else { return }
+        scanningAgents = true
+        let saved = (savedProviders() + [defaultProvider].compactMap { $0 }).filter { $0.mode == .agentCLI }
+        Task { [weak self] in
+            let (found, changed) = await Task.detached(priority: .utility) {
+                let changed = saved.filter { choice in
+                    guard case .agentCLI(let config) = choice else { return false }
+                    return (try? config.validate()) == nil
+                }
+                return (AIAgentCLIInstallation.assistantInstallations(), changed)
+            }.value
+            self?.changedAgents = changed
+            self?.discoveredAgents = found
+            self?.scanningAgents = false
+        }
+    }
+
+    var newAgents: [AIAgentCLIInstallation] {
+        let choices = providerChoices
+        return (discoveredAgents ?? []).filter { item in
+            !choices.contains { choice in
+                guard case .agentCLI(let cli) = choice else { return false }
+                return cli.tool == item.tool && cli.options.service == nil
+            }
+        }
+    }
+
+    var providerChoices: [AIProviderConfiguration] {
+        var choices = savedProviders()
+        if let service = defaultProvider, !choices.contains(service) { choices.append(service) }
+        for cli in current.temporaryAgents {
+            let choice = AIProviderConfiguration.agentCLI(cli)
+            choices.removeAll { $0.selectionID == choice.selectionID && changedAgents.contains($0) }
+            if !choices.contains(choice) { choices.append(choice) }
+        }
+        return choices
+    }
+
+    // Always resolve against the sending session, even when another tab has focus.
+    func provider(for state: AIConversationSession) -> AIProviderConfiguration? {
+        guard let scope = state.scope else { return nil }
+        let baseline = providerForScope?(scope)
+        guard let chosen = state.providerOverride else { return baseline }
+        if case .agentCLI(let cli) = chosen, state.temporaryAgents.contains(cli) { return chosen }
+        // Never silently redirect a draft if a saved endpoint was edited or removed.
+        return chosen == baseline || savedProviders().contains(chosen) ? chosen : nil
+    }
+
+    func canSelectProvider(_ destination: AIProviderConfiguration?) -> Bool {
+        guard scope != nil, !expired, phase == .idle, let destination, destination.isReady else { return false }
+        return !offlineOnly || destination.mode == .cli
+    }
+
+    var canConnectAgent: Bool {
+        isEnabled && scope != nil && !expired && phase == .idle && !offlineOnly
+    }
+
+    var canFollowDefault: Bool {
+        guard let baseline = defaultProvider else { return false }
+        return canSelectProvider(baseline) && !changedAgents.contains(baseline)
+    }
+
+    func useVerifiedAgent(_ config: AIAgentCLIConfiguration, sessionID: UUID, remember: Bool,
+                          workbench: WorkbenchModel) -> Bool {
+        guard current.id == sessionID, canConnectAgent, (try? config.validate()) != nil else { return false }
+        let choice = AIProviderConfiguration.agentCLI(config)
+        if remember {
+            guard workbench.saveAIProvider(choice, activate: false) else { return false }
+        } else {
+            if let old = providerChoices.first(where: { $0.selectionID == choice.selectionID && $0 != choice }),
+               case .agentCLI(let previous) = old, (try? previous.validate()) == nil, !changedAgents.contains(old) {
+                changedAgents.append(old)
+            }
+            current.temporaryAgents.removeAll { AIProviderConfiguration.agentCLI($0).selectionID == choice.selectionID }
+            current.temporaryAgents.append(config)
+        }
+        switchProvider(to: choice)
+        return provider(for: current) == choice
+    }
+
+    func switchProvider(to choice: AIProviderConfiguration?) {
+        let destination = choice ?? defaultProvider
+        guard let destination, canSelectProvider(destination), providerChoices.contains(destination) else { return }
+        current.providerOverride = destination == defaultProvider ? nil : destination
+        updateProvider(for: current, to: destination)
+    }
+
+    // A default changed in Settings or in another chat can redirect an existing draft too.
+    private func updateProvider(for state: AIConversationSession, to destination: AIProviderConfiguration?) {
+        guard state.observedProvider != destination else { return }
+        state.observedProvider = destination
+        state.reviewProviderChange = true
+        cached = nil
         previewRoute = nil
-        for state in sessions where state.failures.contains(where: { $0.configuration != configuration }) {
-            state.clearFailures()
-        }
-        for state in sessions where state.locked && state.turns.last?.configuration != (try? configuration?.resolvedForConversation()) {
-            state.locked = false
-        }
-        for state in sessions where state.phase == .sending && state.sendingConfiguration != configuration {
-            state.cancel(allowRetry: true)
-            state.retry = nil
-            state.issue = studioText("发送内容已变化，请重新预览。")
+        // Keep unfinished questions for explicit recovery. A frozen retry belongs to its original service.
+        state.retry = nil
+        state.itemID = nil
+        state.reference = nil
+        state.oneShot = false
+        state.locked = false
+        state.issue = nil
+    }
+
+    func providersChanged() {
+        previewRoute = nil
+        for state in sessions {
+            let configuration = provider(for: state)
+            updateProvider(for: state, to: configuration)
+            if state.locked && state.turns.last?.configuration != (try? configuration?.resolvedForConversation()) {
+                state.locked = false
+            }
+            if state.phase == .sending && state.sendingConfiguration != configuration {
+                state.cancel(allowRetry: true)
+                state.retry = nil
+                state.issue = studioText("发送内容已变化，请重新预览。")
+            }
         }
     }
 
@@ -933,6 +1052,7 @@ final class DesktopAIAssistant: ObservableObject {
     private func insertSession(_ scope: AIPodScope, id: UUID = UUID()) -> AIConversationSession {
         let state = AIConversationSession(id: id)
         state.scope = scope
+        state.observedProvider = provider(for: state)
         if scope.mode != .resource {
             chatNumber += 1
             state.chatNumber = chatNumber

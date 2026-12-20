@@ -17,7 +17,7 @@ enum AIChatRegression {
         let general = AIPodScope.chat(.general, connection: connection, namespace: .named("private-ns"))
         let cluster = AIPodScope.chat(.cluster, connection: connection, namespace: .named("private-ns"))
         let assistant = DesktopAIAssistant(isEnabled: true, defaults: defaults)
-        let provider = AIProviderConfiguration.api(try .init(address: "https://model.example.invalid/v1/chat/completions", model: "fixture"))
+        let provider = AIProviderConfiguration.api(try .init(address: "https://model.example.invalid/v1/chat/completions", model: "fixture", credentialID: UUID()))
         assistant.providerForScope = { _ in provider }
         assistant.conversationVisible = { false }
         try check(assistant.create(general), "create general chat")
@@ -33,6 +33,32 @@ enum AIChatRegression {
                   "hidden general reply and no Kubernetes preflight")
         assistant.question = "Explain further"
         try check(assistant.preview(for: provider)?.historyCount == 1, "general chat history")
+        let alternate = AIProviderConfiguration.api(try .init(address: "https://second.example.invalid/v1",
+                                                              model: "second", credentialID: UUID()))
+        assistant.savedProviders = { [alternate] }
+        let first = assistant.current
+        assistant.switchProvider(to: alternate)
+        try check(assistant.provider(for: first) == alternate && assistant.question == "Explain further"
+                  && first.turns.count == 1 && assistant.preview(for: alternate)?.historyCount == 0,
+                  "service switch preserves the draft and visible answers without exporting history")
+        assistant.newConversation()
+        let second = assistant.current
+        try check(first !== second && assistant.provider(for: second) == provider && assistant.provider(for: first) == alternate,
+                  "same-scope chats have independent services")
+        assistant.offlineOnly = true
+        assistant.switchProvider(to: alternate)
+        try check(second.providerOverride == nil, "offline policy blocks network selections")
+        assistant.offlineOnly = false
+        assistant.select(first)
+        assistant.savedProviders = { [] }
+        assistant.providersChanged()
+        try check(assistant.provider(for: first) == nil && assistant.question == "Explain further",
+                  "removed service cannot silently redirect the draft")
+        assistant.savedProviders = { [alternate] }
+        assistant.deleteSession(second)
+        assistant.switchProvider(to: nil)
+        try check(first.providerOverride == nil && assistant.provider(for: first) == provider,
+                  "return to default service")
         let citation = #"{"summary":"invented","evidenceIDs":["S1"],"nextSteps":[]}"#
         try check((try? AIDiagnosis.decode(citation, allowedIDs: [], evidence: [], general: true)) == nil,
                   "general chat cannot invent citations")
@@ -66,6 +92,27 @@ enum AIChatRegression {
         assistant.send(configuration: provider, client: client)
         await assistant.current.task?.value
         try check(await client.requests.count == 1 && assistant.turns.count == 1, "revocation prevents invocation")
+        assistant.validSummary = { _ in true }
+        assistant.question = "Check the alerts"
+        assistant.send(configuration: provider, client: General())
+        await assistant.current.task?.value
+        let unfinished = assistant.failures.map(\.id)
+        try check(unfinished.count == 2 && assistant.retry != nil, "uncited cluster response leaves a retryable question")
+        assistant.question = "Show the aggregate"
+        assistant.providerForScope = { _ in alternate }
+        assistant.providersChanged()
+        try check(assistant.failures.map(\.id) == unfinished && assistant.retry == nil,
+                  "changing defaults keeps unfinished questions but invalidates frozen retries")
+        guard let redirected = assistant.preview(for: alternate) else { throw DesktopReadError("No redirected draft") }
+        try check(redirected.canSend && redirected.requiresConfirmation && redirected.historyCount == 0,
+                  "a new cluster default requires review before sending evidence from an open chat")
+        assistant.send(configuration: alternate, client: client)
+        await assistant.current.task?.value
+        try check(await client.requests.count == 1, "unconfirmed default change cannot send evidence")
+        assistant.sendConfirmed(configuration: alternate, historical: false, preview: redirected, client: client)
+        await assistant.current.task?.value
+        try check(await client.requests.count == 2 && !inspection.reviewProviderChange,
+                  "explicit confirmation permits sending to the new default")
         assistant.expire()
         try check(assistant.sessions.isEmpty && assistant.expired && assistant.preview(for: provider) == nil, "environment change")
         print("PASS general chat, aggregate requests, evidence validation, proactive isolation and revocation")

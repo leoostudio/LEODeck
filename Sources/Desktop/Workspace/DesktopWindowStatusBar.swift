@@ -109,7 +109,7 @@ struct DesktopWindowStatusBar: View {
 
     private var commandHistoryButton: some View {
         Button(action: workspace.toggleCommandHistory) {
-            Label(studioText("命令记录"), systemImage: "clock.arrow.circlepath")
+            Label(studioText("命令历史"), systemImage: "clock.arrow.circlepath")
                 .foregroundStyle(workspace.showingCommandHistory ? palette.reference : palette.muted)
                 .padding(.horizontal, 5)
                 .frame(height: 24)
@@ -119,7 +119,7 @@ struct DesktopWindowStatusBar: View {
         }
         .buttonStyle(.borderless)
         .fixedSize()
-        .help(studioText("命令执行记录"))
+        .help(studioText("命令历史"))
         .accessibilityAddTraits(workspace.showingCommandHistory ? .isSelected : [])
         .accessibilityIdentifier("desktopCommandHistory")
     }
@@ -227,7 +227,7 @@ struct DesktopWindowStatusBar: View {
 
     private func resourceCount(_ count: String) -> some View {
         HStack(spacing: 6) {
-            Text(workspace.kind.hasClusterWorkbench ? workspace.kind.clusterTitle : workspace.resourceTitle).fontWeight(.medium)
+            Text(workspace.resourceTitle).fontWeight(.medium)
             Text(count).monospacedDigit()
             if workspace.kind == .pods, let issue = workspace.metricsIssue {
                 Image(systemName: "chart.bar.xaxis")

@@ -1354,6 +1354,17 @@ enum WorkspaceP2Regression {
                   "history pauses list reads while preserving the workspace scope")
         workspace.closeCommandHistory()
         try check(workspace.activeListRequest == request, "closing history resumes the original list")
+        workspace.showSessions(.activity)
+        workspace.openCommandHistory()
+        try check(workspace.visibleSessionTab == nil, "history hides an existing console")
+        workspace.toggleSessions()
+        try check(workspace.visibleSessionTab == .activity && !workspace.showingCommandHistory,
+                  "the toolbar restores the console hidden by history in one click")
+        workspace.openCommandHistory()
+        workspace.showSessions(.forwards)
+        try check(workspace.visibleSessionTab == .forwards && !workspace.showingCommandHistory,
+                  "an explicit console destination takes precedence over history")
+        workspace.hideSessions()
         workspace.windowMinimized = true
         try check(workspace.activeListRequest == nil, "minimized workbenches pause background list and metric reads")
         workspace.windowMinimized = false
@@ -2381,6 +2392,11 @@ enum WorkspaceP2Regression {
         w.openGroupLog(owner)
         try check(w.logs.count == 2 && w.activeLog == group.id && group.search == "ERROR"
                   && group.groupPod == "group-green", "reuse group state across both lists")
+        w.showSessions(.activity)
+        w.openGroupLogPod("group-green", in: group)
+        try check(w.activeLog == group.id && w.visibleSessionTab == .activity,
+                  "a hidden group log cannot switch the active Pod behind another tab")
+        w.showSessions(.logs)
         group.selectGroupPod(nil)
         group.setGroupAllContainers(true)
         try await MaintenanceSmoke.wait { !group.running }
@@ -3200,6 +3216,8 @@ enum WorkspaceP2Regression {
         try check(assistant.turns.last?.log?.capturedAt == savedLog.capturedAt && workspace.revealAILog(savedLog, scope: scope),
                   "earlier conversation turns keep their source after changing the current attachment")
         workspace.closeLog(logSession)
+        try check(workspace.isAssistantVisible && workspace.visibleSessionTab == nil,
+                  "closing the last visible log returns to AI instead of an empty log pane")
         try check(!workspace.revealAILog(savedLog, scope: scope) && savedLog.evidence.text == "fixture-repeat",
                   "unavailable original logs still have a captured evidence preview")
         workspace.hideAssistant()
@@ -3212,11 +3230,30 @@ enum WorkspaceP2Regression {
         _ = secondary.setNamespace(.named(target.namespace))
         _ = secondary.inspectFoundResource(row, in: secondaryConnection, workspaceNamespace: secondary.namespace)
         secondary.showAssistant()
-        try check(secondary.isConsoleVisible && secondary.isSessionContentVisible && !secondary.panes.sessionsVisible,
-                  "opening AI alone reveals the bottom console with logs beside it")
+        try check(secondary.isConsoleVisible && secondary.isAssistantVisible && secondary.showsAssistantTab
+                  && !secondary.isSessionContentVisible && !secondary.panes.sessionsVisible,
+                  "opening AI without logs uses the full console without opening a log pane")
         secondary.hideAssistant()
         try check(!secondary.isConsoleVisible && secondary.isInspectorVisible,
                   "closing the only open console panel leaves the inspector visible")
+        secondary.showSessions(.activity)
+        secondary.showAssistant()
+        try check(secondary.sessionTab == .activity && !secondary.isSessionContentVisible,
+                  "showing AI without logs preserves the selected console tab")
+        secondary.hideAssistant()
+        try check(secondary.sessionTab == .activity && secondary.isSessionContentVisible,
+                  "closing AI restores the previously open console tab")
+        for tab in [DesktopSessionTab.terminal, .localTerminal] {
+            secondary.showSessions(tab)
+            secondary.showAssistant()
+            try check(secondary.panes.sessionsVisible && secondary.sessionTab == tab && secondary.visibleSessionTab == nil,
+                      "the terminal behind AI must not receive keystrokes or start a shell")
+            secondary.showSessions(tab)
+            try check(secondary.visibleSessionTab == tab && !secondary.isAssistantVisible,
+                      "selecting the terminal restores input even when it was the last active console tab")
+            secondary.hideAssistant()
+        }
+        secondary.hideSessions()
         secondary.showAssistant()
         try await MaintenanceSmoke.wait { secondary.aiAssistant.snapshot != nil }
         let delayed = DeferredDiagnosis()

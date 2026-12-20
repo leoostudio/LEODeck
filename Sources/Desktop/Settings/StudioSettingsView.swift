@@ -89,14 +89,10 @@ struct StudioSettingsView: View {
     }
 
     @ViewBuilder private func sidebarLabel(_ section: StudioSettingsSection) -> some View {
-        if section == .aiAssistant {
-            AIProviderLabel(title: section.title, brand: model.preferences.aiProvider?.brand, fallback: section.icon)
-        } else {
-            Label {
-                Text(section.title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: section.icon)
-            }
+        Label {
+            Text(section.title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: section.icon)
         }
     }
 

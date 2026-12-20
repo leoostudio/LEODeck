@@ -126,6 +126,17 @@ enum DesktopResourceKind: Hashable, Identifiable, Sendable {
 
     var id: Self { self }
 
+    // Navigation groups both job kinds and uses plural English names for resource lists.
+    var navigationTitle: String {
+        switch self {
+        case .jobs, .cronjobs: "Jobs & CronJobs"
+        case .nodes: StudioLanguage.preference.resolved() == .english ? title : "节点"
+        case .namespaces: StudioLanguage.preference.resolved() == .english ? title : "命名空间"
+        case .events: studioText("事件")
+        default: title
+        }
+    }
+
     var title: String {
         switch self {
         case .pods: "Pods"
@@ -150,6 +161,20 @@ enum DesktopResourceKind: Hashable, Identifiable, Sendable {
         case .clusterroles: "ClusterRoles"
         case .clusterrolebindings: "ClusterRoleBindings"
         case .discovered(let api): api.kind
+        }
+    }
+
+    // Keep localized and legacy navigation terms out of the resource spelling parser.
+    var navigationAliases: [String] {
+        let terms = aliases + [rawValue]
+        switch self {
+        case .jobs, .cronjobs:
+            return ["批处理", "Batch", "Batch Workloads", "jobs", "cronjobs"] + Self.jobs.aliases + Self.cronjobs.aliases
+        case .nodes: return terms + ["节点"]
+        case .namespaces: return terms + ["命名空间"]
+        case .events: return terms + ["事件"]
+        case .horizontalpodautoscalers: return terms + ["自动伸缩", "水平自动伸缩", "Autoscaling", "Horizontal Pod Autoscaler"]
+        default: return terms
         }
     }
 

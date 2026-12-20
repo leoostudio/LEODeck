@@ -543,7 +543,7 @@ final class DesktopWorkspace: ObservableObject {
 
     var usesWorkloadFilters: Bool { kind == .pods || kind.hasReplicaWorkbench || isBatchPage }
 
-    var resourceTitle: String { isBatchPage ? studioText("批处理") : kind.title }
+    var resourceTitle: String { kind.navigationTitle }
 
     private var selectedIndex: Int?
 
@@ -574,7 +574,8 @@ final class DesktopWorkspace: ObservableObject {
         aiAssistant.providerForScope = { [weak workbench] scope in
             workbench?.preferences.aiProvider(for: scope.connection == Self.standaloneAI ? nil : scope.connection)
         }
-        aiAssistant.providerChanged(to: workbench.preferences.aiProvider(for: connection))
+        aiAssistant.savedProviders = { [weak workbench] in workbench?.preferences.aiChoices ?? [] }
+        aiAssistant.providersChanged()
         let intervals = workbench.preferences.desktopRefreshIntervals ?? .init()
         if refreshIntervals != intervals { refreshIntervals = intervals }
         defer { synchronizeLocalTerminal() }

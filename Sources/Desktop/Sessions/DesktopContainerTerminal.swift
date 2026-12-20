@@ -268,7 +268,7 @@ struct DesktopContainerPane: View {
     @ViewBuilder private var terminalContent: some View {
         if let session = workspace.containerSessions.first(where: { $0.id == workspace.activeContainerSession }) {
             DesktopContainerConsole(session: session,
-                                     isVisible: workspace.panes.sessionsVisible,
+                                     isVisible: workspace.visibleSessionTab == .terminal,
                                      retryIssue: workspace.sessionLaunchIssue(for: session.request.target),
                                      revealsIssue: workspace.sessionIssueDetail == .container(session.id),
                                      dismissIssue: workspace.dismissSessionIssue,
@@ -335,14 +335,16 @@ struct DesktopLocalTerminalPane: View {
 
     var body: some View {
         if let session = workspace.localTerminal {
-            DesktopLocalTerminalConsole(session: session, isVisible: workspace.panes.sessionsVisible,
+            DesktopLocalTerminalConsole(session: session, isVisible: workspace.visibleSessionTab == .localTerminal,
                                         revealedIssue: workspace.sessionIssueDetail, dismissIssue: workspace.dismissSessionIssue,
                                         start: workspace.startLocalTerminal, restart: workspace.restartLocalTerminal)
         } else {
             DesktopTerminalStatusMark(status: .init(phase: .connecting, title: studioText("正在启动本地终端…")))
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                .task { workspace.startLocalTerminal() }
+                .task(id: workspace.visibleSessionTab) {
+                    if workspace.visibleSessionTab == .localTerminal { workspace.startLocalTerminal() }
+                }
         }
     }
 }
@@ -540,7 +542,7 @@ private struct DesktopTerminalSurface: View {
     var showsInputHint = true
     @State private var inputFocused = false
 
-    private var acceptsInput: Bool { running && interactive }
+    private var acceptsInput: Bool { isVisible && running && interactive }
 
     private var inputHint: String? {
         guard running else { return nil }
@@ -555,7 +557,7 @@ private struct DesktopTerminalSurface: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            DesktopTTYView(display: display, acceptsInput: acceptsInput, autoFocus: isVisible && acceptsInput,
+            DesktopTTYView(display: display, acceptsInput: acceptsInput,
                            help: inputHint, target: target, send: send, focusChanged: { inputFocused = $0 })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipShape(.rect(cornerRadius: 6))
@@ -604,7 +606,6 @@ private struct DesktopTerminalSurface: View {
 private struct DesktopTTYView: NSViewRepresentable {
     let display: DesktopTerminalScreen.Display
     let acceptsInput: Bool
-    let autoFocus: Bool
     let help: String?
     let target: () -> DesktopTerminalPaste.Target?
     let send: (String) -> Void
@@ -618,10 +619,10 @@ private struct DesktopTTYView: NSViewRepresentable {
     func updateNSView(_ view: TerminalScrollView, context: Context) {
         let terminal = view.terminal
         terminal.send = acceptsInput ? send : nil
-        terminal.pasteTarget = autoFocus ? target : nil
+        terminal.pasteTarget = acceptsInput ? target : nil
         terminal.focusChanged = focusChanged
         terminal.setAccessibilityHelp(help)
-        terminal.setAutoFocus(autoFocus)
+        terminal.setAutoFocus(acceptsInput)
         terminal.cursor = acceptsInput ? display.cursor : nil
         terminal.render(display, dark: scheme == .dark)
     }
@@ -765,6 +766,7 @@ private final class TerminalTextView: NSTextView {
         guard enabled != autoFocus else { return }
         autoFocus = enabled
         focusPending = enabled
+        if !enabled, window?.firstResponder === self { window?.makeFirstResponder(nil) }
         focusIfPending()
     }
 

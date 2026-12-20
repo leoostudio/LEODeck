@@ -150,6 +150,11 @@ final class AIConversationSession: Identifiable {
     var restoredKeys = ""
     var archivedLiveIDs = Set<UUID>()
     var notify: (() -> Void)?
+    // A temporary choice belongs to this live conversation, never to its archive or branches.
+    var providerOverride: AIProviderConfiguration? { willSet { notify?() } }
+    var temporaryAgents: [AIAgentCLIConfiguration] = []
+    var observedProvider: AIProviderConfiguration?
+    var reviewProviderChange = false
     var title = "" { willSet { notify?() } }
     var pinned = false { willSet { notify?() } }
     var archived = false { willSet { notify?() } }

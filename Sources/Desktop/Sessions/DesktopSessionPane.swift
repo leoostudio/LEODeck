@@ -199,7 +199,7 @@ private struct DesktopSessionTargetPicker: View {
 }
 
 struct DesktopSessionPane: View {
-    private enum TabTitles { case all, selected, compact }
+    private enum TabTitles { case full, compact, selected }
 
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
@@ -216,7 +216,8 @@ struct DesktopSessionPane: View {
     @State private var launchError: String?
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
-    private var showsAssistantTab: Bool { workspace.isAssistantOpen && workspace.panes.tabbedAssistant }
+    private var selectedTint: Color { workspace.environmentColor(in: workbench)?.foreground ?? palette.reference }
+    private var showsAssistantTab: Bool { workspace.showsAssistantTab }
     private var selectedTabID: String {
         showsAssistantTab && workspace.panes.assistantTabSelected ? "aiAssistant" : workspace.sessionTab.rawValue
     }
@@ -234,11 +235,11 @@ struct DesktopSessionPane: View {
     private var content: some View {
         GeometryReader { geometry in
             let width = max(0, geometry.size.width)
-            let sideBySide = workspace.isAssistantOpen && !workspace.panes.tabbedAssistant
+            let sideBySide = workspace.isAssistantOpen && !showsAssistantTab
             let sessionWidth = sideBySide ? workspace.panes.logPaneWidth(width) : width
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    sessionBar.frame(width: sessionWidth)
+                    sessionBar(sideBySide: sideBySide).frame(width: sessionWidth)
                     if sideBySide { assistantBar }
                 }
                 ZStack(alignment: .leading) {
@@ -306,7 +307,7 @@ struct DesktopSessionPane: View {
             case .localTerminal:
                 DesktopLocalTerminalPane(workspace: workspace)
             case .logs:
-                DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant, aiBrand: workbench.preferences.aiProvider(for: workspace.connection)?.brand,
+                DesktopLogPane(workspace: workspace, assistant: workspace.aiAssistant,
                                colorMode: Binding(get: { workbench.podLogColor }, set: workbench.setPodLogColor),
                                launchIssue: workspace.sessionLaunchIssue(requiresWritableContext: false), launchError: launchError,
                                open: { start(.logs(), alwaysChooseTarget: true) })
@@ -328,10 +329,17 @@ struct DesktopSessionPane: View {
             workspace.panes.assistantFocused.toggle()
         }
         return Button(action: toggle) {
-            Label(title, systemImage: workspace.panes.assistantFocused ? "rectangle.split.2x1" : "rectangle.center.inset.filled")
-                .labelStyle(.iconOnly)
+            Label {
+                Text(title)
+            } icon: {
+                if workspace.panes.assistantFocused {
+                    Image(systemName: "rectangle.split.2x1")
+                } else {
+                    Image(.consoleFocus)
+                }
+            }
+            .labelStyle(.iconOnly)
         }
-        .buttonStyle(.borderless)
         .accessibilityIdentifier("desktopAssistantFocus")
         .help(title)
         #if DESKTOP_GUI_REGRESSION
@@ -340,35 +348,37 @@ struct DesktopSessionPane: View {
     }
 
     private var assistantBar: some View {
-        HStack {
-            Label(studioText("AI 助手"), systemImage: "sparkles").foregroundStyle(palette.reference)
-                .font(.caption.weight(.semibold))
+        HStack(spacing: 2) {
+            Label(studioText("AI 助手"), systemImage: "sparkles").foregroundStyle(selectedTint)
+                .font(.headline)
             Spacer(minLength: 0)
             focusButton
             Button(action: workspace.hideAssistant) {
                 Label(studioText("收起 AI 助手"), systemImage: "xmark").labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderless)
             .help(studioText("收起 AI 助手"))
             .accessibilityIdentifier("desktopAssistantCollapse")
         }
-        .padding(.horizontal, 12)
+        .buttonStyle(DesktopSessionBarButtonStyle())
+        .font(.body)
+        .foregroundStyle(palette.muted)
+        .padding(.leading, 12).padding(.trailing, 10)
         .frame(height: DesktopSessionBarButtonStyle.controlSize + 10)
         .background(palette.surface)
-        .overlay(alignment: .bottom) { Divider().accessibilityHidden(true) }
+        .overlay(alignment: .bottom) { barSeparator }
     }
 
-    private var sessionBar: some View {
+    private func sessionBar(sideBySide: Bool) -> some View {
         HStack(spacing: 8) {
             ViewThatFits(in: .horizontal) {
-                sessionTabs(.all).fixedSize(horizontal: true, vertical: false)
-                sessionTabs(.selected).fixedSize(horizontal: true, vertical: false)
+                sessionTabs(.full).fixedSize(horizontal: true, vertical: false)
                 sessionTabs(.compact).fixedSize(horizontal: true, vertical: false)
+                sessionTabs(.selected).fixedSize(horizontal: true, vertical: false)
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal) {
-                        sessionTabs(.compact)
+                        sessionTabs(.selected).fixedSize(horizontal: true, vertical: false)
                     }
-                    .frame(height: DesktopSessionBarButtonStyle.controlSize)
+                    .frame(height: DesktopSessionBarButtonStyle.tabHeight)
                     .onChange(of: selectedTabID, initial: true) { _, tab in
                         proxy.scrollTo(tab)
                     }
@@ -378,7 +388,7 @@ struct DesktopSessionPane: View {
             sessionBarActions
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.vertical, sideBySide ? 5 : 3)
         .background {
             ZStack {
                 if reduceTransparency {
@@ -391,21 +401,24 @@ struct DesktopSessionPane: View {
             }
             .allowsHitTesting(false)
         }
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(contrast == .increased ? palette.muted : palette.border)
-                .frame(height: pixelLength)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
+        .overlay(alignment: .bottom) { barSeparator }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopSessionBar")
     }
 
+    private var barSeparator: some View {
+        Rectangle()
+            .fill(contrast == .increased ? palette.muted : palette.border)
+            .frame(height: pixelLength)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     private var sessionBarActions: some View {
         HStack(spacing: 2) {
-            if workspace.isAssistantOpen && workspace.panes.assistantFocused && !workspace.panes.compactSessionLayout { focusButton }
-            let expandTitle = expandedPane ? studioText("还原会话区") : studioText("展开会话区")
+            if workspace.isAssistantOpen && workspace.panes.assistantFocused && !workspace.panes.compactSessionLayout
+                && !workspace.logs.isEmpty { focusButton }
+            let expandTitle = expandedPane ? studioText("还原控制台") : studioText("最大化控制台")
             Button {
                 if !expandedPane && workspace.isSessionContentVisible {
                     // This button belongs to the log toolbar in the split layout.
@@ -423,12 +436,12 @@ struct DesktopSessionPane: View {
             .background(DesktopGUIRegression.probe(.aiConsoleExpand))
             #endif
             Button(action: workspace.hideSessions) {
-                Label(studioText("收起会话区"), systemImage: "chevron.down").labelStyle(.iconOnly)
+                Label(studioText("收起控制台"), systemImage: "chevron.down").labelStyle(.iconOnly)
             }
-            .help(studioText("收起会话区"))
+            .help(studioText("收起控制台"))
             .accessibilityIdentifier("desktopSessionCollapse")
         }
-        .font(.caption.weight(.medium))
+        .font(.body)
         .foregroundStyle(palette.muted)
         .buttonStyle(DesktopSessionBarButtonStyle())
         .fixedSize()
@@ -440,17 +453,16 @@ struct DesktopSessionPane: View {
         return HStack(spacing: 2) {
             ForEach(DesktopSessionTab.allCases) { tab in
                 let selected = workspace.sessionTab == tab && !(showsAssistantTab && workspace.panes.assistantTabSelected)
-                let showsTitle = titles == .all || selected || (showsAssistantTab && tab == .logs)
+                let showsTitle = titles != .selected || selected
                 let hasFailureBadge = tab == .activity && failedRecords > 0
                 HStack(spacing: 0) {
-                    Button { workspace.sessionTab = tab } label: {
+                    Button { workspace.showSessions(tab) } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: tab.symbol)
-                                .foregroundStyle(tab.tint(in: palette))
+                            Image(tab.icon).resizable().frame(width: 13, height: 13)
                                 .accessibilityLabel(tab.title)
                                 .accessibilityHidden(showsTitle)
                             if showsTitle {
-                                Text(titles == .compact ? tab.compactTitle : tab.shortTitle)
+                                Text(titles == .full ? tab.displayTitle : tab.compactTitle)
                                     .accessibilityLabel(tab.title)
                             }
                             if tab == .logs, let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) {
@@ -471,39 +483,37 @@ struct DesktopSessionPane: View {
                                 if failedCount > 0 { DesktopForwardFailureMark(count: failedCount) }
                             }
                         }
-                        .foregroundStyle(selected ? palette.ink : palette.muted)
-                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(selected ? selectedTint : palette.muted)
+                        .font(.system(size: 11, weight: selected ? .medium : .regular))
                         .lineLimit(1)
-                        .padding(.horizontal, titles == .all ? 7 : 5)
+                        .padding(.horizontal, titles == .full ? 7 : 5)
                     }
-                    .buttonStyle(DesktopSessionBarButtonStyle(selected: selected && !hasFailureBadge))
+                    .buttonStyle(DesktopSessionBarButtonStyle.tab(selected: selected))
                     .help(tab.title)
                     .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("desktopSessionTab.\(tab.symbol)")
+                    .accessibilityIdentifier("desktopSessionTab.\(tab.identifierSuffix)")
                     if hasFailureBadge { activityFailureBadge(count: failedRecords) }
                 }
-                .background {
-                    if hasFailureBadge && selected {
-                        let outline = RoundedRectangle(cornerRadius: 7)
-                        outline.fill(palette.reference.opacity(0.13))
-                            .overlay {
-                                outline.strokeBorder(palette.reference.opacity(contrast == .increased ? 0.8 : 0.32))
-                            }
-                            .allowsHitTesting(false)
-                    }
-                }
+                .background { if selected { tabSelection } }
                 .id(tab.rawValue)
             }
             if showsAssistantTab {
                 let selected = workspace.panes.assistantTabSelected
                 Button(action: workspace.selectAssistantTab) {
-                    AIProviderLabel(title: studioText("AI 助手"), brand: workbench.preferences.aiProvider(for: workspace.connection)?.brand)
-                        .foregroundStyle(selected ? palette.ink : palette.muted)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 7)
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles").font(.system(size: 13, weight: .regular))
+                        if titles != .selected || selected {
+                            Text(titles == .full ? studioText("AI 助手") : "AI")
+                        }
+                    }
+                    .foregroundStyle(selected ? selectedTint : palette.muted)
+                    .font(.system(size: 11, weight: selected ? .medium : .regular))
+                    .lineLimit(1)
+                    .padding(.horizontal, titles == .full ? 7 : 5)
                 }
-                .buttonStyle(DesktopSessionBarButtonStyle(selected: selected))
+                .buttonStyle(DesktopSessionBarButtonStyle.tab(selected: selected))
+                .background { if selected { tabSelection } }
+                .accessibilityLabel(studioText("AI 助手"))
                 .help(studioText("AI 助手"))
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("desktopSessionTab.aiAssistant")
@@ -511,7 +521,17 @@ struct DesktopSessionPane: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(studioText("会话"))
+        .accessibilityLabel(studioText("控制台"))
+    }
+
+    // Include the independently clickable failure count inside the selected tab.
+    private var tabSelection: some View {
+        let shape = RoundedRectangle(cornerRadius: 7)
+        return shape.fill(selectedTint.opacity(scheme == .dark ? 0.20 : 0.11))
+            .overlay {
+                if contrast == .increased { shape.strokeBorder(selectedTint) }
+            }
+            .allowsHitTesting(false)
     }
 
     private func activityFailureBadge(count: Int) -> some View {
@@ -523,7 +543,7 @@ struct DesktopSessionPane: View {
                 .accessibilityHidden(true)
                 .padding(.horizontal, 4)
         }
-        .buttonStyle(DesktopSessionBarButtonStyle())
+        .buttonStyle(DesktopSessionBarButtonStyle.tab(selected: false))
         .help(title)
         .accessibilityLabel(title)
         .accessibilityValue(countLabel)
@@ -553,24 +573,30 @@ struct DesktopSessionPane: View {
 
 private struct DesktopSessionBarButtonStyle: ButtonStyle {
     static let controlSize: CGFloat = 28
+    static let tabHeight: CGFloat = 26
     var selected = false
+    var minHeight = controlSize
+
+    static func tab(selected: Bool) -> Self {
+        Self(selected: selected, minHeight: tabHeight)
+    }
 
     func makeBody(configuration: Configuration) -> some View {
-        ButtonBody(configuration: configuration, selected: selected)
+        ButtonBody(configuration: configuration, selected: selected, minHeight: minHeight)
     }
 
     private struct ButtonBody: View {
         let configuration: Configuration
         let selected: Bool
+        let minHeight: CGFloat
         @Environment(\.colorScheme) private var scheme
-        @Environment(\.colorSchemeContrast) private var contrast
         @State private var hovered = false
 
         private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
         private var fill: Color {
             if selected {
-                return palette.reference.opacity(configuration.isPressed ? 0.26 : hovered ? 0.19 : 0.13)
+                return palette.ink.opacity(configuration.isPressed ? 0.10 : hovered ? 0.05 : 0)
             }
             return palette.ink.opacity(configuration.isPressed ? 0.13 : hovered ? 0.07 : 0)
         }
@@ -578,14 +604,8 @@ private struct DesktopSessionBarButtonStyle: ButtonStyle {
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: 7)
             configuration.label
-                .frame(minWidth: DesktopSessionBarButtonStyle.controlSize, minHeight: DesktopSessionBarButtonStyle.controlSize)
+                .frame(minWidth: DesktopSessionBarButtonStyle.controlSize, minHeight: minHeight)
                 .background(fill, in: shape)
-                .overlay {
-                    if selected {
-                        shape.strokeBorder(palette.reference.opacity(contrast == .increased ? 0.8 : 0.32))
-                            .allowsHitTesting(false)
-                    }
-                }
                 .contentShape(Rectangle())
                 .onHover { hovered = $0 }
         }
@@ -595,38 +615,36 @@ private struct DesktopSessionBarButtonStyle: ButtonStyle {
 private extension DesktopSessionTab {
     var title: String { self == .terminal ? studioText("容器终端") : StudioTranslations.lookup(rawValue) }
 
-    var shortTitle: String {
-        switch self {
-        case .logs: studioText("日志")
-        case .forwards: studioText("转发")
-        case .activity: studioText("记录")
-        default: title
-        }
-    }
+    var displayTitle: String { self == .logs ? studioText("日志") : title }
 
     var compactTitle: String {
         switch self {
         case .terminal: studioText("容器")
         case .localTerminal: studioText("本地")
-        default: shortTitle
+        case .forwards: studioText("转发")
+        case .activity: studioText("记录")
+        case .logs: displayTitle
         }
     }
 
-    var symbol: String {
+    var icon: ImageResource {
+        switch self {
+        case .logs: .consoleLogs
+        case .terminal: .consoleContainer
+        case .localTerminal: .consoleLocal
+        case .forwards: .consoleForward
+        case .activity: .consoleActivity
+        }
+    }
+
+    // Keep existing accessibility identifiers stable when the artwork changes.
+    var identifierSuffix: String {
         switch self {
         case .logs: "doc.text"
         case .terminal: "terminal"
         case .localTerminal: "macwindow"
         case .forwards: "arrow.left.arrow.right"
         case .activity: "clock.arrow.circlepath"
-        }
-    }
-
-    func tint(in palette: WorkbenchPalette) -> Color {
-        switch self {
-        case .logs: palette.reference
-        case .forwards: palette.network
-        default: palette.muted
         }
     }
 }
@@ -649,7 +667,7 @@ struct DesktopCollapsedSessionIssues: View {
                     let tint = palette.color(for: first.severity)
                     Button { open(tab) } label: {
                         HStack(spacing: 2) {
-                            DesktopSessionStatusMark(title: title, tint: tint, symbol: tab.symbol, count: group.count, compact: true)
+                            DesktopSessionStatusMark(title: title, tint: tint, icon: tab.icon, count: group.count, compact: true)
                             if group.count > 1 {
                                 Image(systemName: "chevron.up").font(.system(size: 8, weight: .semibold))
                                     .foregroundStyle(tint).accessibilityHidden(true)
@@ -677,7 +695,7 @@ struct DesktopCollapsedSessionIssues: View {
                     .help(title)
                     .accessibilityLabel(title)
                     .accessibilityHint(studioText(group.count > 1 ? "打开异常列表" : "定位并展开原因"))
-                    .accessibilityIdentifier(tab == .forwards ? "desktopForwardFailure" : "desktopSessionIssues.\(tab.symbol)")
+                    .accessibilityIdentifier(tab == .forwards ? "desktopForwardFailure" : "desktopSessionIssues.\(tab.identifierSuffix)")
                     .popover(isPresented: listPresented(for: tab), arrowEdge: .top) {
                         DesktopSessionIssueList(tab: tab, issues: group, select: select) {
                             badgeToRestore = tab
@@ -754,7 +772,7 @@ private struct DesktopSessionIssueList: View {
         let ordinals = DesktopSessionIssue.duplicateOrdinals(in: issues)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Label(studioText("\(tab.title)异常"), systemImage: tab.symbol)
+                Label { Text(studioText("\(tab.title)异常")) } icon: { Image(tab.icon) }
                     .font(.callout.weight(.semibold))
                 Spacer(minLength: 0)
                 Text(issues.count, format: .number).monospacedDigit().foregroundStyle(palette.muted)

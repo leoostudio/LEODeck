@@ -12,6 +12,8 @@ struct DesktopResourceSidebar: View {
     let openQuickCommands: () -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.pixelLength) private var pixelLength
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingCatalog = false
     @State private var catalogSearch = ""
@@ -22,10 +24,24 @@ struct DesktopResourceSidebar: View {
     @AppStorage("desktop.sidebarPins") private var legacyPins: String?
     @AppStorage("desktop.favoriteResourceTypes") private var legacyFavorites: String?
 
+    private enum SidebarIcon {
+        case system(String)
+        case asset(ImageResource)
+
+        @ViewBuilder
+        func image(size: CGFloat) -> some View {
+            switch self {
+            case .system(let name): Image(systemName: name)
+            case .asset(let resource): Image(resource).resizable().frame(width: size, height: size)
+            }
+        }
+    }
+
     private struct NavigationItem: Identifiable {
         let id: String
         let title: String
-        let symbol: String
+        let icon: SidebarIcon
+        var help: String?
         var aliases: [String] = []
         var betaFeature: DesktopBetaFeature?
         var isSelected = false
@@ -52,39 +68,39 @@ struct DesktopResourceSidebar: View {
     private var navigationSections: [NavigationSection] {
         [
             NavigationSection(id: "概览", items: [
-                NavigationItem(id: DesktopSidebarLayout.homeID, title: studioText("集群概览"), symbol: "house",
-                               aliases: ["Home", "集群概览"], isSelected: workspace.isShowingPulse,
+                NavigationItem(id: DesktopSidebarLayout.homeID, title: studioText("概览"), icon: .asset(.sidebarHome),
+                               aliases: ["Home", "集群概览", "Cluster Overview"], isSelected: workspace.isShowingPulse,
                                activate: workspace.openPulse)
             ]),
             NavigationSection(id: "工作负载", items: [
                 resourceItem(.pods), resourceItem(.deployments), resourceItem(.statefulsets),
-                resourceItem(.daemonsets), resourceItem(.replicasets), batchItem
+                resourceItem(.daemonsets), resourceItem(.replicasets), resourceItem(.cronjobs)
             ]),
             NavigationSection(id: "网络", items: [.services, .ingresses].map(resourceItem)),
             NavigationSection(id: "配置与存储", items: [.configmaps, .secrets, .persistentvolumeclaims].map(resourceItem)),
             NavigationSection(id: "集群", items: [.nodes, .namespaces, .events, .horizontalpodautoscalers].map(resourceItem)),
             NavigationSection(id: "权限", items: [
                 NavigationItem(id: "desktopOpenRBACSubjects", title: studioText("RBAC 主体"),
-                               symbol: "person.2", aliases: ["RBAC Subjects", "RBAC 主体"], betaFeature: .rbac,
+                               icon: .system("person.2"), aliases: ["RBAC Subjects", "RBAC 主体"], betaFeature: .rbac,
                                isSelected: !workspace.showingCommandHistory && workspace.rbacSubjectRequest != nil,
                                isEnabled: workspace.connection != nil) { workspace.openRBACSubjects() }
             ] + [.serviceaccounts, .roles, .rolebindings, .clusterroles, .clusterrolebindings].map(resourceItem)),
             NavigationSection(id: "工具与扩展", items: [
-                NavigationItem(id: "desktopCommandHistory", title: studioText("命令记录"),
-                               symbol: "clock.arrow.circlepath", aliases: ["Command History", "命令记录", "命令执行记录"],
+                NavigationItem(id: "desktopCommandHistory", title: studioText("命令历史"),
+                               icon: .system("clock.arrow.circlepath"), aliases: ["Command History", "命令历史", "命令记录", "命令执行记录"],
                                isSelected: workspace.showingCommandHistory, activate: workspace.toggleCommandHistory),
-                NavigationItem(id: "desktopOpenQuickCommands", title: studioText("快操作"), symbol: "bolt.circle",
-                               aliases: ["Quick Commands", "快操作"], betaFeature: .tools, activate: openQuickCommands),
-                NavigationItem(id: "desktopOpenHelm", title: "Helm", symbol: "sailboat", betaFeature: .tools,
+                NavigationItem(id: "desktopOpenQuickCommands", title: studioText("快捷操作"), icon: .system("bolt.circle"),
+                               aliases: ["Quick Actions", "Quick Commands", "快捷操作", "快操作"], betaFeature: .tools, activate: openQuickCommands),
+                NavigationItem(id: "desktopOpenHelm", title: "Helm", icon: .system("sailboat"), betaFeature: .tools,
                                isSelected: !workspace.showingCommandHistory && workspace.auxiliaryPage == .helm) {
                     workspace.openAuxiliary(.helm)
                 },
-                NavigationItem(id: "desktopOpenSnapshots", title: studioText("资源快照"), symbol: "archivebox",
-                               aliases: ["Resource Snapshots", "资源快照"], betaFeature: .tools,
+                NavigationItem(id: "desktopOpenSnapshots", title: DesktopSnapshotHistory.title, icon: .system("archivebox"),
+                               aliases: ["Snapshots", "快照", "Resource Snapshots", "资源快照"], betaFeature: .tools,
                                isSelected: !workspace.showingCommandHistory && workspace.auxiliaryPage?.isSnapshotHistory == true) {
                     workspace.openAuxiliary(.snapshots())
                 },
-                NavigationItem(id: "desktopResourceCatalog", title: studioText("自定义资源"), symbol: "list.bullet.rectangle",
+                NavigationItem(id: "desktopResourceCatalog", title: studioText("自定义资源"), icon: .system("puzzlepiece.extension"),
                                aliases: ["Custom Resources", "CRD", "CRDs", "Browse API Resources", "浏览 API 资源", "API 资源目录"],
                                isSelected: !workspace.showingCommandHistory
                                    && (workspace.isShowingCustomResources || selectedKind?.group == .discovered),
@@ -94,26 +110,25 @@ struct DesktopResourceSidebar: View {
     }
 
     private func resourceItem(_ kind: DesktopResourceKind) -> NavigationItem {
-        let symbol: String
-        switch kind {
-        case .configmaps: symbol = "doc.text"
-        case .secrets: symbol = "key"
-        case .events: symbol = "bell"
-        case .clusterroles: symbol = "lock.shield.fill"
-        case .clusterrolebindings: symbol = "link.circle"
-        default: symbol = kind.symbol
+        let icon: SidebarIcon = switch kind {
+        case .statefulsets: .asset(.sidebarStatefulSets)
+        case .jobs, .cronjobs: .asset(.sidebarBatch)
+        case .services: .asset(.sidebarServices)
+        case .ingresses: .asset(.sidebarIngress)
+        case .horizontalpodautoscalers: .asset(.sidebarHPA)
+        case .clusterroles: .asset(.sidebarClusterRoles)
+        case .configmaps: .system("doc.text")
+        case .secrets: .system("key")
+        case .events: .system("bell")
+        case .clusterrolebindings: .system("link.circle")
+        default: .system(kind.symbol)
         }
-        return NavigationItem(id: DesktopSidebarLayout.resourceID(kind), title: kind.hasClusterWorkbench ? kind.clusterTitle : kind.title, symbol: symbol,
-                              aliases: kind.aliases + [kind.rawValue], betaFeature: kind.group.betaFeature,
+        return NavigationItem(id: DesktopSidebarLayout.resourceID(kind), title: kind.navigationTitle, icon: icon,
+                              help: kind == .horizontalpodautoscalers ? studioText("水平自动伸缩（HPA）") : nil,
+                              aliases: kind.navigationAliases, betaFeature: kind.group.betaFeature,
                               isSelected: selectedKind == kind) {
             workspace.setKind(kind)
         }
-    }
-
-    private var batchItem: NavigationItem {
-        NavigationItem(id: DesktopSidebarLayout.resourceID(.cronjobs), title: studioText("批处理"), symbol: "calendar",
-                       aliases: ["批处理", "Batch", "jobs", "cronjobs"] + DesktopResourceKind.jobs.aliases + DesktopResourceKind.cronjobs.aliases,
-                       isSelected: selectedKind == .cronjobs) { workspace.setKind(.cronjobs) }
     }
 
     var body: some View {
@@ -131,24 +146,6 @@ struct DesktopResourceSidebar: View {
         let activeInCatalog = !visible.contains { items[$0]?.isSelected == true }
 
         VStack(spacing: 0) {
-            if workspace.panes.sidebarHasRoom {
-                let label = studioText(workspace.showsSidebarLabels ? "收起侧栏文字" : "显示侧栏文字")
-                Button { workspace.panes.prefersSidebarLabels.toggle() } label: {
-                    HStack {
-                        if workspace.showsSidebarLabels {
-                            Text(studioText("资源导航")).font(.caption.weight(.semibold))
-                            Spacer(minLength: 4)
-                        }
-                        Image(systemName: workspace.showsSidebarLabels ? "sidebar.leading" : "sidebar.left")
-                            .frame(width: 24, height: 24)
-                    }
-                    .foregroundStyle(palette.muted)
-                    .padding(.horizontal, 12)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).padding(.top, 7)
-                .help(label).accessibilityLabel(label).accessibilityIdentifier("desktopToggleSidebarLabels")
-            }
             if !visible.isEmpty {
                 DesktopSidebarOrderList(ids: visible, tint: selectedTint, canMove: layout.canMove(_:onto:),
                                         move: { moveEntry($0, to: $1, in: visible, layout: layout) }) { id, index in
@@ -174,7 +171,10 @@ struct DesktopResourceSidebar: View {
     }
 
     private var sidebarDivider: some View {
-        Divider().frame(width: workspace.showsSidebarLabels ? Self.expandedWidth - 32 : 24).accessibilityHidden(true)
+        Rectangle()
+            .fill(contrast == .increased ? palette.muted : palette.border)
+            .frame(width: workspace.showsSidebarLabels ? Self.expandedWidth - 32 : 24, height: pixelLength)
+            .accessibilityHidden(true)
     }
 
     private func sidebarItem(_ item: NavigationItem, at index: Int, in ids: [String], layout: DesktopSidebarLayout) -> some View {
@@ -182,14 +182,14 @@ struct DesktopResourceSidebar: View {
         let canMoveDown = index + 1 < ids.count && layout.canMove(item.id, onto: ids[index + 1])
         let hideTitle = studioText("在侧栏隐藏")
         return Button(action: item.activate) {
-            railIcon(item.symbol, selected: item.isSelected, title: item.title)
+            railIcon(item.icon, selected: item.isSelected, title: item.title)
         }
         .buttonStyle(.plain)
         .disabled(!item.isEnabled)
         .accessibilityLabel(item.title)
         .accessibilityAddTraits(item.isSelected ? .isSelected : [])
         .accessibilityIdentifier(item.id)
-        .help(item.title)
+        .help(item.help ?? item.title)
         .contextMenu {
             Button(studioText("上移")) { moveEntry(item.id, to: index - 1, in: ids, layout: layout) }.disabled(!canMoveUp)
             Button(studioText("下移")) { moveEntry(item.id, to: index + 1, in: ids, layout: layout) }.disabled(!canMoveDown)
@@ -218,17 +218,17 @@ struct DesktopResourceSidebar: View {
         savedHidden = hidden.sorted().joined(separator: ",")
     }
 
-    private func railIcon(_ symbol: String, selected: Bool, highlighted: Bool = false, title: String? = nil) -> some View {
+    private func railIcon(_ icon: SidebarIcon, selected: Bool, highlighted: Bool = false, title: String? = nil) -> some View {
         let expanded = workspace.showsSidebarLabels && title != nil
         return HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: symbol == "house" ? 14 : 15, weight: .regular))
+            icon.image(size: 16)
+                .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(selected || highlighted ? selectedTint : palette.muted)
                 .frame(width: 32)
             if expanded, let title {
                 Text(title).font(.callout.weight(selected ? .semibold : .regular))
                     .foregroundStyle(selected ? selectedTint : palette.ink)
-                    .lineLimit(1).truncationMode(.tail)
+                    .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.88)
                     .padding(.trailing, 5)
             }
         }
@@ -245,7 +245,7 @@ struct DesktopResourceSidebar: View {
             managingSidebar = false
             showingCatalog = true
         } label: {
-            railIcon("ellipsis", selected: selected, highlighted: showingCatalog, title: studioText("更多资源"))
+            railIcon(.system("ellipsis"), selected: selected, highlighted: showingCatalog, title: studioText("更多"))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(studioText("更多资源与功能"))
@@ -258,15 +258,25 @@ struct DesktopResourceSidebar: View {
         }
     }
 
-    private func navigationCatalog(_ sections: [NavigationSection]) -> some View {
-        let query = catalogSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = sections.compactMap { section -> NavigationSection? in
+    private func matchingSections(_ sections: [NavigationSection], search query: String) -> [NavigationSection] {
+        return sections.compactMap { section -> NavigationSection? in
             let items = section.items.filter { item in
                 query.isEmpty || ([item.title, section.title, section.id] + item.aliases).contains { $0.localizedStandardContains(query) }
             }
             return items.isEmpty ? nil : .init(id: section.id, items: items)
         }
+    }
 
+    #if DESKTOP_GUI_REGRESSION
+    func catalogTitles(matching search: String) -> [String: String] {
+        let items = matchingSections(navigationSections, search: search).flatMap(\.items)
+        return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.title) })
+    }
+    #endif
+
+    private func navigationCatalog(_ sections: [NavigationSection]) -> some View {
+        let query = catalogSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = matchingSections(sections, search: query)
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(studioText("更多资源与功能")).font(.headline)
@@ -325,7 +335,7 @@ struct DesktopResourceSidebar: View {
     }
 
     private func catalogIcon(_ item: NavigationItem) -> some View {
-        Image(systemName: item.symbol)
+        item.icon.image(size: 14)
             .frame(width: 18)
             .accessibilityHidden(true)
     }
@@ -346,7 +356,7 @@ struct DesktopResourceSidebar: View {
         .disabled(!item.isEnabled)
         .accessibilityAddTraits(item.isSelected ? .isSelected : [])
         .accessibilityIdentifier("desktopCatalog-" + item.id)
-        .help(item.title)
+        .help(item.help ?? item.title)
     }
 
     private func sidebarManager(_ items: [String: NavigationItem], layout: DesktopSidebarLayout) -> some View {

@@ -156,7 +156,7 @@ struct DesktopRefreshIntervals: Codable, Equatable, Sendable {
             case .watchReconnect: studioText("Watch 重连等待")
             case .workloadRelations: studioText("工作负载关系刷新")
             case .podMetrics: studioText("Pod 指标刷新")
-            case .pulse: studioText("集群概览刷新")
+            case .pulse: studioText("概览刷新")
             }
         }
 

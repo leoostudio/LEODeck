@@ -1,16 +1,6 @@
 import SwiftUI
 
 extension DesktopResourceKind {
-    var clusterTitle: String {
-        switch self {
-        case .nodes: studioText("节点")
-        case .namespaces: studioText("命名空间")
-        case .events: studioText("事件")
-        case .horizontalpodautoscalers: studioText("自动伸缩")
-        default: title
-        }
-    }
-
     func clusterTint(_ palette: WorkbenchPalette) -> Color {
         switch self {
         case .nodes: palette.network
@@ -127,7 +117,7 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     }
 
     private var backTitle: String {
-        studioText(workspace.returnsToPulse ? "返回集群概览" : "返回上一个资源")
+        studioText(workspace.returnsToPulse ? "返回概览" : "返回上一个资源")
     }
 
     private func header(_ rows: [DesktopResourceRow], candidates: [DesktopResourceRow], width: CGFloat) -> some View {
@@ -141,9 +131,9 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                         .accessibilityIdentifier("desktopRelationBack")
                 }
 
-                Text(kind.clusterTitle)
+                Text(kind.navigationTitle)
                     .font(.title2.weight(.semibold))
-                    .lineLimit(1).truncationMode(.middle).help(kind.clusterTitle)
+                    .lineLimit(1).truncationMode(.middle).help(kind.navigationTitle)
                     .layoutPriority(1)
                     .accessibilityAddTraits(.isHeader)
                 if workspace.updatedAt != nil {
@@ -174,7 +164,7 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
             }
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 6) {
-                    DesktopResourceSearchField(prompt: studioText("筛选 \(kind.clusterTitle)"),
+                    DesktopResourceSearchField(prompt: studioText("筛选 \(kind.navigationTitle)"),
                                                search: $workspace.search, focus: searchFocus, minimumWidth: 85) {
                         if let first = rows.first { select(first, show: true) }
                     }

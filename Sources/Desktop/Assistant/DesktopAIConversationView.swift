@@ -1,11 +1,19 @@
 import SwiftUI
 
 extension DesktopAIAssistantPane {
+    private var isDiagnosticConversation: Bool {
+        assistant.page == .conversation && assistant.current.mode != .general
+    }
+
+    private var conversationFont: Font {
+        assistant.page == .conversation ? Typography.conversation : Typography.message
+    }
+
     var conversation: some View {
         VStack(alignment: .leading, spacing: shortPane ? 7 : 13) {
             if let last = assistant.current.restoredEntries.last {
                 Label(studioText("已恢复本机存档 · 历史摘要不会自动发送给模型"), systemImage: "lock.open")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Typography.detail).foregroundStyle(.secondary)
                 if assistant.current.restoredEntries.count > 1 {
                     DisclosureGroup(studioText("查看更早的问答")) {
                         ForEach(assistant.current.restoredEntries.dropLast()) { entry in
@@ -17,7 +25,7 @@ extension DesktopAIAssistantPane {
                 Divider()
             } else if let analysis = assistant.current.inspectionAnalysis {
                 Label(studioText("自动巡检 · 本机建议"), systemImage: "waveform.path.ecg").font(.headline)
-                Text(verbatim: analysis).textSelection(.enabled)
+                Text(verbatim: analysis).font(conversationFont).lineSpacing(Typography.lineSpacing).textSelection(.enabled)
             } else if assistant.turns.isEmpty && assistant.phase == .idle && assistant.failures.isEmpty {
                 conversationStart
             }
@@ -60,7 +68,7 @@ extension DesktopAIAssistantPane {
                     } label: {
                         Label("#\(attempt.question) · " + (attempt.outcome == .stopped ? studioText("已停止等待") : studioText("上次尝试未完成"))
                               + " · " + evidenceTime(attempt.date), systemImage: "clock.arrow.circlepath")
-                    }.font(.caption).buttonStyle(.borderless)
+                    }.font(Typography.detail).buttonStyle(.borderless)
                 }
             }
             if assistant.phase == .sending {
@@ -104,7 +112,7 @@ extension DesktopAIAssistantPane {
                     }
                     if snapshot.warningCount == 0 && !shortPane {
                         Label(studioText("没有 Warning 事件。"), systemImage: "checkmark.circle")
-                            .font(.caption).foregroundStyle(palette.muted)
+                            .font(Typography.detail).foregroundStyle(palette.muted)
                     }
                     if let count = snapshot.warningCount, count > 0 {
                         Button { assistant.page = .evidence } label: {
@@ -112,7 +120,7 @@ extension DesktopAIAssistantPane {
                         }.buttonStyle(.link).foregroundStyle(palette.warning)
                     }
                     if let notice = snapshot.notices.first {
-                        Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(palette.warning)
+                        Label(notice, systemImage: "info.circle").font(Typography.detail).foregroundStyle(palette.warning)
                     }
                 }
                 .accessibilityIdentifier("aiResourceSummary")
@@ -123,8 +131,7 @@ extension DesktopAIAssistantPane {
                 Button(studioText("重新读取证据"), action: assistant.refresh)
             }
         case .general:
-            Label(studioText("讨论 Kubernetes 问题，不附加集群数据。"), systemImage: "bubble.left.and.bubble.right")
-                .font(.body.weight(.medium))
+            EmptyView()
         case .cluster:
             if let summary = assistant.current.clusterSummary {
                 VStack(alignment: .leading, spacing: 5) {
@@ -144,9 +151,9 @@ extension DesktopAIAssistantPane {
                             .buttonStyle(.link).fixedSize()
                     }.font(.callout.weight(.semibold))
                     Text(studioText("仅汇总节点和所选命名空间的状态，不附加日志或资源名称。"))
-                        .font(.caption).foregroundStyle(palette.muted)
+                        .font(Typography.chatDetail).foregroundStyle(palette.muted)
                     ForEach(summary.notices, id: \.self) { notice in
-                        Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(palette.warning)
+                        Label(notice, systemImage: "info.circle").font(Typography.detail).foregroundStyle(palette.warning)
                     }
                 }
             }
@@ -165,8 +172,8 @@ extension DesktopAIAssistantPane {
                     useSuggestion(studioText("历史回答摘要（仅供参考）") + "\n" + excerpt + "\n\n")
                 }
                 .disabled(!assistant.question.isEmpty || assistant.phase != .idle)
-            }.font(.caption)
-            Text(verbatim: entry.summary).textSelection(.enabled)
+            }.font(Typography.detail)
+            Text(verbatim: entry.summary).font(conversationFont).lineSpacing(Typography.lineSpacing).textSelection(.enabled)
         }.accessibilityIdentifier("aiRestoredAnswer")
         #if DESKTOP_GUI_REGRESSION
         .background(DesktopGUIRegression.probe(.aiRestoredAnswer))
@@ -245,7 +252,7 @@ extension DesktopAIAssistantPane {
 
     func questionBubble(_ question: String) -> some View {
         Text(verbatim: question)
-            .font(.callout)
+            .font(conversationFont).lineSpacing(Typography.lineSpacing)
             .textSelection(.enabled)
             .padding(8)
             .background(palette.reference.opacity(0.11), in: .rect(cornerRadius: 8))
@@ -276,9 +283,9 @@ extension DesktopAIAssistantPane {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         findingLabel(turn.configuration)
-                        Text(verbatim: "#\(turn.number) · V\(turn.revision)").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "#\(turn.number) · V\(turn.revision)").font(Typography.detail).foregroundStyle(.secondary)
                         Spacer(minLength: 0)
-                        Text(evidenceTime(turn.input.capturedAt)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(evidenceTime(turn.input.capturedAt)).font(Typography.detail.monospacedDigit()).foregroundStyle(.secondary)
                             .help(turn.input.capturedAt.formatted())
                         if copiedTurn == turn.id {
                             Image(systemName: "checkmark").foregroundStyle(palette.positive)
@@ -290,16 +297,18 @@ extension DesktopAIAssistantPane {
                     if check == nil && assistant.current.mode != .general &&
                        (turn.historical || turn.input.capturedAt != assistant.snapshot?.capturedAt || assistant.isStale) {
                         Label(studioText("结论来自较早的证据"), systemImage: "clock")
-                            .font(.caption).foregroundStyle(palette.muted)
+                            .font(Typography.detail).foregroundStyle(palette.muted)
                     }
-                    Text(verbatim: diagnosis.summary).font(.system(size: 14, weight: .semibold))
+                    Text(verbatim: diagnosis.summary)
+                        .font(conversationFont.weight(assistant.current.mode == .general ? .regular : .medium))
+                        .lineSpacing(Typography.lineSpacing)
                         .accessibilityIdentifier("aiDiagnosisSummary")
                     if let item = check?.items.first(where: { $0.kind == .summary }) { verdict(item) }
                     if diagnosis.evidenceIDs.count > 3 && check == nil {
                         references(turn, ids: Array(diagnosis.evidenceIDs.prefix(3)))
                         DisclosureGroup(studioText("更多证据")) {
                             references(turn, ids: Array(diagnosis.evidenceIDs.dropFirst(3)))
-                        }.font(.caption)
+                        }.font(Typography.detail)
                     } else if !diagnosis.evidenceIDs.isEmpty { references(turn) }
                     if let missing = diagnosis.missingInformation, !missing.isEmpty {
                         Label(missing, systemImage: "info.circle").font(.callout).foregroundStyle(palette.warning)
@@ -314,7 +323,7 @@ extension DesktopAIAssistantPane {
                             DisclosureGroup(studioText("其余步骤") + " (\(diagnosis.nextSteps.count - 1))") {
                                 steps("下一步", symbol: "arrow.turn.down.right", values: Array(diagnosis.nextSteps.dropFirst()),
                                       turn: turn, heading: false, startingAt: 1)
-                            }.font(.caption)
+                            }.font(Typography.detail)
                         } else { steps("下一步", symbol: "arrow.turn.down.right", values: diagnosis.nextSteps, turn: turn) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -363,7 +372,7 @@ extension DesktopAIAssistantPane {
                 .fontWeight(.semibold).foregroundStyle(style.1).layoutPriority(1)
             Text(verbatim: item.reason).foregroundStyle(.secondary)
         }
-        .font(.caption).fixedSize(horizontal: false, vertical: true)
+        .font(Typography.detail).fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("aiCheck.\(item.id)")
         #if DESKTOP_GUI_REGRESSION
@@ -371,14 +380,22 @@ extension DesktopAIAssistantPane {
         #endif
     }
 
+    private func diagnosisHeading(_ title: StudioMessage, symbol: String, compact: Bool) -> some View {
+        Label {
+            Text(studioText(title)).font(compact ? Typography.chatTitle : Typography.control.weight(.medium))
+        } icon: {
+            Image(systemName: symbol).font(Typography.control.weight(.medium))
+        }
+        .foregroundStyle(palette.reference)
+    }
+
     @ViewBuilder func findings(_ title: StudioMessage, symbol: String, entries: [AIDiagnosis.Finding]?,
                                         turn: AIDiagnosisTurn, check: CrashLoopCrossCheck?, kind: CrashLoopCrossCheck.Kind) -> some View {
         if let entries, !entries.isEmpty {
             Divider().accessibilityHidden(true)
-            Label(studioText(title), systemImage: symbol)
-                .font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
+            diagnosisHeading(title, symbol: symbol, compact: isDiagnosticConversation)
             ForEach(Array(entries.enumerated()), id: \.offset) { finding in
-                Text(verbatim: finding.element.text).font(.callout)
+                Text(verbatim: finding.element.text).font(conversationFont).lineSpacing(Typography.lineSpacing)
                 if let item = check?.items.first(where: { $0.kind == kind && $0.index == finding.offset }) {
                     verdict(item)
                 }
@@ -392,15 +409,14 @@ extension DesktopAIAssistantPane {
     @ViewBuilder func steps(_ title: StudioMessage, symbol: String, values: [String], turn: AIDiagnosisTurn? = nil, recovery: Bool = false, heading: Bool = true, startingAt: Int = 0) -> some View {
         if !values.isEmpty {
             if heading {
-                Label(studioText(title), systemImage: symbol)
-                    .font(.callout.weight(.semibold)).foregroundStyle(palette.reference)
+                diagnosisHeading(title, symbol: symbol, compact: turn != nil && isDiagnosticConversation)
             }
             ForEach(Array(values.enumerated()), id: \.offset) { step in
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     if values.count > 1 || startingAt > 0 { Text(verbatim: "\(step.offset + startingAt + 1).").foregroundStyle(.secondary).monospacedDigit() }
                     Text(verbatim: step.element)
                 }
-                .font(.callout)
+                .font(conversationFont).lineSpacing(Typography.lineSpacing)
                 if let turn {
                     AIVerificationRow(assistant: assistant, turn: turn, kind: recovery ? .recovery : .nextStep,
                                       index: step.offset + startingAt, open: verificationAction(turn))
@@ -431,9 +447,10 @@ extension DesktopAIAssistantPane {
                     HStack(spacing: 4) {
                         sourceIcon(item.kind)
                         Text((item.id == "R1" && isPod ? studioText("修订") : (item.kind == .status && !isPod ? item.title : item.kind.title)) + " " + item.id)
+                            .font(isDiagnosticConversation ? Typography.chatDetail : Typography.detail)
                             .lineLimit(1).truncationMode(.middle)
                     }
-                    .font(.caption).lineLimit(1).frame(maxWidth: 180)
+                    .font(Typography.detail).lineLimit(1).frame(maxWidth: 180)
                     .padding(.horizontal, 5).padding(.vertical, 4)
                     .background(sourceTint(item.kind).opacity(0.12), in: .rect(cornerRadius: 5))
                 }

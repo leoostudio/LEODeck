@@ -24,9 +24,9 @@ enum CommandHistory {
             case .resourceBrowser: studioText("资源浏览器")
             case .inspector: studioText("资源检查器")
             case .maintenance: studioText("工作负载维护")
-            case .menuBar: studioText("菜单栏快操作")
+            case .menuBar: studioText("菜单栏快捷操作")
             case .helm: "Helm"
-            case .pulse: studioText("Pulse 集群概览")
+            case .pulse: studioText("概览")
             case .settings: studioText("环境设置")
             case .backgroundRefresh: studioText("后台刷新")
             }

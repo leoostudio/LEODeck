@@ -232,6 +232,10 @@ extension MaintenanceSmoke {
               namespaceChanges: ["shared": .init(displayName: "Local name", appearance: .init(color: .green),
                                                    includeInSettings: true)], for: devScope),
               "save conflicting preferences for the local target")
+        check(model.namespaces.isEmpty && model.namespaceChoices == ["default", "last-used", "monitoring", "shared"],
+              "quick actions include configured namespaces without list permission and exclude other contexts")
+        model.selectNamespace("invalid/name")
+        check(model.activeNamespace == "last-used", "invalid names must not replace the saved namespace")
         let baseline = model.namespaceConfiguration(in: devScope)
         let preview = baseline.merging(imported, replacingConflicts: false)
         check(preview.defaultNamespace == "local" && preview.workspaceNames == ["local", "monitoring", "shared"]
@@ -266,6 +270,7 @@ extension MaintenanceSmoke {
         try await wait { model.contexts.count == 2 && !model.refreshing }
         let shadowScope = model.contextScope(for: prod)
         check(shadowScope != prodScope && model.activeContext == nil && model.namespaceConfiguration(in: shadowScope).isEmpty
+              && model.namespaceChoices.isEmpty
               && !model.importNamespaceConfiguration(imported, into: prodScope, replacingConflicts: false, reviewed: source),
               "a shadowing Context does not inherit preferences and a stale target cannot receive an import")
         workspace.synchronize(with: model)

@@ -488,7 +488,7 @@ struct DesktopResourceFinder: View {
                         Toggle(isOn: Binding(get: { draftScope?.selection.contains(namespace) == true }, set: { selected in
                             draftScope?.set(namespace, selected: selected)
                         })) {
-                            DesktopScopeLabel(title: displayTitle(namespace), appearance: appearance, defaultIcon: .grid)
+                            DesktopScopeLabel(title: displayTitle(namespace), appearance: appearance, defaultIcon: .folder)
                                 .lineLimit(1).truncationMode(.middle)
                         }
                         .toggleStyle(.checkbox)

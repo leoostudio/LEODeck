@@ -227,7 +227,7 @@ struct DesktopPulse: View {
 
     private var headerTitle: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(studioText("集群概览")).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(studioText("概览")).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
             if let scope {
                 Label(scope.connection.context.name + "  /  " + (scope.namespace ?? studioText("未选择单一命名空间")),
                       systemImage: "server.rack")
@@ -450,7 +450,7 @@ struct DesktopPulse: View {
 
     private var namespacePrompt: some View {
         panel {
-            Label(studioText("选择一个命名空间"), systemImage: "square.grid.2x2")
+            Label(studioText("选择一个命名空间"), systemImage: "folder")
                 .font(.headline)
             Text(studioText("在工具栏选择单一命名空间以查看 Pods、Jobs、告警和 Pod 资源使用。"))
                 .font(.caption).foregroundStyle(palette.muted)
@@ -854,7 +854,7 @@ struct DesktopPulse: View {
                 if isSelected { self.detail?.selected = nil }
                 else { self.detail = nil }
             } label: {
-                Label(isSelected ? detail.section.title : studioText("返回集群概览"), systemImage: "chevron.left")
+                Label(isSelected ? detail.section.title : studioText("返回概览"), systemImage: "chevron.left")
             }
             if detail.section == .events, canOpenEvents, workspace.showsResource(.events) {
                 Button(studioText("打开 Events")) {

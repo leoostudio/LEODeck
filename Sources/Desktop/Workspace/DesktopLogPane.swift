@@ -4,7 +4,6 @@ import SwiftUI
 struct DesktopLogPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var assistant: DesktopAIAssistant
-    let aiBrand: AIProviderBrand?
     @Binding var colorMode: PodLogColorMode
     let launchIssue: String?
     let launchError: String?
@@ -39,7 +38,7 @@ struct DesktopLogPane: View {
                                    }
                                } : nil,
                                canAppend: workspace.canAttachLogToAssistant(session),
-                               aiBrand: aiBrand, strictPrivacy: assistant.strictPrivacy(for: session.connection),
+                               strictPrivacy: assistant.strictPrivacy(for: session.connection),
                                issueToReveal: revealedIssue(for: session), dismissIssue: workspace.dismissSessionIssue,
                                manageGroupUsage: { presentingUsage = true },
                                openGroupPod: { workspace.openGroupLogPod($0, in: session) }) {
@@ -78,7 +77,7 @@ struct DesktopLogPane: View {
             }
             Button(action: open) {
                 Label(studioText("打开日志会话"), systemImage: "plus").labelStyle(.iconOnly)
-                    .frame(minWidth: 20, minHeight: 20)
+                    .frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .disabled(launchIssue != nil)
@@ -89,7 +88,7 @@ struct DesktopLogPane: View {
                                        active: workspace.logs.first { $0.id == workspace.activeLog },
                                        hasGroupTabs: workspace.logs.contains(where: \.isGroup), presented: $presentingUsage)
         }
-        .font(.caption)
+        .font(.callout)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(studioText("日志会话"))
     }
@@ -108,7 +107,7 @@ struct DesktopLogPane: View {
     }
 
     private func launchNotice(_ message: String) -> some View {
-        Text(message).font(.caption).foregroundStyle(WorkbenchPalette(scheme: scheme).warning)
+        Text(message).font(.subheadline).foregroundStyle(WorkbenchPalette(scheme: scheme).warning)
             .textSelection(.enabled).padding(8)
     }
 

@@ -107,7 +107,6 @@ extension DesktopWorkspace {
               namespace.contains(session.target.namespace), groupLogAccessAllowed(for: session.groupOwners) else {
             return false
         }
-        closeCommandHistory()
         activeLog = session.id
         showSessions(.logs)
         return true
@@ -118,8 +117,8 @@ extension DesktopWorkspace {
               pod.uid?.isEmpty == false else { return }
         let buffer = session.outputID
         func current() -> Bool {
-            !closed && self.connection == connection && connection == session.connection && session.isInScope
-                && session.outputID == buffer
+            !closed && visibleSessionTab == .logs && self.connection == connection && connection == session.connection
+                && session.isInScope && session.outputID == buffer
                 && activeLog == session.id && logs.contains(where: { $0 === session })
                 && session.groupSnapshot?.pods.contains(pod) == true && namespace.contains(pod.namespace)
         }
@@ -131,7 +130,7 @@ extension DesktopWorkspace {
         Task {
             do {
                 let row = try await DesktopResourceReader.row(pod, in: connection)
-                guard current(), sessionTab == .logs, panes.sessionsVisible else { return }
+                guard current() else { return }
                 guard let result = row.pod, let container = result.defaultContainer ?? result.containers.first?.name else {
                     throw DesktopReadError(studioText("没有可选容器"))
                 }

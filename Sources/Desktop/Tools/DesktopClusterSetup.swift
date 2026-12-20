@@ -71,9 +71,10 @@ struct DesktopClusterSetup<ContextActions: View>: View {
         let phase = phase(availableContexts: contexts)
         GeometryReader { geometry in
             let compact = geometry.size.width < 560
+            let short = geometry.size.height < 440
             ScrollView {
-                VStack(spacing: 20) {
-                    welcome
+                VStack(spacing: short ? 12 : 20) {
+                    welcome(short: short)
                     let layout = compact
                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
                         : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
@@ -86,7 +87,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
                 }
                 .frame(maxWidth: compact ? 420 : 672)
                 .padding(.horizontal, 14)
-                .padding(.vertical, 20)
+                .padding(.vertical, short ? 12 : 20)
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -95,20 +96,22 @@ struct DesktopClusterSetup<ContextActions: View>: View {
         .accessibilityIdentifier("desktopClusterSetup")
     }
 
-    private var welcome: some View {
+    private func welcome(short: Bool) -> some View {
         VStack(spacing: 10) {
-            Image(systemName: "server.rack")
-                .font(.system(size: 29, weight: .medium))
-                .foregroundStyle(palette.reference)
-                .frame(width: 64, height: 64)
-                .background(
-                    LinearGradient(colors: [palette.reference.opacity(0.19), palette.configuration.opacity(0.2),
-                                            palette.network.opacity(0.13)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                    in: .rect(cornerRadius: 19)
-                )
-                .accessibilityHidden(true)
+            if !short {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 29, weight: .medium))
+                    .foregroundStyle(palette.reference)
+                    .frame(width: 64, height: 64)
+                    .background(
+                        LinearGradient(colors: [palette.reference.opacity(0.19), palette.configuration.opacity(0.2),
+                                                palette.network.opacity(0.13)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: .rect(cornerRadius: 19)
+                    )
+                    .accessibilityHidden(true)
+            }
             Text(studioText("连接 Kubernetes 集群"))
-                .font(.system(size: 27, weight: .semibold))
+                .font(short ? .title2.weight(.semibold) : .title.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             Text(studioText("连接后可在概览查看节点、Pods 和 Jobs 的状态。"))
                 .font(.callout)
@@ -130,7 +133,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
             .background(color.opacity(0.14), in: .rect(cornerRadius: 10))
             .accessibilityHidden(true)
         let badge = Label(status, systemImage: ready ? "checkmark.circle.fill" : current ? "arrow.right.circle.fill" : "circle")
-            .font(.caption2.weight(.medium))
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(ready ? palette.positive : current ? color : palette.muted)
         return Group {
             if compact {
@@ -138,7 +141,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
                     icon
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
-                            Text(step.title).font(.subheadline.weight(.semibold))
+                            Text(step.title).font(.headline)
                             Spacer(minLength: 4)
                             badge
                         }
@@ -152,7 +155,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
                         Spacer(minLength: 4)
                         badge
                     }
-                    Text(step.title).font(.subheadline.weight(.semibold))
+                    Text(step.title).font(.headline)
                     stepDescription(step)
                 }
                 .frame(minHeight: 104, alignment: .topLeading)
@@ -172,7 +175,7 @@ struct DesktopClusterSetup<ContextActions: View>: View {
 
     private func stepDescription(_ step: Step) -> some View {
         Text(step.detail)
-            .font(.caption)
+            .font(.callout)
             .foregroundStyle(palette.muted)
             .fixedSize(horizontal: false, vertical: true)
     }

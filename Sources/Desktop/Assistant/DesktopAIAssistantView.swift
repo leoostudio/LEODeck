@@ -57,6 +57,18 @@ struct InvestigationAnswer<Content: View>: View {
 }
 
 struct DesktopAIAssistantPane: View {
+    enum Typography {
+        static let message = Font(NSFont.systemFont(ofSize: 14))
+        private static let conversationSize: CGFloat = 13
+        static let conversation = Font.system(size: conversationSize)
+        static let inputFont = NSFont.systemFont(ofSize: conversationSize)
+        static let chatTitle = Font.system(size: 12, weight: .medium)
+        static let chatDetail = Font.system(size: 11)
+        static let control = Font.body
+        static let detail = Font.callout
+        static let lineSpacing: CGFloat = 3
+    }
+
     @ObservedObject var assistant: DesktopAIAssistant
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
@@ -90,6 +102,8 @@ struct DesktopAIAssistantPane: View {
     @State var rightPanel = false
     @State var showingSessions = false
     @State var showingMemory = false
+    @State var agentConnection: AIQuickConnection?
+    @State var loginRequired: Set<AIAgentCLI> = []
     @State var removingTurn: UUID?
     @State var timelineFocus: UUID?
     @State var nearBottom = true
@@ -112,7 +126,7 @@ struct DesktopAIAssistantPane: View {
     }
 
     var palette: WorkbenchPalette { .init(scheme: scheme) }
-    var configuration: AIProviderConfiguration? { workbench.preferences.aiProvider(for: workspace.connection) }
+    var configuration: AIProviderConfiguration? { assistant.provider(for: assistant.current) }
     var latest: AIDiagnosisTurn? { assistant.turns.last }
     var isPod: Bool { assistant.scope?.isPod == true }
     var preview: AIRequestPreview? { configuration.flatMap { assistant.preview(for: $0) } }
@@ -203,6 +217,7 @@ struct DesktopAIAssistantPane: View {
                 Button(studioText("替换草稿")) { useSuggestion(value) }
             } message: { value in Text(verbatim: value) }
             .onChange(of: assistant.current.id) {
+                agentConnection = nil
                 copiedTurn = nil
                 quoting = nil
                 expandedEditor = false
@@ -227,7 +242,7 @@ struct DesktopAIAssistantPane: View {
             .onDisappear(perform: cancelSourceNavigation)
         } else {
             ContentUnavailableView {
-                AIProviderLabel(title: configuration?.providerName ?? studioText("AI 助手"), brand: configuration?.brand)
+                Label(studioText("AI 助手"), systemImage: "sparkles")
             } description: {
                 Text(studioText("选择支持诊断的资源，或附加已打开的容器日志。"))
             } actions: {
@@ -237,10 +252,10 @@ struct DesktopAIAssistantPane: View {
                 }
                 if workspace.canAnalyzeInspectedPod {
                     Button(action: workspace.analyzeInspectedPod) {
-                        AIProviderLabel(title: studioText("分析当前资源"), brand: configuration?.brand, fallback: "scope")
+                        Label(studioText("分析当前资源"), systemImage: "scope")
                     }
                 }
-                if configuration?.isReady != true {
+                if workbench.preferences.aiProvider(for: workspace.connection)?.isReady != true {
                     Button(studioText("前往 AI 设置"), action: openSettings)
                 }
             }
@@ -256,29 +271,44 @@ struct DesktopAIAssistantPane: View {
 
     private func scopeMenu(_ scope: AIPodScope) -> some View {
         Menu {
-            ForEach([AIChatMode.general, .cluster]) { mode in
-                Button { workspace.switchAIChat(mode) } label: {
-                    Label(mode.title, systemImage: scope.mode == mode ? "checkmark" : mode.symbol)
-                }.disabled(mode == .cluster && workspace.pulseScope == nil)
-            }
-            Menu {
-                let choices = workspace.aiResourceChoices
-                if choices.isEmpty {
-                    Text(studioText("请先选择资源，或从概览的异常项开始诊断。"))
-                }
-                ForEach(choices, id: \.self) { resource in
-                    Button { workspace.openAIResource(resource) } label: {
-                        Label([resource.kind.title, resource.namespace, resource.name].filter { !$0.isEmpty }.joined(separator: " / "),
-                              systemImage: resource.kind.symbol)
-                    }
-                }
-            } label: { Label(AIChatMode.resource.title, systemImage: AIChatMode.resource.symbol) }
+            scopeChoices(scope)
         } label: {
-            Label(scope.mode.title, systemImage: scope.mode.symbol)
-                .font(.callout.weight(.medium)).foregroundStyle(palette.reference)
+            HStack(spacing: 4) {
+                Label {
+                    Text(scope.mode.title)
+                } icon: {
+                    Image(systemName: scope.mode.symbol)
+                        .font(scope.mode == .general ? Typography.chatTitle : Typography.control)
+                }
+                Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
+            }
+            .font(Typography.chatTitle)
+            .frame(minHeight: 22).contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .fixedSize()
         .accessibilityIdentifier("aiScopeMenu")
+    }
+
+    @ViewBuilder
+    private func scopeChoices(_ scope: AIPodScope) -> some View {
+        ForEach([AIChatMode.general, .cluster]) { mode in
+            Button { workspace.switchAIChat(mode) } label: {
+                Label(mode.title, systemImage: scope.mode == mode ? "checkmark" : mode.symbol)
+            }.disabled(mode == .cluster && workspace.pulseScope == nil)
+        }
+        Menu {
+            let choices = workspace.aiResourceChoices
+            if choices.isEmpty {
+                Text(studioText("请先选择资源，或从概览的异常项开始诊断。"))
+            }
+            ForEach(choices, id: \.self) { resource in
+                Button { workspace.openAIResource(resource) } label: {
+                    Label([resource.kind.title, resource.namespace, resource.name].filter { !$0.isEmpty }.joined(separator: " / "),
+                          systemImage: resource.kind.symbol)
+                }
+            }
+        } label: { Label(AIChatMode.resource.title, systemImage: AIChatMode.resource.symbol) }
     }
 
     private func assistantKey(_ request: DesktopWorkspace.AssistantKey) {
@@ -385,7 +415,6 @@ struct DesktopAIAssistantPane: View {
             if assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil {
                 Divider()
                 composer(scroll)
-                    .frame(maxWidth: 920)
                     .frame(maxWidth: .infinity)
                     .background(palette.background)
             }
@@ -465,7 +494,8 @@ struct DesktopAIAssistantPane: View {
             moreActions(scope)
         }
         .buttonStyle(.borderless)
-        .padding(.horizontal, 12).padding(.vertical, shortPane ? 3 : 7)
+        .font(Typography.control)
+        .padding(.horizontal, 12).padding(.vertical, shortPane ? 5 : 7)
     }
 
     private func scopeIdentity(_ scope: AIPodScope) -> some View {
@@ -476,7 +506,7 @@ struct DesktopAIAssistantPane: View {
             if scope.mode == .resource {
                 Button { locate(scope) } label: {
                     Label(scope.resourceTitle + " " + scope.pod.name, systemImage: "scope")
-                        .font(.callout.weight(.semibold)).foregroundStyle(palette.ink)
+                        .font(Typography.control.weight(.medium)).foregroundStyle(palette.ink)
                 }
                 .accessibilityIdentifier("aiLocateTarget").help(studioText("定位诊断对象"))
                 .disabled(!workspace.canRevealAIScope(scope))
@@ -488,7 +518,8 @@ struct DesktopAIAssistantPane: View {
                 }
                 Text(verbatim: scope.mode == .general ? studioText("不附加集群数据") : environment)
                     .foregroundStyle(palette.muted)
-            }.font(.caption)
+                    .font(assistant.page == .conversation ? Typography.chatDetail : Typography.detail)
+            }.font(Typography.detail)
         }
         .lineLimit(1).truncationMode(.middle)
         .help(scope.title)
@@ -554,8 +585,8 @@ struct DesktopAIAssistantPane: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12).padding(.vertical, shortPane ? 5 : 12)
-            .frame(maxWidth: 920, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, shortPane ? 8 : 12)
+            .frame(maxWidth: assistant.page == .conversation ? .infinity : 920, alignment: .leading)
             .frame(maxWidth: .infinity)
             .id("aiContent")
         }
@@ -841,6 +872,7 @@ struct DesktopAIAssistantPane: View {
                         }
                         if sourceTask != nil { ProgressView().controlSize(.small) }
                     }
+                    .font(Typography.detail)
                     .disabled(sourceTask != nil || assistant.phase != .idle)
                     .accessibilityIdentifier("aiLocalCheck")
                 }
@@ -944,8 +976,16 @@ struct DesktopAIAssistantPane: View {
         if !assistant.expired {
             VStack(alignment: .leading, spacing: 6) {
                 Button(action: openSettings) { Label(studioText("前往 AI 设置"), systemImage: "gearshape") }.buttonStyle(.link)
+                if assistant.current.providerOverride != nil {
+                    Text(studioText("当前会话已单独选择 AI 服务。")).font(.caption).foregroundStyle(.secondary)
+                    Button(studioText("跟随默认设置")) { assistant.switchProvider(to: nil) }
+                        .disabled(!assistant.canFollowDefault)
+                }
                 if let connection = workspace.connection {
                     clusterProvider(connection)
+                }
+                if selectionFailed {
+                    Text(AIModelError.saveFailed.localizedDescription).foregroundStyle(palette.warning)
                 }
                 Toggle(studioText("严格脱敏"), isOn: $assistant.strictPrivacy)
                     .accessibilityIdentifier("aiStrictPrivacy")
@@ -1020,9 +1060,6 @@ struct DesktopAIAssistantPane: View {
         #if DESKTOP_GUI_REGRESSION
         .background(DesktopGUIRegression.probe(.aiEvidence))
         #endif
-        if selectionFailed {
-            Text(AIModelError.saveFailed.localizedDescription).foregroundStyle(palette.warning)
-        }
     }
 
     @ViewBuilder var attachmentOptions: some View {
@@ -1068,8 +1105,9 @@ struct DesktopAIAssistantPane: View {
     }
 
     func findingLabel(_ provider: AIProviderConfiguration?) -> some View {
-        AIProviderLabel(title: provider?.providerName ?? studioText("AI 诊断"), brand: provider?.brand)
-            .font(.caption.weight(.semibold)).foregroundStyle(provider?.brand?.tint ?? palette.configuration)
+        Label(provider?.shortTitle ?? studioText("AI 诊断"), systemImage: "sparkles")
+            .font(Typography.detail.weight(.medium)).foregroundStyle(palette.configuration)
+            .lineLimit(1).truncationMode(.middle).help(provider?.selectionLabel ?? "")
     }
 
     func evidenceTimeline(_ snapshot: AIPodSnapshot) -> some View {
@@ -1130,41 +1168,73 @@ struct DesktopAIAssistantPane: View {
 
     var suggestions: some View {
         let questions = assistant.current.suggestedQuestions
-        let inlineCount = shortPane && latest != nil && !assistant.question.trimmed.isEmpty ? 0 : 2
-        return WorkloadFilterLayout {
-            ForEach(Array(questions.prefix(inlineCount)), id: \.self) { question in
+        return ViewThatFits(in: .horizontal) {
+            // Measure the actual labels, including the menu only when questions overflow.
+            ForEach(questions.indices.reversed(), id: \.self) { last in
+                suggestionRow(questions, inlineCount: last + 1)
+                    .fixedSize(horizontal: last > 0, vertical: true)
+            }
+        }
+        .disabled(assistant.phase != .idle)
+        .accessibilityIdentifier("aiSuggestedQuestions")
+    }
+
+    private func suggestionRow(_ questions: [String], inlineCount: Int) -> some View {
+        let style = SuggestionStyle(tint: palette.reference, compact: assistant.page == .conversation)
+        return HStack(spacing: style.compact ? 6 : 7) {
+            ForEach(questions.prefix(inlineCount), id: \.self) { question in
                 Button { propose(question) } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "arrow.turn.down.left").accessibilityHidden(true)
+                        Image(systemName: "arrow.turn.down.left").imageScale(.small).accessibilityHidden(true)
                         Text(verbatim: question).multilineTextAlignment(.leading)
                     }
-                    .font(.callout)
-                    .frame(maxWidth: 330, alignment: .leading)
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .foregroundStyle(palette.reference)
-                    .background(palette.reference.opacity(0.08), in: .rect(cornerRadius: 6))
-                    .contentShape(Rectangle())
+                    .modifier(style)
                 }
                 .buttonStyle(.plain)
                 .help(question)
                 #if DESKTOP_GUI_REGRESSION
                 .background {
                     if question == questions.first {
-                        DesktopGUIRegression.probe(.aiSuggestion)
+                        DesktopGUIRegression.probe(.aiSuggestion, message: String(inlineCount))
+                    } else if question == questions.last {
+                        DesktopGUIRegression.probe(.aiLastSuggestion)
                     }
                 }
                 #endif
             }
             if questions.count > inlineCount {
-                Menu(inlineCount == 0 ? studioText("建议问题") : studioText("更多")) {
-                    ForEach(Array(questions.dropFirst(inlineCount)), id: \.self) { question in
+                Menu {
+                    ForEach(questions.dropFirst(inlineCount), id: \.self) { question in
                         Button(question) { propose(question) }
                     }
-                }.fixedSize()
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(studioText("更多"))
+                        Image(systemName: "chevron.down").imageScale(.small).accessibilityHidden(true)
+                    }
+                    .modifier(style)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiMoreSuggestions))
+                #endif
             }
         }
-        .disabled(assistant.phase != .idle)
-        .accessibilityIdentifier("aiSuggestedQuestions")
+    }
+
+    private struct SuggestionStyle: ViewModifier {
+        let tint: Color
+        let compact: Bool
+
+        func body(content: Content) -> some View {
+            content
+                .font(compact ? Typography.chatDetail : Typography.control)
+                .foregroundStyle(tint)
+                .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 4 : 5)
+                .frame(minHeight: compact ? 24 : 28)
+                .background(tint.opacity(0.08), in: .rect(cornerRadius: compact ? 5 : 6))
+                .contentShape(Rectangle())
+        }
     }
 
     func propose(_ question: String) {

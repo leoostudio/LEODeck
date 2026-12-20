@@ -599,11 +599,11 @@ private struct StudioEnvironmentDetail: View {
         let applied = override.inheriting(draft.appearance)
         let alias = namespaceAlias(name)
         let color = scopeAppearanceSource(applied.color?.title ?? studioText("无颜色"), inherited: override.color == nil)
-        let icon = scopeAppearanceSource((applied.icon ?? .grid).title, inherited: override.icon == nil)
+        let icon = scopeAppearanceSource((applied.icon ?? .folder).title, inherited: override.icon == nil)
         return Button { namespaceEditor = .existing(name) } label: {
             HStack(spacing: 7) {
                 let tint = applied.color?.foreground ?? Color.secondary
-                Image(systemName: (applied.icon ?? .grid).rawValue)
+                Image(systemName: (applied.icon ?? .folder).rawValue)
                     .font(.callout).foregroundStyle(tint)
                     .frame(width: 25, height: 25).background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
                     .accessibilityHidden(true)
@@ -679,7 +679,7 @@ private struct StudioEnvironmentDetail: View {
                     defaultNamespaceDraft = name
                     enteringDefaultNamespace = false
                 } label: {
-                    DesktopScopeLabel(title: namespaceTitle(name), appearance: namespaceAppearance(name).inheriting(draft.appearance), defaultIcon: .grid)
+                    DesktopScopeLabel(title: namespaceTitle(name), appearance: namespaceAppearance(name).inheriting(draft.appearance), defaultIcon: .folder)
                 }
             }
             Divider()
@@ -1023,7 +1023,7 @@ struct StudioNamespaceAliasEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            StudioScopeAppearancePicker(appearance: $appearance, defaultIcon: .grid, inherited: contextAppearance)
+            StudioScopeAppearancePicker(appearance: $appearance, defaultIcon: .folder, inherited: contextAppearance)
             if duplicate {
                 Text(studioText("此 Namespace 已在列表中，可从对应行编辑。"))
                     .font(.caption).foregroundStyle(.secondary)

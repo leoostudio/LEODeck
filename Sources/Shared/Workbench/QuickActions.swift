@@ -13,7 +13,7 @@ enum QuickAction: Hashable, Codable, Sendable {
         case .preset(let preset): (preset.title, preset.icon)
         case .favorite: (studioText("自定义命令"), "bookmark")
         case .configuration: (studioText("配置管理"), "square.stack")
-        case .sessions: (studioText("日志与会话"), "rectangle.bottomthird.inset.filled")
+        case .sessions: (studioText("控制台"), "rectangle.split.1x2")
         }
     }
 
@@ -69,7 +69,7 @@ enum QuickActionDestination: String, Codable, CaseIterable, Identifiable, Sendab
     var title: String {
         switch self {
         case .desktop: studioText("桌面工作台")
-        case .panel: studioText("快操作面板")
+        case .panel: studioText("快捷操作面板")
         case .terminal: "Terminal"
         }
     }

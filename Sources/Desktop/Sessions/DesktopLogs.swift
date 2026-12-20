@@ -256,7 +256,6 @@ struct DesktopLogView<SessionTabs: View>: View {
         let selection: AILogEvidence
         let previous: AILogEvidence
     }
-    let aiBrand: AIProviderBrand?
     var strictPrivacy = false
     var issueToReveal: DesktopLogSession.Issue?
     var dismissIssue: (() -> Void)?
@@ -304,7 +303,7 @@ struct DesktopLogView<SessionTabs: View>: View {
                                       matchingLines: filtering ? presentation.matchingLines : nil,
                                       selection: (selectedLog.text, selectedLog.range), strict: strictPrivacy), attachLog)
                     } label: {
-                        AIProviderLabel(title: studioText("附加选中日志到诊断"), brand: aiBrand)
+                        Label(studioText("附加选中日志到诊断"), systemImage: "paperclip")
                             .labelStyle(.iconOnly)
                     }
                     .help(studioText("附加选中日志到诊断"))
@@ -565,7 +564,7 @@ struct DesktopLogView<SessionTabs: View>: View {
                             Text(hasSelection ? studioText("附加选中日志到诊断") : filtered
                                  ? studioText("附加当前筛选结果到诊断") : studioText("附加最近原始日志到诊断"))
                         } icon: {
-                            AIProviderMark(brand: aiBrand, fallback: "paperclip")
+                            Image(systemName: "paperclip")
                         }
                     }
                     .accessibilityIdentifier("desktopAttachLogsToAssistant")

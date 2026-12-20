@@ -33,6 +33,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private let workspaceContent = NSViewController()
     private var quickStartContent: NSViewController?
     var isShowingQuickStart: Bool { quickStartContent != nil }
+    private var sidebarAccessory: DesktopToolbarAccessory?
     private var paneAccessory: DesktopToolbarAccessory?
     private var finderButton: DesktopToolbarButton?
     private var finderOverlay: DesktopResourceFinderOverlay?
@@ -195,6 +196,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             window.removeTitlebarAccessoryViewController(at: index)
         }
         scopeControls = nil
+        sidebarAccessory = nil
         paneAccessory = nil
         finderButton = nil
         window.contentViewController = host
@@ -238,9 +240,17 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             toolbar.displayMode = .iconOnly
             window.toolbar = toolbar
         }
-        if let index = window.titlebarAccessoryViewControllers.firstIndex(where: { $0.view === scopeControls }) {
-            window.removeTitlebarAccessoryViewController(at: index)
+        for index in window.titlebarAccessoryViewControllers.indices.reversed() {
+            let accessory = window.titlebarAccessoryViewControllers[index]
+            if accessory === sidebarAccessory || accessory.view === scopeControls {
+                window.removeTitlebarAccessoryViewController(at: index)
+            }
         }
+        let sidebar = DesktopToolbarAccessory(groups: [[DesktopPaneToolbarButton(controller: self, pane: .sidebar)]],
+                                              edge: .left, spacing: Self.toolbarItemSpacing)
+        sidebarAccessory = sidebar
+        window.addTitlebarAccessoryViewController(sidebar)
+
         let scope = DesktopScopeControls(workspace: workspace, workbench: workbench, openEnvironmentSettings: openEnvironmentSettings)
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .left
@@ -248,7 +258,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         scopeControls = scope
         window.addTitlebarAccessoryViewController(accessory)
 
-        let search = DesktopToolbarButton(symbol: "magnifyingglass")
+        let search = DesktopToolbarButton(symbol: .system("magnifyingglass"))
         search.target = self
         search.action = #selector(toggleResourceFinder)
         search.setAccessibilityIdentifier("desktopResourceFinderButton")
@@ -266,9 +276,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         finderButton.removeFromSuperview()
         var lookupButtons = [finderButton]
         if assistantEnabled { lookupButtons.append(DesktopPaneToolbarButton(controller: self, pane: .assistant)) }
-        let panes = DesktopToolbarAccessory(lookupButtons: lookupButtons, buttons: [
-            DesktopPaneToolbarButton(controller: self, pane: .sessions),
-        ], spacing: Self.toolbarItemSpacing)
+        let panes = DesktopToolbarAccessory(groups: [
+            lookupButtons, [DesktopPaneToolbarButton(controller: self, pane: .sessions)]
+        ], edge: .right, spacing: Self.toolbarItemSpacing)
         paneAccessory = panes
         window.addTitlebarAccessoryViewController(panes)
         updateToolbarGeometry()
@@ -288,7 +298,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         }.max() ?? 0
         // Reserve spacing on both sides of the environment capsule.
         let scopeMargin = 2 * Self.toolbarItemSpacing
-        let leading = windowButtonsEnd + scopeMargin
+        let leading = windowButtonsEnd + (sidebarAccessory?.view.bounds.width ?? 0) + scopeMargin
         let trailing = window.frame.width - paneAccessory.view.bounds.width - scopeMargin
         scopeControls?.updateAvailableWidth(trailing - leading)
     }
@@ -597,6 +607,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         workspace.panes.showingSidebar.toggle()
     }
 
+    @objc fileprivate func toggleSidebarLabels() {
+        if !workspace.panes.showingSidebar {
+            workspace.panes.showingSidebar = true
+        } else if workspace.panes.sidebarHasRoom {
+            workspace.panes.prefersSidebarLabels.toggle()
+        }
+    }
+
     @objc func toggleSessions() { workspace.toggleSessions() }
 
     // ⇧⌘A marks visible batch rows. Preserve any existing custom finder shortcut.
@@ -619,12 +637,12 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     }
 
     fileprivate var toolbarEnvironmentColor: DesktopScopeColor? { workspace.environmentColor(in: workbench) }
-    fileprivate var assistantProvider: AIProviderConfiguration? { workbench.preferences.aiProvider(for: workspace.connection) }
     fileprivate var assistantKey: String { Self.assistantShortcut(for: workbench.desktopSearchShortcut) }
 
     fileprivate var toolbarButtonChanges: some Publisher<Void, Never> {
         Publishers.MergeMany([
             workspace.scopeChanges, workspace.$panes.removeDuplicates().changed(),
+            workspace.$logs.map(\.isEmpty).removeDuplicates().changed(),
             workspace.$betaFeatures.changed(), workbench.objectWillChange.eraseToAnyPublisher()
         ]).receive(on: DispatchQueue.main)
     }
@@ -632,7 +650,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private func updateFinderButton(expanded: Bool) {
         guard let finderButton else { return }
         finderButton.present(label: studioText("查找资源"), selected: expanded, environmentColor: toolbarEnvironmentColor)
-        if !expanded { finderButton.contentTintColor = .labelColor }
         finderButton.toolTip = studioText("查找资源… ⌘K")
         finderButton.setAccessibilityHelp(finderButton.toolTip)
         finderButton.setAccessibilityExpanded(expanded)
@@ -812,7 +829,7 @@ class DesktopScopeCapsule: NSView {
     private let glass = NSGlassEffectView()
     private let content = DesktopScopeContent()
     fileprivate let contextButton = DesktopScopeButton(defaultIcon: .server)
-    fileprivate let namespaceButton = DesktopScopeButton(defaultIcon: .grid)
+    fileprivate let namespaceButton = DesktopScopeButton(defaultIcon: .folder)
     private let separator = NSImageView()
     private var availableWidth: CGFloat = .greatestFiniteMagnitude
     private let capsuleHeight: CGFloat = 36
@@ -1126,9 +1143,9 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
 
     private func applyNamespaceAppearance(to item: NSMenuItem, name: String?, in scope: DesktopContextKey, detail: String) {
         let appearance = workbench.preferences.namespaceAppearance(for: name, in: scope)
-        item.setScopeAppearance(appearance, defaultIcon: .grid)
+        item.setScopeAppearance(appearance, defaultIcon: .folder)
         let color = appearance.color?.title ?? studioText("无颜色")
-        let icon = (appearance.icon ?? .grid).title
+        let icon = (appearance.icon ?? .folder).title
         item.toolTip = detail + "\n" + studioText("颜色：\(color) · 图标：\(icon)")
     }
 
@@ -1344,7 +1361,7 @@ private final class DesktopScopeButton: DesktopToolbarButton {
 
     init(defaultIcon: DesktopScopeIcon) {
         self.defaultIcon = defaultIcon
-        super.init(symbol: defaultIcon.rawValue, pointSize: 13)
+        super.init(symbol: .system(defaultIcon.rawValue), pointSize: 13)
         contentTintColor = .secondaryLabelColor
         valueView.font = Self.valueFont
         valueView.lineBreakMode = .byTruncatingMiddle
@@ -1390,7 +1407,7 @@ private final class DesktopScopeButton: DesktopToolbarButton {
     func present(value: String, help: String, appearance: DesktopScopeAppearance, placeholder: Bool = false) {
         valueView.textColor = !isEnabled ? .tertiaryLabelColor : placeholder ? .secondaryLabelColor : .labelColor
         if valueView.stringValue != value { valueView.stringValue = value }
-        setSymbol((appearance.icon ?? defaultIcon).rawValue, color: appearance.color)
+        setSymbol(.system((appearance.icon ?? defaultIcon).rawValue), color: appearance.color)
         contentTintColor = appearance.color?.tint ?? .secondaryLabelColor
         let detail = appearance.color.map { help + "\n" + studioText("环境颜色：\($0.title)") } ?? help
         toolTip = detail
@@ -1400,33 +1417,22 @@ private final class DesktopScopeButton: DesktopToolbarButton {
 }
 
 private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
-    init(lookupButtons: [DesktopToolbarButton], buttons: [DesktopToolbarButton], spacing: CGFloat) {
-        let searchGroup = DesktopToolbarGroup(buttons: lookupButtons)
-        let paneGroup = DesktopToolbarGroup(buttons: buttons)
-        let searchSize = searchGroup.intrinsicContentSize
-        let paneSize = paneGroup.intrinsicContentSize
-        let width = searchSize.width + paneSize.width + 2 * spacing
-        let searchGlass = NSGlassEffectView()
-        let paneGlass = NSGlassEffectView()
+    init(groups: [[DesktopToolbarButton]], edge: NSLayoutConstraint.Attribute, spacing: CGFloat) {
+        let groups = groups.map { DesktopToolbarGroup(buttons: $0) }
+        let width = groups.reduce(CGFloat.zero) { $0 + $1.intrinsicContentSize.width + spacing }
         super.init(nibName: nil, bundle: nil)
-        layoutAttribute = .right
-        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: paneSize.height))
-        for (glass, group) in [(searchGlass, searchGroup), (paneGlass, paneGroup)] {
-            glass.cornerRadius = group.intrinsicContentSize.height / 2
+        layoutAttribute = edge
+        view = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 36))
+        var x: CGFloat = 0
+        for group in groups {
+            let size = group.intrinsicContentSize
+            let glass = NSGlassEffectView(frame: NSRect(x: x, y: 0, width: size.width, height: size.height))
+            glass.cornerRadius = size.height / 2
             glass.contentView = group
-            glass.translatesAutoresizingMaskIntoConstraints = false
+            glass.autoresizingMask = [.minYMargin, .maxYMargin]
             view.addSubview(glass)
+            x += size.width + spacing
         }
-        NSLayoutConstraint.activate([
-            searchGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            searchGlass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            searchGlass.heightAnchor.constraint(equalTo: paneGlass.heightAnchor),
-            searchGlass.widthAnchor.constraint(equalToConstant: searchSize.width),
-            paneGlass.leadingAnchor.constraint(equalTo: searchGlass.trailingAnchor, constant: spacing),
-            paneGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -spacing),
-            paneGlass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            paneGlass.heightAnchor.constraint(equalToConstant: paneSize.height),
-        ])
     }
 
     required init?(coder: NSCoder) { nil }
@@ -1478,23 +1484,18 @@ private final class DesktopAIActivityBadge: NSView {
         }
     }
 
-    private let label = NSTextField(labelWithString: studioText("AI 助手"))
     private let count = NSTextField(labelWithString: "")
     private let progress = NSProgressIndicator()
-    var preferredWidth: CGFloat { 30 + ceil(label.intrinsicContentSize.width) + 20 }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         setAccessibilityElement(false)
-        label.setAccessibilityElement(false)
-        label.font = .systemFont(ofSize: 12, weight: .medium)
-        addSubview(label)
         count.setAccessibilityElement(false)
         count.alignment = .center
         count.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
         count.textColor = .white
         count.wantsLayer = true
-        count.layer?.cornerRadius = 8
+        count.layer?.cornerRadius = 7
         count.layer?.backgroundColor = NSColor.systemBlue.cgColor
         progress.setAccessibilityElement(false)
         progress.style = .spinning
@@ -1506,8 +1507,7 @@ private final class DesktopAIActivityBadge: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func apply(_ status: Status, selected: Bool) {
-        label.textColor = selected ? .controlAccentColor : .labelColor
+    func apply(_ status: Status) {
         count.stringValue = String(status.unread)
         count.isHidden = status.unread == 0
         if status.running > 0 { progress.startAnimation(nil) }
@@ -1516,37 +1516,31 @@ private final class DesktopAIActivityBadge: NSView {
 
     override func layout() {
         super.layout()
-        label.frame = NSRect(x: 30, y: bounds.midY - 8, width: bounds.width - 50, height: 16)
-        count.frame = NSRect(x: bounds.maxX - 19, y: bounds.midY - 8, width: 16, height: 16)
-        progress.frame = NSRect(x: 9, y: bounds.midY - 8, width: 16, height: 16)
+        count.frame = NSRect(x: bounds.maxX - 14, y: bounds.maxY - 14, width: 14, height: 14)
+        progress.frame = NSRect(x: bounds.midX - 8, y: bounds.midY - 8, width: 16, height: 16)
     }
 }
 
 private final class DesktopPaneToolbarButton: DesktopToolbarButton {
-    enum Pane { case sessions, assistant }
+    enum Pane { case sidebar, sessions, assistant }
 
     private var updates: AnyCancellable?
     private var activityUpdates: AnyCancellable?
     private var activity: DesktopAIActivityBadge?
 
-    override var toolbarWidth: CGFloat { activity?.preferredWidth ?? super.toolbarWidth }
-    override var symbolFrame: NSRect {
-        var frame = super.symbolFrame
-        if activity != nil { frame.origin.x = 5 }
-        return frame
-    }
-
     init(controller: DesktopWindowController, pane: Pane) {
-        let symbol: String
+        let symbol: Symbol
         let action: Selector
         switch pane {
-        case .sessions: (symbol, action) = ("rectangle.bottomthird.inset.filled", #selector(DesktopWindowController.toggleSessions))
-        case .assistant: (symbol, action) = ("sparkles", #selector(DesktopWindowController.toggleAssistant))
+        case .sidebar: (symbol, action) = (.asset(.toolbarSidebar), #selector(DesktopWindowController.toggleSidebarLabels))
+        case .sessions: (symbol, action) = (.asset(.toolbarConsole), #selector(DesktopWindowController.toggleSessions))
+        case .assistant: (symbol, action) = (.system("sparkles"), #selector(DesktopWindowController.toggleAssistant))
         }
         super.init(symbol: symbol)
         target = controller
         self.action = action
         switch pane {
+        case .sidebar: setAccessibilityIdentifier("desktopToggleSidebarLabels")
         case .sessions: setAccessibilityIdentifier("desktopSessionsToggle")
         case .assistant:
             setAccessibilityIdentifier("desktopAssistantToggle")
@@ -1560,20 +1554,27 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
             let workspace = controller.workspace
             let tint = controller.toolbarEnvironmentColor
             switch pane {
+            case .sidebar:
+                let visible = workspace.panes.showingSidebar
+                let expanded = visible && workspace.showsSidebarLabels
+                let label = visible ? studioText(expanded ? "收起侧栏文字" : "显示侧栏文字") : studioText("显示侧栏")
+                isEnabled = !visible || workspace.panes.sidebarHasRoom
+                present(label: label, selected: expanded, environmentColor: tint)
+                if !isEnabled { toolTip = studioText("加宽窗口以显示侧栏文字") }
+                setAccessibilityHelp(toolTip)
+                setAccessibilityExpanded(expanded)
             case .sessions:
                 let visible = workspace.isConsoleVisible
-                present(label: visible ? studioText("隐藏底部面板") : studioText("显示底部面板"),
+                present(label: visible ? studioText("隐藏控制台") : studioText("显示控制台"),
                         selected: visible, environmentColor: tint)
+                setAccessibilityExpanded(visible)
             case .assistant:
                 let visible = workspace.isAssistantVisible
-                let provider = controller.assistantProvider
-                setProviderBrand(provider?.brand)
                 present(label: studioText("AI 助手"), selected: visible, environmentColor: tint)
                 let status = DesktopAIActivityBadge.Status(workspace.aiAssistant)
-                activity?.apply(status, selected: visible)
+                activity?.apply(status)
                 symbolView.isHidden = status.running > 0
-                toolTip = ([studioText("切换 AI 助手") + " ⇧⌘" + controller.assistantKey, provider?.providerName]
-                    .compactMap { $0 } + status.details).joined(separator: " · ")
+                toolTip = ([studioText("切换 AI 助手") + " ⇧⌘" + controller.assistantKey] + status.details).joined(separator: " · ")
                 setAccessibilityHelp(toolTip)
                 setAccessibilityExpanded(visible)
             }
@@ -1594,18 +1595,29 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
 }
 
 private class DesktopToolbarButton: NSButton {
+    enum Symbol: Equatable {
+        case system(String)
+        case asset(ImageResource)
+
+        @MainActor func image(pointSize: CGFloat, tint: NSColor?) -> NSImage? {
+            switch self {
+            case .system(let name): desktopToolbarSymbol(name, pointSize: pointSize, tint: tint)
+            case .asset(let resource): NSImage(resource: resource)
+            }
+        }
+    }
+
     fileprivate let symbolView = NSImageView()
     var toolbarWidth: CGFloat { 36 }
-    private var symbol: String
+    private var symbol: Symbol
     private(set) var symbolColor: DesktopScopeColor?
-    private var providerBrand: AIProviderBrand?
     private let pointSize: CGFloat
-    private var selected = false
+    private(set) var selected = false
     private var hoverTracking: NSTrackingArea?
     private var hovering = false
     private(set) var menuOpen = false
 
-    init(symbol: String, pointSize: CGFloat = 16) {
+    init(symbol: Symbol, pointSize: CGFloat = 16) {
         self.symbol = symbol
         self.pointSize = pointSize
         super.init(frame: .zero)
@@ -1618,7 +1630,7 @@ private class DesktopToolbarButton: NSButton {
         title = ""
         imagePosition = .noImage
         // Center the symbol independently of the button cell's image and baseline insets.
-        symbolView.image = desktopToolbarSymbol(symbol, pointSize: pointSize)
+        symbolView.image = symbol.image(pointSize: pointSize, tint: nil)
         symbolView.imageScaling = .scaleProportionallyDown
         symbolView.setAccessibilityElement(false)
         addSubview(symbolView)
@@ -1627,19 +1639,12 @@ private class DesktopToolbarButton: NSButton {
 
     required init?(coder: NSCoder) { nil }
 
-    func setSymbol(_ name: String, color: DesktopScopeColor?) {
+    func setSymbol(_ name: Symbol, color: DesktopScopeColor?) {
         guard symbol != name || symbolColor != color else { return }
         symbol = name
         symbolColor = color
         updateSymbolImage()
         needsDisplay = true
-    }
-
-    func setProviderBrand(_ brand: AIProviderBrand?) {
-        guard providerBrand != brand else { return }
-        providerBrand = brand
-        updateSymbolImage()
-        updateSymbolTint()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1652,13 +1657,7 @@ private class DesktopToolbarButton: NSButton {
 
     private func updateSymbolImage() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if let providerBrand, let mark = NSImage(named: providerBrand.assetName)?.copy() as? NSImage {
-                mark.size = NSSize(width: pointSize, height: pointSize)
-                mark.isTemplate = providerBrand.usesTemplate
-                symbolView.image = mark
-            } else {
-                symbolView.image = desktopToolbarSymbol(symbol, pointSize: pointSize, tint: isEnabled ? symbolColor?.tint : nil)
-            }
+            symbolView.image = symbol.image(pointSize: pointSize, tint: isEnabled ? symbolColor?.tint : nil)
         }
     }
 
@@ -1674,7 +1673,7 @@ private class DesktopToolbarButton: NSButton {
     }
 
     private func updateSymbolTint() {
-        symbolView.contentTintColor = isEnabled ? providerBrand?.nativeTint ?? contentTintColor ?? .labelColor : .tertiaryLabelColor
+        symbolView.contentTintColor = isEnabled ? contentTintColor ?? .labelColor : .tertiaryLabelColor
     }
 
     var symbolFrame: NSRect {
@@ -1716,22 +1715,20 @@ private class DesktopToolbarButton: NSButton {
     }
 
     func drawHighlight(hovering: Bool) {
-        guard isEnabled else { return }
+        guard isEnabled, !selected, hovering || menuOpen || isHighlighted else { return }
         let highlightBounds = bounds.insetBy(dx: 2, dy: 2)
-        if selected {
-            guard hovering else { return }
-            let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            (symbolColor?.tint ?? NSColor.controlAccentColor).withAlphaComponent(dark ? 0.08 : 0.05).setFill()
-            capsule(in: highlightBounds).fill()
-        } else if hovering || menuOpen || isHighlighted {
-            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
-            capsule(in: highlightBounds).fill()
-        }
+        NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.20 : 0.13).setFill()
+        capsule(in: highlightBounds).fill()
     }
 
     func capsule(in rect: NSRect) -> NSBezierPath {
         let radius = min(rect.width, rect.height) / 2
         return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    }
+
+    private static let selectionColor = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return NSColor(WorkbenchPalette(scheme: dark ? .dark : .light).reference)
     }
 
     func present(label: String, selected: Bool, environmentColor: DesktopScopeColor?) {
@@ -1742,7 +1739,7 @@ private class DesktopToolbarButton: NSButton {
         self.selected = selected
         let tint = selected ? environmentColor : nil
         setSymbol(symbol, color: tint)
-        contentTintColor = selected ? tint?.tint ?? .controlAccentColor : .secondaryLabelColor
+        contentTintColor = selected ? tint?.tint ?? Self.selectionColor : .secondaryLabelColor
         needsDisplay = true
     }
 

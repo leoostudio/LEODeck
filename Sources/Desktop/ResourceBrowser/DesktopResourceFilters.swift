@@ -6,7 +6,7 @@ extension DesktopWorkspaceView {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 if workspace.canNavigateBack {
-                    let backTitle = studioText(workspace.returnsToPulse ? "返回集群概览" : "返回上一个资源")
+                    let backTitle = studioText(workspace.returnsToPulse ? "返回概览" : "返回上一个资源")
                     Button { workspace.navigateBack() } label: { Image(systemName: "chevron.left") }
                         .accessibilityLabel(backTitle)
                         .accessibilityIdentifier("desktopRelationBack")
@@ -797,7 +797,8 @@ struct WorkloadFilterLayout: Layout {
         var rows: [[CGSize]] = [[]]
         var rowWidth: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            let ideal = subview.sizeThatFits(.unspecified)
+            let size = ideal.width > width ? subview.sizeThatFits(.init(width: width, height: nil)) : ideal
             if rowWidth > 0, rowWidth + spacing + size.width > width {
                 rows.append([])
                 rowWidth = 0
@@ -817,13 +818,14 @@ struct WorkloadFilterLayout: Layout {
         var widest: CGFloat = 0
         let frames = rows.flatMap { row in
             var x: CGFloat = 0
+            let height = row.map(\.height).max() ?? 0
             let frames = row.map { size in
-                let frame = CGRect(origin: .init(x: x, y: y), size: size)
+                let frame = CGRect(origin: .init(x: x, y: y + (height - size.height) / 2), size: size)
                 widest = max(widest, frame.maxX)
                 x = frame.maxX + spacing
                 return frame
             }
-            y += (row.map(\.height).max() ?? 0) + spacing
+            y += height + spacing
             return frames
         }
         return (.init(width: widest, height: y - spacing), frames)

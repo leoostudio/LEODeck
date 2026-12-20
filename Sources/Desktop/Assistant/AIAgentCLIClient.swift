@@ -22,7 +22,8 @@ struct AIAgentCLIInstallation: Identifiable, Hashable, Sendable {
     static func discover(path: String? = ProcessInfo.processInfo.environment["PATH"],
                          home: URL = FileManager.default.homeDirectoryForCurrentUser,
                          codexHome: URL? = nil,
-                         applications: [URL] = [URL(fileURLWithPath: "/Applications", isDirectory: true)]) -> [Self] {
+                         applications: [URL] = [URL(fileURLWithPath: "/Applications", isDirectory: true)],
+                         tools: [AIAgentCLI] = AIAgentCLI.allCases) -> [Self] {
         var directories = Toolchain.executableDirectories(path: path, home: home.path)
             + ["/opt/local/bin", home.appendingPathComponent(".npm-global/bin").path,
                home.appendingPathComponent(".volta/bin").path, home.appendingPathComponent(".local/share/pnpm").path]
@@ -38,7 +39,7 @@ struct AIAgentCLIInstallation: Identifiable, Hashable, Sendable {
             directories += versionedNodeBins(at: home.appendingPathComponent(root), bin: bin)
         }
         let applicationDirectories = applications + [home.appendingPathComponent("Applications", isDirectory: true)]
-        return AIAgentCLI.allCases.flatMap { tool in
+        return tools.flatMap { tool in
             var seen = Set<URL>()
             let commands = tool.commands.flatMap { command in
                 directories.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(command).path }
@@ -53,6 +54,26 @@ struct AIAgentCLIInstallation: Identifiable, Hashable, Sendable {
             let supported = found.filter(\.canConnect)
             return supported + found.filter { !supported.contains($0) }
         }
+    }
+
+    // One native entry per tool. Only inspect files here. Login and model checks require a click.
+    static func assistantInstallations() -> [Self] {
+        let tools = AIAgentCLI.allCases.filter(\.supportsDiagnosis)
+        #if DESKTOP_GUI_REGRESSION
+        guard let root = ProcessInfo.processInfo.environment["LEODECK_DESKTOP_GUI_FIXTURE"] else { return [] }
+        return tools.compactMap { Self(tool: $0, path: URL(fileURLWithPath: root).resolvingSymlinksInPath()
+            .appendingPathComponent($0.rawValue).path) }.filter(\.canConnect)
+        #else
+        let candidates = discover(tools: tools).filter(\.canConnect)
+        return tools.compactMap { tool in
+            let matches = candidates.filter { $0.tool == tool }
+            guard matches.count > 1 else { return matches.first }
+            return matches.first { installation in
+                guard let config = try? AIAgentCLIConfiguration(installation: installation) else { return false }
+                return config.compatibleArchitecture && config.hasOfficialSignature
+            } ?? matches.first
+        }
+        #endif
     }
 
     // Only enumerate native releases. Never run the installer or evaluate a shell shim.

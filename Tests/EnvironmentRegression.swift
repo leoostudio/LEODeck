@@ -136,6 +136,10 @@ extension MaintenanceSmoke {
               "legacy AWS profile and executable are migrated into the integration")
         check(model.quickActions.groups.flatMap(\.items).count == 6 && model.podLogColor == .level,
               "existing preferences receive shortcut and log defaults")
+        let console = try JSONDecoder().decode(QuickAction.self, from: Data(#"{"sessions":{}}"#.utf8))
+        let icons = try JSONDecoder().decode([DesktopScopeIcon].self, from: Data(#"["square.grid.2x2","folder"]"#.utf8))
+        check(console == .sessions && console.decoration.title == studioText("控制台") && icons == [.grid, .folder],
+              "the Console rename and new namespace icon keep saved shortcuts and explicit grid icons readable")
         check(model.desktopSearchShortcut == .doubleShift, "existing preferences default to double Shift search")
         check(model.setDesktopSearchShortcut(.disabled), "the additional search shortcut can be disabled")
         check(WorkbenchModel(files: files).desktopSearchShortcut == .disabled,
@@ -152,6 +156,7 @@ extension MaintenanceSmoke {
         layout.move(logs, to: extra.id)
         layout.moveGroup(extra.id, before: source)
         layout.groups[0].items[0].logRange = .fifteenMinutes
+        layout.groups[0].items.append(QuickActionItem(action: console))
         layout.columns = 1
         check(layout.groups[0].items.first?.id == logs, "a cross-group move retains item identity")
         check(model.saveQuickActions(layout), "layout saves")
@@ -271,6 +276,7 @@ extension MaintenanceSmoke {
         try executable("""
         #!/bin/sh
         if [ "$1 $2" = 'sso login' ]; then printf '%s' "$4"; exit; fi
+        if [ "$1 $2" = 'sts get-caller-identity' ]; then printf '{"Account":"fixture"}'; exit; fi
         [ "$1 $2" = 'configure list-profiles' ] || exit 1
         /usr/bin/touch \(Shell.quote(started.path))
         until [ -e \(Shell.quote(proceed.path)) ]; do /bin/sleep 0.05; done
@@ -317,7 +323,15 @@ extension MaintenanceSmoke {
         check(scopedProfiles == "dev|", "external zsh integration follows the AWS context")
         let managedProfiles = try await terminalProfiles(managed: true)
         check(managedProfiles == "terminal-profile|terminal-default", "embedded terminal avoids sourcing the global context")
+        model.run(.identity)
+        try await wait { model.output?.finished == true }
+        check(model.output?.result?.succeeded == true && model.output?.scope == "dev", "identity uses the active AWS profile")
+        model.selectAWSProfile(.named("prod"), for: eks)
+        check(model.output == nil, "switching profiles clears an identity result from the previous account")
+        model.run(.identity)
+        check(model.output?.scope == "prod", "a new identity lookup uses the replacement profile")
         model.selectContext(local)
+        check(model.output == nil, "switching to a different credential chain cancels pending identity output")
         let localProfiles = try await terminalProfiles()
         check(localProfiles == "terminal-profile|terminal-default", "switching to an ordinary context preserves shell credentials")
 

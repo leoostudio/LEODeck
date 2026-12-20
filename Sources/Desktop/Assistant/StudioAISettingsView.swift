@@ -170,10 +170,7 @@ struct StudioAISettingsView: View {
     }
     private func recordVerification(_ provider: AIProviderConfiguration) {
         guard let identity = try? AIConnectionIdentity(provider) else { return }
-        var entries = receipts
-        entries[identity.digest] = connectionTest.finishedAt ?? Date()
-        if entries.count > 64, let oldest = entries.min(by: { $0.value < $1.value })?.key { entries[oldest] = nil }
-        if let data = try? JSONEncoder().encode(entries) { verificationData = data }
+        verificationData = identity.record(in: verificationData, at: connectionTest.finishedAt ?? Date())
     }
     private var removableKey: SavedAPIKeyRemoval? { SavedAPIKeyRemoval(saved: saved, address: address) }
     private var canReuseKey: Bool { SavedAPIKeyRemoval(saved: draftProfile, address: address) != nil }
@@ -416,12 +413,12 @@ struct StudioAISettingsView: View {
             LabeledContent(studioText("服务预设")) {
                 Menu {
                     ForEach(AIAPIPreset.allCases) { preset in
-                        Button { apply(preset) } label: { AIProviderLabel(title: preset.title, brand: preset.brand) }
+                        Button(preset.title) { apply(preset) }
                     }
                     Divider()
                     Button(studioText("自定义")) { address = ""; model = ""; apiWire = .chat; apiStreaming = false; key = ""; retainPrevious = false; invalidateTest() }
                 } label: {
-                    AIProviderLabel(title: apiPreset?.title ?? studioText("自定义"), brand: apiPreset?.brand, fallback: "slider.horizontal.3")
+                    Label(apiPreset?.title ?? studioText("自定义"), systemImage: "slider.horizontal.3")
                 }
                 .accessibilityIdentifier("aiAPIPreset")
             }
@@ -698,14 +695,6 @@ struct StudioAISettingsView: View {
         }
     }
 
-    private var footerBrand: AIProviderBrand? {
-        switch mode {
-        case .agentCLI: selectedAgent?.tool.brand
-        case .api: apiPreset?.brand
-        case .cli: nil
-        }
-    }
-
     private var connectionActions: some View {
         StudioAIConnectionActions(mode: mode, canTest: mode != .agentCLI || (!scanning && selectedAgent?.canConnect == true),
             canApply: canApply, cluster: cluster?.context.name, primaryTitle: agentTestLabel,
@@ -720,7 +709,7 @@ struct StudioAISettingsView: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
                     Text(studioText("草稿")).font(.caption).foregroundStyle(.secondary)
-                    AIProviderLabel(title: footerTitle, brand: footerBrand, fallback: mode == .api ? "network" : "terminal")
+                    Label(footerTitle, systemImage: mode == .api ? "network" : "terminal")
                         .lineLimit(1).truncationMode(.middle)
                     if let version = connectionTest.version { Text(verbatim: version).foregroundStyle(.secondary) }
                     if !connectionTest.busy && connectionTest.elapsed > 0 {
@@ -890,7 +879,7 @@ struct StudioAISettingsView: View {
         let selected = selectedAgent?.id == installation.id
         let active = isEnabled && selected && draftIsEffective
         return HStack(spacing: 9) {
-            AIProviderMark(brand: installation.tool.brand, size: 21)
+            Image(systemName: "terminal").frame(width: 21, height: 21)
                 .padding(6)
                 .background(installation.tool.brand.tint.opacity(0.13), in: .rect(cornerRadius: 7))
             VStack(alignment: .leading, spacing: 2) {

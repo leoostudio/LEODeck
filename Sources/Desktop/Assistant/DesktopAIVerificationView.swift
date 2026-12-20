@@ -61,7 +61,7 @@ struct AIVerificationRow: View {
                     }
                 }
             }
-            .font(.caption)
+            .font(DesktopAIAssistantPane.Typography.detail)
             .alert(studioText("标记为已推翻并排除此轮？"),
                    isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { id in
                 Button(studioText("推翻并排除"), role: .destructive) { save(.refuted, id, sessionID) }

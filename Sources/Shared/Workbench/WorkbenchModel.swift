@@ -295,13 +295,19 @@ enum WorkbenchPage: String, CaseIterable, Identifiable {
 
 @MainActor
 final class WorkbenchModel: ObservableObject {
-    @Published private(set) var preferences = Preferences()
+    @Published private(set) var preferences = Preferences() {
+        didSet { discardStaleAWSIdentity() }
+    }
     @Published private(set) var menuBarNamespaceSelection: MenuBarNamespaceSelection?
-    @Published private(set) var tools = Toolchain(preferences: Preferences())
+    @Published private(set) var tools = Toolchain(preferences: Preferences()) {
+        didSet { discardStaleAWSIdentity() }
+    }
     @Published private(set) var profiles: [String] = []
     @Published private(set) var loadingAWSProfiles = false
     @Published private(set) var awsProfilesIssue: String?
-    @Published private(set) var config = KubernetesConfig.empty
+    @Published private(set) var config = KubernetesConfig.empty {
+        didSet { discardStaleAWSIdentity() }
+    }
     @Published private(set) var namespaces: [String] = []
     @Published private(set) var refreshing = false
     @Published private(set) var loadingNamespaces = false
@@ -444,8 +450,15 @@ final class WorkbenchModel: ObservableObject {
     }
 
     var namespaceChoices: [String] {
-        let configured = activeContext.flatMap { preferences.contextSettings?[contextScope(for: $0)]?.defaultNamespace }
-        return Set(namespaces + [activeNamespace, configured, activeContext?.context.namespace, "default"].compactMap { $0 })
+        guard let context = activeContext else { return [] }
+        let scope = contextScope(for: context)
+        // Users with namespace-only access may not be allowed to list namespaces.
+        return preferences.configuredNamespaces(in: scope)
+            .union(preferences.styledNamespaceNames(in: scope))
+            .union(namespaceDisplayNames(in: scope).keys)
+            .union(namespaces)
+            .union([activeNamespace, context.context.namespace, "default"].compactMap { $0 })
+            .filter(KubernetesResourceKind.validNamespace)
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
@@ -656,7 +669,6 @@ final class WorkbenchModel: ObservableObject {
             profiles = []
             awsProfilesIssue = nil
         }
-        if !settings.isEnabled, output?.query == .identity { dismissOutput() }
         batchLogArchive.updateConnections(contexts.compactMap(connection(for:)))
         if activeContext.flatMap(connection) != previousConnection { resetNamespaces() }
         return true
@@ -674,7 +686,7 @@ final class WorkbenchModel: ObservableObject {
     }
 
     func selectNamespace(_ namespace: String?) {
-        guard let context = activeContext else { return }
+        guard let context = activeContext, namespace.map(KubernetesResourceKind.validNamespace) ?? true else { return }
         let scope = contextScope(for: context)
         var next = preferences
         next.rememberNamespace(namespace, in: scope)
@@ -1050,6 +1062,16 @@ final class WorkbenchModel: ObservableObject {
         run(query)
     }
 
+    // STS can run without a Kubernetes connection. Its scope follows the AWS CLI and credential selection.
+    private func discardStaleAWSIdentity() {
+        guard let output, output.query == .identity else { return }
+        guard let current = command(for: .identity), current.executable == output.command.executable,
+              current.arguments == output.command.arguments, current.environment == output.command.environment else {
+            dismissOutput()
+            return
+        }
+    }
+
     func logCommand(for target: KubernetesResource, container: String, previous: Bool, range: PodLogRange? = nil) -> Command? {
         let preset: CommandPreset = previous ? .previousLogs : .logs
         guard var args = preset.kubectlArguments(resource: target.argument, container: container, number: "") else {
@@ -1197,7 +1219,7 @@ final class WorkbenchModel: ObservableObject {
             next.aiModel = api
         case .cli(let cli): next.aiLocalCLI = cli
         case .agentCLI(let cli):
-            // Keep a cluster pinned to the same service when switching the global default.
+            // Retain other tested tools and custom services for cluster and conversation selection.
             if let service = cli.options.service {
                 let live = cli.options.follow.map { pin in
                     service.profileID != nil && pin.address == service.address &&
@@ -1208,8 +1230,16 @@ final class WorkbenchModel: ObservableObject {
             }
             let id = configuration.selectionID
             var others = (next.aiAlternateAgents ?? []).filter { AIProviderConfiguration.agentCLI($0).selectionID != id }
-            if let old = next.aiAgentCLI, AIProviderConfiguration.agentCLI(old).selectionID != id,
-               old.options.service != nil || cli.options.service != nil {
+            if !activate {
+                // Saving a discovered tool must never replace the active CLI or an existing profile.
+                if let previous = next.aiChoices.first(where: { $0.selectionID == id }) {
+                    return previous == configuration
+                }
+                others.append(cli)
+                next.aiAlternateAgents = others
+                return persist(next)
+            }
+            if let old = next.aiAgentCLI, AIProviderConfiguration.agentCLI(old).selectionID != id {
                 others.append(old)
             }
             next.aiAlternateAgents = others.isEmpty ? nil : others
