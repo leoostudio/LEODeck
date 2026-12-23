@@ -669,40 +669,52 @@ struct DesktopAIExecutionTrace: View {
     private func row(_ event: Event, _ trace: Execution) -> some View {
         let expanded = state.selected == event.id
         let duration = durationText(displayedDuration(event))
+        let opacity: Double = expanded || isActive(event) ? 0.12 : (hovered == event.id ? 0.06 : 0)
         return VStack(alignment: .leading, spacing: 5) {
-            Button {
-                if expanded { state.selected = nil }
-                else { select(event, in: trace) }
-            } label: {
-                rowLabel(event, expanded: expanded, duration: duration)
-            }
-            .buttonStyle(.plain)
-            .onHover { over in
-                if over { hovered = event.id }
-                else if hovered == event.id { hovered = nil }
-            }
-            .accessibilityLabel(event.number + " · " + event.title + " · " + event.info + " · " + duration)
-            .help(event.info)
+            rowButton(event, trace, expanded: expanded, duration: duration)
             if expanded {
                 if let read = event.read {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(event.number + " · " + read.purpose).fontWeight(.medium)
-                        Text(studioText("应用发起 · 只读 · 资源名称与返回内容已隐藏"))
-                        Text(verbatim: read.command).font(.system(size: 12, design: .monospaced))
-                        Text((isActive(event) ? studioText("进行中") : read.status) + " · " + duration)
-                            .foregroundStyle(palette.reference)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(palette.muted)
-                    .padding(.bottom, 9)
+                    readDetail(read, event: event, duration: duration)
                 } else { detail(event, trace) }
             }
         }
         .padding(.horizontal, 5)
-        .background(palette.reference.opacity(expanded || isActive(event) ? 0.12 : hovered == event.id ? 0.06 : 0), in: .rect(cornerRadius: 6))
+        .background(palette.reference.opacity(opacity), in: .rect(cornerRadius: 6))
         #if DESKTOP_GUI_REGRESSION
         .background(DesktopGUIRegression.probe(.aiTraceEvent(event.id), message: expanded ? "expanded" : "collapsed"))
         #endif
+    }
+
+    private func rowButton(_ event: Event, _ trace: Execution, expanded: Bool, duration: String) -> some View {
+        let label = [event.number, event.title, event.info, duration].joined(separator: " · ")
+        return Button {
+            if expanded { state.selected = nil }
+            else { select(event, in: trace) }
+        } label: {
+            rowLabel(event, expanded: expanded, duration: duration)
+        }
+        .buttonStyle(.plain)
+        .onHover { over in updateHover(event.id, over: over) }
+        .accessibilityLabel(label)
+        .help(event.info)
+    }
+
+    private func updateHover(_ id: Event.ID, over: Bool) {
+        if over { hovered = id }
+        else if hovered == id { hovered = nil }
+    }
+
+    private func readDetail(_ read: AIConversationTimeline.ToolRead, event: Event, duration: String) -> some View {
+        let status = isActive(event) ? studioText("进行中") : read.status
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(event.number + " · " + read.purpose).fontWeight(.medium)
+            Text(studioText("应用发起 · 只读 · 资源名称与返回内容已隐藏"))
+            Text(verbatim: read.command).font(.system(size: 12, design: .monospaced))
+            Text(status + " · " + duration).foregroundStyle(palette.reference)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(palette.muted)
+        .padding(.bottom, 9)
     }
 
     private func isActive(_ event: Event) -> Bool {
