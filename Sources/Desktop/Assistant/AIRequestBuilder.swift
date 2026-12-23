@@ -25,6 +25,7 @@ struct AIPrivacyPolicy: Equatable, Sendable {
 }
 
 struct AIRequestPreview: Sendable {
+    let id = UUID()
     let configuration: AIProviderConfiguration
     let policy: AIPrivacyPolicy
     let input: AIDiagnosisInput

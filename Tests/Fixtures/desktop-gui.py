@@ -39,11 +39,16 @@ def prepare():
     parser.add_argument("--no-kubeconfig", action="store_true", help="Start disconnected with a missing fixture-local path")
     parser.add_argument("--custom-resources", action="store_true", help="Include an isolated CRD and a restricted Context")
     parser.add_argument("--cluster-edits", action="store_true", help="Include editable test nodes, quotas, and autoscalers")
+    parser.add_argument("--trace-kubectl", type=Path, help="Run Pod reads through kubectl against a fixture-only local API")
     options = parser.parse_args()
     root = options.prepare
     if not root.is_dir() or root.is_symlink() or any(root.iterdir()):
         fail("Use a new empty fixture directory, for example one created by mktemp -d.")
     root = root.resolve()
+    if options.trace_kubectl:
+        if not options.trace_kubectl.is_absolute() or not os.access(options.trace_kubectl, os.X_OK):
+            fail("Expected an absolute kubectl executable path")
+        write_json(root / "trace-kubectl.json", str(options.trace_kubectl.resolve()))
     kubectl = root / "kubectl"
     with kubectl.open("xb") as stream, Path(__file__).open("rb") as source:
         shutil.copyfileobj(source, stream)
@@ -440,6 +445,41 @@ def record(root, operation, namespace="", **detail):
         stream.write(json.dumps({"operation": operation, "namespace": namespace, **detail}) + "\n")
 
 
+def trace_pod_read(root, name):
+    """Exercise the actual kubectl binary without accessing a user's cluster or credentials."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import subprocess
+    import threading
+
+    endpoint = "/api/v1/namespaces/qa/pods/" + name
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if urlsplit(self.path).path != endpoint:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(pod(name, "qa")).encode())
+            with (root / "trace-reads").open("a") as audit:
+                audit.write("GET pod\n")
+
+    executable = json.loads((root / "trace-kubectl.json").read_text())
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        try:
+            result = subprocess.run([executable, "--kubeconfig=/dev/null",
+                                     f"--server=http://127.0.0.1:{server.server_port}", "get", "--raw", endpoint],
+                                    env={"HOME": str(root), "PATH": "/usr/bin:/bin"}, timeout=8)
+        finally:
+            server.shutdown()
+        sys.exit(result.returncode)
+
+
 def kubectl(args):
     root = Path(__file__).resolve().parent
 
@@ -461,6 +501,9 @@ def kubectl(args):
         fail("fixture scope mismatch")
     op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "describe", "logs", "top", "patch"}), "")
     operand = args[args.index(op) + 1] if op and args.index(op) + 1 < len(args) else ""
+    if (op == "get" and operand in ("pods/api-01", "pod/api-01") and namespace == "qa"
+            and flag("-o") == "json" and (root / "trace-kubectl.json").is_file()):
+        trace_pod_read(root, "api-01")
     if op == "api-resources":
         emit({"kind": "APIResourceList", "resources": fixture_api_resources() if custom else []})
     elif op == "auth" and operand == "can-i":

@@ -43,6 +43,7 @@
         00000000000000000000CB42 /* AICodexService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000CB41; };
         00000000000000000000D852 /* StudioConversationStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D851; };
         00000000000000000000D842 /* DesktopAITimelineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D841; };
+        00000000000000000000B4C2 /* DesktopAIExecutionTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000B4C1; };
         00000000000000000000D832 /* DesktopAIConversationControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D831; };
         00000000000000000000D822 /* AIConversationTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D821; };
         00000000000000000000D812 /* AIConversationArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D811; };
@@ -55,6 +56,9 @@
         00000000000000000000D8C2 /* DesktopAIConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D8C1; };
         00000000000000000000D8D2 /* DesktopAIRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D8D1; };
         00000000000000000000D802 /* AIConversationMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000D801; };
+        0000000000000000000F4A22 /* AITaskScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000F4A21; };
+        0000000000000000000F4A12 /* DesktopAITaskAccessView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000F4A11; };
+        0000000000000000000F4A02 /* AITaskPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000F4A01; };
         00000000000000000000CA12 /* AICodexImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000CA11; };
         00000000000000000000CA22 /* AICodexDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000CA21; };
         00000000000000000000CA32 /* StudioCodexSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000CA31; };
@@ -245,6 +249,7 @@
         00000000000000000000CB41 /* AICodexService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AICodexService.swift; sourceTree = "<group>"; };
         00000000000000000000D851 /* StudioConversationStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioConversationStorage.swift; sourceTree = "<group>"; };
         00000000000000000000D841 /* DesktopAITimelineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAITimelineView.swift; sourceTree = "<group>"; };
+        00000000000000000000B4C1 /* DesktopAIExecutionTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIExecutionTrace.swift; sourceTree = "<group>"; };
         00000000000000000000D831 /* DesktopAIConversationControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIConversationControls.swift; sourceTree = "<group>"; };
         00000000000000000000D821 /* AIConversationTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConversationTimeline.swift; sourceTree = "<group>"; };
         00000000000000000000D811 /* AIConversationArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConversationArchive.swift; sourceTree = "<group>"; };
@@ -257,6 +262,9 @@
         00000000000000000000D8C1 /* DesktopAIConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIConversationView.swift; sourceTree = "<group>"; };
         00000000000000000000D8D1 /* DesktopAIRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIRecoveryView.swift; sourceTree = "<group>"; };
         00000000000000000000D801 /* AIConversationMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConversationMemory.swift; sourceTree = "<group>"; };
+        0000000000000000000F4A21 /* AITaskScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AITaskScheduler.swift; sourceTree = "<group>"; };
+        0000000000000000000F4A11 /* DesktopAITaskAccessView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAITaskAccessView.swift; sourceTree = "<group>"; };
+        0000000000000000000F4A01 /* AITaskPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AITaskPlan.swift; sourceTree = "<group>"; };
         00000000000000000000CA11 /* AICodexImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AICodexImport.swift; sourceTree = "<group>"; };
         00000000000000000000CA21 /* AICodexDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AICodexDiagnostics.swift; sourceTree = "<group>"; };
         00000000000000000000CA31 /* StudioCodexSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioCodexSettings.swift; sourceTree = "<group>"; };
@@ -521,6 +529,7 @@
                 00000000000000000000CB41 /* AICodexService.swift */,
                 00000000000000000000D851 /* StudioConversationStorage.swift */,
                 00000000000000000000D841 /* DesktopAITimelineView.swift */,
+                00000000000000000000B4C1 /* DesktopAIExecutionTrace.swift */,
                 00000000000000000000D831 /* DesktopAIConversationControls.swift */,
                 00000000000000000000D821 /* AIConversationTimeline.swift */,
                 00000000000000000000D811 /* AIConversationArchive.swift */,
@@ -533,6 +542,9 @@
                 00000000000000000000D8C1 /* DesktopAIConversationView.swift */,
                 00000000000000000000D8D1 /* DesktopAIRecoveryView.swift */,
                 00000000000000000000D801 /* AIConversationMemory.swift */,
+                0000000000000000000F4A21 /* AITaskScheduler.swift */,
+                0000000000000000000F4A11 /* DesktopAITaskAccessView.swift */,
+                0000000000000000000F4A01 /* AITaskPlan.swift */,
                 00000000000000000000CA11 /* AICodexImport.swift */,
                 00000000000000000000CA21 /* AICodexDiagnostics.swift */,
                 00000000000000000000CA31 /* StudioCodexSettings.swift */,
@@ -949,6 +961,7 @@
                 00000000000000000000CB42 /* AICodexService.swift in Sources */,
                 00000000000000000000D852 /* StudioConversationStorage.swift in Sources */,
                 00000000000000000000D842 /* DesktopAITimelineView.swift in Sources */,
+                00000000000000000000B4C2 /* DesktopAIExecutionTrace.swift in Sources */,
                 00000000000000000000D832 /* DesktopAIConversationControls.swift in Sources */,
                 00000000000000000000D822 /* AIConversationTimeline.swift in Sources */,
                 00000000000000000000D812 /* AIConversationArchive.swift in Sources */,
@@ -961,6 +974,9 @@
                 00000000000000000000D8C2 /* DesktopAIConversationView.swift in Sources */,
                 00000000000000000000D8D2 /* DesktopAIRecoveryView.swift in Sources */,
                 00000000000000000000D802 /* AIConversationMemory.swift in Sources */,
+                0000000000000000000F4A22 /* AITaskScheduler.swift in Sources */,
+                0000000000000000000F4A12 /* DesktopAITaskAccessView.swift in Sources */,
+                0000000000000000000F4A02 /* AITaskPlan.swift in Sources */,
                 00000000000000000000CA12 /* AICodexImport.swift in Sources */,
                 00000000000000000000CA22 /* AICodexDiagnostics.swift in Sources */,
                 00000000000000000000CA32 /* StudioCodexSettings.swift in Sources */,
@@ -1125,12 +1141,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 25;
+                CURRENT_PROJECT_VERSION = 26;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.23;
+                MARKETING_VERSION = 0.2.24;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -1142,12 +1158,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 25;
+                CURRENT_PROJECT_VERSION = 26;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.23;
+                MARKETING_VERSION = 0.2.24;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

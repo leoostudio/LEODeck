@@ -4,13 +4,14 @@ extension DesktopAIAssistantPane {
     func freshness(_ snapshot: AIPodSnapshot) -> some View {
         TimelineView(.periodic(from: .now, by: 5)) { context in
             let seconds = max(0, Int(context.date.timeIntervalSince(snapshot.capturedAt)))
-            let old = seconds >= 30 || assistant.historicalMode || assistant.needsReview || assistant.expired
+            let historical = assistant.historicalMode || assistant.expired
             let time = seconds < 60 ? "\(seconds)s" : snapshot.capturedAt.formatted(date: .omitted, time: .shortened)
-            Label(old ? studioText("历史") + " · " + time : time,
-                  systemImage: old ? "clock.badge.exclamationmark" : "clock")
+            Label(historical ? studioText("历史") + " · " + time : time,
+                  systemImage: assistant.needsReview ? "clock.badge.exclamationmark" : "clock")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(assistant.needsReview ? palette.warning : palette.muted)
-                .lineLimit(1).help(snapshot.capturedAt.formatted())
+                .lineLimit(1)
+                .help(studioText("证据采集于 \(snapshot.capturedAt.formatted())"))
         }
     }
 
@@ -34,7 +35,7 @@ extension DesktopAIAssistantPane {
             HStack {
                 Button(studioText("重新附加"), action: assistant.restoreDetachedLog)
                 Button(studioText("丢弃旧日志"), action: assistant.discardDetachedLog)
-            }.disabled(assistant.phase != .idle)
+            }.disabled(assistant.phase != .idle || assistant.current.hasTask)
         }
     }
 
@@ -42,8 +43,9 @@ extension DesktopAIAssistantPane {
         let retryable = assistant.retry?.id == attempt.id
         return VStack(alignment: .leading, spacing: 6) {
             questionBubble(attempt.preview.input.question)
-            Label(attempt.statusLabel, systemImage: "exclamationmark.circle")
-                .font(.callout.weight(.semibold)).foregroundStyle(palette.warning)
+            Label(attempt.stopped ? studioText("已停止等待") : attempt.statusLabel,
+                  systemImage: attempt.stopped ? "stop.circle" : "exclamationmark.circle")
+                .font(.callout.weight(.medium)).foregroundStyle(attempt.stopped ? palette.muted : palette.warning)
                 .accessibilityIdentifier("aiAssistantIssue")
             if let reason = attempt.reason { Text(verbatim: reason).textSelection(.enabled) }
             Text(verbatim: attempt.configuration.selectionLabel + " · " + attempt.preview.input.capturedAt.formatted())
@@ -58,13 +60,15 @@ extension DesktopAIAssistantPane {
                 } else {
                     Button(studioText("更新证据并预览")) { assistant.recoverFailure(attempt.id, refresh: true) }
                 }
-                Button(studioText("检查服务"), action: openSettings)
                 Menu {
+                    Button(studioText("检查服务"), action: openSettings)
                     Button(studioText("编辑问题")) { assistant.recoverFailure(attempt.id) }
                     if retryable {
                         Button(studioText("更新证据并预览")) { assistant.recoverFailure(attempt.id, refresh: true) }
                     }
-                    if assistant.snapshot?.capturedAt == attempt.preview.input.capturedAt {
+                    if assistant.current.mode != .general,
+                       !DesktopAIAssistant.requiresLiveEvidence(attempt.preview.input.question),
+                       assistant.snapshot?.capturedAt == attempt.preview.input.capturedAt {
                         Button(studioText("分析原快照一次")) { assistant.recoverFailure(attempt.id, historical: true) }
                     }
                     Button(studioText("时间线")) { timelineFocus = attempt.id; assistant.page = .timeline }
@@ -72,11 +76,11 @@ extension DesktopAIAssistantPane {
                     Button(studioText("放弃这条问题"), role: .destructive) { assistant.discardFailure(attempt.id) }
                 } label: { Label(studioText("更多"), systemImage: "ellipsis.circle") }
                 .fixedSize()
-            }.disabled(assistant.phase != .idle || assistant.expired || assistant.failedTarget != nil)
+            }.disabled(assistant.phase != .idle || assistant.current.hasTask || assistant.expired || assistant.failedTarget != nil)
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.warning.opacity(0.07), in: .rect(cornerRadius: 8))
+        .background((attempt.stopped ? palette.muted : palette.warning).opacity(0.06), in: .rect(cornerRadius: 8))
         #if DESKTOP_GUI_REGRESSION
         .background { DesktopGUIRegression.probe(.aiFailure, message: attempt.id.uuidString) }
         #endif

@@ -412,6 +412,16 @@ final class DesktopWorkspace: ObservableObject {
                   let check = session.crossCheck(turn, assistant: self.aiAssistant, in: state) else { return }
             session.recordCrossCheck(check, turn: turn)
         }
+        aiAssistant.cachedStatus = { [weak self] scope in
+            guard let self, !self.changingContext, self.listError == nil, let date = self.updatedAt,
+                  self.aiScope(for: scope.pod, connection: scope.connection) == scope,
+                  let row = self.rows.first(where: { $0.reference == scope.pod }) else { return nil }
+            if scope.isPod {
+                return try? AIPodSnapshot.pod(row: row, warnings: nil,
+                    metric: self.aiAssistant.metricForScope?(scope), capturedAt: date)
+            }
+            return AIResourceDiagnosis.statusSnapshot(row, capturedAt: date)
+        }
         aiAssistant.metricForScope = { [weak self] scope in
             guard let self, self.connection == scope.connection, scope.isPod else { return nil }
             return self.podMetrics[scope.pod.namespace + "/" + scope.pod.name]

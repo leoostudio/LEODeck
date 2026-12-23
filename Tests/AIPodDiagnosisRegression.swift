@@ -15,7 +15,10 @@ enum AIPodDiagnosisRegression {
                  "resources": ["requests": ["cpu": "250m", "memory": "120Mi"], "limits": ["memory": "256Mi"]]]]
             let state: [String: Any] = waiting.map { ["waiting": ["reason": $0]] } ?? ["running": [:]]
             var entry: [String: Any] = ["name": "web", "state": state, "ready": ready, "restartCount": restarts]
-            if let lastExit { entry["lastState"] = ["terminated": ["exitCode": 137, "reason": lastExit, "message": "private-exit"]] }
+            if let lastExit {
+                entry["lastState"] = ["terminated": ["exitCode": 137, "reason": lastExit, "message": "private-exit",
+                                                      "finishedAt": now.addingTimeInterval(-10).ISO8601Format()]]
+            }
             let conditions = [["type": condition, "status": ready ? "True" : "False", "reason": reason, "message": "private-condition"]]
             let status: [String: Any] = ["phase": phase, "containerStatuses": [entry], "conditions": conditions]
             let metadata = ["name": "demo", "namespace": "qa", "uid": "pod-id", "resourceVersion": version,
@@ -38,6 +41,8 @@ enum AIPodDiagnosisRegression {
         }
         let crash = try pod(waiting: "CrashLoopBackOff", restarts: 4, lastExit: "OOMKilled", padding: 26)
         let captured = try AIPodSnapshot.pod(row: crash, warnings: [], metric: metric(15), capturedAt: now)
+        try verifyTaskPlan(pod(waiting: "CrashLoopBackOff", restarts: 4, lastExit: "Error"),
+                           restarted: pod(waiting: "CrashLoopBackOff", restarts: 5, lastExit: "Error"))
         let evidence = captured.evidence[0]
         MaintenanceSmoke.check(captured.guide?.issue == .memory && captured.containerNames.count == 27,
                                "the blocked container is diagnosed even after 26 sidecars")
@@ -135,6 +140,40 @@ enum AIPodDiagnosisRegression {
 
         try verifyFindings(evidence)
         print("PASS AI Pod evidence, material changes, privacy, built-in guidance and grounded findings")
+    }
+
+    private static func verifyTaskPlan(_ row: DesktopResourceRow, restarted: DesktopResourceRow) throws {
+        let context = KubernetesContext(name: "fixture", context: .init(cluster: "demo", user: "fixture", namespace: "qa"))
+        let connection = DesktopConnection(context: context, executable: "/usr/bin/false", environment: [:])
+        let scope = AIPodScope(connection: connection, workspaceNamespace: .named("qa"), pod: row.reference)
+        let status = try AIPodSnapshot.pod(row: row, warnings: nil)
+        let after = try AIPodSnapshot.pod(row: restarted, warnings: [])
+        func plan(_ question: String) -> AITaskPlan {
+            AITaskPlan(question: question, scope: scope, snapshot: status, excluded: [])
+        }
+        let queries: [(String, AITaskPlan.Intent)] = [
+            ("CrashLoopBackOff 是什么意思？", .knowledge), ("What is a Pod?", .knowledge),
+            ("现在恢复了吗？", .live), ("Ready now?", .live), ("总结刚才的排障过程", .history),
+            ("Compare versions", .compare), ("复盘一下，现在可以切流了吗？", .live)
+        ]
+        for (question, intent) in queries {
+            let task = plan(question)
+            MaintenanceSmoke.check(task.intent == intent && !task.needsApproval && !task.selection.events
+                && !task.selection.relations && task.selection.exit == nil, "minimal material routing for \(question)")
+        }
+        let initial = plan("这个 Pod 当前是什么状态？下一步先检查什么？")
+        MaintenanceSmoke.check(initial.intent == .diagnose && initial.needsApproval && initial.offerEvents &&
+            initial.selection.exit?.previous?.restarts == 4 && !initial.selection.previousLog &&
+            initial.selection.exit != after.failure, "log consent is opt-in and bound to one exit")
+        let restricted = plan("不要读取日志，只查事件")
+        MaintenanceSmoke.check(restricted.offerEvents && restricted.selection.exit == nil &&
+            AITaskPlan.exclusions(in: "don't send logs") == [.log] &&
+            AITaskPlan.exclusions(in: "为什么不就绪？日志里有错误") == [] &&
+            !plan("仅看状态").needsApproval, "narrowing a grant never selects new sources")
+        let denied = AITaskPlan(question: "Why did it restart?", scope: scope, snapshot: after, excluded: [.log])
+        MaintenanceSmoke.check(!status.collectedEvents && after.collectedEvents && !denied.needsApproval &&
+            denied.selection.exit == nil, "distinguish no events from not collected, honor excluded logs")
+        print("PASS AI local intent, minimal material selection and previous exit authorization")
     }
 
     private static func verifyFindings(_ status: AIEvidence) throws {

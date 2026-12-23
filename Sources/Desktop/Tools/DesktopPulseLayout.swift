@@ -69,6 +69,8 @@ extension AIConversationSession {
     static func visibleByActivity(_ sessions: [AIConversationSession]) -> [AIConversationSession] {
         sessions.filter { !$0.archived && !$0.expired }.sorted {
             if ($0.phase == .idle) != ($1.phase == .idle) { return $0.phase != .idle }
+            if $0.hasTask != $1.hasTask { return $0.hasTask }
+            if $0.queue.isEmpty != $1.queue.isEmpty { return !$0.queue.isEmpty }
             if $0.unread != $1.unread { return $0.unread }
             return $0.touched > $1.touched
         }
@@ -77,6 +79,9 @@ extension AIConversationSession {
     var activityStatus: (label: String, symbol: String, color: Color) {
         if phase == .sending { return (studioText("分析中"), "waveform", .accentColor) }
         if phase == .collecting { return (studioText("采集中"), "arrow.triangle.2.circlepath", .secondary) }
+        if taskPlan != nil { return (studioText("等待授权"), "lock.open", .orange) }
+        if approval != nil { return (studioText("待确认"), "doc.text.magnifyingglass", .orange) }
+        if hasTask || !queue.isEmpty { return (studioText("待处理"), "text.line.first.and.arrowtriangle.forward", .accentColor) }
         if issue != nil {
             if timeline.attempts.last?.outcome == .stopped { return (studioText("已停止"), "pause.circle", .secondary) }
             if timeline.attempts.last?.outcome == .failed { return (studioText("请求失败"), "exclamationmark.circle", .red) }
@@ -86,7 +91,11 @@ extension AIConversationSession {
         if !failures.isEmpty { return (studioText("未完成"), "arrow.clockwise.circle", .orange) }
         if recoveryConfirmed { return (studioText("已恢复 · 人工确认"), "checkmark.circle", .green) }
         if !question.trimmed.isEmpty { return (studioText("草稿"), "pencil", .secondary) }
-        if mode == .resource, let scope, scope.isPod, let last = turns.last {
+        if let local = localAnswers.last, local.date > (turns.last?.createdAt ?? .distantPast) {
+            return (studioText("本机核对"), "desktopcomputer", .secondary)
+        }
+        if mode == .resource, let scope, scope.isPod, let last = turns.last,
+           !last.input.evidence.contains(where: { excluded.contains($0.kind) }) {
             let policy = AIPrivacyPolicy.load(scope.connection, from: .standard)
             let keys = UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? ""
             if verification.checklist(turns: [last], omitted: omitted, policy: policy,

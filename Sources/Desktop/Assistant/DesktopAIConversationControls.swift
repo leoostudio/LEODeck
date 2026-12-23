@@ -1,106 +1,179 @@
 import Combine
 import SwiftUI
 
-struct AIResponseProgress: View {
-    let attempt: AIConversationAttempt
-    let label: String
-    var openTimeline: (() -> Void)? = nil
+/// Animate only the fill of the same symbol used by the assistant toolbar.
+private struct AIProgressSparkle: View {
+    let stage: AIConversationAttempt.Stage
+    let active: Bool
+    let started: ContinuousClock.Instant
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var visible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var ready = false
 
-    private var active: Bool { visible && scenePhase == .active && !attempt.stopped }
-    private var animate: Bool { active && !reduceMotion && !lowPower }
-    private var step: Int {
-        switch attempt.stage {
-        case .checking: 0
-        case .preparing: 1
-        case .waiting, .receiving: 2
-        case .validating: 3
+    private var tint: Color { WorkbenchPalette(scheme: scheme).reference }
+    private var period: Double {
+        switch stage {
+        case .checking, .preparing: 2.7
+        case .waiting: 3
+        case .receiving, .validating: 2.4
         }
     }
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private var symbol: some View {
+        Image(systemName: "sparkles")
+            .symbolRenderingMode(.monochrome)
+            .font(.system(size: 16, weight: .regular))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if !ready || !animate {
-                    Image(systemName: "waveform").frame(width: 26, height: 24).accessibilityHidden(true)
-                } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24)) { time in
-                        wave(time.date.timeIntervalSinceReferenceDate)
-                    }.frame(width: 26, height: 24)
+        Group {
+            if ready && active && contrast != .increased && !reduceMotion && !lowPower {
+                TimelineView(.animation(minimumInterval: 1.0 / 24)) { tick in
+                    let phase = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period
+                    let center = phase * 1.8 - 0.4
+                    let highlight = tint.mix(with: .white, by: 0.22)
+                    let base = scheme == .dark ? tint.opacity(0.88) : tint
+                    symbol.foregroundStyle(LinearGradient(colors: [base, highlight, base],
+                        startPoint: UnitPoint(x: center - 0.4, y: 1.4 - center),
+                        endPoint: UnitPoint(x: center + 0.4, y: 0.6 - center)))
+                        #if DESKTOP_GUI_REGRESSION
+                        .background(DesktopGUIRegression.probe(.aiShimmer, message: String(phase)))
+                        #endif
                 }
-                Text(verbatim: label).font(.callout.weight(.medium))
-                Spacer(minLength: 0)
-                if let openTimeline {
-                    Button(action: openTimeline) { seconds }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(studioText("查看本轮时间线"))
-                } else { seconds }
-            }
-            .foregroundStyle(contrast == .increased ? Color.primary : Color.accentColor)
-            .animation(animate ? .easeInOut(duration: 0.16) : nil, value: ready)
-            HStack(spacing: 4) {
-                ForEach(0..<4) { index in
-                    Capsule().fill((contrast == .increased ? Color.primary : Color.accentColor).opacity(index <= step ? 1 : 0.18))
-                        .frame(height: 2)
-                }
-            }.accessibilityHidden(true)
-            Text(verbatim: attempt.configuration.selectionLabel + " · V\(attempt.preview.plan.revision) · " + attempt.preview.plan.label)
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            if active && (attempt.stage == .waiting || attempt.stage == .receiving) {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    let elapsed = attempt.started.duration(to: .now).components.seconds
-                    if elapsed >= 30 {
-                        Text(studioText("等待较久，尚未自动重发。可停止本地等待，服务可能继续计费。"))
-                    } else if elapsed >= 10 {
-                        Text(studioText("可以先写下一问，或切换会话。回复会保留在这里。"))
-                    }
-                }.font(.caption).foregroundStyle(.secondary).frame(minHeight: 16)
             } else {
-                Color.clear.frame(height: 16).accessibilityHidden(true)
+                symbol.foregroundStyle(contrast == .increased ? Color.primary : tint)
             }
         }
-        .padding(10)
-        .background(Color.accentColor.opacity(0.06), in: .rect(cornerRadius: 9))
-        .accessibilityElement(children: .contain)
-        .animation(animate ? .easeInOut(duration: 0.15) : nil, value: attempt.stage)
-        .onAppear { visible = true }
-        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
-        .onDisappear { visible = false }
-        .task(id: attempt.id) {
-            ready = false
-            do { try await ContinuousClock().sleep(until: attempt.started.advanced(by: .milliseconds(180))) }
+        .frame(width: 20, height: 20)
+        .accessibilityHidden(true)
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiSparkle))
+        #endif
+        .task {
+            do { try await Task.sleep(until: started.advanced(by: .milliseconds(300)), clock: .continuous) }
             catch { return }
             ready = true
         }
-        .accessibilityIdentifier("aiDiagnosisProgress")
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
+}
 
-    @ViewBuilder private var seconds: some View {
-        if active {
-            TimelineView(.periodic(from: .now, by: 1)) { _ in elapsedLabel }
-        } else { elapsedLabel }
+struct AIResponseProgress: View {
+    let attempt: AIConversationAttempt?
+    let trace: AIConversationTimeline.Attempt?
+    let started: ContinuousClock.Instant
+    let label: String
+    let appActive: Bool
+    let composerVisible: Bool
+    @Binding var expandedID: UUID?
+    let openTimeline: () -> Void
+    let stop: () -> Void
+    private var expanded: Bool { attempt != nil && expandedID == attempt?.id }
+    @State private var visible = false
+    @State private var seconds: Int64 = 0
+    private var active: Bool { visible && appActive && attempt?.stopped != true }
+
+    static func hint(seconds: Int64, local: Bool, composerVisible: Bool) -> String? {
+        if seconds >= 30 {
+            return local ? studioText("本地模型仍在运行，可随时停止。")
+                : studioText("等待较久，尚未自动重发。可停止本地等待，服务可能继续计费。")
+        }
+        return seconds >= 10 && !composerVisible ? studioText("可随时补充信息或排队提问。") : nil
     }
 
-    private var elapsedLabel: some View {
-        Text(verbatim: "\(attempt.started.duration(to: .now).components.seconds) s")
-            .font(.caption.monospacedDigit()).accessibilityHidden(true)
+    private var status: some View {
+        Text(verbatim: label).font(.system(size: 13, weight: .regular))
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func wave(_ t: Double) -> some View {
-        HStack(spacing: 2) {
-            ForEach(0..<5) { i in
-                let amplitude = (1 + sin((t - Double(i) * 0.11) * 2 * Double.pi / 1.4)) / 2
-                Capsule().frame(width: 3, height: 4 + (20 - Double(abs(i - 2)) * 6) * amplitude)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                AIProgressSparkle(stage: attempt?.stage ?? .checking, active: active, started: started)
+                if attempt != nil {
+                    Button { expandedID = expanded ? nil : attempt?.id } label: {
+                        HStack(spacing: 4) {
+                            status
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(expanded ? studioText("收起") : studioText("展开"))
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.aiProgressToggle))
+                    #endif
+                } else {
+                    status
+                }
+                Spacer(minLength: 0)
+                if seconds >= 2 {
+                    Text(verbatim: "\(seconds) s")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                        .frame(minWidth: 32, alignment: .trailing)
+                        #if DESKTOP_GUI_REGRESSION
+                        .background(DesktopGUIRegression.probe(.aiElapsed, message: String(seconds)))
+                        #endif
+                }
+                let stopTitle = attempt == nil ? studioText("停止采集") : studioText("停止等待")
+                Button(action: stop) {
+                    Label(stopTitle, systemImage: "stop.circle")
+                        .labelStyle(.iconOnly).font(.system(size: 17)).frame(width: 28, height: 28)
+                }
+                .buttonStyle(.borderless)
+                .help(stopTitle)
+                .accessibilityIdentifier("aiStop")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiStop))
+                #endif
             }
-        }.accessibilityHidden(true)
+            if expanded, let attempt {
+                VStack(alignment: .leading, spacing: 4) {
+                    // A stage is complete only when the timeline recorded its successor.
+                    if let trace, trace.id == attempt.id {
+                        WorkloadFilterLayout {
+                            ForEach(trace.steps.dropLast(), id: \.phase) { step in
+                                Label(step.phase == .checking && !trace.checksEvidence ? studioText("核对请求") : step.phase.label,
+                                      systemImage: "checkmark").padding(.trailing, 5)
+                            }
+                        }
+                    }
+                    Text(verbatim: attempt.configuration.selectionLabel + " · V\(attempt.preview.plan.revision) · " + attempt.preview.plan.label)
+                    Button(studioText("查看本轮时间线"), action: openTimeline)
+                        .buttonStyle(.link)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.leading, 26)
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiProgressDetails))
+                #endif
+            }
+            if let attempt, attempt.stage == .waiting || attempt.stage == .receiving,
+               let hint = Self.hint(seconds: seconds, local: attempt.configuration.mode == .cli, composerVisible: composerVisible) {
+                Text(verbatim: hint).font(.caption).foregroundStyle(.secondary).padding(.leading, 26)
+            }
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .contain)
+        .onAppear { visible = true }
+        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+        .onDisappear { visible = false }
+        .task(id: active) {
+            guard active else { return }
+            // Read a monotonic clock on resume. No timer ticks for short operations.
+            while !Task.isCancelled {
+                let elapsed = started.duration(to: .now).components.seconds
+                if elapsed >= 2 { seconds = elapsed }
+                do { try await Task.sleep(until: started.advanced(by: .seconds(max(2, elapsed + 1))), clock: .continuous) }
+                catch { return }
+            }
+        }
+        .accessibilityIdentifier("aiDiagnosisProgress")
     }
 }
 
@@ -332,7 +405,7 @@ struct AIConversationManager: View {
                 Menu {
                     Button(item.pinned ? studioText("取消置顶") : studioText("置顶")) { item.pinned.toggle() }
                     Button(item.archived ? studioText("取消隐藏") : studioText("隐藏会话")) { item.archived.toggle() }
-                        .disabled(item === assistant.current || item.phase != .idle)
+                        .disabled(item === assistant.current || item.phase != .idle || item.hasTask || !item.queue.isEmpty)
                     Button(studioText("删除"), role: .destructive) { remove = item }
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
                     .accessibilityLabel(studioText("更多操作") + " · " + item.displayTitle)
@@ -368,7 +441,7 @@ struct AIConversationManager: View {
         HStack {
             if item.phase != .idle { Text(verbatim: item.progressText) }
             else if !item.question.isEmpty && item.activityStatus.label != studioText("草稿") { Text(studioText("草稿")) }
-            Text(verbatim: "\(item.turns.count + item.restoredEntries.count) · \(sessionDate(item.touched))")
+            Text(verbatim: "\(item.turns.count + item.restoredEntries.count + item.localAnswers.count) · \(sessionDate(item.touched))")
         }
     }
 
@@ -443,9 +516,115 @@ struct AIConversationMemoryPanel: View {
 
     @State private var forget: UUID?
 
+    /// Reflect the frozen request when one exists, not an unrelated next draft.
+    private var taskPreview: AIRequestPreview? {
+        let state = assistant.current
+        if let frozen = state.pending?.preview ?? state.approval {
+            return frozen.plan.sessionID == state.id && frozen.policy == assistant.policy ? frozen : nil
+        }
+        return configuration.flatMap {
+            assistant.preview(for: $0, historical: state.submission?.historical, work: state.submission)
+        }
+    }
+
+    private func reusable(_ turn: AIDiagnosisTurn, in plan: AIMemoryPlan?) -> Bool {
+        guard let plan, plan.sessionID == assistant.current.id, plan.included.contains(turn.id),
+              !assistant.expired, !turn.relatedEvidence, turn.allowedForMemory,
+              !assistant.omitted.contains(turn.id), turn.sources.isDisjoint(with: assistant.omitted),
+              turn.privacy == assistant.policy, turn.customKeys == assistant.customKeys,
+              !turn.input.evidence.contains(where: { assistant.excluded.contains($0.kind) }) else { return false }
+        return turn.input.logCapturedAt == nil || turn.input.logCapturedAt == assistant.log?.capturedAt
+    }
+
+    private func limits(_ plan: AIMemoryPlan?) -> String {
+        let state = assistant.current
+        var rules = [String]()
+        if state.mode != .general { rules.append(studioText("只读")) }
+        if assistant.offlineOnly { rules.append(studioText("仅允许离线 CLI")) }
+        if assistant.strictPrivacy { rules.append(studioText("严格脱敏")) }
+        if !(state.submission?.remember ?? plan?.remember ?? state.remember) { rules.append(studioText("仅本轮可见")) }
+        if !(state.submission?.history ?? state.includeHistory) { rules.append(studioText("不附带历史")) }
+        if state.submission?.historical ?? plan?.historical ?? assistant.historicalMode { rules.append(studioText("分析原快照")) }
+        if !assistant.excluded.isEmpty {
+            let types = AIEvidence.Kind.allCases.filter { assistant.excluded.contains($0) }.map(\.title)
+            rules.append(studioText("已排除") + " " + types.joined(separator: " / "))
+        }
+        return rules.joined(separator: " · ")
+    }
+
+    /// This projection is never stored, fed into a prompt or exported. A private turn
+    /// may be edited while pending but cannot contribute text to the memory panel.
+    @ViewBuilder private func taskSummary(_ preview: AIRequestPreview?) -> some View {
+        let state = assistant.current
+        let active = state.hasTask || state.pending != nil
+        let last = state.turns.last.flatMap {
+            reusable($0, in: preview?.plan) && state.conversationEntries.last?.id == $0.id ? $0 : nil
+        }
+        let privateTurn = !(state.submission?.remember ?? preview?.plan.remember ?? state.remember)
+        let current = !privateTurn && active ? preview?.input.question : nil
+        let goal = active ? (state.taskPlan?.goal ?? current) : last?.input.question
+        let local = !active && state.localAnswers.last.map { $0.date > (state.turns.last?.createdAt ?? .distantPast) } == true
+        if !state.expired && (active || last != nil || local) {
+            let status = state.activityStatus
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(studioText("本轮目标")).font(.callout.weight(.medium))
+                    Spacer(minLength: 2)
+                    Label(status.label, systemImage: status.symbol).font(.caption).foregroundStyle(status.color)
+                }
+                if let goal, !goal.isEmpty {
+                    Text(verbatim: goal).font(.callout).lineLimit(3).textSelection(.enabled)
+                } else if local {
+                    Text(studioText("核对最新状态")).font(.callout)
+                }
+                let constraints = limits(preview?.plan)
+                if !constraints.isEmpty {
+                    Text(verbatim: constraints).font(.caption).foregroundStyle(.secondary)
+                }
+                if let last, !privateTurn && !state.recoveryConfirmed {
+                    if let missing = last.diagnosis.missingInformation {
+                        Label(missing, systemImage: "questionmark.circle")
+                            .lineLimit(3).font(.callout).foregroundStyle(.secondary)
+                    }
+                    let items = state.verification.checklist(turns: [last], omitted: state.omitted,
+                        policy: assistant.policy, customKeys: assistant.customKeys, expired: assistant.expired)
+                    if !items.isEmpty && state.scope?.isPod == true {
+                        let pending = items.filter(\.unresolved).count
+                        Text(pending == 0 ? studioText("已核验") : studioText("待核验 \(pending) 项"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if let work = state.submission, state.phase == .idle, state.taskPlan != nil || state.approval != nil {
+                    Button(studioText("撤回并编辑")) {
+                        guard assistant.current === state, state.submission?.id == work.id,
+                              state.phase == .idle, state.question.isEmpty, !state.expired else { return }
+                        assistant.cancelApproval()
+                        state.page = .conversation
+                        finishPanel()
+                    }
+                    .buttonStyle(.link)
+                    .disabled(!state.question.isEmpty)
+                    .help(state.question.isEmpty ? studioText("撤回并编辑") : studioText("请先处理当前草稿，避免覆盖。"))
+                    .accessibilityIdentifier("aiTaskEdit")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Divider()
+        }
+    }
+
+    private func copyDraft(_ turn: AIDiagnosisTurn) {
+        guard assistant.current.question.isEmpty, assistant.phase == .idle, !assistant.current.hasTask,
+              assistant.turns.contains(where: { $0.id == turn.id }), reusable(turn, in: taskPreview?.plan) else { return }
+        assistant.question = turn.input.question
+        assistant.page = .conversation
+        finishPanel()
+    }
+
     var body: some View {
         let layout = closePanel == nil ? AnyLayout(HStackLayout()) : AnyLayout(VStackLayout(alignment: .leading))
-        let plan = configuration.flatMap { assistant.preview(for: $0)?.plan }
+        let preview = taskPreview
+        let plan = preview?.plan
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(studioText("本轮上下文")).font(.headline)
@@ -453,6 +632,7 @@ struct AIConversationMemoryPanel: View {
                 Button(studioText("完成")) { finishPanel() }.keyboardShortcut(closePanel == nil ? .cancelAction : nil)
             }
             ScrollView {
+                taskSummary(preview)
                 VStack(alignment: .leading, spacing: 10) {
                     Button {
                         assistant.includeHistory = false
@@ -490,7 +670,15 @@ struct AIConversationMemoryPanel: View {
                             Divider()
                             layout {
                                 VStack(alignment: .leading) {
-                                    Text(verbatim: "#\(turn.number) · \(turn.input.question)").lineLimit(2)
+                                    let visible = reusable(turn, in: plan)
+                                    Text(verbatim: visible ? "#\(turn.number) · \(turn.input.question)" : "#\(turn.number)").lineLimit(2)
+                                    if visible {
+                                        Button(studioText("复制到草稿")) { copyDraft(turn) }
+                                            .font(.caption).buttonStyle(.link)
+                                            .disabled(!assistant.question.isEmpty)
+                                            .help(assistant.question.isEmpty ? studioText("复制到草稿") : studioText("请先处理当前草稿，避免覆盖。"))
+                                            .accessibilityIdentifier("aiTaskCopy.\(turn.number)")
+                                    }
                                     Text(verbatim: "V\(turn.revision) · " + (plan?.reasons[turn.id]?.title ?? "—"))
                                         .foregroundStyle(.secondary).font(.caption)
                                 }
@@ -511,7 +699,7 @@ struct AIConversationMemoryPanel: View {
                     }
                     if assistant.current.mode == .resource { relatedOptions }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                .disabled(assistant.phase != .idle)
+                .disabled(assistant.phase != .idle || assistant.current.hasTask)
             }
         }
         .padding(closePanel == nil ? 18 : 12)

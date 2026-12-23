@@ -13,16 +13,28 @@ xcodebuild -project "$project_root/LEODeck.xcodeproj" -scheme LEODeck -configura
     'PRODUCT_NAME=LEO Deck Desktop UI Tests' CODE_SIGNING_ALLOWED=NO -quiet build
 
 test_app="$derived_data/Build/Products/Debug/LEO Deck Desktop UI Tests.app"
-for language in simplifiedChinese english; do
+languages=(simplifiedChinese english)
+fixture_args=(--custom-resources --cluster-edits)
+if [[ -n "${LEODECK_TEST_TRACE_CODEX:-}" ]]; then
+    [[ "$LEODECK_TEST_TRACE_CODEX" == /* && -x "$LEODECK_TEST_TRACE_CODEX" ]] || {
+        echo "Provide an absolute path to the signed Codex executable." >&2
+        exit 1
+    }
+    languages=(simplifiedChinese)
+    if [[ -n "${LEODECK_TEST_TRACE_KUBECTL:-}" ]]; then
+        fixture_args+=(--trace-kubectl "$LEODECK_TEST_TRACE_KUBECTL")
+    fi
+fi
+for language in "${languages[@]}"; do
     fixture="$fixture_root/$language"
     mkdir -- "$fixture"
-    fixture="$(python3 "$project_root/Tests/Fixtures/desktop-gui.py" --prepare "$fixture" --custom-resources --cluster-edits)"
+    fixture="$(python3 "$project_root/Tests/Fixtures/desktop-gui.py" --prepare "$fixture" "${fixture_args[@]}")"
     xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$fixture/codex"
     cp "$fixture/codex" "$fixture/claude"
     xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$fixture/ai-local-cli"
     printf '\nDesktop UI regression (%s)\n' "$language"
     phases=(normal)
-    if [[ "${LEODECK_TEST_ARCHIVE_RESTART_ONLY:-0}" == 1 ]]; then phases=(save resume); fi
+    if [[ "${LEODECK_TEST_ARCHIVE_RESTART_ONLY:-0}" == 1 && -z "${LEODECK_TEST_TRACE_CODEX:-}" ]]; then phases=(save resume); fi
     # A fresh fixture-only key spans the two test processes without using the login Keychain.
     archive_key="$(openssl rand -hex 16)"
     for phase in "${phases[@]}"; do
@@ -36,6 +48,8 @@ for language in simplifiedChinese english; do
             --env "LEODECK_TEST_GROUP_LOGS_ONLY=${LEODECK_TEST_GROUP_LOGS_ONLY:-0}" \
             --env "LEODECK_TEST_HEALTH_ONLY=${LEODECK_TEST_HEALTH_ONLY:-0}" \
             --env "LEODECK_TEST_AI_LAYOUT_ONLY=${LEODECK_TEST_AI_LAYOUT_ONLY:-0}" \
+            --env "LEODECK_TEST_TRACE_ONLY=${LEODECK_TEST_TRACE_ONLY:-0}" \
+            --env "LEODECK_TEST_TRACE_CODEX=${LEODECK_TEST_TRACE_CODEX:-}" \
             --env "LEODECK_TEST_AI_ONLY=${LEODECK_TEST_AI_ONLY:-0}" \
             --env "LEODECK_TEST_AI_EXPIRY=${LEODECK_TEST_AI_EXPIRY:-0}" \
             --env "LEODECK_REVIEW_FIXTURES=${LEODECK_REVIEW_FIXTURES:-}" \

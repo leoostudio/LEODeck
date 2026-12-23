@@ -21,7 +21,7 @@ private struct AITraceDocument: FileDocument, Identifiable {
     }
 }
 
-private extension Trace.Phase {
+extension AIConversationTimeline.Phase {
     var label: String {
         switch self {
         case .checking: studioText("核对资源")
@@ -43,7 +43,7 @@ private extension Trace.Phase {
     }
 }
 
-private extension Trace.Channel {
+extension AIConversationTimeline.Channel {
     var label: String {
         switch self {
         case .api: studioText("模型 API")
@@ -55,7 +55,7 @@ private extension Trace.Channel {
     }
 }
 
-private extension Trace.Attempt {
+extension AIConversationTimeline.Attempt {
     var status: String {
         switch outcome {
         case nil: phase.label
@@ -127,8 +127,10 @@ struct DesktopAITimelineView: View {
     @Environment(\.scenePhase) private var scenePhase
     let locate: (UUID) -> Void
     let retry: (UUID) -> Void
+    var scroll: ScrollViewProxy? = nil
 
     @Environment(\.colorScheme) private var scheme
+    let presentation: AITracePresentation
     @State private var selected: UUID?
     @State private var filter = Filter.all
     @State private var channel: Trace.Channel?
@@ -174,9 +176,6 @@ struct DesktopAITimelineView: View {
     }
 
     var body: some View {
-        let items = timeline.questions.filter { question in
-            question.attempts.contains { filter.matches(.attempt($0), channel: channel) }
-        }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(verbatim: "AI " + studioText("时间线")).font(.headline)
@@ -191,42 +190,24 @@ struct DesktopAITimelineView: View {
                 .background(DesktopGUIRegression.probe(.aiTimelineExport))
                 #endif
             }
-            DisclosureGroup {
-                metrics
-                filters
-            } label: {
-                Text(studioText("统计与筛选")).font(Typography.chatTitle)
+            HStack(spacing: 3) {
+                modeButton(false, studioText("概览"), "square.grid.2x2")
+                modeButton(true, studioText("执行轨迹"), "chart.bar.xaxis")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.aiTraceMode))
+                    #endif
             }
-            .font(.callout)
-            .accessibilityIdentifier("aiTimelineOptions")
-            #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiTimelineOptions))
-            #endif
+            .padding(3)
+            .background(palette.well, in: .rect(cornerRadius: 9))
             if timeline.truncated {
                 Text(studioText("已省略早期记录。统计仅含当前保留的请求。"))
                     .font(Typography.chatDetail).foregroundStyle(palette.warning)
             }
-            if filter == .snapshots && !timeline.snapshots.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    ForEach(timeline.snapshots.reversed()) { snapshot in
-                        Label(studioText("证据快照 V\(snapshot.version)"), systemImage: "square.stack.3d.up")
-                            .font(Typography.chatDetail.weight(.medium)).foregroundStyle(palette.configuration)
-                        Text(snapshot.date, format: .dateTime.month().day().hour().minute().second())
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
-            } else if items.isEmpty {
-                Text(studioText("暂无匹配记录。")).font(Typography.chatDetail).foregroundStyle(.secondary)
+            if presentation.execution {
+                DesktopAIExecutionTrace(timeline: timeline, visible: visible, focus: focus,
+                                        canRetry: canRetry, locate: locate, retry: retry, scroll: scroll, state: presentation)
             } else {
-                if filter != .all || channel != nil {
-                    Text(studioText("展开可查看匹配问题的所有尝试。"))
-                        .font(Typography.chatDetail).foregroundStyle(.secondary)
-                }
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    ForEach(items) { question in
-                        card(question).id(question.attempts.first { $0.id == focus }?.id ?? question.latest.id)
-                    }
-                }
+                overview
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -242,6 +223,62 @@ struct DesktopAITimelineView: View {
         }
         .alert(studioText("保存失败"), isPresented: $failed) {
             Button(studioText("完成")) {}
+        }
+    }
+
+    private func modeButton(_ trace: Bool, _ title: String, _ icon: String) -> some View {
+        Button {
+            if !trace { presentation.playing = false }
+            presentation.execution = trace
+        } label: {
+            Label(title, systemImage: icon)
+                .font(Typography.chatTitle)
+                .foregroundStyle(presentation.execution == trace ? palette.reference : palette.muted)
+                .frame(maxWidth: .infinity, minHeight: 26)
+                .background(presentation.execution == trace ? palette.surface : Color.clear, in: .rect(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(presentation.execution == trace ? .isSelected : [])
+        .accessibilityIdentifier(trace ? "aiTraceMode" : "aiTimelineOverview")
+    }
+
+    @ViewBuilder private var overview: some View {
+        let items = timeline.questions.filter { question in
+            question.attempts.contains { filter.matches(.attempt($0), channel: channel) }
+        }
+        DisclosureGroup {
+            metrics
+            filters
+        } label: {
+            Text(studioText("统计与筛选")).font(Typography.chatTitle)
+        }
+        .font(.callout)
+        .accessibilityIdentifier("aiTimelineOptions")
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiTimelineOptions))
+        #endif
+        if filter == .snapshots && !timeline.snapshots.isEmpty {
+            LazyVStack(alignment: .leading, spacing: 9) {
+                ForEach(timeline.snapshots.reversed()) { snapshot in
+                    Label(studioText("证据快照 V\(snapshot.version)"), systemImage: "square.stack.3d.up")
+                        .font(Typography.chatDetail.weight(.medium)).foregroundStyle(palette.configuration)
+                    Text(snapshot.date, format: .dateTime.month().day().hour().minute().second())
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+        } else if items.isEmpty {
+            Text(studioText("暂无匹配记录。")).font(Typography.chatDetail).foregroundStyle(.secondary)
+        } else {
+            if filter != .all || channel != nil {
+                Text(studioText("展开可查看匹配问题的所有尝试。"))
+                    .font(Typography.chatDetail).foregroundStyle(.secondary)
+            }
+            LazyVStack(alignment: .leading, spacing: 9) {
+                ForEach(items) { question in
+                    card(question).id(question.attempts.first { $0.id == focus }?.id ?? question.latest.id)
+                }
+            }
         }
     }
 

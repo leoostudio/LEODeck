@@ -11,6 +11,10 @@ struct AIConversationTimeline: Sendable {
         case success, stopped, blocked, failed
     }
 
+    enum ReviewReason: Sendable {
+        case containerChanged, resourceChanged, stale, related, authorizationChanged
+    }
+
     enum Channel: String, CaseIterable, Sendable {
         case codex, claude, otherAgent, api, local
 
@@ -56,6 +60,18 @@ struct AIConversationTimeline: Sendable {
         let at: Instant
     }
 
+    /// A child span for an application-initiated read. No command line,
+    /// resource identifier, custom type, output or error text is retained.
+    struct ToolRead: Sendable {
+        enum Result: Sendable { case verified, changed, failed, stopped }
+        let kind: DesktopResourceKind?
+        let related: Bool
+        let phase: Phase
+        let at: Instant
+        fileprivate(set) var ended: Instant?
+        fileprivate(set) var result: Result?
+    }
+
     struct Attempt: Identifiable, Sendable {
         let id: UUID
         let turnID: UUID
@@ -71,14 +87,17 @@ struct AIConversationTimeline: Sendable {
         let capturedAt: Date
         let bytes: Int
         let evidence: Int
+        let checksEvidence: Bool
         fileprivate(set) var full: [Int]
         fileprivate(set) var summarized: [Int]
         fileprivate(set) var excluded: [Int]
         let date: Date
         fileprivate(set) var steps: [Step]
+        fileprivate(set) var reads: [ToolRead] = []
         fileprivate(set) var ended: Instant?
         fileprivate(set) var outcome: Outcome?
         fileprivate(set) var issue: Issue?
+        fileprivate(set) var reviewReason: ReviewReason?
         fileprivate(set) var discarded = false
 
         var duration: TimeInterval { elapsed(at: .now) }
@@ -161,7 +180,7 @@ struct AIConversationTimeline: Sendable {
     mutating func begin(id: UUID, turnID: UUID, provider: AIProviderConfiguration, historical: Bool,
                         snapshot capturedAt: Date, bytes: Int, evidence: Int,
                         full: [UUID], summarized: [UUID] = [], excluded: [UUID] = [],
-                        question: Int? = nil, revision: Int? = nil, sourceNumbers: [UUID: Int] = [:],
+                        checksEvidence: Bool = true, question: Int? = nil, revision: Int? = nil, sourceNumbers: [UUID: Int] = [:],
                         at now: Instant = .now, date: Date = Date()) {
         guard !attempts.contains(where: { $0.id == id || ($0.turnID == turnID && ($0.outcome == nil || $0.outcome == .success)) })
         else { return }
@@ -180,10 +199,27 @@ struct AIConversationTimeline: Sendable {
         let event = Attempt(id: id, turnID: turnID, sequence: sequence, question: ordinal,
                             number: (previous?.number ?? 0) + 1, channel: Channel(provider), historical: historical,
                             version: revision ?? snapshots.last { $0.date == capturedAt }?.version ?? 0, capturedAt: capturedAt,
-                            bytes: bytes, evidence: evidence, full: ordinals(full), summarized: ordinals(summarized),
+                            bytes: bytes, evidence: evidence, checksEvidence: checksEvidence,
+                            full: ordinals(full), summarized: ordinals(summarized),
                             excluded: ordinals(excluded), date: date, steps: [Step(phase: .checking, at: now)])
         attempts.append(event)
         prune()
+    }
+
+    mutating func beginRead(id: UUID, kind: DesktopResourceKind, related: Bool, at now: Instant = .now) {
+        guard let i = attempts.lastIndex(where: { $0.id == id }), attempts[i].outcome == nil,
+              attempts[i].reads.last?.result != nil || attempts[i].reads.isEmpty,
+              let step = attempts[i].steps.last, now >= step.at else { return }
+        let safeKind = DesktopResourceKind.allCases.contains(kind) ? kind : nil
+        attempts[i].reads.append(.init(kind: safeKind, related: related, phase: step.phase, at: now))
+        prune()
+    }
+
+    mutating func endRead(id: UUID, result: ToolRead.Result, at now: Instant = .now) {
+        guard let i = attempts.lastIndex(where: { $0.id == id }), attempts[i].outcome == nil,
+              let j = attempts[i].reads.indices.last, attempts[i].reads[j].result == nil else { return }
+        attempts[i].reads[j].ended = max(now, attempts[i].reads[j].at)
+        attempts[i].reads[j].result = result
     }
 
     mutating func advance(id: UUID, to phase: Phase, at now: Instant = .now) {
@@ -194,9 +230,11 @@ struct AIConversationTimeline: Sendable {
         prune()
     }
 
-    mutating func finish(id: UUID, outcome: Outcome, error: AIModelError? = nil, answer: Int? = nil, at now: Instant = .now) {
+    mutating func finish(id: UUID, outcome: Outcome, error: AIModelError? = nil, answer: Int? = nil,
+                         reviewReason: ReviewReason? = nil, at now: Instant = .now) {
         guard let i = attempts.lastIndex(where: { $0.id == id }), attempts[i].outcome == nil,
               let last = attempts[i].steps.last else { return }
+        endRead(id: id, result: outcome == .stopped ? .stopped : .failed, at: now)
         attempts[i].outcome = outcome
         if outcome == .success {
             let number = answer ?? attempts[i].question
@@ -204,6 +242,7 @@ struct AIConversationTimeline: Sendable {
         }
         attempts[i].ended = max(last.at, now)
         attempts[i].issue = error.map(Issue.init)
+        attempts[i].reviewReason = reviewReason
         prune()
     }
 
@@ -243,7 +282,7 @@ struct AIConversationTimeline: Sendable {
     }
 
     private mutating func prune() {
-        func weight(_ a: Attempt) -> Int { a.steps.count + (a.outcome == nil ? 0 : 1) + (a.discarded ? 1 : 0) }
+        func weight(_ a: Attempt) -> Int { a.steps.count + a.reads.count + (a.outcome == nil ? 0 : 1) + (a.discarded ? 1 : 0) }
         var count = attempts.reduce(snapshots.count) { $0 + weight($1) }
         guard count > Self.limit else { return }
         while count > Self.limit {
@@ -299,5 +338,118 @@ struct AIConversationTimeline: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(Report(schema: 1, truncated: truncated, requests: rows))
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+extension AIConversationTimeline {
+    /// Derived on demand. Deletion, pruning, branches and the export allow-list
+    /// continue to have a single source of truth in the session timeline.
+    struct Execution: Sendable {
+        enum Lane: Int, CaseIterable, Sendable { case context, evidence, tools, model, validation }
+        struct Event: Identifiable, Sendable {
+            struct ID: Hashable, Sendable {
+                let attempt: UUID
+                let phase: Phase
+                var readIndex: Int? = nil
+            }
+            let attempt: Attempt
+            let phase: Phase
+            let start: TimeInterval
+            let duration: TimeInterval
+            let date: Date
+            var readIndex: Int? = nil
+            var read: ToolRead? { readIndex.map { attempt.reads[$0] } }
+            var id: ID { ID(attempt: attempt.id, phase: phase, readIndex: readIndex) }
+            var end: TimeInterval { start + duration }
+            var final: Bool { readIndex == nil && phase == attempt.phase }
+            var problem: Bool { final && attempt.problematic }
+            var lane: Lane {
+                if readIndex != nil { return .tools }
+                return switch phase {
+                case .checking: attempt.checksEvidence ? .evidence : .context
+                case .preparing: .context
+                case .waiting, .receiving: .model
+                case .validating: .validation
+                }
+            }
+        }
+
+        /// Distribute rows evenly so an extra event does not leave a nearly empty last page.
+        struct EventPage {
+            let total: Int
+            let index: Int
+            let range: Range<Int>
+
+            init(count: Int, capacity: Int, anchor: Int) {
+                let pages = max(1, (count + capacity - 1) / capacity)
+                let size = count / pages
+                let extra = count % pages
+                let row = min(max(0, anchor), max(0, count - 1))
+                let boundary = extra * (size + 1)
+                let page = row < boundary ? row / (size + 1) : extra + (row - boundary) / max(1, size)
+                let start = page * size + min(page, extra)
+                total = pages
+                index = page
+                range = start..<(start + size + (page < extra ? 1 : 0))
+            }
+        }
+
+        struct Band: Identifiable, Sendable {
+            let id: UUID
+            let turn: UUID
+            let question: Int
+            let number: Int
+            let start: TimeInterval
+            var duration: TimeInterval
+            var retried: Bool
+        }
+
+        let bands: [Band]
+        let events: [Event]
+        let duration: TimeInterval
+        let live: Bool
+
+        func finalEvent(for attempt: UUID) -> Event? {
+            events.last { $0.attempt.id == attempt && $0.final }
+        }
+
+        // Preserve actual invocation order even for retries after newer questions.
+        // Only the display axis folds idle gaps. Row timestamps keep wall time.
+        init(_ timeline: AIConversationTimeline, turn: UUID? = nil, at now: Instant = .now) {
+            var elapsed: TimeInterval = 0
+            var rows = [Event]()
+            var spans = [Band]()
+            var active = false
+            for attempt in timeline.attempts where turn == nil || attempt.turnID == turn {
+                if attempt.ended == nil { active = true }
+                let duration = attempt.elapsed(at: now)
+                // Keep adjacent retries under one header until zoomed into that question.
+                if turn == nil, spans.last?.turn == attempt.turnID {
+                    spans[spans.count - 1].duration += duration
+                    spans[spans.count - 1].retried = true
+                } else {
+                    spans.append(Band(id: attempt.id, turn: attempt.turnID, question: attempt.question,
+                                      number: attempt.number, start: elapsed, duration: duration, retried: attempt.number > 1))
+                }
+                for step in attempt.steps {
+                    let offset = Attempt.interval(attempt.steps[0].at, step.at)
+                    let length = attempt.seconds(step.phase, at: now) ?? 0
+                    rows.append(Event(attempt: attempt, phase: step.phase, start: elapsed + offset,
+                                      duration: length, date: attempt.date.addingTimeInterval(offset)))
+                    // Reads overlap their parent phase. Never add their duration twice.
+                    for (index, read) in attempt.reads.enumerated() where read.phase == step.phase {
+                        let start = Attempt.interval(attempt.steps[0].at, read.at)
+                        rows.append(Event(attempt: attempt, phase: step.phase, start: elapsed + start,
+                                          duration: Attempt.interval(read.at, read.ended ?? now),
+                                          date: attempt.date.addingTimeInterval(start), readIndex: index))
+                    }
+                }
+                elapsed += duration
+            }
+            bands = spans
+            events = rows
+            duration = elapsed
+            live = active
+        }
     }
 }

@@ -22,6 +22,7 @@ struct AIVerificationRow: View {
     private var key: Review.Key { .init(turnID: turn.id, kind: kind, index: index) }
     private var active: Bool {
         guard assistant.scope?.isPod == true, !assistant.expired, assistant.phase == .idle,
+              !assistant.current.hasTask, !turn.historical,
               !turn.relatedEvidence, !assistant.omitted.contains(turn.id),
               turn.sources.isDisjoint(with: assistant.omitted), turn.privacy == assistant.reviewPolicy,
               turn.customKeys == (UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? "")
@@ -136,7 +137,12 @@ struct AICaseChecklist: View {
     }
 
     private var checklist: [Review.Item] {
-        assistant.current.verification.checklist(turns: assistant.turns, omitted: assistant.omitted,
+        let unavailable = assistant.turns.filter { turn in
+            turn.input.evidence.contains { assistant.excluded.contains($0.kind) } ||
+                (turn.log != nil && turn.input.logCapturedAt != assistant.log?.capturedAt)
+        }
+        return assistant.current.verification.checklist(turns: assistant.turns,
+                                                omitted: assistant.omitted.union(unavailable.map(\.id)),
                                                 policy: assistant.reviewPolicy, customKeys: customKeys,
                                                 expired: assistant.expired)
     }
@@ -154,17 +160,22 @@ struct AICaseChecklist: View {
             let pending = items.filter(\.unresolved)
             if !items.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
+                    if assistant.current.recoveryConfirmed {
+                        Label(studioText("本次快照已手动确认恢复"), systemImage: "checkmark.circle")
+                            .font(.callout.weight(.medium))
+                    }
                     Label(studioText("待核验 \(pending.count) 项"), systemImage: "checklist")
-                        .font(.callout.weight(.semibold))
+                        .font(.callout.weight(.medium))
                     Button {
                         preview = Preview(id: assistant.current.id, keys: customKeys, policy: assistant.reviewPolicy,
                                           text: Review.handoff(items: items, facts: facts))
                     } label: {
                         Label(studioText("生成交接摘要"), systemImage: "doc.text")
                     }
-                    .disabled(assistant.phase != .idle)
+                    .disabled(assistant.phase != .idle || assistant.current.hasTask)
                     .accessibilityIdentifier("aiHandoffPreview")
                     DisclosureGroup(studioText("本会话排查清单")) {
+                        recoveryControls
                         Toggle(studioText("显示已核对项"), isOn: $showCompleted)
                             .toggleStyle(.checkbox)
                         LazyVStack(alignment: .leading, spacing: 7) {
@@ -183,6 +194,22 @@ struct AICaseChecklist: View {
                 .onChange(of: assistant.omitted) { preview = nil }
                 .onChange(of: customKeys) { preview = nil }
                 .alert(studioText("保存失败"), isPresented: $failed) { Button(studioText("完成")) {} }
+            }
+        }
+    }
+
+    @ViewBuilder private var recoveryControls: some View {
+        if !assistant.current.hasTask, assistant.phase == .idle,
+           !assistant.historicalMode, assistant.snapshot != nil, !assistant.excluded.contains(.status) {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                if assistant.needsReview || assistant.isStale {
+                    Button(studioText("重新核对"), action: assistant.refresh)
+                        .help(studioText("重新读取并保留草稿，不调用模型。"))
+                } else {
+                    Button(assistant.current.recoveryConfirmed ? studioText("重新打开排障") : studioText("手动确认已恢复")) {
+                        assistant.current.toggleRecovery()
+                    }
+                }
             }
         }
     }
@@ -208,7 +235,7 @@ struct AICaseChecklist: View {
     private func current(_ value: Preview) -> Bool {
         guard !assistant.expired, assistant.current.id == value.id, value.policy == assistant.reviewPolicy,
               value.keys == (UserDefaults.standard.string(forKey: AIEvidenceText.customKeysDefaultsKey) ?? ""),
-              assistant.phase == .idle else { return false }
+              assistant.phase == .idle, !assistant.current.hasTask else { return false }
         return Review.handoff(items: checklist, facts: facts) == value.text
     }
 

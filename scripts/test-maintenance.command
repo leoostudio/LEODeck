@@ -37,7 +37,7 @@ xcrun swiftc -j 5 -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Workbench/"{WorkbenchModel,QuickActions}.swift \
     "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceModels,DesktopWorkspaceRequests}.swift \
     "$project_root/Sources/Desktop/Workspace/"DesktopWorkspace+*.swift \
-    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AICodexEnvironment,AICodexService,AICodexImport,AICodexDiagnostics,AIFollowUp,AIConversationMemory,AIConversationRecovery,AIVerificationLedger,AIConversationArchive,AIConversationTimeline,AIConnectionTest,AIProviderCatalog,AIClusterSummary,AIAutoInspection,DesktopAIAssistant,AIEvidencePrivacy,AIPodDiagnosis,CrashLoopDiagnosis,CrashLoopEvidence,CrashLoopTimeline,CrashLoopCrossCheck,CrashLoopCase,AIRequestBuilder,AIResourceDiagnosis}.swift \
+    "$project_root/Sources/Desktop/Assistant/"{AIModelClient,AILocalCLIClient,AIAgentCLIClient,AICodexEnvironment,AICodexService,AICodexImport,AICodexDiagnostics,AIFollowUp,AITaskPlan,AITaskScheduler,AIConversationMemory,AIConversationRecovery,AIVerificationLedger,AIConversationArchive,AIConversationTimeline,AIConnectionTest,AIProviderCatalog,AIClusterSummary,AIAutoInspection,DesktopAIAssistant,AIEvidencePrivacy,AIPodDiagnosis,CrashLoopDiagnosis,CrashLoopEvidence,CrashLoopTimeline,CrashLoopCrossCheck,CrashLoopCase,AIRequestBuilder,AIResourceDiagnosis}.swift \
     "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery}.swift \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \

@@ -27,7 +27,12 @@ extension DesktopResourceKind {
 }
 
 enum AIResourceDiagnosis {
-    static func read(_ scope: AIPodScope) async throws -> AIPodSnapshot {
+    static func statusSnapshot(_ row: DesktopResourceRow, capturedAt: Date = .now) -> AIPodSnapshot {
+        .resource(row: row, evidence: [status(row)], notices: [], capturedAt: capturedAt,
+                  warningCount: nil, eventTimes: [:], collectedEvents: false)
+    }
+
+    static func read(_ scope: AIPodScope, includeEvents: Bool = true, includeRelations: Bool = true) async throws -> AIPodSnapshot {
         let target = scope.pod
         guard !scope.isPod, target.kind.aiResourceTitle != nil, target.uid?.isEmpty == false,
               target.kind.clusterScoped || scope.workspaceNamespace.contains(target.namespace) else {
@@ -35,31 +40,35 @@ enum AIResourceDiagnosis {
         }
         let row = try await DesktopResourceReader.row(target, in: scope.connection)
         let captured = Date()
-        async let relations = relatedEvidence(row, scope: scope)
+        try Task.checkCancellation()
+        async let relations = includeRelations ? relatedEvidence(row, scope: scope) : nil
         var evidence = [status(row)]
         var notices = [String]()
         var times = [String: Date]()
         var count: Int?
-        do {
-            let eventScope = target.kind == .namespaces ? DesktopNamespace.named(target.name) : scope.workspaceNamespace
-            let events = try await DesktopResourceReader.eventOutput(for: target, in: scope.connection, crossNamespaceScope: eventScope)
-            let warnings = events.rows.filter { $0.warning && $0.eventDetail?.target?.uid == target.uid }
-            count = warnings.count
-            for (index, warning) in warnings.prefix(15).enumerated() {
-                let item = AIPodSnapshot.event(warning, index: index + 1)
-                evidence.append(item)
-                times[item.id] = warning.eventDetail?.lastObserved
+        if includeEvents {
+            do {
+                let eventScope = target.kind == .namespaces ? DesktopNamespace.named(target.name) : scope.workspaceNamespace
+                let events = try await DesktopResourceReader.eventOutput(for: target, in: scope.connection, crossNamespaceScope: eventScope)
+                let warnings = events.rows.filter { $0.warning && $0.eventDetail?.target?.uid == target.uid }
+                count = warnings.count
+                for (index, warning) in warnings.prefix(15).enumerated() {
+                    let item = AIPodSnapshot.event(warning, index: index + 1)
+                    evidence.append(item)
+                    times[item.id] = warning.eventDetail?.lastObserved
+                }
+                if warnings.isEmpty { notices.append(studioText("没有 Warning 事件。")) }
+                if warnings.count > 15 { notices.append(studioText("仅包含最近 15 条 Warning 事件。")) }
+            } catch {
+                try Task.checkCancellation()
+                notices.append(studioText("无法读取 Warning 事件。"))
             }
-            if warnings.isEmpty { notices.append(studioText("没有 Warning 事件。")) }
-            if warnings.count > 15 { notices.append(studioText("仅包含最近 15 条 Warning 事件。")) }
-        } catch {
-            try Task.checkCancellation()
-            notices.append(studioText("无法读取 Warning 事件。"))
         }
         if let related = await relations { evidence.insert(related, at: 1) }
         try Task.checkCancellation()
         return .resource(row: row, evidence: evidence, notices: notices, capturedAt: captured,
-                         warningCount: count, eventTimes: times)
+                         warningCount: count, eventTimes: times,
+                         collectedEvents: includeEvents, collectedRelations: includeRelations)
     }
 
     static func status(_ row: DesktopResourceRow) -> AIEvidence {

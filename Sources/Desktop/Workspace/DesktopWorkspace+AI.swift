@@ -66,7 +66,8 @@ extension DesktopWorkspace {
         let scope = AIPodScope.chat(mode, connection: connection ?? Self.standaloneAI, namespace: namespace)
         if let empty = aiAssistant.sessions.first(where: {
             $0.scope == scope && !$0.archived && !$0.expired && !$0.isInspection && !$0.pinned && $0.title.isEmpty &&
-                $0.restoredEntries.isEmpty && $0.turns.isEmpty && $0.failures.isEmpty && $0.question.isEmpty && $0.phase != .sending
+                $0.restoredEntries.isEmpty && $0.turns.isEmpty && $0.failures.isEmpty && $0.question.isEmpty &&
+                !$0.hasTask && $0.queue.isEmpty && $0.localAnswers.isEmpty && $0.phase == .idle
         }) {
             aiAssistant.select(empty)
         } else if !aiAssistant.create(scope) {

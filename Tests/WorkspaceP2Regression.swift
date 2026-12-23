@@ -3054,6 +3054,13 @@ enum WorkspaceP2Regression {
                   "the top AI entry scopes the console to the inspected Pod and leaves the inspector visible")
         try check(workspace.sessionTab == .logs && workspace.isSessionContentVisible && workspace.activeLog == logSession.id,
                   "wide mode shows the active logs beside AI")
+        try check(assistant.snapshot?.collectedEvents == false && assistant.snapshot?.warningCount == nil,
+                  "opening diagnosis does not request optional events")
+        assistant.submit(configuration, mode: .next, client: client)
+        let readPlan = try require(assistant.current.taskPlan, "requested event access")
+        assistant.approveMaterials(readPlan.selection)
+        try await MaintenanceSmoke.wait { assistant.current.approval != nil }
+        assistant.cancelApproval()
         try check(assistant.snapshot?.notices.contains(studioText("没有读取 Warning 事件的权限。")) == true,
                   "an event permission error is visible without exposing stderr")
         try fixture.writeAIWarning(for: target)
@@ -3131,13 +3138,58 @@ enum WorkspaceP2Regression {
         let afterReplacement = await client.requests
         try check(afterReplacement.count == 3 && assistant.issue != nil,
                   "a Pod replaced after preview cannot send evidence to the model")
+        // Keep the original restored draft intact for the log-attachment recovery check below.
+        let archiveReview = DesktopAIAssistant(isEnabled: true, defaults: fixture.defaults)
+        defer { archiveReview.close() }
+        let beforeReplacement = try require(assistant.snapshot, "original Pod snapshot")
+        archiveReview.cachedStatus = { _ in beforeReplacement }
+        archiveReview.open(scope)
+        archiveReview.question = "Explain the historical snapshot"
+        archiveReview.submit(configuration, mode: .next, client: client)
+        let historical = try require(archiveReview.current.approval, "historical confirmation")
+        archiveReview.confirmApproval(historical)
+        await archiveReview.current.task?.value
+        let historicalRequests = await client.requests
+        try check(historical.plan.historical && historicalRequests.count == 3 &&
+                  archiveReview.timeline.attempts.last?.reads.last?.result == .changed &&
+                  archiveReview.timeline.attempts.last?.outcome == .blocked,
+                  "historical submission cannot bypass a replaced Pod's identity check")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "3", phase: "Running")])
         let reviewer = DesktopAIAssistant(isEnabled: true, defaults: fixture.defaults)
         defer { reviewer.close() }
         let reviewClient = AIAssistantRegression.ModelFixture()
         reviewer.open(scope)
         try await MaintenanceSmoke.wait { reviewer.phase == .idle }
+        let live = DesktopAIAssistant(isEnabled: true, defaults: fixture.defaults)
+        defer { live.close() }
+        live.open(scope)
+        await live.current.task?.value
+        live.excluded = [.event, .log]
+        live.question = "inspect status only"
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "4", phase: "Pending")])
+        live.submit(configuration, mode: .next, client: reviewClient)
+        live.question = "independent draft"
+        try await MaintenanceSmoke.wait { live.current.approval != nil }
+        let refreshed = try require(live.current.approval, "changed target confirmation")
+        let sentBeforeApproval = await reviewClient.requests
+        try check(sentBeforeApproval.isEmpty && refreshed.input.evidence.first?.text.contains("Pending") == true &&
+                  live.current.refreshSummary?.isEmpty == false && live.question == "independent draft",
+                  "preflight change must refresh the evidence and present the difference without sending")
+        live.cancelApproval()
+        try check(live.current.queue.first?.text == "inspect status only" && live.question == "independent draft",
+                  "cancelling a changed snapshot cannot replace the next draft")
+        live.withdraw(try require(live.current.queue.first?.id, "queued draft"))
+        live.refresh()
+        await live.current.task?.value
+        live.question = "review status only"
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "5", phase: "Running")])
+        live.submit(configuration, mode: .next, client: AIAssistantRegression.ModelFixture())
+        try await MaintenanceSmoke.wait { live.current.approval != nil }
+        live.confirmApproval(try require(live.current.approval, "rechecked snapshot confirmation"))
+        await live.current.task?.value
+        try check(live.timeline.questions.first?.attempts.map(\.outcome) == [.blocked, .success] &&
+                  live.turns.last?.questionOrdinal == 2, "preflight refresh keeps both attempts under one question")
+        try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "6", phase: "Pending")])
         reviewer.send(configuration: configuration, client: reviewClient)
         try await MaintenanceSmoke.wait { reviewer.phase == .idle }
         let blockedRequests = await reviewClient.requests
@@ -3198,7 +3250,13 @@ enum WorkspaceP2Regression {
         try fixture.writePods([child, pod("unrelated", uid: "other-id", version: "1", phase: "Running")])
         reviewer.open(.init(connection: connection, workspaceNamespace: workspace.namespace, pod: replica))
         try await MaintenanceSmoke.wait { reviewer.phase == .idle }
-        let aggregate = try require(reviewer.preview(for: configuration), "ReplicaSet request")
+        try check(reviewer.snapshot?.collectedRelations == false, "defer reading child resources until approved")
+        reviewer.submit(configuration, mode: .next, client: reviewClient)
+        let relationPlan = try require(reviewer.current.taskPlan, "requested relation access")
+        reviewer.approveMaterials(relationPlan.selection)
+        try await MaintenanceSmoke.wait { reviewer.current.approval != nil }
+        let aggregate = try require(reviewer.current.approval, "ReplicaSet request")
+        reviewer.cancelApproval()
         let related = try require(aggregate.input.evidence.first { $0.id == "S2" }, "ReplicaSet child status")
         try check(aggregate.input.resourceKind == "ReplicaSet" && related.text.contains("Pod × 1")
             && !related.text.contains("private-child") && !related.text.contains("Running")

@@ -108,7 +108,11 @@ struct DesktopAIAssistantPane: View {
     @State var loginRequired: Set<AIAgentCLI> = []
     @State var removingTurn: UUID?
     @State var timelineFocus: UUID?
+    // NSHostingView windows have an AppKit lifecycle independent of SwiftUI scenes.
+    @State private var expandedProgress: UUID?
+    @State private var appActive = NSApplication.shared.isActive
     @State var nearBottom = true
+    @State var followSubmission = false
     @State var unreadBelow = false
 
     struct Citation: Identifiable {
@@ -228,6 +232,7 @@ struct DesktopAIAssistantPane: View {
                 showingMemory = false
                 timelineFocus = nil
                 removingTurn = nil
+                followSubmission = false
                 nearBottom = assistant.current.reading == nil
                 unreadBelow = false
                 sourceIssue = false
@@ -241,6 +246,9 @@ struct DesktopAIAssistantPane: View {
             }
             .onChange(of: workspace.isAssistantVisible, initial: true) { markConversationRead() }
             .onChange(of: workspace.windowMinimized) { markConversationRead() }
+            .onAppear { appActive = NSApplication.shared.isActive }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
             .onDisappear(perform: cancelSourceNavigation)
         } else {
             ContentUnavailableView {
@@ -491,9 +499,6 @@ struct DesktopAIAssistantPane: View {
                 freshness(snapshot).fixedSize()
             }
             if !sidebar { toolbarActions.labelStyle(.iconOnly) }
-            if assistant.phase != .idle && assistant.page != .conversation && !assistant.expired {
-                Button(studioText("停止等待"), action: assistant.cancel)
-            }
             moreActions(scope)
         }
         .buttonStyle(.borderless)
@@ -586,7 +591,7 @@ struct DesktopAIAssistantPane: View {
                         focus: timelineFocus, visible: workspace.isAssistantVisible, locate: { turn in
                             assistant.current.anchor = turn
                             assistant.page = .conversation
-                        }, retry: reviewRetry)
+                        }, retry: reviewRetry, scroll: scroll, presentation: assistant.current.tracePresentation)
                     #if DESKTOP_GUI_REGRESSION
                     .background(DesktopGUIRegression.probe(.aiTimeline))
                     #endif
@@ -594,9 +599,21 @@ struct DesktopAIAssistantPane: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12).padding(.vertical, shortPane ? 8 : 12)
-            .frame(maxWidth: assistant.page == .conversation ? .infinity : 920, alignment: .leading)
+            .frame(maxWidth: assistant.page == .conversation || assistant.page == .timeline ? .infinity : 920, alignment: .leading)
             .frame(maxWidth: .infinity)
             .id("aiContent")
+        }
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiProgressViewport))
+        #endif
+        .onChange(of: expandedProgress) { _, id in
+            guard let id, id == assistant.pending?.id, assistant.page == .conversation else { return }
+            scroll.scrollTo(id, anchor: .top)
+        }
+        .onScrollPhaseChange { _, phase in
+            // Expanding an inline card changes the viewport, too. Only a user scroll
+            // should interrupt following a submission through its review steps.
+            if phase == .interacting { followSubmission = false }
         }
         .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.05) { visible in
             guard assistant.page == .conversation, !visible.isEmpty else { return }
@@ -621,9 +638,9 @@ struct DesktopAIAssistantPane: View {
             } else if assistant.page == .conversation, assistant.turns.isEmpty,
                       let last = assistant.current.restoredEntries.last {
                 scroll.scrollTo(last.id, anchor: .top)
-            } else if assistant.page == .conversation, let latest, assistant.failures.isEmpty && assistant.phase == .idle {
+            } else if assistant.page == .conversation, let latest, assistant.failures.isEmpty && assistant.phase == .idle && !assistant.current.hasTask && assistant.current.queue.isEmpty && assistant.current.localAnswers.last == nil {
                 scroll.scrollTo(latest.id, anchor: .top)
-            } else if assistant.page == .conversation && (assistant.phase == .sending || !assistant.failures.isEmpty) { scroll.scrollTo("aiConversationEnd", anchor: .bottom) }
+            } else if assistant.page == .conversation && (assistant.phase == .sending || assistant.current.hasTask || !assistant.current.queue.isEmpty || !assistant.current.localAnswers.isEmpty || !assistant.failures.isEmpty) { scroll.scrollTo("aiConversationEnd", anchor: .bottom) }
             else if assistant.page == .timeline, let target = timelineFocus {
                 scroll.scrollTo(target, anchor: .top)
             } else { scroll.scrollTo("aiContent", anchor: .top) }
@@ -651,6 +668,16 @@ struct DesktopAIAssistantPane: View {
             if nearBottom { scroll.scrollTo("aiConversationEnd", anchor: .bottom) }
             else { unreadBelow = true }
         }
+        .onChange(of: assistant.current.taskPresentation) {
+            guard assistant.page == .conversation else { return }
+            if nearBottom || followSubmission {
+                unreadBelow = false
+                scroll.scrollTo("aiConversationEnd", anchor: .bottom)
+            } else { unreadBelow = true }
+            if !assistant.current.hasTask && assistant.current.queue.isEmpty {
+                followSubmission = false
+            }
+        }
         .onChange(of: assistant.phase) {
             if assistant.page == .conversation && assistant.phase == .sending && nearBottom {
                 scroll.scrollTo("aiConversationEnd", anchor: .bottom)
@@ -675,7 +702,7 @@ struct DesktopAIAssistantPane: View {
                 .foregroundStyle(palette.warning)
                 .accessibilityIdentifier("aiAssistantIssue")
         }
-        if assistant.phase == .collecting || (assistant.phase == .sending && assistant.page != .conversation) {
+        if assistant.phase != .idle && assistant.page != .conversation {
             progress
         }
         if sourceIssue && citation == nil {
@@ -685,23 +712,25 @@ struct DesktopAIAssistantPane: View {
     }
 
     @ViewBuilder var progress: some View {
-        if !workspace.isAssistantVisible {
+        if !workspace.isAssistantVisible || workspace.windowMinimized {
             // Compact workspaces keep the inactive tab mounted at zero opacity.
             Text(verbatim: assistant.progressText).font(.callout)
-        } else if let attempt = assistant.pending {
-            AIResponseProgress(attempt: attempt, label: assistant.progressText, openTimeline: {
-                timelineFocus = attempt.id
-                assistant.page = .timeline
-            })
-            #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiWaitingCard))
-            #endif
         } else {
-            HStack {
-                ProgressView().controlSize(.small)
-                Text(assistant.progressText).font(.callout)
+            let attempt = assistant.pending
+            AIResponseProgress(attempt: attempt, trace: assistant.timeline.attempts.last,
+                               started: attempt?.started ?? assistant.current.collectionStarted,
+                               label: assistant.progressText, appActive: appActive,
+                               composerVisible: assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil,
+                               expandedID: $expandedProgress, openTimeline: {
+                timelineFocus = attempt?.id
+                assistant.page = .timeline
+            }, stop: { assistant.cancel() })
+            .id(assistant.current.generation)
+            #if DESKTOP_GUI_REGRESSION
+            .background {
+                if attempt != nil { DesktopGUIRegression.probe(.aiWaitingCard) }
             }
-            .accessibilityIdentifier("aiDiagnosisProgress")
+            #endif
         }
     }
 
@@ -739,7 +768,7 @@ struct DesktopAIAssistantPane: View {
                             .buttonStyle(.link)
                     }
                 }
-                if snapshot.warningCount == nil {
+                if snapshot.collectedEvents && snapshot.warningCount == nil {
                     ForEach(snapshot.notices, id: \.self) { notice in
                         Label(notice, systemImage: "info.circle").foregroundStyle(palette.warning).font(.caption)
                     }

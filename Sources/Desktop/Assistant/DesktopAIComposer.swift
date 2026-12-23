@@ -1,5 +1,23 @@
 import SwiftUI
 
+private extension AIMessageMode {
+    var composerTitle: String {
+        switch self {
+        case .supplement: studioText("补充本轮")
+        case .redirect: studioText("改方向")
+        case .next: studioText("下一问")
+        }
+    }
+
+    var composerIcon: String {
+        switch self {
+        case .supplement: "text.bubble"
+        case .redirect: "arrow.triangle.branch"
+        case .next: "text.line.first.and.arrowtriangle.forward"
+        }
+    }
+}
+
 extension DesktopAIAssistantPane {
     var draftEditor: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -8,11 +26,16 @@ extension DesktopAIAssistantPane {
                 .font(Typography.message).lineSpacing(Typography.lineSpacing)
                 .frame(minHeight: 175)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.border))
+            if isWorking { messageControls }
             HStack {
                 Text(verbatim: "\(assistant.question.utf8.count) / 2048 B")
                     .font(.caption.monospacedDigit()).foregroundStyle(assistant.questionTooLong ? palette.warning : palette.muted)
                 Spacer()
                 Button(studioText("完成")) { expandedEditor = false; questionFocused = true }.keyboardShortcut(.cancelAction)
+                Button(submitTitle, action: submitMessage)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canSubmit)
             }
         }.padding().frame(minWidth: 400, idealWidth: 520, idealHeight: 310)
     }
@@ -70,11 +93,12 @@ extension DesktopAIAssistantPane {
     func composer(_ scroll: ScrollViewProxy) -> some View {
         let draft = preview
         let inputFont = Typography.inputFont
-        let placeholder = assistant.phase == .sending ? studioText("先写下一问…") : questionPlaceholder
+        let placeholder = messagePlaceholder
         let inputShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
             if unreadBelow {
-                Button(assistant.failures.isEmpty ? studioText("查看新回复 ↓") : studioText("查看新动态 ↓")) {
+                Button(assistant.failures.isEmpty && !isWorking && assistant.current.queue.isEmpty
+                       ? studioText("查看新回复 ↓") : studioText("查看新动态 ↓")) {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         scroll.scrollTo("aiConversationEnd", anchor: .bottom)
                     }
@@ -83,7 +107,7 @@ extension DesktopAIAssistantPane {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .accessibilityIdentifier("aiJumpToLatest")
             }
-            if let plan = draft?.plan, plan.choices.count > 1 {
+            if !isWorking, let plan = draft?.plan, plan.choices.count > 1 {
                 Menu {
                     ForEach(plan.choices) { choice in
                         Button(choice.label + " · " + String(choice.text.prefix(72))) {
@@ -112,12 +136,15 @@ extension DesktopAIAssistantPane {
                     }
                 }.font(Typography.detail).foregroundStyle(.secondary).lineLimit(1)
             }
-            if assistant.current.mode != .general && assistant.phase == .idle && (assistant.needsReview || assistant.historicalMode || assistant.isStale || (staleCapture != nil && assistant.snapshot?.capturedAt == staleCapture)) {
+            if isWorking {
+                messageControls
+            } else if assistant.current.mode != .general && (assistant.needsReview || assistant.historicalMode || assistant.isStale || (staleCapture != nil && assistant.snapshot?.capturedAt == staleCapture)) {
                 WorkloadFilterLayout {
-                    Label(assistant.needsReview ? studioText("资源状态有变化") :
-                            (assistant.historicalMode ? studioText("分析原快照") : studioText("快照已超过 30 秒")),
-                          systemImage: "clock.badge.exclamationmark")
-                        .foregroundStyle(palette.warning)
+                    Label(assistant.historicalMode ? studioText("分析原快照") :
+                            (assistant.needsReview ? studioText("资源状态有变化") : studioText("提交时按需更新")),
+                          systemImage: assistant.historicalMode ? "clock.arrow.circlepath" : "arrow.triangle.2.circlepath")
+                        .foregroundStyle(assistant.needsReview ? palette.warning : palette.muted)
+                        .help(studioText("询问当前状态时将重新核对。"))
                     Button(studioText("更新证据")) {
                         assistant.refresh()
                         questionFocused = true
@@ -134,7 +161,7 @@ extension DesktopAIAssistantPane {
                     }
                 }.font(Typography.detail)
             }
-            if let delta = assistant.current.refreshSummary, assistant.phase == .idle, !assistant.isStale {
+            if let delta = assistant.current.refreshSummary, !isWorking, !assistant.isStale {
                 HStack(spacing: 6) {
                     Label(delta.first ?? studioText("已更新，未检测到状态变化"), systemImage: "arrow.triangle.2.circlepath")
                         .lineLimit(1).truncationMode(.middle)
@@ -154,7 +181,7 @@ extension DesktopAIAssistantPane {
                     }
                 }.font(Typography.detail).foregroundStyle(palette.muted).buttonStyle(.borderless)
             }
-            if let warning = composerWarning(draft) {
+            if let warning = composerWarning(draft), !isWorking || assistant.questionTooLong {
                 Button { assistant.page = .evidence } label: {
                     Label(warning, systemImage: "exclamationmark.triangle").lineLimit(2)
                         .multilineTextAlignment(.leading).foregroundStyle(palette.warning)
@@ -201,31 +228,58 @@ extension DesktopAIAssistantPane {
         .background(palette.background)
     }
 
+    private var isWorking: Bool { assistant.current.hasTask || assistant.phase != .idle }
+
+    private var messagePlaceholder: String {
+        guard isWorking else { return questionPlaceholder }
+        switch assistant.current.messageMode {
+        case .supplement: return studioText("补充信息或限制条件…")
+        case .redirect: return studioText("输入新的目标…")
+        case .next: return studioText("先写下一问…")
+        }
+    }
+
+    private var interventionHint: String {
+        switch assistant.current.messageMode {
+        case .supplement:
+            if let stage = assistant.pending?.stage, stage.rawValue >= AIConversationAttempt.Stage.waiting.rawValue {
+                return studioText("原请求已发出，补充用于下一次分析。")
+            }
+            return studioText("可继续补充信息。")
+        case .redirect: return studioText("停止当前任务，按新目标重新规划。")
+        case .next: return studioText("本轮完成后处理，可撤回。")
+        }
+    }
+
+    private var messageControls: some View {
+        let selected = assistant.current.messageMode
+        let hint = interventionHint
+        return HStack(spacing: 8) {
+            Menu {
+                ForEach([AIMessageMode.supplement, .redirect, .next], id: \.composerTitle) { mode in
+                    Button {
+                        assistant.current.messageMode = mode
+                        questionFocused = true
+                    } label: {
+                        Label(mode.composerTitle, systemImage: mode == selected ? "checkmark" : mode.composerIcon)
+                    }
+                }
+            } label: {
+                Label(selected.composerTitle, systemImage: selected.composerIcon)
+                    .frame(minHeight: 22).contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .accessibilityIdentifier("aiMessageMode")
+            .accessibilityHint(hint)
+            Text(verbatim: hint).foregroundStyle(.secondary).lineLimit(2).help(hint)
+        }
+        .font(Typography.detail)
+    }
+
     private func composerActions(_ draft: AIRequestPreview?) -> some View {
         HStack(spacing: 6) {
             contextControls(draft).frame(height: 28)
-            if assistant.phase != .idle {
-                Button(action: assistant.cancel) {
-                    Label(studioText("停止等待"), systemImage: "stop.fill").font(.system(size: 11))
-                }
-                .buttonStyle(ComposerActionStyle(palette: palette))
-                .help(studioText("停止等待"))
-                #if DESKTOP_GUI_REGRESSION
-                .background(DesktopGUIRegression.probe(.aiStop))
-                #endif
-            } else if let configuration, configuration.isReady, !(assistant.offlineOnly && configuration.mode != .cli) {
-                sendButton(configuration, draft: draft)
-            } else {
-                Button(action: openSettings) {
-                    ViewThatFits(in: .horizontal) {
-                        Text(studioText("前往 AI 设置")).fixedSize()
-                        Label(studioText("前往 AI 设置"), systemImage: "gearshape").labelStyle(.iconOnly)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .help(studioText("前往 AI 设置"))
-                .layoutPriority(1)
-            }
+            sendButton
         }
     }
 
@@ -305,10 +359,11 @@ extension DesktopAIAssistantPane {
         if assistant.offlineOnly && configuration?.mode != .cli { return studioText("仅允许离线 CLI") }
         if assistant.questionTooLong { return studioText("问题太长，请缩短后再发送。") }
         if let issue = draft?.issue { return issue }
-        if assistant.current.mode != .general, let draft, draft.input.evidence.isEmpty { return studioText("请至少选择一项证据。") }
         if let draft, draft.input.question != assistant.question.trimmed {
             return studioText("问题中的敏感内容已遮盖：\(draft.input.question)")
         }
+        if draft?.input.chatMode == AIChatMode.general.rawValue { return nil }
+        if assistant.current.mode != .general, let draft, draft.input.evidence.isEmpty { return studioText("请至少选择一项证据。") }
         if let draft, draft.input.evidence.count < assistant.evidence.count {
             return studioText("已精简请求，请核对完整预览。")
         }
@@ -335,29 +390,212 @@ extension DesktopAIAssistantPane {
         }
     }
 
-    func sendButton(_ configuration: AIProviderConfiguration, draft: AIRequestPreview?) -> some View {
-        let historical = assistant.historicalMode
-        let title = historical ? studioText("分析原快照")
-            : studioText(configuration.mode == .cli ? "本地运行" : "发送")
-        return Button {
-            if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-            guard let draft, draft.canSend, assistant.failedTarget == nil else { return }
-            if draft.requiresConfirmation || assistant.current.refreshSummary?.isEmpty == false {
-                request = .init(configuration: configuration, preview: draft, historical: historical, confirmation: true)
-            } else {
-                assistant.sendConfirmed(configuration: configuration, historical: historical, preview: draft)
-            }
-        } label: {
+    private var submitTitle: String {
+        if isWorking { return assistant.current.messageMode.composerTitle }
+        if assistant.historicalMode { return studioText("分析原快照") }
+        return studioText(configuration?.mode == .cli ? "本地运行" : "发送")
+    }
+
+    private var canSubmit: Bool {
+        !assistant.question.trimmed.isEmpty && !assistant.questionTooLong && !assistant.expired && assistant.failedTarget == nil
+    }
+
+    private func submitMessage() {
+        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
+        guard canSubmit else { return }
+        assistant.submit(configuration, mode: isWorking ? assistant.current.messageMode : .next)
+        followSubmission = assistant.question.isEmpty && (isWorking || !assistant.current.queue.isEmpty)
+        expandedEditor = false
+        questionFocused = true
+    }
+
+    private var sendButton: some View {
+        let title = submitTitle
+        return Button(action: submitMessage) {
             Label(title, systemImage: "arrow.up").font(.system(size: 15, weight: .semibold))
         }
         .buttonStyle(ComposerActionStyle(palette: palette))
-        .help(historical ? title : title + " · ⌘↩")
-        .keyboardShortcut(historical ? nil : KeyboardShortcut(.return, modifiers: .command))
-        .disabled(draft?.canSend != true || assistant.questionTooLong || ((assistant.needsReview || assistant.isStale) && !historical))
+        .help(title + " · ⌘↩")
+        .keyboardShortcut(expandedEditor ? nil : KeyboardShortcut(.return, modifiers: .command))
+        .disabled(!canSubmit)
         .accessibilityIdentifier("aiSend")
         #if DESKTOP_GUI_REGRESSION
         .background(DesktopGUIRegression.probe(.aiSend, message: title))
         #endif
+    }
+
+    /// Submitted questions and the confirmation belong to the conversation, not the editor.
+    /// Keep the composer reachable even if a request fills the entire conversation viewport.
+    @ViewBuilder var pendingSubmissions: some View {
+        let state = assistant.current
+        if !state.expired {
+            if state.phase != .sending, state.taskPlan == nil, let question = state.submittedQuestion {
+                questionBubble(state.approval?.input.question ?? question)
+            }
+            if let draft = state.approval {
+                submissionReview(draft)
+            } else if let work = state.submission, work.waitingForSlot {
+                Button(studioText("撤回")) {
+                    guard assistant.current.submission?.id == work.id else { return }
+                    assistant.cancelApproval()
+                    questionFocused = true
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("aiWithdrawWaiting")
+            }
+            if !state.queue.isEmpty {
+                queuedMessages(state)
+            }
+        }
+    }
+
+    private func queuedMessages(_ state: AIConversationSession) -> some View {
+        let queue = state.queue
+        let canReplan = state.phase == .sending && queue.contains { $0.mode == .supplement }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(studioText("待处理") + " · \(queue.count)", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                if canReplan {
+                    Button(studioText("停止并重查")) {
+                        guard state === assistant.current else { return }
+                        assistant.replan()
+                    }
+                    .accessibilityIdentifier("aiReplan")
+                } else if !isWorking {
+                    Button(studioText("继续处理")) {
+                        guard state === assistant.current else { return }
+                        assistant.processQueue()
+                    }
+                    .accessibilityIdentifier("aiProcessQueue")
+                }
+            }
+            if canReplan {
+                Text(studioText("原请求未包含补充。停止本地等待后，原请求仍可能计费。"))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if queue.count > 2 {
+                DisclosureGroup(studioText("更早的消息") + " (\(queue.count - 2))") {
+                    ForEach(queue.dropLast(2)) { queuedMessage($0) }
+                }
+            }
+            ForEach(queue.suffix(2)) { queuedMessage($0) }
+        }
+        .font(Typography.detail)
+        .buttonStyle(.borderless)
+        .padding(9)
+        .background(palette.reference.opacity(0.05), in: .rect(cornerRadius: 9))
+        .accessibilityIdentifier("aiQueuedMessages")
+    }
+
+    private func queuedMessage(_ message: AIQueuedMessage) -> some View {
+        let text = AIEvidenceText.redact(message.text)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(verbatim: message.mode.composerTitle).foregroundStyle(.secondary).fixedSize()
+            Text(verbatim: text).lineLimit(2).help(text).textSelection(.enabled)
+            Spacer(minLength: 0)
+            Button(studioText(assistant.question.isEmpty ? "撤回并编辑" : "撤回")) {
+                let editing = assistant.question.isEmpty
+                assistant.withdraw(message.id)
+                if editing && isWorking { assistant.current.messageMode = message.mode }
+                questionFocused = true
+            }
+            .fixedSize()
+            .accessibilityIdentifier("aiWithdraw.\(message.id)")
+        }
+    }
+
+    private func submissionReview(_ draft: AIRequestPreview) -> some View {
+        let state = assistant.current
+        let hasLog = draft.input.evidence.contains { $0.kind == .log }
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(studioText(draft.canSend ? "确认发送内容" : "请核对本次请求"))
+                .font(Typography.conversation.weight(.medium))
+            destinationDetails(draft.configuration)
+            if usesHTTP(draft.configuration) { StudioHTTPWarning() }
+            if draft.plan.historical {
+                Label(studioText("分析原快照"), systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(palette.warning)
+            }
+            if let delta = state.refreshSummary, !delta.isEmpty {
+                Label(delta.joined(separator: " · "), systemImage: "arrow.left.arrow.right")
+                    .foregroundStyle(palette.warning).fixedSize(horizontal: false, vertical: true)
+            }
+            WorkloadFilterLayout {
+                Text(studioText("\(draft.input.evidence.count) 项证据"))
+                if hasLog {
+                    Button {
+                        guard state === assistant.current, state.approval?.id == draft.id else { return }
+                        assistant.excluded.insert(.log)
+                        rebuildApproval()
+                    } label: {
+                        Label(studioText("移除日志"), systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("aiRemoveSubmittedLog")
+                }
+                Text(verbatim: draft.plan.label)
+                Text(verbatim: String(format: "%.1f KiB", Double(draft.byteCount) / 1024)).monospacedDigit()
+            }.foregroundStyle(.secondary)
+            requestNotices(draft)
+            DisclosureGroup(studioText("预览完整请求")) {
+                requestMessages(draft).padding(.top, 6)
+            }
+            .accessibilityIdentifier("aiInlineRequestPreview")
+            WorkloadFilterLayout {
+                if draft.canSend {
+                    Button(studioText(draft.configuration.mode == .cli ? "运行本地诊断" : "确认发送")) {
+                        guard state === assistant.current else { return }
+                        assistant.confirmApproval(draft)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.phase != .idle)
+                    .accessibilityIdentifier("aiConfirmSend")
+                } else {
+                    Button(studioText("重新预览"), action: rebuildApproval)
+                        .accessibilityIdentifier("aiRebuildApproval")
+                }
+                Button(studioText("取消")) {
+                    guard state === assistant.current, state.approval?.id == draft.id else { return }
+                    assistant.cancelApproval()
+                    questionFocused = true
+                }
+                .accessibilityIdentifier("aiCancelSubmission")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiCancelReview))
+                #endif
+            }
+        }
+        .font(Typography.detail)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(palette.reference.opacity(0.06), in: .rect(cornerRadius: 9))
+        .accessibilityIdentifier("aiInlineConfirmation")
+    }
+
+    /// Rebuild the pending question only. An attachment edit must never invoke the model,
+    /// reuse an old approval or consume whatever is now being typed in the composer.
+    private func rebuildApproval() {
+        let state = assistant.current
+        guard let work = state.submission, state.approval != nil, state.phase == .idle,
+              let target = work.configuration else { return }
+        guard let updated = assistant.preview(for: target, historical: work.historical, work: work) else {
+            assistant.cancelApproval()
+            return
+        }
+        state.approval = updated
+    }
+
+    private func requestMessages(_ draft: AIRequestPreview) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(draft.messages.enumerated()), id: \.offset) { entry in
+                Text(verbatim: entry.element.role.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
+                Text(verbatim: entry.element.content).font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Divider()
+            }
+        }
     }
 
     enum PreviewPresentation { case composer, attachments, evidence }
@@ -422,12 +660,7 @@ extension DesktopAIAssistantPane {
                     destinationDetails(draft.configuration)
                     Divider()
                     requestNotices(draft)
-                    ForEach(Array(draft.messages.enumerated()), id: \.offset) { entry in
-                        Text(verbatim: entry.element.role.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(palette.reference)
-                        Text(verbatim: entry.element.content).font(.system(.callout, design: .monospaced))
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        Divider()
-                    }
+                    requestMessages(draft)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
@@ -665,6 +898,7 @@ extension DesktopAIAssistantPane {
                 sourceIcon(kind)
                 Toggle(isOn: Binding(get: { !assistant.excluded.contains(kind) }, set: {
                     if $0 { assistant.excluded.remove(kind) } else { assistant.excluded.insert(kind) }
+                    rebuildApproval()
                 })) {
                     let label = kind == .event ? kind.title : items.map(\.title).joined(separator: " · ")
                     Text(label).lineLimit(2).help(label)

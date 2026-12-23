@@ -49,7 +49,192 @@ enum AIConversationRegression {
         try await concurrentSessions(assistant, configuration)
         try await retry(assistant, configuration)
         try await relatedResource(assistant, configuration, scope: scope, peer: peer)
+        try await taskSubmissions(scope)
+        try await expiredSubmission(scope)
         print("PASS AI conversation memory, private turns, branch isolation, cancellation and frozen retry")
+    }
+
+    private actor DefinitionModel: AIModelClient {
+        private(set) var requests = [[AIModelMessage]]()
+
+        func complete(_ messages: [AIModelMessage]) async throws -> String {
+            requests.append(messages)
+            return #"{"summary":"A Pod contains one or more containers.","evidenceIDs":[],"nextSteps":[]}"#
+        }
+    }
+
+    private static func taskSubmissions(_ scope: AIPodScope) async throws {
+        let suite = "test.aiSubmissions." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Missing task defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = DesktopAIAssistant(isEnabled: true, defaults: defaults)
+        defer { app.close() }
+        let provider = AIProviderConfiguration.api(try .init(address: "https://model.example.invalid/v1",
+                                                            model: "task-fixture", credentialID: UUID()))
+        app.providerForScope = { _ in provider }
+        app.open(scope)
+        let state = app.current
+        await state.task?.value
+        app.confirmExternal = true
+        try check(state.snapshot?.collectedEvents == false, "opening a Pod only seeds its status")
+
+        let model = Model()
+        app.question = "inspect the container api_key=synthetic-secret"
+        app.submit(provider, mode: .next, client: model)
+        guard let plan = state.taskPlan else { throw DesktopReadError("Missing read authorization") }
+        try check(plan.offerEvents && state.phase == .idle && state.approval == nil && app.question.isEmpty,
+                  "an optional source requires an explicit grant before collection")
+        app.approveMaterials(plan.selection)
+        try check(state.phase == .collecting, "read grant starts collection")
+        // Same MainActor turn. The reader cannot finish before the supplement arrives.
+        app.question = "prioritize the rollout"
+        app.submit(provider, mode: .supplement, client: model)
+        app.question = "independent draft"
+        try await MaintenanceSmoke.wait { state.approval != nil }
+        guard let review = state.approval else { throw DesktopReadError("Missing inline confirmation") }
+        try check(await model.requests.isEmpty, "read permission does not authorize external delivery")
+        try check(review.input.question.contains("prioritize the rollout") &&
+                  review.input.evidence.contains { $0.kind == .event } &&
+                  !review.messages.contains { $0.content.contains("synthetic-secret") || $0.content.contains("independent draft") },
+                  "collecting incorporates submitted details only and masks sensitive text")
+        app.confirmApproval(review)
+        try await MaintenanceSmoke.wait { state.phase == .idle && !state.hasTask }
+        let requests = await model.requests
+        try check(requests.count == 1 && requests[0].elementsEqual(review.messages, by: {
+            $0.role == $1.role && $0.content == $1.content
+        }) && app.question == "independent draft" && state.turns.count == 1,
+                  "send exactly the reviewed request without consuming the next draft")
+
+        let paused = PausedModel()
+        defer { paused.release() }
+        app.question = "review the last restart"
+        app.submit(provider, mode: .next, client: paused)
+        guard let running = state.approval else { throw DesktopReadError("Missing next approval") }
+        app.confirmApproval(running)
+        try await MaintenanceSmoke.wait { paused.waiting }
+        let late = state.task
+        app.question = "queued question"
+        app.submit(provider, mode: .next, client: model)
+        guard let queued = state.queue.first else { throw DesktopReadError("Missing queued question") }
+        try check(queued.mode == .next && app.question.isEmpty && state.pending?.preview.input.question == running.input.question,
+                  "queueing a question preserves the frozen request")
+        app.withdraw(queued.id)
+        try check(state.queue.isEmpty && app.question == "queued question", "withdraw restores a queued question for editing")
+        app.question = "late supplement"
+        app.submit(provider, mode: .supplement, client: model)
+        guard let supplement = state.queue.first else { throw DesktopReadError("Missing queued supplement") }
+        app.question = "preserve the editor"
+        app.withdraw(supplement.id)
+        try check(state.queue.isEmpty && app.question == "preserve the editor" && state.pending?.stage == .waiting,
+                  "withdrawing a supplement cannot replace a nonempty editor")
+
+        let definition = DefinitionModel()
+        app.question = "What is a Pod?"
+        app.submit(provider, mode: .redirect, client: definition)
+        paused.release()
+        await late?.value
+        guard let concept = state.approval else { throw DesktopReadError("Missing redirected approval") }
+        try check(state.turns.count == 1 && state.timeline.attempts.last?.discarded == true,
+                  "a redirected request cannot append a late answer")
+        try check(concept.input.chatMode == AIChatMode.general.rawValue && concept.input.evidence.isEmpty &&
+                  concept.input.pod.isEmpty && concept.input.namespace.isEmpty && concept.historyCount == 0 &&
+                  !concept.messages.contains { $0.content.contains("prioritize the rollout") || $0.content.contains("fixture-warning-message") },
+                  "a concept question inside resource diagnosis leaves out the resource and its history")
+        app.confirmApproval(concept)
+        try await MaintenanceSmoke.wait { state.phase == .idle && !state.hasTask }
+        try check(await definition.requests.count == 1 && state.turns.count == 2,
+                  "confirmed definition uses the new client without a cluster citation")
+        let delayed = PausedModel()
+        defer { delayed.release() }
+        app.question = "inspect the last exit"
+        app.submit(provider, mode: .next, client: delayed)
+        guard let proposal = state.approval else { throw DesktopReadError("Missing delayed approval") }
+        app.confirmApproval(proposal)
+        try await MaintenanceSmoke.wait { delayed.waiting }
+        app.question = "started after deployment"
+        app.submit(provider, mode: .supplement, client: model)
+        app.question = "check resources first"
+        app.submit(provider, mode: .supplement, client: model)
+        app.question = "next draft"
+        delayed.release()
+        try await MaintenanceSmoke.wait { state.approval != nil }
+        try check(await model.requests.count == 1 && state.queue.isEmpty && state.turns.count == 3 &&
+                  state.approval?.input.question == "started after deployment\ncheck resources first" &&
+                  app.question == "next draft", "late supplements combine for review without a second unapproved call")
+        app.cancelApproval()
+        let alternate = AIProviderConfiguration.api(try .init(address: "https://alternate.example.invalid/v1",
+                                                             model: "branch-fixture", credentialID: UUID()))
+        app.confirmExternal = false
+        app.providerForScope = { _ in alternate }
+        app.fork(at: state.turns[1], editing: true)
+        app.submit(alternate, mode: .next, client: definition)
+        guard let redirected = app.current.approval else { throw DesktopReadError("Missing definition branch review") }
+        try check(await definition.requests.count == 1 && redirected.input.evidence.isEmpty && redirected.requiresConfirmation,
+                  "editing a definition for another provider still requires confirmation")
+        app.confirmApproval(redirected)
+        await app.current.task?.value
+        app.question = "inspect status only"
+        try check(await definition.requests.count == 2 && app.preview(for: alternate)?.requiresConfirmation == true,
+                  "a definition cannot authorize a subsequent upload of cluster evidence")
+        print("PASS AI task authorization, collection, queue, withdrawal, redirect and concept isolation")
+    }
+
+    private static func expiredSubmission(_ scope: AIPodScope) async throws {
+        let suite = "test.aiExpired." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Missing expiry defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = DesktopAIAssistant(isEnabled: true, defaults: defaults)
+        defer { app.close() }
+        let provider = AIProviderConfiguration.api(try .init(address: "https://model.example.invalid/v1",
+                                                            model: "task-fixture", credentialID: UUID()))
+        app.providerForScope = { _ in provider }
+        let model = Model()
+        app.open(scope)
+        let state = app.current
+        await state.task?.value
+        app.confirmExternal = true
+        let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
+        let old = try AIPodSnapshot.pod(row: row, warnings: nil, capturedAt: Date().addingTimeInterval(-31))
+        state.snapshot = try AIPodSnapshot.pod(row: row, warnings: [], capturedAt: old.capturedAt)
+        app.question = "inspect the deployment"
+        app.submit(provider, mode: .next, client: model)
+        try check(state.taskPlan?.offerEvents == true && state.phase == .idle, "expired optional reads require new consent")
+        app.useExistingMaterials()
+        try await MaintenanceSmoke.wait { state.approval != nil }
+        try check(state.snapshot?.collectedEvents == false && state.approval?.input.evidence.allSatisfy { $0.kind == .status } == true,
+                  "an expired snapshot cannot grant new event reads on behalf of the next task")
+        app.cancelApproval()
+        state.snapshot = old
+        app.excluded = [.event, .log]
+        app.question = "现在恢复了吗？"
+        app.submit(nil, mode: .next, client: model)
+        app.question = "still editing"
+        try await MaintenanceSmoke.wait { !state.hasTask && state.phase == .idle }
+        try check(await model.requests.isEmpty && state.localAnswers.count == 1 && !app.isStale &&
+                  app.question == "still editing" && state.timeline.attempts.isEmpty,
+                  "local status refresh needs no configured model and preserves a new draft")
+
+        state.snapshot = old
+        app.question = "inspect pod status only"
+        app.submit(provider, mode: .next, client: model)
+        try check(app.question.isEmpty && state.hasTask && state.phase == .collecting,
+                  "an expired snapshot accepts the message and starts a refresh")
+        try await MaintenanceSmoke.wait { state.approval != nil }
+        guard let refreshed = state.approval else { throw DesktopReadError("Missing refreshed approval") }
+        try check(!app.isStale && refreshed.input.capturedAt == state.snapshot?.capturedAt &&
+                  refreshed.input.evidence.allSatisfy { $0.kind == .status }, "refresh respects excluded materials")
+        app.offlineOnly = true
+        app.confirmApproval(refreshed)
+        await state.task?.value
+        try check(await model.requests.isEmpty && state.approval == nil,
+                  "changing privacy invalidates a previously captured confirmation")
+        app.offlineOnly = false
+        state.snapshot = nil
+        app.question = "What is a Pod?"
+        app.submit(provider, mode: .next, client: model)
+        try check(state.snapshot == nil && state.approval?.canSend == true && state.approval?.input.evidence.isEmpty == true,
+                  "definition questions work even when the inventory is unavailable without creating a resource snapshot")
+        print("PASS AI expired evidence, local status, independent draft and approval revocation")
     }
 
     private static func memoryAndBranches(_ assistant: DesktopAIAssistant, _ configuration: AIProviderConfiguration) async throws {
@@ -260,7 +445,7 @@ enum AIConversationRegression {
             app.question = question
             try check(app.preview(for: configuration)?.canSend == true, "explaining how to verify recovery is a historical question")
         }
-        for question in ["恢复了吗？", "如何验证恢复？现在可以发布吗？", "可以恢复流量了吗", "故障是否已经解除", "Can we resume traffic?", "Ready now?"] {
+        for question in ["恢复了吗？", "如何验证恢复？现在可以发布吗？", "可以恢复流量了吗", "故障是否已经解除", "Can we resume traffic?", "Ready now?", "Current status?", "健康吗？"] {
             app.question = question
             try check(app.preview(for: configuration)?.canSend == false, "historical mode cannot authorize live decisions")
         }
@@ -300,6 +485,13 @@ enum AIConversationRegression {
         try check(full?.canSend == false && full?.issue?.contains("100") == true && requests.count == 1
                   && state.questionCount == 100 && app.failures.count == 100 && app.failures.first?.id == oldest.id
                   && app.question == "keep the new draft", "full session preserves unfinished questions and the next draft")
+        app.question = "What is a Pod?"
+        app.submit(configuration, mode: .next, client: model)
+        await state.task?.value
+        try check(await model.requests.count == 1 && state.failures.count == 100 && !state.hasTask &&
+                  app.question == "What is a Pod?" && app.preview(for: configuration)?.canSend == false,
+                  "a concept question cannot bypass the unfinished question limit")
+        app.question = "keep the new draft"
         app.retryFailed(failed.id, configuration: configuration, client: model)
         await state.task?.value
         try check(app.turns.last?.id == failed.turnID && app.failures.count == 99 && state.questionCount == 100
@@ -421,7 +613,14 @@ enum AIConversationRegression {
         try check(assistant.related.isEmpty && assistant.preview(for: configuration)?.plan.included.contains(turn.id) == false,
                   "related selection is consumed once and the answer is excluded from later prompts")
         assistant.related = [link]
+        assistant.question = "review the linked pod"
+        assistant.excluded.insert(.event)
+        assistant.submit(configuration, mode: .next, client: recorder)
+        guard let linkedReview = original.approval else { throw DesktopReadError("Missing linked approval") }
         assistant.deleteSession(linked)
+        assistant.confirmApproval(linkedReview)
+        try check(original.approval == nil && !original.hasTask && original.phase == .idle &&
+                  assistant.question == "review the linked pod", "deleting a source invalidates its pending preview and preserves the question")
         try check(assistant.related.isEmpty && assistant.current === original, "deleting the source revokes the link")
         assistant.refresh()
         await original.task?.value

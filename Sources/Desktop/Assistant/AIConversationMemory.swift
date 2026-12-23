@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 
 extension AIProviderConfiguration {
     func resolvedForConversation() throws -> Self {
@@ -138,6 +139,25 @@ struct AIRelatedSnapshot: Identifiable {
     let snapshot: AIPodSnapshot
 }
 
+/// The workbench creates different SwiftUI trees for the sidebar and focused
+/// console. Keep the open trace in the live session only, never in its archive.
+@MainActor @Observable
+final class AITracePresentation {
+    enum Order: CaseIterable { case earliest, latest, longest, shortest }
+
+    var execution = false
+    var turn: UUID?
+    var lane: AIConversationTimeline.Execution.Lane?
+    var issues = false
+    var search = ""
+    var order = Order.earliest
+    var selected: AIConversationTimeline.Execution.Event.ID?
+    var anchorIndex = 0
+    var cursor: TimeInterval?
+    var playing = false
+    var speed = 1.0
+}
+
 /// Each in-flight task captures this object, never the currently displayed session.
 @MainActor
 final class AIConversationSession: Identifiable {
@@ -188,11 +208,28 @@ final class AIConversationSession: Identifiable {
     var scope: AIPodScope? { willSet { notify?() } }
     var log: AILogEvidence? { willSet { notify?() } }
     var snapshot: AIPodSnapshot? { willSet { notify?() } }
+    var messageMode = AIMessageMode.supplement { willSet { notify?() } }
+    var queue = [AIQueuedMessage]() { willSet { notify?() } }
+    var submission: AIWorkRequest? { willSet { notify?() } }
+    var taskPlan: AITaskPlan? { willSet { notify?() } }
+    var approval: AIRequestPreview? { willSet { notify?() } }
+    var submittedQuestion: String? { submission.map { AIEvidenceText.redact($0.text) } }
+    var hasTask: Bool { submission != nil }
+    var localAnswers = [AILocalAnswer]() { willSet { notify?() } }
+    var supplementCount = 0
+    var declinedMaterials = false
+    var canSupplement: Bool { !declinedMaterials && supplementCount < 2 && !hasTask && phase == .idle && !expired }
     var phase = DesktopAIAssistant.Phase.idle { willSet { notify?() } }
     var turns: [AIDiagnosisTurn] = [] { willSet { notify?() } }
     var expired = false { willSet { notify?() } }
     var issue: String? { willSet { notify?() } }
-    var page = DesktopAIAssistant.Page.conversation { willSet { notify?() } }
+    var tracePresentation = AITracePresentation()
+    var page = DesktopAIAssistant.Page.conversation {
+        willSet { notify?() }
+        didSet {
+            if oldValue == .timeline && page != .timeline { tracePresentation = AITracePresentation() }
+        }
+    }
     var question = "" {
         willSet { notify?() }
         didSet {
@@ -211,6 +248,7 @@ final class AIConversationSession: Identifiable {
     var needsReview = false { willSet { notify?() } }
     var locked = false { willSet { notify?() } }
     var compare = false { willSet { notify?() } }
+    var collectionStarted = ContinuousClock.now
     var progressText = "" { willSet { notify?() } }
     var changes: [String] = [] { willSet { notify?() } }
     var savedReports: [AILocalReport] = [] { willSet { notify?() } }
@@ -270,7 +308,7 @@ final class AIConversationSession: Identifiable {
             } else if verification.records.values.contains(where: { $0.revision == revision && $0.verdict != nil }) {
                 next.append(studioText("还需哪些独立证据来验证这个判断？"))
             } else if snapshot.guide != nil { next += initial.dropFirst().prefix(1) }
-            if snapshot.warningCount == nil { next.append(studioText("缺少事件会影响哪些判断？")) }
+            if snapshot.collectedEvents && snapshot.warningCount == nil { next.append(studioText("缺少事件会影响哪些判断？")) }
         }
         if mode == .cluster && clusterSummary?.notices.isEmpty == false {
             next.append(studioText("缺少的指标会影响哪些判断？"))
@@ -283,10 +321,12 @@ final class AIConversationSession: Identifiable {
 
     enum Entry: Identifiable {
         case answer(AIDiagnosisTurn)
+        case local(AILocalAnswer)
         case failed(AIConversationAttempt)
         case previous(AIConversationTimeline.Attempt)
         var id: UUID {
             switch self {
+            case .local(let answer): answer.id
             case .answer(let turn): turn.id
             case .failed(let attempt): attempt.id
             case .previous(let event): event.id
@@ -294,6 +334,7 @@ final class AIConversationSession: Identifiable {
         }
         var date: Date {
             switch self {
+            case .local(let answer): answer.date
             case .answer(let turn): turn.createdAt
             case .failed(let attempt): attempt.createdAt
             case .previous(let event): event.date
@@ -303,6 +344,7 @@ final class AIConversationSession: Identifiable {
 
     var conversationEntries: [Entry] {
         var entries = turns.map(Entry.answer)
+        entries += localAnswers.map(Entry.local)
         entries += failures.map(Entry.failed)
         let retained = Set(failures.map(\.id))
         let live = Set(turns.map(\.id) + failures.map(\.turnID) + [pending?.turnID].compactMap { $0 })
@@ -391,7 +433,7 @@ final class AIConversationSession: Identifiable {
         case .invoking:
             pending?.stage = .waiting
             timeline.advance(id: attempt.id, to: .waiting)
-            progressText = studioText("正在等待模型回复…")
+            progressText = studioText("正在等待回复…")
         case .receiving:
             pending?.stage = .receiving
             timeline.advance(id: attempt.id, to: .receiving)

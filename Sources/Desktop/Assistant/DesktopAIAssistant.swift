@@ -118,6 +118,7 @@ final class DesktopAIAssistant: ObservableObject {
     var readSummary: (() async throws -> AIClusterSummary)?
     var validSummary: ((AIClusterSummary) -> Bool)?
     var conversationVisible: (() -> Bool)?
+    var cachedStatus: ((AIPodScope) -> AIPodSnapshot?)?
     var metricForScope: ((AIPodScope) -> DesktopPodMetric?)?
 
     private struct CacheKey: Equatable {
@@ -151,7 +152,7 @@ final class DesktopAIAssistant: ObservableObject {
     private static var archiveWrites: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let archive: AIConversationArchive?
     private var archiveObserver: AnyCancellable?
-    private var isEnabled: Bool
+    private(set) var isEnabled: Bool
     private var chatNumber = 0
 
     init(isEnabled: Bool, defaults: UserDefaults = .standard, archive: AIConversationArchive? = nil) {
@@ -185,6 +186,10 @@ final class DesktopAIAssistant: ObservableObject {
             guard let target = state.scope else { continue }
             if !state.savedReports.isEmpty && defaults.data(forKey: AILocalReport.key(for: target)) == nil {
                 state.savedReports = []
+            }
+            if let work = state.submission, work.policy != AIPrivacyPolicy.load(target.connection, from: defaults) || work.keys != customKeys {
+                state.releaseSubmission(restore: true)
+                if state.phase == .collecting { state.cancel() }
             }
             if let frozen = state.sendPolicy,
                frozen != AIPrivacyPolicy.load(target.connection, from: defaults) || state.sendKeys != customKeys {
@@ -259,12 +264,12 @@ final class DesktopAIAssistant: ObservableObject {
             close()
         }
         if let existing = sessions.first(where: { $0.scope == scope && !$0.archived && !$0.expired }) {
-            if resume {
+            if resume || (existing.hasTask && log == nil) {
                 select(existing)
                 if snapshot == nil && phase == .idle { refresh() }
                 return .restored
             }
-            guard existing.phase != .sending else {
+            guard existing.phase != .sending, !existing.hasTask else {
                 issue = studioText("目标会话仍在请求模型，请等待完成后再重新诊断。")
                 return .unavailable
             }
@@ -287,7 +292,15 @@ final class DesktopAIAssistant: ObservableObject {
         revisionCapturedAt = revisionDate
         self.log = log
         question = defaultQuestion(for: log)
-        refresh()
+        if log == nil, comparison == nil, let seed = cachedStatus?(scope) {
+            // Keep the inventory timestamp. Opening the panel must never make an old row look fresh.
+            current.snapshot = seed
+            current.revision = 1
+            current.timeline.snapshot(seed.capturedAt, revision: current.revision)
+            current.savedReports = localReports(for: scope)
+        } else {
+            refresh()
+        }
         return .created
     }
 
@@ -302,20 +315,26 @@ final class DesktopAIAssistant: ObservableObject {
             : studioText("这段容器日志说明了什么？下一步先检查什么？")
     }
 
-    func refresh() {
-        guard isEnabled, let scope, !expired, phase == .idle else { return }
+    func refresh() { refreshForTask(nil) }
+
+    func refreshForTask(_ selection: AITaskPlan.Selection?) {
+        guard isEnabled, let scope, !expired, phase == .idle, selection != nil || !current.hasTask else { return }
+        let permitted = selection ?? .init(events: snapshot?.collectedEvents == true && !excluded.contains(.event),
+                                           relations: snapshot?.collectedRelations == true && !excluded.contains(.status))
         let state = current
-        if scope.mode == .cluster { state.clusterSummary = nil }
+        if selection == nil, scope.mode == .cluster { state.clusterSummary = nil }
         if let restored = state.restoredQuestion, let failed = failures.first(where: { $0.turnID == restored }) {
             state.reviewDraft = true
             state.recoverySource = failed
         }
         state.issue = nil
         state.needsReview = false
-        state.locked = false
-        state.oneShot = false
-        state.compare = false
-        state.comparisonVersion = nil
+        if selection == nil {
+            state.locked = false
+            state.oneShot = false
+            state.compare = false
+            state.comparisonVersion = nil
+        }
         state.retry = nil
         if let snapshot {
             state.priorSnapshot = snapshot
@@ -327,19 +346,28 @@ final class DesktopAIAssistant: ObservableObject {
         state.refreshSummary = nil
         state.changes = []
         cached = nil
-        state.snapshot = nil
+        if selection == nil { state.snapshot = nil }
         let generation = UUID()
         state.generation = generation
+        state.collectionStarted = .now
         state.phase = .collecting
-        state.progressText = studioText("正在采集资源状态和告警事件…")
+        state.progressText = permitted.previousLog ? studioText("正在读取上次容器日志…")
+            : permitted.events ? studioText("正在采集资源状态和告警事件…") : studioText("正在核对资源状态…")
         if scope.mode == .general {
             state.installChatSnapshot(nil)
             return
         }
         if scope.mode == .cluster { state.progressText = studioText("正在汇总集群概览…") }
         let metric = metricForScope?(scope)
+        let strict = strictPrivacy
+        let keysAtStart = customKeys
         state.task = Task { [weak self, weak state] in
             guard let state else { return }
+            defer {
+                if state.generation == generation && !Task.isCancelled {
+                    self?.collected(state, planned: selection != nil)
+                }
+            }
             do {
                 if scope.mode == .cluster {
                     guard let read = self?.readSummary else { throw CancellationError() }
@@ -348,13 +376,15 @@ final class DesktopAIAssistant: ObservableObject {
                     state.installChatSnapshot(summary)
                     return
                 }
-                let snapshot: AIPodSnapshot
-                if scope.isPod {
-                    snapshot = try await AIPodSnapshot.read(scope, log: state.log, metric: metric, revisionEvidence: state.revisionEvidence)
-                } else {
-                    snapshot = try await AIResourceDiagnosis.read(scope)
-                }
+                let (snapshot, attached) = try await AITaskPlan.collect(scope, selection: permitted, log: state.log,
+                    metric: metric, revisionEvidence: state.revisionEvidence, strict: strict)
                 guard let self, state.generation == generation, !Task.isCancelled else { return }
+                guard self.customKeys == keysAtStart, self.strictPrivacy(for: scope.connection) == strict else {
+                    state.issue = studioText("脱敏设置已变化，请重新附加日志或取消勾选。")
+                    state.finish()
+                    return
+                }
+                state.log = attached
                 state.snapshot = snapshot
                 state.revision += 1
                 state.timeline.snapshot(snapshot.capturedAt, revision: state.revision)
@@ -378,17 +408,18 @@ final class DesktopAIAssistant: ObservableObject {
         }
     }
 
-    private func plan(for configuration: AIProviderConfiguration, history: Bool, historical: Bool) -> AIMemoryPlan {
+    private func plan(for configuration: AIProviderConfiguration, history: Bool, historical: Bool,
+                      work: AIWorkRequest? = nil) -> AIMemoryPlan {
         let selection = Set(evidence.map(\.kind))
         var result = AIMemoryPlan(turns: turns, configuration: configuration, policy: policy, keys: customKeys,
             selected: selection, logTime: selection.contains(.log) ? log?.capturedAt : nil,
-            omitted: omitted, enabled: history, pinned: pinnedTurns, reference: reference, question: question,
-            captured: snapshot?.capturedAt ?? .distantPast, itemID: current.itemID,
+            omitted: omitted, enabled: history, pinned: pinnedTurns, reference: work.map(\.reference) ?? reference, question: work?.text ?? question,
+            captured: snapshot?.capturedAt ?? .distantPast, itemID: work.map(\.itemID) ?? current.itemID,
             original: current.firstQuestion, firstIncomplete: current.firstIncomplete)
         result.revision = current.revision
         result.sessionID = current.id
         result.historical = historical
-        result.remember = remember
+        result.remember = work?.remember ?? remember
         result.related = related.map { $0.scope.pod }
         result.relationVersion = related.map { $0.snapshot.capturedAt }
         return result
@@ -411,8 +442,14 @@ final class DesktopAIAssistant: ObservableObject {
 
     var historicalMode: Bool { current.mode != .general && (locked || oneShot) }
 
-    func preview(for requested: AIProviderConfiguration, historical: Bool? = nil) -> AIRequestPreview? {
-        guard let scope, let snapshot, isEnabled, !expired, failedTarget == nil else { return nil }
+    func preview(for requested: AIProviderConfiguration, historical: Bool? = nil, work: AIWorkRequest? = nil) -> AIRequestPreview? {
+        let question = work?.text ?? self.question
+        let questionTooLong = question.utf8.count > 2048
+        let includeHistory = work?.primaryOnly == true ? false : (work?.history ?? self.includeHistory)
+        guard let scope, isEnabled, !expired, failedTarget == nil else { return nil }
+        let knowledge = work?.knowledge ?? (scope.mode != .general && reference == nil && !compare &&
+            AITaskPlan.Intent.classify(question) == .knowledge)
+        guard let snapshot = snapshot ?? work?.standaloneSnapshot else { return nil }
         let configuration: AIProviderConfiguration
         // Coalesce view updates while typing. Every send reopens and compares the configuration.
         do {
@@ -439,9 +476,41 @@ final class DesktopAIAssistant: ObservableObject {
                            firstIncomplete: current.firstIncomplete,
                            unfinishedLimitReached: current.unfinishedLimitReached, related: related.map(\.id),
                            relationVersion: related.map { $0.snapshot.capturedAt })
-        if let cached, cached.0 == key { return cached.1 }
+        if work == nil, let cached, cached.0 == key { return cached.1 }
+        func reviewed(_ draft: AIRequestPreview) -> AIRequestPreview {
+            var preview = draft
+            preview.reviewDraft = key.reviewDraft
+            if key.reviewProviderChange, configuration.mode != .cli,
+               key.reviewDraft || !preview.input.evidence.isEmpty || preview.historyCount > 0 {
+                preview.reviewDraft = true
+                preview.notices.append(studioText("已切换 AI 服务，请核对接收方和发送内容。"))
+            }
+            preview.notices += recoveryNotices(for: preview)
+            if key.unfinishedLimitReached {
+                preview.issue = studioText("已有 100 个未完成的问题。请先完成或放弃其中一个，当前草稿已保留。")
+            }
+            if work == nil { cached = (key, preview) }
+            return preview
+        }
+        if knowledge {
+            let general = AIPodScope.chat(.general, connection: scope.connection, namespace: scope.workspaceNamespace)
+            let builder = AIRequestBuilder(scope: general, snapshot: snapshot, policy: policy)
+            var memory = AIMemoryPlan()
+            memory.sessionID = current.id
+            memory.remember = work?.remember ?? remember
+            memory.revision = current.revision
+            let masked = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: policy).mask(question)
+            guard let draft = try? builder.build(configuration: configuration, question: questionTooLong ? "" : masked,
+                evidence: [], notices: [], logTime: nil, history: [], changes: [],
+                language: key.language, plan: memory) else { return nil }
+            return reviewed(draft)
+        }
         let builder = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: key.policy)
-        let memory = plan(for: configuration, history: includeHistory, historical: key.historical)
+        var memory = plan(for: configuration, history: includeHistory, historical: key.historical, work: work)
+        if work?.primaryOnly == true {
+            memory.related = []
+            memory.relationVersion = []
+        }
         let included = memory.included
         let comparison: [String]
         if includeHistory, let priorSnapshot, !excluded.contains(.status),
@@ -462,9 +531,9 @@ final class DesktopAIAssistant: ObservableObject {
                 comparison = changes
             } else { comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents) }
         } else { comparison = [] }
-        var items = evidence
+        var items = work?.primaryOnly == true ? evidence.filter { $0.id != "R1" && $0.id != "S2" } : evidence
         guard scope.mode == .resource || related.isEmpty else { return nil }
-        if !excluded.contains(.status) {
+        if !excluded.contains(.status), work?.primaryOnly != true {
             for (index, link) in related.enumerated() {
                 guard let status = link.snapshot.evidence.first(where: { $0.kind == .status }) else { continue }
                 let relatedBuilder = AIRequestBuilder(scope: link.scope, snapshot: link.snapshot, policy: key.policy)
@@ -480,31 +549,20 @@ final class DesktopAIAssistant: ObservableObject {
             logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: turns.filter { included.contains($0.id) },
             changes: comparison, language: key.language, plan: memory,
             comparing: compare && includeHistory && !excluded.contains(.status) && priorSnapshot != nil) else { return nil }
-        preview.reviewDraft = key.reviewDraft
-        if key.reviewProviderChange, configuration.mode != .cli,
-           !preview.input.evidence.isEmpty || preview.historyCount > 0 {
-            preview.reviewDraft = true
-            preview.notices.append(studioText("已切换 AI 服务，请核对接收方和发送内容。"))
-        }
-        preview.notices += recoveryNotices(for: preview)
         if let log, !excluded.contains(.log), log.capturedAt < (priorSnapshot?.capturedAt ?? .distantPast) {
             preview.notices.append(studioText("刷新未更新已附加的日志，请核对日志时间。"))
         }
-        if key.historical, Self.requiresLiveEvidence(question) {
+        if key.historical, Self.requiresLiveEvidence(question) || AITaskPlan.Intent.classify(question) == .live {
             preview.issue = studioText("判断当前状态请先更新证据，原快照只能用于解释历史。")
         }
-        if !related.isEmpty && excluded.contains(.status) {
+        if !memory.related.isEmpty && excluded.contains(.status) {
             preview.issue = studioText("关联分析需要附加资源状态。")
         }
         if let log, !excluded.contains(.log),
            (key.policy.strict && !log.strictAtCapture) || key.customKeys != log.customKeysAtCapture {
             preview.issue = studioText("脱敏设置已变化，请重新附加日志或取消勾选。")
         }
-        if key.unfinishedLimitReached {
-            preview.issue = studioText("已有 100 个未完成的问题。请先完成或放弃其中一个，当前草稿已保留。")
-        }
-        cached = (key, preview)
-        return preview
+        return reviewed(preview)
     }
 
     func send(configuration: AIProviderConfiguration) {
@@ -526,19 +584,20 @@ final class DesktopAIAssistant: ObservableObject {
         start(configuration, historical: retry.historical, client: client, approved: retry.preview, retrying: retry)
     }
 
-    private func start(_ configuration: AIProviderConfiguration, historical: Bool,
+    func start(_ configuration: AIProviderConfiguration, historical: Bool,
                        client suppliedClient: (any AIModelClient)? = nil, approved: AIRequestPreview? = nil,
-                       retrying: AIConversationAttempt? = nil) {
+                       retrying: AIConversationAttempt? = nil, work: AIWorkRequest? = nil) {
         let state = current
-        guard isEnabled, let scope, let snapshot, !expired, failedTarget == nil, phase == .idle,
-              retrying != nil || !questionTooLong, !historical || historicalMode || needsReview || retrying != nil else { return }
+        guard isEnabled, let scope, let snapshot = snapshot ?? work?.standaloneSnapshot,
+              !expired, failedTarget == nil, phase == .idle,
+              work != nil || !state.hasTask, retrying != nil || work != nil || !questionTooLong, !historical || historicalMode || needsReview || retrying != nil || work?.historical == true else { return }
         guard sessions.filter({ $0.phase == .sending }).count < 2 else {
             issue = studioText("已有两个会话正在请求模型。请稍后再发，草稿已保留。")
             return
         }
         let changed = studioText("发送内容已变化，请重新预览。")
         previewRoute = nil
-        guard let draft = retrying?.preview ?? preview(for: configuration, historical: historical) else { return }
+        guard let draft = retrying?.preview ?? preview(for: configuration, historical: historical, work: work) else { return }
         guard draft.canSend else { issue = draft.issue; return }
         guard draft.plan.sessionID == state.id, draft.plan.historical == historical, draft.policy == policy,
               (try? configuration.resolvedForConversation()) == draft.configuration,
@@ -570,12 +629,14 @@ final class DesktopAIAssistant: ObservableObject {
             return
         }
         launch(state, scope: scope, snapshot: snapshot, configuration: configuration, draft: draft,
-               retrying: retrying, suppliedClient: suppliedClient)
+               retrying: retrying, suppliedClient: suppliedClient, work: work)
     }
 
     private func launch(_ state: AIConversationSession, scope: AIPodScope, snapshot: AIPodSnapshot,
                         configuration: AIProviderConfiguration, draft: AIRequestPreview,
-                        retrying: AIConversationAttempt? = nil, suppliedClient: (any AIModelClient)? = nil) {
+                        retrying: AIConversationAttempt? = nil, suppliedClient: (any AIModelClient)? = nil, work: AIWorkRequest? = nil) {
+        if work != nil { state.releaseSubmission(restore: false) }
+        let knowledge = draft.input.chatMode == AIChatMode.general.rawValue
         let historical = draft.plan.historical
         let selectedExclusions = state.excluded
         let revisionDate = state.revisionCapturedAt
@@ -587,7 +648,7 @@ final class DesktopAIAssistant: ObservableObject {
         let sourceLog = input.logCapturedAt == nil ? nil : state.log
         let keys = customKeys
         let generation = UUID()
-        let continuing = retrying ?? state.continuingFailure
+        let continuing = work?.retryIdentity ?? (retrying ?? state.continuingFailure).map { (turnID: $0.turnID, ordinal: $0.ordinal) }
         if continuing == nil { state.questionCount += 1 }
         let attempt = AIConversationAttempt(id: generation, turnID: continuing?.turnID ?? UUID(),
             configuration: draft.configuration, preview: draft, historical: historical, keys: keys, excluded: selectedExclusions,
@@ -595,11 +656,11 @@ final class DesktopAIAssistant: ObservableObject {
         if state.firstQuestion == nil { state.firstQuestion = attempt.turnID }
         let activeCase = activeInvestigation?()
         let investigation = activeCase.flatMap { $0.scope == scope && input.capturedAt >= $0.started ? $0 : nil }
-        let links = state.related
+        let links = draft.plan.related.isEmpty ? [] : state.related
         state.timeline.begin(id: generation, turnID: attempt.turnID, provider: draft.configuration,
             historical: historical, snapshot: snapshot.capturedAt, bytes: draft.byteCount,
             evidence: input.evidence.count, full: draft.plan.full, summarized: draft.plan.summarized,
-            excluded: draft.plan.excluded, question: attempt.ordinal, revision: state.revision,
+            excluded: draft.plan.excluded, checksEvidence: !knowledge, question: attempt.ordinal, revision: state.revision,
             sourceNumbers: Dictionary(uniqueKeysWithValues: state.turns.map { ($0.id, $0.number) }))
         state.generation = generation
         state.refreshSummary = nil
@@ -608,57 +669,90 @@ final class DesktopAIAssistant: ObservableObject {
         state.retry = nil
         state.oneShot = false
         state.reviewDraft = false
-        state.reviewProviderChange = false
+        // A definition with no cluster data cannot authorize a later diagnostic upload.
+        if !knowledge || scope.mode == .general { state.reviewProviderChange = false }
         state.recoverySource = nil
         state.sendingConfiguration = configuration
         state.sendPolicy = draft.policy
         state.sendKeys = keys
         state.issue = nil
-        state.progressText = scope.mode == .resource ? studioText("正在验证资源身份和证据时效…") : studioText("正在核对上下文与目标服务…")
+        state.progressText = scope.mode == .resource && !knowledge ? studioText("正在核对证据…") : studioText("正在准备请求…")
         state.phase = .sending
-        if retrying == nil {
+        if retrying == nil && work == nil {
             state.preflightDraft = state.question
             state.question = ""
         }
         state.task = Task { [weak self, weak state] in
             guard let state else { return }
-            @MainActor func block(_ reason: String, review: Bool = false) {
+            defer {
+                if state.generation == generation && !Task.isCancelled { self?.drainReadyTasks() }
+            }
+            @MainActor func block(_ reason: String, cause: AIConversationTimeline.ReviewReason, review: Bool = false) {
+                if review, let work, let self, work.refreshes < 2, sourceLog?.exit == nil {
+                    state.timeline.finish(id: generation, outcome: .blocked, reviewReason: cause)
+                    state.finish()
+                    state.submission = work
+                    state.submission?.retryIdentity = (attempt.turnID, attempt.ordinal)
+                    state.submission?.review = true
+                    state.needsReview = true
+                    if self.current === state { self.advanceSubmission() }
+                    else { state.unread = true }
+                    return
+                }
                 state.issue = reason
                 state.needsReview = review
                 state.retainFailure(reason)
                 state.unread = self?.isReading(state) != true
-                state.timeline.finish(id: generation, outcome: state.timeline.attempts.last?.wasCalled == true ? .failed : .blocked)
+                state.timeline.finish(id: generation, outcome: state.timeline.attempts.last?.wasCalled == true ? .failed : .blocked,
+                                      reviewReason: cause)
                 state.finish()
+            }
+            @MainActor func checkedRow(_ target: DesktopResourceReference, related: Bool) async throws -> DesktopResourceRow {
+                state.timeline.beginRead(id: generation, kind: target.kind, related: related)
+                do {
+                    let row = try await DesktopResourceReader.row(target, in: scope.connection)
+                    state.timeline.endRead(id: generation, result: .verified)
+                    return row
+                } catch {
+                    let changed = (error as? ResourceMutationFailure).map { failure in
+                        if case .targetChanged = failure { return true }
+                        return false
+                    } ?? false
+                    state.timeline.endRead(id: generation, result: Task.isCancelled ? .stopped : changed ? .changed : .failed)
+                    throw error
+                }
             }
             do {
                 var changedResource = false
-                if scope.mode == .resource {
-                    let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
+                // A historical request may use older facts but still belongs to the same UID.
+                if scope.mode == .resource && !knowledge {
+                    let row = try await checkedRow(scope.pod, related: false)
                     guard state.generation == generation, !Task.isCancelled else { return }
                     if let exit = sourceLog?.exit, !historical, PreviousExit(row, container: exit.container) != exit {
-                        block(studioText("容器又发生了变化。可分析原快照，或重新采集上次日志。"), review: true)
+                        block(studioText("容器又发生了变化。可分析原快照，或重新采集上次日志。"), cause: .containerChanged, review: true)
                         return
                     }
                     changedResource = snapshot.differs(from: row)
                 }
                 guard let self, state.generation == generation, !Task.isCancelled else { return }
-                if scope.mode != .general && !historical && (Date().timeIntervalSince(snapshot.capturedAt) >= 30 || changedResource) {
-                    block(studioText("资源已变化或快照超过 30 秒，请更新证据或明确选择分析原快照。"), review: true)
+                if !knowledge && !historical && (Date().timeIntervalSince(snapshot.capturedAt) >= 30 || changedResource) {
+                    block(studioText("资源已变化或快照超过 30 秒，请更新证据或明确选择分析原快照。"),
+                          cause: changedResource ? .resourceChanged : .stale, review: true)
                     return
                 }
                 state.pending?.stage = .preparing
                 state.timeline.advance(id: generation, to: .preparing)
-                state.progressText = studioText("正在核对上下文与目标服务…")
+                state.progressText = studioText("正在准备请求…")
                 for link in links {
                     guard self.allows(link, for: scope) else {
-                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"))
+                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"), cause: .related)
                         return
                     }
-                    let linked = try await DesktopResourceReader.row(link.scope.pod, in: scope.connection)
+                    let linked = try await checkedRow(link.scope.pod, related: true)
                     guard state.generation == generation, !Task.isCancelled else { return }
                     guard link.scope.connection == scope.connection, !link.snapshot.differs(from: linked),
                           Date().timeIntervalSince(link.snapshot.capturedAt) < 30 else {
-                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"))
+                        block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"), cause: .related)
                         return
                     }
                 }
@@ -667,12 +761,12 @@ final class DesktopAIAssistant: ObservableObject {
                         AIPrivacyPolicy.load(scope.connection, from: self.defaults) == draft.policy &&
                         self.customKeys == keys && state.excluded == selectedExclusions &&
                         (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&
-                        (scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
+                        (knowledge || scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
                         links.allSatisfy { self.allows($0, for: scope) } &&
                         (suppliedClient != nil || self.providerForScope == nil || self.provider(for: state) == configuration)
                 }
                 guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
-                    block(changed)
+                    block(changed, cause: .authorizationChanged)
                     return
                 }
                 let client: any AIModelClient = try suppliedClient ?? draft.configuration.makeClient(frozen: true)
@@ -693,15 +787,15 @@ final class DesktopAIAssistant: ObservableObject {
                     return
                 }
                 guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
-                    block(changed)
+                    block(changed, cause: .authorizationChanged)
                     return
                 }
                 state.pending?.stage = .validating
                 state.timeline.advance(id: generation, to: .validating)
-                state.progressText = studioText("正在核对诊断结论与证据…")
+                state.progressText = studioText("正在校验回复…")
                 let builder = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: draft.policy)
                 let diagnosis = try AIDiagnosis.decode(response, allowedIDs: Set(input.evidence.map(\.id)),
-                                                       evidence: input.evidence, general: scope.mode == .general) { text in
+                                                       evidence: input.evidence, general: knowledge) { text in
                     let redacted = builder.mask(text)
                     return historical ? Self.historicalText(redacted) : redacted
                 }
@@ -716,7 +810,7 @@ final class DesktopAIAssistant: ObservableObject {
                     allowedForMemory: draft.plan.remember, sources: sources, relatedEvidence: !links.isEmpty,
                     configuration: draft.configuration, input: stored, diagnosis: diagnosis, log: sourceLog,
                     historical: historical, privacy: draft.policy, customKeys: keys,
-                    failure: snapshot.failure, revisionCapturedAt: revisionDate, excluded: selectedExclusions)
+                    failure: knowledge ? nil : snapshot.failure, revisionCapturedAt: knowledge ? nil : revisionDate, excluded: selectedExclusions)
                 state.related.removeAll()
                 if turn.allowedForMemory && !turn.relatedEvidence { state.receipts[turn.id] = draft }
                 state.turns.append(turn)
@@ -834,6 +928,7 @@ final class DesktopAIAssistant: ObservableObject {
             if state.detachedLog?.sessionID == id { state.detachedLog = nil }
             guard state.log?.sessionID == id else { continue }
             state.cancel()
+            state.releaseSubmission(restore: true)
             state.log = nil
             state.snapshot = nil
             state.clearFailures()
@@ -844,6 +939,8 @@ final class DesktopAIAssistant: ObservableObject {
 
     func cancel() {
         current.cancel(allowRetry: true)
+        current.releaseSubmission(restore: true)
+        drainReadyTasks(continueQueue: false)
     }
 
     var defaultProvider: AIProviderConfiguration? { scope.flatMap { providerForScope?($0) } }
@@ -939,6 +1036,10 @@ final class DesktopAIAssistant: ObservableObject {
     // A default changed in Settings or in another chat can redirect an existing draft too.
     private func updateProvider(for state: AIConversationSession, to destination: AIProviderConfiguration?) {
         guard state.observedProvider != destination else { return }
+        if state.hasTask {
+            state.releaseSubmission(restore: true)
+            if state.phase == .collecting { state.cancel() }
+        }
         state.observedProvider = destination
         state.reviewProviderChange = true
         cached = nil
@@ -980,6 +1081,8 @@ final class DesktopAIAssistant: ObservableObject {
             state.clearFailures()
             state.detachedLog = nil
             state.restoredEntries = []
+            state.releaseSubmission(restore: false)
+            state.queue = []
             state.expired = true
             state.notify = nil
         }
@@ -1077,6 +1180,7 @@ final class DesktopAIAssistant: ObservableObject {
         state.touched = Date()
         cached = nil
         sessions.sort { $0.touched > $1.touched }
+        drainReadyTasks(continueQueue: false)
     }
 
     func newConversation() {
@@ -1143,6 +1247,7 @@ final class DesktopAIAssistant: ObservableObject {
         for branch in sessions.filter({ $0.parent == state.id }) { deleteSession(branch) }
         for dependent in sessions where dependent.related.contains(where: { $0.id == state.id }) {
             dependent.cancel()
+            dependent.releaseSubmission(restore: true)
             dependent.related.removeAll { $0.id == state.id }
             dependent.clearFailures()
             dependent.issue = studioText("发送内容已变化，请重新预览。")
@@ -1165,6 +1270,7 @@ final class DesktopAIAssistant: ObservableObject {
             || state.failures.contains(where: { !$0.preview.plan.included.isDisjoint(with: revoked) }) {
             state.preflightDraft = nil
             state.cancel()
+            state.releaseSubmission(restore: true)
             let affectedIDs = revoked
             state.failures.removeAll { !$0.preview.plan.included.isDisjoint(with: affectedIDs) }
             if let retry = state.retry, !retry.preview.plan.included.isDisjoint(with: affectedIDs) { state.retry = nil }
