@@ -24,7 +24,7 @@ struct DesktopWindowStatusBar: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     private var showingResourceList: Bool {
-        workspace.hasResourceBrowser && !workspace.panes.sessionPaneExpanded &&
+        workspace.hasResourceBrowser && !workspace.assistantCoversWorkspace && !workspace.panes.sessionPaneExpanded &&
             !(workspace.panes.compactResourceLayout && workspace.isInspectorVisible)
     }
 

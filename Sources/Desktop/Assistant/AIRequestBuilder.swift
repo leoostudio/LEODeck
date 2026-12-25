@@ -66,13 +66,14 @@ struct AIRequestBuilder {
 
     func sanitized(_ items: [AIEvidence]) -> [AIEvidence] {
         items.map {
-            .init(id: $0.id, kind: $0.kind, title: mask($0.title), text: mask($0.text), truncated: $0.truncated)
+            .init(id: $0.id, kind: $0.kind, title: mask($0.title), text: mask($0.text), truncated: $0.truncated, source: $0.source)
         }
     }
 
     func build(configuration: AIProviderConfiguration, question: String, evidence: [AIEvidence],
                notices: [String], logTime: Date?, history: [AIDiagnosisTurn], changes: [String],
-               language: StudioLanguage, plan initialPlan: AIMemoryPlan? = nil, comparing: Bool = false) throws -> AIRequestPreview {
+               language: StudioLanguage, plan initialPlan: AIMemoryPlan? = nil, comparing: Bool = false,
+               decision: AIDecisionContext? = nil) throws -> AIRequestPreview {
         var items = sanitized(evidence)
         var selection = initialPlan ?? AIMemoryPlan()
         var context = initialPlan == nil ? history : history.filter { selection.full.contains($0.id) }
@@ -111,7 +112,13 @@ struct AIRequestBuilder {
             if selection.revision > 0 { input.revision = selection.revision }
             if selection.historical { input.historicalSnapshot = true }
             if comparing { input.comparison = true }
-            let messages = try input.messages(history: context, language: language)
+            let messages: [AIModelMessage]
+            if let decision {
+                messages = try AIDecisionProtocol.messages(input: input, history: context, options: decision.options,
+                    callsRemaining: decision.callsRemaining, outcomes: decision.outcomes, language: language)
+            } else {
+                messages = try input.messages(history: context, language: language)
+            }
             let count: Int
             switch configuration {
             case .api(let api):

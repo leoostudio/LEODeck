@@ -3006,7 +3006,7 @@ enum WorkspaceP2Regression {
         try check(!workspace.shows(.aiAssistant) && !workspace.isAssistantVisible && workspace.aiAssistant.scope == nil
                   && !workspace.canAnalyzeInspectedPod, "AI is disabled by default")
         betaPreferences.setEnabled(true, for: .aiAssistant)
-        try check(!workspace.isAssistantOpen, "enabling AI leaves the console closed")
+        try check(!workspace.isAssistantVisible, "enabling AI leaves the console closed")
         let assistant = workspace.aiAssistant
         let configuration = try AIProviderConfiguration.api(.init(address: "https://model.example.invalid/v1/chat/completions",
                                                                   model: "fixture-model"))
@@ -3029,19 +3029,13 @@ enum WorkspaceP2Regression {
         try check(!workspace.sessionIssues.contains { $0.target == logIssue }, "correcting the search clears its warning")
         try check(!workspace.canAttachLogToAssistant(logSession), "log attachments cannot open AI")
         for width: CGFloat in [759, 760, 761, 859, 860, 899] {
-            workspace.updateSessionLayout(width: width)
-            try check(workspace.panes.tabbedAssistant, "No squeezing into unusable half-width panes around 760 pt")
+            workspace.updateAssistantLayout(width: width)
+            try check(workspace.panes.compactAssistantLayout, "No squeezing into unusable half-width panes around 760 pt")
         }
-        workspace.updateSessionLayout(width: 900)
-        workspace.updateSessionLayout(width: 860)
-        try check(!workspace.panes.tabbedAssistant && workspace.panes.logPaneWidth(860) == 400,
-                  "Split layout keeps the minimum width and avoids flickering near the breakpoint")
-        workspace.updateSessionLayout(width: 1000)
-        workspace.panes.resizeAssistant(width: 1000, logs: 999)
-        try check(workspace.panes.logPaneWidth(1000) == 540, "A divider drag cannot starve the assistant")
-        workspace.panes.resizeAssistant(width: 1000, logs: 1)
-        try check(workspace.panes.logPaneWidth(1000) == 400, "The log pane keeps its minimum width")
-        workspace.panes.assistantShare = 0.52
+        workspace.updateAssistantLayout(width: 900)
+        workspace.updateAssistantLayout(width: 860)
+        try check(!workspace.panes.compactAssistantLayout, "Docking avoids flickering near the breakpoint")
+        workspace.updateAssistantLayout(width: 1000)
         var layout = DesktopPaneState()
         try check(layout.assistantWidth(in: 860) == 420 && layout.assistantWidth(in: 1400) == 480,
                   "AI sidebar preserves the resource area and bounds its default width")
@@ -3066,6 +3060,13 @@ enum WorkspaceP2Regression {
         try fixture.writeAIWarning(for: target)
         assistant.refresh()
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
+        try check(assistant.snapshot?.collectedEvents == false && assistant.snapshot?.warningCount == nil,
+                  "refresh does not reuse a previous permission to read Warning events")
+        assistant.submit(configuration, mode: .next, client: client)
+        let retryPlan = try require(assistant.current.taskPlan, "fresh event permission after refresh")
+        assistant.approveMaterials(retryPlan.selection)
+        try await MaintenanceSmoke.wait { assistant.current.approval != nil }
+        assistant.cancelApproval()
         try check(assistant.snapshot?.warningCount == 1 && assistant.snapshot?.status.title == row.presentationStatus.title,
                   "diagnosis overview uses status and Warning events from the captured Pod")
         let preview = try require(assistant.snapshot?.evidence.first, "Pod status preview")
@@ -3090,35 +3091,34 @@ enum WorkspaceP2Regression {
         try await AIConversationRegression.run(scope: scope, peer: peer, defaults: fixture.defaults, configuration: configuration)
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "1", phase: "Pending")])
         assistant.question = "Follow-up draft"
-        workspace.panes.assistantFocused = true
-        try check(workspace.isAssistantVisible && !workspace.isSessionContentVisible && workspace.activeLog == logSession.id,
-                  "Focus mode keeps the log session mounted")
-        workspace.panes.assistantFocused = false
+        workspace.openAIWorkbench()
+        try check(workspace.showsAIWorkbench && !workspace.isSessionContentVisible && workspace.activeLog == logSession.id,
+                  "The AI workbench keeps the log session mounted")
+        workspace.showQuickAssistant()
         workspace.panes.sessionPaneExpanded = true
-        try check(workspace.isAssistantVisible && workspace.isConsoleVisible && workspace.panes.tabbedAssistant
-                  && !workspace.isSessionContentVisible && assistant.question == "Follow-up draft",
-                  "Expanding a chat keeps the selected assistant and its draft")
+        try check(workspace.showsAssistantSidebar && workspace.isSessionContentVisible
+                  && assistant.question == "Follow-up draft", "Expanding the console keeps the sidebar and draft")
         workspace.panes.sessionPaneExpanded = false
         let opened = await workspace.revealAIPod(scope, tab: .events)
         try check(opened && workspace.isInspectorVisible && workspace.isAssistantVisible && workspace.inspectorTab == .events,
                   "event citation opens the scoped Pod inspector while leaving AI visible")
-        workspace.updateSessionLayout(width: 640)
+        workspace.updateAssistantLayout(width: 640)
         try check(workspace.isAssistantVisible && !workspace.isSessionContentVisible && workspace.isInspectorVisible,
-                  "narrow mode puts AI in the selected console tab and keeps the inspector")
-        workspace.sessionTab = .logs
-        try check(workspace.isAssistantOpen && !workspace.isAssistantVisible && workspace.isSessionContentVisible,
-                  "selecting the logs tab in narrow mode hides the AI panel within the open console")
-        workspace.selectAssistantTab()
+                  "compact AI covers the original page and keeps the inspector")
+        workspace.showSessions(.logs)
+        try check(!workspace.isAssistantVisible && workspace.isSessionContentVisible,
+                  "selecting the logs tab in narrow mode reveals the original console")
+        workspace.showQuickAssistant()
         try check(assistant.turns.count == 1 && assistant.question == "Follow-up draft" && assistant.page == .conversation,
                   "switching back to AI keeps the conversation, its page and the unsent draft")
-        workspace.updateSessionLayout(width: 1000)
+        workspace.updateAssistantLayout(width: 1000)
         try check(workspace.isAssistantVisible && workspace.isSessionContentVisible && assistant.question == "Follow-up draft",
                   "resizing back to a wide window restores both panels without changing the draft")
         workspace.closeRightPane()
         try check(!workspace.isInspectorVisible && workspace.isAssistantVisible, "closing the inspector leaves AI open")
         workspace.showResourceInspector()
         workspace.hideAssistant()
-        try check(workspace.isInspectorVisible && workspace.isSessionContentVisible && !workspace.isAssistantOpen,
+        try check(workspace.isInspectorVisible && workspace.isSessionContentVisible && !workspace.isAssistantVisible,
                   "closing AI leaves the inspector and the previously open logs")
         workspace.showAssistant()
         try check(assistant.question == "Follow-up draft", "reopening AI preserves the draft")
@@ -3260,7 +3260,10 @@ enum WorkspaceP2Regression {
         let related = try require(aggregate.input.evidence.first { $0.id == "S2" }, "ReplicaSet child status")
         try check(aggregate.input.resourceKind == "ReplicaSet" && related.text.contains("Pod × 1")
             && !related.text.contains("private-child") && !related.text.contains("Running")
-            && !aggregate.input.evidence.contains { $0.kind == .event }, "only matching owner UIDs and event targets enter summaries")
+            && aggregate.input.evidence.filter { $0.kind == .event }.map(\.id) == ["E0"]
+            && reviewer.snapshot?.warningCount == 0
+            && !aggregate.input.evidence.contains { $0.text.contains("fixture-warning-message") },
+                  "only matching owner UIDs enter summaries, with a zero result for the unrelated event")
         try fixture.writePods([pod(target.name, uid: "diagnosis-pod", version: "5", phase: "Running")])
         let rawOutput = logSession.output
         try check(logSession.wrap && logSession.timestampMode == .hideKubernetes
@@ -3296,14 +3299,14 @@ enum WorkspaceP2Regression {
         try check(workspace.isAssistantVisible && workspace.panes.sessionsVisible && workspace.sessionTab == .logs
                   && !logSession.followTail && logSession.search == "fixture-end" && logSession.timestampMode == .hideKubernetes,
                   "citation leaves AI and the logs visible and preserves the session's filters")
-        workspace.updateSessionLayout(width: 640)
-        workspace.selectAssistantTab()
+        workspace.updateAssistantLayout(width: 640)
+        workspace.showQuickAssistant()
         assistant.question = "Draft while checking logs"
         try check(workspace.revealAILog(savedLog, scope: scope) && workspace.isSessionContentVisible
-                  && !workspace.isAssistantVisible && workspace.isAssistantOpen, "a narrow citation selects the logs tab")
+                  && !workspace.isAssistantVisible, "a narrow citation selects the logs tab")
         workspace.showAssistant()
         try check(workspace.isAssistantVisible && assistant.question == "Draft while checking logs",
-                  "the top entry returns to the AI tab with its draft")
+                  "the toolbar returns to the same conversation with its draft")
         workspace.analyzeInspectedPod()
         try await MaintenanceSmoke.wait { assistant.phase == .idle }
         try check(assistant.log == nil && !assistant.evidence.contains(where: { $0.kind == .log }),
@@ -3311,8 +3314,11 @@ enum WorkspaceP2Regression {
         try check(assistant.turns.last?.log?.capturedAt == savedLog.capturedAt && workspace.revealAILog(savedLog, scope: scope),
                   "earlier conversation turns keep their source after changing the current attachment")
         workspace.closeLog(logSession)
-        try check(workspace.isAssistantVisible && workspace.visibleSessionTab == nil,
-                  "closing the last visible log returns to AI instead of an empty log pane")
+        try check(!workspace.isAssistantVisible && workspace.visibleSessionTab == .logs,
+                  "closing a log does not change AI presentation")
+        workspace.openAIWorkbench()
+        try check(workspace.showsAIWorkbench && assistant.turns.last?.log?.capturedAt == savedLog.capturedAt,
+                  "the workbench retains evidence after the source closes")
         try check(!workspace.revealAILog(savedLog, scope: scope) && savedLog.evidence.text == "fixture-repeat",
                   "unavailable original logs still have a captured evidence preview")
         workspace.hideAssistant()
@@ -3325,19 +3331,20 @@ enum WorkspaceP2Regression {
         _ = secondary.setNamespace(.named(target.namespace))
         _ = secondary.inspectFoundResource(row, in: secondaryConnection, workspaceNamespace: secondary.namespace)
         secondary.showAssistant()
-        try check(secondary.isConsoleVisible && secondary.isAssistantVisible && secondary.showsAssistantTab
+        try check(!secondary.isConsoleVisible && secondary.showsAssistantSidebar
                   && !secondary.isSessionContentVisible && !secondary.panes.sessionsVisible,
-                  "opening AI without logs uses the full console without opening a log pane")
+                  "opening AI leaves the console closed")
         secondary.hideAssistant()
         try check(!secondary.isConsoleVisible && secondary.isInspectorVisible,
-                  "closing the only open console panel leaves the inspector visible")
+                  "closing the sidebar leaves the inspector visible")
         secondary.showSessions(.activity)
         secondary.showAssistant()
-        try check(secondary.sessionTab == .activity && !secondary.isSessionContentVisible,
+        try check(secondary.sessionTab == .activity && secondary.isSessionContentVisible,
                   "showing AI without logs preserves the selected console tab")
         secondary.hideAssistant()
         try check(secondary.sessionTab == .activity && secondary.isSessionContentVisible,
                   "closing AI restores the previously open console tab")
+        secondary.updateAssistantLayout(width: 640)
         for tab in [DesktopSessionTab.terminal, .localTerminal] {
             secondary.showSessions(tab)
             secondary.showAssistant()
@@ -3355,6 +3362,20 @@ enum WorkspaceP2Regression {
         defer { delayed.finish() }
         secondary.aiAssistant.send(configuration: configuration, client: delayed)
         try await MaintenanceSmoke.wait { delayed.waiting }
+        let running = secondary.aiAssistant.current
+        let generation = running.generation
+        let attempt = try require(running.pending?.id, "running AI request")
+        secondary.aiAssistant.question = "Next question"
+        secondary.openAIWorkbench()
+        try check(secondary.showsAIWorkbench && secondary.aiAssistant.current === running
+                  && running.pending?.id == attempt && running.phase != .idle && delayed.waiting,
+                  "opening the workbench retains the running request")
+        secondary.showQuickAssistant()
+        secondary.updateAssistantLayout(width: 1100)
+        try check(secondary.showsAssistantSidebar && secondary.aiAssistant.current === running
+                  && running.generation == generation && running.pending?.id == attempt && delayed.waiting
+                  && secondary.aiAssistant.question == "Next question" && running.phase != .idle,
+                  "returning to the docked assistant preserves the same task and draft")
         workspace.showAssistant()
         try check(workspace.isAssistantVisible && secondary.isAssistantVisible, "both live workspaces show the enabled assistant")
         betaPreferences.setEnabled(false, for: .aiAssistant)
@@ -3371,10 +3392,10 @@ enum WorkspaceP2Regression {
         try check(secondary.aiAssistant.turns.isEmpty && secondary.aiAssistant.scope == nil,
                   "a late model response cannot reopen or repopulate AI after disabling")
         betaPreferences.setEnabled(true, for: .aiAssistant)
-        try check(secondary.shows(.aiAssistant) && !secondary.isAssistantOpen,
+        try check(secondary.shows(.aiAssistant) && !secondary.isAssistantVisible,
                   "re-enabling restores the entry point without reopening the cleared session")
         betaPreferences.setEnabled(false, for: .aiAssistant)
-        print("PASS AI overview, wide and narrow console, independent inspector, drafts and log citations")
+        print("PASS AI workbench, live task handoff, wide and narrow layouts, independent inspector, drafts and log citations")
         print("PASS AI Beta defaults, live multi-window disable, late response rejection and re-enable")
     }
 

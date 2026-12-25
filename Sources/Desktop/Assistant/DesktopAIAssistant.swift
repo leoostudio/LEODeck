@@ -40,6 +40,10 @@ struct AIEvidence: Codable, Equatable, Identifiable, Sendable {
     let title: String
     let text: String
     var truncated = false
+    var source: AIEvidenceSource = .primary
+
+    // Provenance controls local selection. Citation aliases and wire shape stay stable.
+    private enum CodingKeys: String, CodingKey { case id, kind, title, text, truncated }
 }
 
 struct AIDiagnosisTurn: Identifiable, Sendable {
@@ -106,7 +110,8 @@ final class DesktopAIAssistant: ObservableObject {
     private(set) var revisionCapturedAt: Date? { get { current.revisionCapturedAt } set { current.revisionCapturedAt = newValue } }
     var didDiagnose: ((AIDiagnosisTurn, AIConversationSession, CrashLoopCase?) -> Void)?
     var activeInvestigation: (() -> CrashLoopCase?)?
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
+    let coordinator = AIRunCoordinator()
     private var privacyObserver: AnyCancellable?
     private var cached: (CacheKey, AIRequestPreview)?
     private var previewRoute: (provider: AIProviderConfiguration, resolved: AIProviderConfiguration, at: ContinuousClock.Instant)?
@@ -257,7 +262,7 @@ final class DesktopAIAssistant: ObservableObject {
            comparison.target.resource.namespace == scope.pod.namespace, comparison.pod == scope.pod {
             let date = comparison.capturedAt.ISO8601Format()
             aggregate = AIEvidence(id: "R1", kind: .status, title: studioText("修订快照 · \(date)"),
-                                   text: comparison.summary)
+                                   text: comparison.summary, source: .revision)
         } else { aggregate = nil }
         let revisionDate = aggregate == nil ? nil : comparison?.capturedAt
         if let previous = self.scope, !expired && (previous.connection != scope.connection || previous.workspaceNamespace != scope.workspaceNamespace) {
@@ -319,8 +324,8 @@ final class DesktopAIAssistant: ObservableObject {
 
     func refreshForTask(_ selection: AITaskPlan.Selection?) {
         guard isEnabled, let scope, !expired, phase == .idle, selection != nil || !current.hasTask else { return }
-        let permitted = selection ?? .init(events: snapshot?.collectedEvents == true && !excluded.contains(.event),
-                                           relations: snapshot?.collectedRelations == true && !excluded.contains(.status))
+        // The previous snapshot records what was observed, never permission for another read.
+        let permitted = selection ?? .init(events: false, relations: false)
         let state = current
         if selection == nil, scope.mode == .cluster { state.clusterSummary = nil }
         if let restored = state.restoredQuestion, let failed = failures.first(where: { $0.turnID == restored }) {
@@ -369,6 +374,11 @@ final class DesktopAIAssistant: ObservableObject {
                 }
             }
             do {
+                guard let pool = self?.coordinator.tools else { return }
+                let lease = try await pool.acquire()
+                defer { pool.release(lease) }
+                try Task.checkCancellation()
+                guard state.generation == generation, !state.expired else { return }
                 if scope.mode == .cluster {
                     guard let read = self?.readSummary else { throw CancellationError() }
                     let summary = try await read()
@@ -408,26 +418,43 @@ final class DesktopAIAssistant: ObservableObject {
         }
     }
 
+    private struct EvidenceFilter {
+        let excluded: Set<AIEvidence.Kind>
+        let primaryOnly: Bool
+
+        init(question: String, excluded: Set<AIEvidence.Kind>) {
+            self.excluded = excluded.union(AITaskPlan.exclusions(in: question))
+            primaryOnly = AIWorkRequest.primaryOnly(question)
+        }
+
+        func allows(_ item: AIEvidence) -> Bool {
+            !excluded.contains(item.kind) && (!primaryOnly || (item.source != .related && item.source != .revision))
+        }
+    }
+
     private func plan(for configuration: AIProviderConfiguration, history: Bool, historical: Bool,
-                      work: AIWorkRequest? = nil) -> AIMemoryPlan {
-        let selection = Set(evidence.map(\.kind))
+                      filter: EvidenceFilter, work: AIWorkRequest? = nil) -> AIMemoryPlan {
+        let selection = Set((snapshot?.evidence ?? []).filter(filter.allows).map(\.kind))
         var result = AIMemoryPlan(turns: turns, configuration: configuration, policy: policy, keys: customKeys,
             selected: selection, logTime: selection.contains(.log) ? log?.capturedAt : nil,
-            omitted: omitted, enabled: history, pinned: pinnedTurns, reference: work.map(\.reference) ?? reference, question: work?.text ?? question,
+            omitted: omitted, enabled: history && !filter.primaryOnly, pinned: pinnedTurns, reference: work.map(\.reference) ?? reference, question: work?.text ?? question,
             captured: snapshot?.capturedAt ?? .distantPast, itemID: work.map(\.itemID) ?? current.itemID,
             original: current.firstQuestion, firstIncomplete: current.firstIncomplete)
         result.revision = current.revision
         result.sessionID = current.id
         result.historical = historical
         result.remember = work?.remember ?? remember
-        result.related = related.map { $0.scope.pod }
-        result.relationVersion = related.map { $0.snapshot.capturedAt }
+        if !filter.primaryOnly {
+            result.related = related.map { $0.scope.pod }
+            result.relationVersion = related.map { $0.snapshot.capturedAt }
+        }
         return result
     }
 
     func history(for configuration: AIProviderConfiguration, honoringPreference: Bool = true) -> [AIDiagnosisTurn] {
         guard !turns.isEmpty, let resolved = try? configuration.resolvedForConversation() else { return [] }
-        let eligible = plan(for: resolved, history: !honoringPreference || includeHistory, historical: locked).included
+        let filter = EvidenceFilter(question: question, excluded: excluded)
+        let eligible = plan(for: resolved, history: !honoringPreference || includeHistory, historical: locked, filter: filter).included
         return turns.filter { eligible.contains($0.id) }
     }
 
@@ -445,7 +472,9 @@ final class DesktopAIAssistant: ObservableObject {
     func preview(for requested: AIProviderConfiguration, historical: Bool? = nil, work: AIWorkRequest? = nil) -> AIRequestPreview? {
         let question = work?.text ?? self.question
         let questionTooLong = question.utf8.count > 2048
-        let includeHistory = work?.primaryOnly == true ? false : (work?.history ?? self.includeHistory)
+        let filter = EvidenceFilter(question: question, excluded: self.excluded)
+        let excluded = filter.excluded
+        let includeHistory = !filter.primaryOnly && (work?.history ?? self.includeHistory)
         guard let scope, isEnabled, !expired, failedTarget == nil else { return nil }
         let knowledge = work?.knowledge ?? (scope.mode != .general && reference == nil && !compare &&
             AITaskPlan.Intent.classify(question) == .knowledge)
@@ -506,11 +535,7 @@ final class DesktopAIAssistant: ObservableObject {
             return reviewed(draft)
         }
         let builder = AIRequestBuilder(scope: scope, snapshot: snapshot, policy: key.policy)
-        var memory = plan(for: configuration, history: includeHistory, historical: key.historical, work: work)
-        if work?.primaryOnly == true {
-            memory.related = []
-            memory.relationVersion = []
-        }
+        let memory = plan(for: configuration, history: includeHistory, historical: key.historical, filter: filter, work: work)
         let included = memory.included
         let comparison: [String]
         if includeHistory, let priorSnapshot, !excluded.contains(.status),
@@ -531,16 +556,16 @@ final class DesktopAIAssistant: ObservableObject {
                 comparison = changes
             } else { comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents) }
         } else { comparison = [] }
-        var items = work?.primaryOnly == true ? evidence.filter { $0.id != "R1" && $0.id != "S2" } : evidence
+        var items = snapshot.evidence.filter(filter.allows)
         guard scope.mode == .resource || related.isEmpty else { return nil }
-        if !excluded.contains(.status), work?.primaryOnly != true {
+        if !excluded.contains(.status), !filter.primaryOnly {
             for (index, link) in related.enumerated() {
                 guard let status = link.snapshot.evidence.first(where: { $0.kind == .status }) else { continue }
                 let relatedBuilder = AIRequestBuilder(scope: link.scope, snapshot: link.snapshot, policy: key.policy)
                 let alias = key.policy.strict ? "[RESOURCE_\(index + 2)]" : link.scope.pod.name
                 items.append(.init(id: "A\(index + 1)", kind: .status,
                     title: link.scope.resourceTitle + " · " + alias + " · " + link.snapshot.capturedAt.ISO8601Format(),
-                    text: relatedBuilder.mask(status.text), truncated: status.truncated))
+                    text: relatedBuilder.mask(status.text), truncated: status.truncated, source: .related))
             }
         }
         guard var preview = try? builder.build(configuration: configuration, question: questionTooLong ? "" : question,
@@ -591,10 +616,6 @@ final class DesktopAIAssistant: ObservableObject {
         guard isEnabled, let scope, let snapshot = snapshot ?? work?.standaloneSnapshot,
               !expired, failedTarget == nil, phase == .idle,
               work != nil || !state.hasTask, retrying != nil || work != nil || !questionTooLong, !historical || historicalMode || needsReview || retrying != nil || work?.historical == true else { return }
-        guard sessions.filter({ $0.phase == .sending }).count < 2 else {
-            issue = studioText("已有两个会话正在请求模型。请稍后再发，草稿已保留。")
-            return
-        }
         let changed = studioText("发送内容已变化，请重新预览。")
         previewRoute = nil
         guard let draft = retrying?.preview ?? preview(for: configuration, historical: historical, work: work) else { return }
@@ -620,6 +641,7 @@ final class DesktopAIAssistant: ObservableObject {
                   approved.plan.historical == historical, approved.plan.included == draft.plan.included,
                   approved.plan.related == draft.plan.related, approved.plan.relationVersion == draft.plan.relationVersion,
                   approved.input.capturedAt == snapshot.capturedAt,
+                  AIModelMessage.contract(for: approved.messages) == AIModelMessage.contract(for: draft.messages),
                   approved.messages.elementsEqual(draft.messages, by: { $0.role == $1.role && $0.content == $1.content }) else {
                 issue = changed
                 return
@@ -635,6 +657,7 @@ final class DesktopAIAssistant: ObservableObject {
     private func launch(_ state: AIConversationSession, scope: AIPodScope, snapshot: AIPodSnapshot,
                         configuration: AIProviderConfiguration, draft: AIRequestPreview,
                         retrying: AIConversationAttempt? = nil, suppliedClient: (any AIModelClient)? = nil, work: AIWorkRequest? = nil) {
+        state.investigation = nil
         if work != nil { state.releaseSubmission(restore: false) }
         let knowledge = draft.input.chatMode == AIChatMode.general.rawValue
         let historical = draft.plan.historical
@@ -707,7 +730,22 @@ final class DesktopAIAssistant: ObservableObject {
                                       reviewReason: cause)
                 state.finish()
             }
+            @MainActor func authorized() -> Bool {
+                guard let self else { return false }
+                return state.generation == generation && !state.expired && !Task.isCancelled &&
+                    AIPrivacyPolicy.load(scope.connection, from: self.defaults) == draft.policy &&
+                    self.customKeys == keys && state.excluded == selectedExclusions &&
+                    (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&
+                    (knowledge || scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
+                    links.allSatisfy { self.allows($0, for: scope) } &&
+                    (suppliedClient != nil || self.providerForScope == nil || self.provider(for: state) == configuration)
+            }
             @MainActor func checkedRow(_ target: DesktopResourceReference, related: Bool) async throws -> DesktopResourceRow {
+                guard let pool = self?.coordinator.tools else { throw CancellationError() }
+                let lease = try await pool.acquire()
+                defer { pool.release(lease) }
+                try Task.checkCancellation()
+                guard state.generation == generation, !state.expired else { throw CancellationError() }
                 state.timeline.beginRead(id: generation, kind: target.kind, related: related)
                 do {
                     let row = try await DesktopResourceReader.row(target, in: scope.connection)
@@ -723,6 +761,20 @@ final class DesktopAIAssistant: ObservableObject {
                 }
             }
             do {
+                guard let pool = self?.coordinator.models else { return }
+                let progress = state.progressText
+                if !pool.hasCapacity {
+                    state.progressText = studioText("已排队，当前有两个会话正在请求模型。")
+                }
+                let lease = try await pool.acquire()
+                defer { pool.release(lease) }
+                try Task.checkCancellation()
+                guard state.generation == generation, !state.expired else { return }
+                guard authorized() else {
+                    block(changed, cause: .authorizationChanged)
+                    return
+                }
+                state.progressText = progress
                 var changedResource = false
                 // A historical request may use older facts but still belongs to the same UID.
                 if scope.mode == .resource && !knowledge {
@@ -755,15 +807,6 @@ final class DesktopAIAssistant: ObservableObject {
                         block(studioText("关联证据已过期或变化。请刷新对应资源后重新选择。"), cause: .related)
                         return
                     }
-                }
-                @MainActor func authorized() -> Bool {
-                    state.generation == generation && !state.expired && !Task.isCancelled &&
-                        AIPrivacyPolicy.load(scope.connection, from: self.defaults) == draft.policy &&
-                        self.customKeys == keys && state.excluded == selectedExclusions &&
-                        (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&
-                        (knowledge || scope.mode != .cluster || state.clusterSummary.map { self.validSummary?($0) == true } == true) &&
-                        links.allSatisfy { self.allows($0, for: scope) } &&
-                        (suppliedClient != nil || self.providerForScope == nil || self.provider(for: state) == configuration)
                 }
                 guard authorized(), try configuration.resolvedForConversation() == draft.configuration else {
                     block(changed, cause: .authorizationChanged)
@@ -799,37 +842,8 @@ final class DesktopAIAssistant: ObservableObject {
                     let redacted = builder.mask(text)
                     return historical ? Self.historicalText(redacted) : redacted
                 }
-                var stored = input
-                stored.priorTurns = nil
-                let included = draft.plan.included
-                var sources = included
-                for turn in state.turns where included.contains(turn.id) { sources.formUnion(turn.sources) }
-                state.number += 1
-                let turn = AIDiagnosisTurn(id: attempt.turnID, createdAt: submittedAt, number: state.number,
-                    questionOrdinal: attempt.ordinal, revision: state.revision,
-                    allowedForMemory: draft.plan.remember, sources: sources, relatedEvidence: !links.isEmpty,
-                    configuration: draft.configuration, input: stored, diagnosis: diagnosis, log: sourceLog,
-                    historical: historical, privacy: draft.policy, customKeys: keys,
-                    failure: knowledge ? nil : snapshot.failure, revisionCapturedAt: knowledge ? nil : revisionDate, excluded: selectedExclusions)
-                state.related.removeAll()
-                if turn.allowedForMemory && !turn.relatedEvidence { state.receipts[turn.id] = draft }
-                state.turns.append(turn)
-                if state.turns.count > 100 {
-                    // Always display the newly accepted answer, even when all older answers are pinned.
-                    let index = state.turns.dropLast().firstIndex { !state.pinnedTurns.contains($0.id) } ?? 0
-                    let evicted = state.turns.remove(at: index)
-                    state.collapsedTurns.remove(evicted.id)
-                    state.expandedTurns.remove(evicted.id)
-                    state.pinnedTurns.remove(evicted.id)
-                    state.receipts[evicted.id] = nil
-                    self.pruneAncestry()
-                }
-                state.timeline.finish(id: generation, outcome: .success, answer: turn.number)
-                state.touched = Date()
-                state.finish()
-                self.persist(state)
-                state.unread = !self.isReading(state)
-                self.didDiagnose?(turn, state, investigation)
+                self.commitAnswer(state, attempt: attempt, snapshot: snapshot, submittedAt: submittedAt,
+                                  sourceLog: sourceLog, diagnosis: diagnosis, investigation: investigation, revisionDate: revisionDate)
             } catch {
                 guard state.generation == generation, !Task.isCancelled else { return }
                 let cause = error as? AIModelError
@@ -848,6 +862,48 @@ final class DesktopAIAssistant: ObservableObject {
                 state.finish()
             }
         }
+    }
+
+    /// The sole commit point for single diagnoses and the final answer of an investigation.
+    /// A late attempt may neither append a duplicate turn nor finish a newer task.
+    func commitAnswer(_ state: AIConversationSession, attempt: AIConversationAttempt, snapshot: AIPodSnapshot,
+                      submittedAt: Date, sourceLog: AILogEvidence?, diagnosis: AIDiagnosis,
+                      investigation: CrashLoopCase?, revisionDate: Date?) {
+        guard state.generation == attempt.id, !state.expired, !Task.isCancelled,
+              !state.turns.contains(where: { $0.id == attempt.turnID }) else { return }
+        let draft = attempt.preview
+        var stored = draft.input
+        let knowledge = stored.chatMode == AIChatMode.general.rawValue
+        stored.priorTurns = nil
+        let included = draft.plan.included
+        var sources = included
+        for turn in state.turns where included.contains(turn.id) { sources.formUnion(turn.sources) }
+        state.number += 1
+        let turn = AIDiagnosisTurn(id: attempt.turnID, createdAt: submittedAt, number: state.number,
+            questionOrdinal: attempt.ordinal, revision: state.revision,
+            allowedForMemory: draft.plan.remember, sources: sources, relatedEvidence: !draft.plan.related.isEmpty,
+            configuration: draft.configuration, input: stored, diagnosis: diagnosis, log: sourceLog,
+            historical: attempt.historical, privacy: draft.policy, customKeys: attempt.keys,
+            failure: knowledge ? nil : snapshot.failure, revisionCapturedAt: knowledge ? nil : revisionDate, excluded: attempt.excluded)
+        state.related.removeAll()
+        if turn.allowedForMemory && !turn.relatedEvidence { state.receipts[turn.id] = draft }
+        state.turns.append(turn)
+        if state.turns.count > 100 {
+            // Always display the newly accepted answer, even when all older answers are pinned.
+            let index = state.turns.dropLast().firstIndex { !state.pinnedTurns.contains($0.id) } ?? 0
+            let evicted = state.turns.remove(at: index)
+            state.collapsedTurns.remove(evicted.id)
+            state.expandedTurns.remove(evicted.id)
+            state.pinnedTurns.remove(evicted.id)
+            state.receipts[evicted.id] = nil
+            pruneAncestry()
+        }
+        state.timeline.finish(id: attempt.id, outcome: .success, answer: turn.number)
+        state.touched = Date()
+        state.finish()
+        persist(state)
+        state.unread = !isReading(state)
+        didDiagnose?(turn, state, investigation)
     }
 
     func crossCheck(_ turn: AIDiagnosisTurn, now: Date = Date()) -> CrashLoopCrossCheck? {
@@ -1126,7 +1182,7 @@ final class DesktopAIAssistant: ObservableObject {
         state.installChatSnapshot(summary)
         guard let configuration = providerForScope?(scope), configuration.isReady,
               AIAutoInspection.allowsOffline(configuration, defaults: defaults),
-              sessions.count(where: { $0.phase == .sending }) < 2, let capture = state.snapshot else { return true }
+              coordinator.models.hasCapacity, let capture = state.snapshot else { return true }
         let builder = AIRequestBuilder(scope: scope, snapshot: capture, policy: .load(scope.connection, from: defaults))
         var plan = AIMemoryPlan()
         plan.sessionID = state.id

@@ -85,8 +85,8 @@ struct AIConversationTimeline: Sendable {
         let historical: Bool
         let version: Int
         let capturedAt: Date
-        let bytes: Int
-        let evidence: Int
+        fileprivate(set) var bytes: Int
+        fileprivate(set) var evidence: Int
         let checksEvidence: Bool
         fileprivate(set) var full: [Int]
         fileprivate(set) var summarized: [Int]
@@ -98,6 +98,7 @@ struct AIConversationTimeline: Sendable {
         fileprivate(set) var outcome: Outcome?
         fileprivate(set) var issue: Issue?
         fileprivate(set) var reviewReason: ReviewReason?
+        fileprivate(set) var investigation: AIInvestigationTrace?
         fileprivate(set) var discarded = false
 
         var duration: TimeInterval { elapsed(at: .now) }
@@ -206,6 +207,18 @@ struct AIConversationTimeline: Sendable {
         prune()
     }
 
+    mutating func record(_ trace: AIInvestigationTrace) {
+        guard let i = attempts.lastIndex(where: { $0.id == trace.id }), attempts[i].investigation == nil else { return }
+        attempts[i].investigation = trace
+        prune()
+    }
+
+    mutating func account(id: UUID, bytes: Int, evidence: Int) {
+        guard let i = attempts.lastIndex(where: { $0.id == id }), attempts[i].outcome == nil else { return }
+        attempts[i].bytes += bytes
+        attempts[i].evidence = evidence
+    }
+
     mutating func beginRead(id: UUID, kind: DesktopResourceKind, related: Bool, at now: Instant = .now) {
         guard let i = attempts.lastIndex(where: { $0.id == id }), attempts[i].outcome == nil,
               attempts[i].reads.last?.result != nil || attempts[i].reads.isEmpty,
@@ -282,7 +295,7 @@ struct AIConversationTimeline: Sendable {
     }
 
     private mutating func prune() {
-        func weight(_ a: Attempt) -> Int { a.steps.count + a.reads.count + (a.outcome == nil ? 0 : 1) + (a.discarded ? 1 : 0) }
+        func weight(_ a: Attempt) -> Int { a.steps.count + a.reads.count + (a.investigation?.steps.count ?? 0) + (a.outcome == nil ? 0 : 1) + (a.discarded ? 1 : 0) }
         var count = attempts.reduce(snapshots.count) { $0 + weight($1) }
         guard count > Self.limit else { return }
         while count > Self.limit {
@@ -309,6 +322,7 @@ struct AIConversationTimeline: Sendable {
             let full, summarized, excluded, evidence, bytes: Int
             let elapsedMs: Int
             let firstContentMs: Int?
+            let modelCalls, optionalReads: Int?
             let phasesMs: [String: Int]
             let discarded: Bool
         }
@@ -332,6 +346,7 @@ struct AIConversationTimeline: Sendable {
                        issue: a.issue?.rawValue, full: a.full.count, summarized: a.summarized.count,
                        excluded: a.excluded.count, evidence: a.evidence, bytes: a.bytes,
                        elapsedMs: ms(a.elapsed(at: now)), firstContentMs: a.firstContent.map(ms),
+                       modelCalls: a.investigation?.calls, optionalReads: a.investigation?.reads,
                        phasesMs: phases, discarded: a.discarded)
         }
         let encoder = JSONEncoder()

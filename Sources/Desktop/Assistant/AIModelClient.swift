@@ -258,6 +258,14 @@ enum AIModelCredentials {
 struct AIModelMessage: Codable, Sendable {
     let role: String
     let content: String
+    // Local transport metadata. Only the trusted initial system message selects a contract.
+    var outputContract: AIOutputContract = .diagnosisV1
+    private enum CodingKeys: String, CodingKey { case role, content }
+
+    static func contract(for messages: [Self]) -> AIOutputContract {
+        guard let first = messages.first, first.role == "system" else { return .diagnosisV1 }
+        return first.outputContract
+    }
 }
 
 /// Report observable transport milestones only. Never expose unverified text, reasoning or token fragments.
@@ -329,9 +337,10 @@ struct AIChatCompletionsClient: AIModelClient {
            let preset = AIAPIPreset.matching(configuration.endpoint.absoluteString), model == preset.model {
             switch preset {
             case .openAI, .gemini:
-                let schema = try JSONSerialization.jsonObject(with: AIDiagnosis.diagnosisSchema)
+                let contract = AIModelMessage.contract(for: messages)
+                let schema = try JSONSerialization.jsonObject(with: contract.schema())
                 body["response_format"] = ["type": "json_schema",
-                                           "json_schema": ["name": "diagnosis", "strict": true, "schema": schema]]
+                                           "json_schema": ["name": contract.name, "strict": true, "schema": schema]]
             case .deepSeek, .zai, .bigModel, .siliconFlow:
                 body["response_format"] = ["type": "json_object"]
             case .openRouter: break

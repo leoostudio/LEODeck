@@ -210,6 +210,8 @@ final class AIConversationSession: Identifiable {
     var snapshot: AIPodSnapshot? { willSet { notify?() } }
     var messageMode = AIMessageMode.supplement { willSet { notify?() } }
     var queue = [AIQueuedMessage]() { willSet { notify?() } }
+    var investigation: AIInvestigation? { willSet { notify?() } }
+    var decisionWaiter: CheckedContinuation<Bool, Error>?
     var submission: AIWorkRequest? { willSet { notify?() } }
     var taskPlan: AITaskPlan? { willSet { notify?() } }
     var approval: AIRequestPreview? { willSet { notify?() } }
@@ -395,6 +397,7 @@ final class AIConversationSession: Identifiable {
     }
 
     func finish() {
+        if let investigation, !investigation.active { timeline.record(investigation.trace) }
         automaticAnalysis = false
         if let preflightDraft, question.isEmpty {
             question = preflightDraft
@@ -413,6 +416,19 @@ final class AIConversationSession: Identifiable {
         automaticAnalysis = false
         generation = UUID()
         task?.cancel()
+        if investigation?.active == true {
+            investigation?.clearApproval()
+            investigation?.phase = .cancelled
+            investigation?.stage = studioText("调查已停止")
+            if let id = investigation?.id { timeline.finish(id: id, outcome: .stopped) }
+            if allowRetry {
+                issue = (investigation?.calls ?? 0) > 0
+                    ? studioText("已停止本地等待。服务仍可能消耗额度。")
+                    : studioText("已停止，尚未调用模型。")
+            }
+        }
+        decisionWaiter?.resume(throwing: CancellationError())
+        decisionWaiter = nil
         if var current = pending {
             timeline.finish(id: current.id, outcome: .stopped)
             current.stopped = true

@@ -429,6 +429,8 @@ struct AIAgentCLIClient: AIModelClient {
         }
         let input = AIRequestBuilder.cliData(messages)
         guard input.count <= AIModelLimits.request else { throw AIModelError.requestTooLarge }
+        let contract = AIModelMessage.contract(for: messages)
+        let schema = try contract.schema()
         let tool = configuration.tool
         var arguments = switch tool {
         case .codex:
@@ -436,7 +438,7 @@ struct AIAgentCLIClient: AIModelClient {
              "-c", "features.shell_tool=false", "-c", "features.unified_exec=false", "-c", "features.apps=false",
              "-c", "features.plugins=false", "-c", "analytics.enabled=false", "-c", #"web_search="disabled""#, "--json", "-"]
         case .claude:
-            ["--print", "--output-format", "json", "--json-schema", String(decoding: AIDiagnosis.diagnosisSchema, as: UTF8.self),
+            ["--print", "--output-format", "json", "--json-schema", String(decoding: schema, as: UTF8.self),
              "--tools", "", "--setting-sources", "", "--strict-mcp-config",
              "--disable-slash-commands", "--no-session-persistence", "--settings", #"{"disableAllHooks":true,"autoMemoryEnabled":false}"#]
         default: throw AIModelError.agentCLIUnsupported
@@ -451,7 +453,7 @@ struct AIAgentCLIClient: AIModelClient {
                     arguments.insert(contentsOf: ["-c", "model_reasoning_effort=\"\(options.effort)\""], at: arguments.count - 1)
                 }
                 let file = invocation.directory.appendingPathComponent("diagnosis.schema.json")
-                do { try AIDiagnosis.diagnosisSchema.write(to: file, options: .withoutOverwriting) }
+                do { try schema.write(to: file, options: .withoutOverwriting) }
                 catch { throw AIModelError.cliIsolationUnavailable }
                 arguments.insert(contentsOf: ["--output-schema", file.path], at: arguments.count - 1)
             }
@@ -469,6 +471,9 @@ struct AIAgentCLIClient: AIModelClient {
                 // A successful login status only proves that the CLI found credentials.
                 throw AIModelError.codex(.rejected)
             }
+            // The runtime validates a decision against its frozen action list and evidence.
+            // Native CLI tool use is rejected by decode() above for both contracts.
+            if case .decisionV1 = contract { return text }
             guard let diagnosis = try? JSONDecoder().decode(AIDiagnosis.self, from: Data(text.utf8)),
                   diagnosis.observations != nil, diagnosis.hypotheses != nil, diagnosis.recoveryChecks != nil,
                   let checks = diagnosis.checks, checks.count <= 2,

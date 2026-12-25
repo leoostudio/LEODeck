@@ -41,9 +41,8 @@ struct AIWorkRequest {
     var refreshes = 0
     // A preflight refresh is another attempt at the same question.
     var retryIdentity: (turnID: UUID, ordinal: Int)?
-    var waitingForSlot = false
-    var approvedForSlot: AIRequestPreview?
-    var primaryOnly: Bool {
+    var primaryOnly: Bool { Self.primaryOnly(text) }
+    static func primaryOnly(_ text: String) -> Bool {
         text.range(of: #"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|(?:别|不要|无需|不用|不).{0,6}关联|\b(?:status only|only (?:read|check) status|(?:no|without|skip) related)\b"#,
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
@@ -52,7 +51,7 @@ struct AIWorkRequest {
 
 extension AIConversationSession {
     var taskPresentation: [UUID?] {
-        [submission?.id, taskPlan?.id, approval?.id, queue.last?.id, localAnswers.last?.id]
+        [submission?.id, taskPlan?.id, approval?.id, queue.last?.id, localAnswers.last?.id, investigation?.id, investigation?.approvalID]
     }
 
     func releaseSubmission(restore: Bool) {
@@ -88,6 +87,16 @@ extension DesktopAIAssistant {
         }
         state.messageMode = .supplement
         state.issue = nil
+        if mode == .supplement, state.investigation?.active == true,
+           !revoked.isEmpty || AIWorkRequest.primaryOnly(text) || AITaskPlan.existingOnly(text) {
+            state.cancel()
+            state.issue = studioText("读取范围已更改，调查已停止。")
+            return
+        }
+        if mode == .supplement, let run = state.investigation, run.active, run.calls == 0 {
+            supplementInvestigation(text)
+            return
+        }
         if mode == .supplement, let pending = state.pending,
            pending.stage == .checking || pending.stage == .preparing {
             let textWithContext = pending.preview.input.question + "\n" + text
@@ -123,8 +132,6 @@ extension DesktopAIAssistant {
             // diagnosis may require different sources than an initial status check.
             work.planned = false
             work.review = true
-            work.waitingForSlot = false
-            work.approvedForSlot = nil
             state.question = ""
             state.approval = nil
             state.taskPlan = nil
@@ -155,6 +162,7 @@ extension DesktopAIAssistant {
                                  client: (any AIModelClient)?, review: Bool, consumeDraft: Bool,
                                  materialPlan: AITaskPlan? = nil, queued: AIQueuedMessage? = nil) {
         let state = current
+        state.investigation = nil
         state.excluded.formUnion(AITaskPlan.exclusions(in: text))
         let item = state.itemID
         let restored = state.restoredQuestion
@@ -273,7 +281,7 @@ extension DesktopAIAssistant {
                 return
             }
             if state.supplementCount > 0, let prior = state.priorSnapshot, let snapshot = state.snapshot,
-               prior.evidence == snapshot.evidence && prior.eventTimes == snapshot.eventTimes {
+               !AIEvidenceStore.changed(from: prior, to: snapshot) {
                 state.releaseSubmission(restore: true)
                 state.declinedMaterials = true
                 state.issue = studioText("未获得新证据，已保留原判断，没有再次调用模型。")
@@ -287,7 +295,6 @@ extension DesktopAIAssistant {
     }
 
     func cancelApproval() {
-        if current.submission?.waitingForSlot == true { current.issue = nil }
         current.releaseSubmission(restore: true)
     }
 
@@ -362,7 +369,6 @@ extension DesktopAIAssistant {
             state.issue = draft.issue
             return
         }
-        let approved = approved ?? work.approvedForSlot
         let changed = approved.map { previous in
             previous.configuration != draft.configuration || previous.policy != draft.policy ||
             previous.plan.remember != draft.plan.remember || previous.plan.included != draft.plan.included ||
@@ -372,12 +378,6 @@ extension DesktopAIAssistant {
         if !draft.canSend || changed || (approved == nil && (draft.requiresConfirmation || work.review ||
             state.refreshSummary?.isEmpty == false || (configuration.mode != .cli && draft.input.logCapturedAt != nil))) {
             state.approval = draft
-            return
-        }
-        if sessions.filter({ $0.phase == .sending }).count >= 2 {
-            state.submission?.waitingForSlot = true
-            state.submission?.approvedForSlot = approved
-            state.issue = studioText("已排队，当前有两个会话正在请求模型。")
             return
         }
         state.issue = nil

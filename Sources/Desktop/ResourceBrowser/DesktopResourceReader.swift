@@ -1,6 +1,26 @@
 import Foundation
+import Synchronization
 
 enum DesktopResourceReader {
+    /// Optional per-operation ceiling, inherited by child reads (including async let).
+    /// Reserve at the command boundary so a composite reader cannot silently add requests.
+    final class ReadBudget: Sendable {
+        let maximum: Int
+        static let maximumListSize = 2_048
+        static let maximumBytes = 8 * 1024 * 1024
+        private let started = Mutex(0)
+        init(maximum: Int) { self.maximum = maximum }
+        var count: Int { started.withLock { $0 } }
+
+        func charge() throws {
+            try started.withLock { count in
+                guard count < maximum else { throw DesktopReadError(studioText("读取失败")) }
+                count += 1
+            }
+        }
+    }
+    @TaskLocal static var readBudget: ReadBudget?
+
     // Emit only identity, type, metadata and a count. Never emit Secret keys or values in the list.
     private static let secretTemplate = #"""
     {{range .items}}{{.metadata.uid}}{{"\t"}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{.metadata.resourceVersion}}{{"\t#keys="}}{{if .data}}{{len .data}}{{else}}0{{end}}{{range $key, $value := .metadata.labels}}{{"\t"}}{{$key}}={{$value}}{{end}}{{"\n"}}{{end}}
@@ -209,9 +229,17 @@ enum DesktopResourceReader {
     static func read(_ command: Command, timeout: TimeInterval = 16, outputLimit: Int = 4 * 1024 * 1024)
         async throws -> Data {
         try Task.checkCancellation()
-        let result = try await CommandRunner.runInMemory(command, timeout: timeout, outputLimit: outputLimit)
+        try readBudget?.charge()
+        let limit = readBudget == nil ? outputLimit : min(outputLimit, ReadBudget.maximumBytes)
+        let result = try await CommandRunner.runInMemory(command, timeout: timeout, outputLimit: limit)
         try Task.checkCancellation()
         guard result.succeeded, !result.truncated else { throw DesktopReadError(result: result) }
+        // Reject over-limit lists as a whole. A prefix would give misleading counts.
+        if readBudget != nil, command.arguments.contains("get"), command.arguments.contains("json"),
+           let list = try JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
+           let items = list["items"] as? [Any], items.count > ReadBudget.maximumListSize {
+            throw DesktopReadError(studioText("集群响应过大"))
+        }
         return result.stdout
     }
 }

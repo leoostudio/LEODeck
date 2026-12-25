@@ -1,5 +1,59 @@
 import SwiftUI
 
+/// Keep the disclosure local to this answer. A new reply never inherits the
+/// preceding turn's open panel, even when a session is restored.
+private struct AIAnswerDetails<Evidence: View, Suggestions: View>: View {
+    let turnID: UUID
+    @Binding var revealedDetail: UUID?
+    let hasEvidence: Bool
+    let stepCount: Int
+    let hasAction: Bool
+    @ViewBuilder let evidence: () -> Evidence
+    @ViewBuilder let suggestions: () -> Suggestions
+    private enum Section { case evidence, suggestions }
+    @State private var section: Section?
+
+    private func toggle(_ target: Section, title: String) -> some View {
+        let expanded = section == target
+        return Button {
+            section = expanded ? nil : target
+            if !expanded { revealedDetail = turnID }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2).frame(width: 10)
+                Text(verbatim: title)
+            }
+            .frame(minHeight: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(expanded ? Color.primary : .secondary)
+        .accessibilityValue(expanded ? studioText("展开") : studioText("收起"))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 16) {
+                if hasEvidence { toggle(.evidence, title: studioText("依据与核验")) }
+                if stepCount > 0 || hasAction {
+                    toggle(.suggestions, title: studioText("下一步") + (stepCount > 0 ? " · \(stepCount)" : ""))
+                        .accessibilityIdentifier("aiNextStep")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background(DesktopGUIRegression.probe(.aiNextStep, message: section == .suggestions ? "open" : "closed"))
+                        #endif
+                }
+            }
+            .font(DesktopAIAssistantPane.Typography.detail)
+            .id("aiDetails-\(turnID)")
+            if section == .evidence && hasEvidence {
+                evidence()
+            } else if section == .suggestions && (stepCount > 0 || hasAction) {
+                suggestions()
+            }
+        }
+    }
+}
+
 extension DesktopAIAssistantPane {
     private var isDiagnosticConversation: Bool {
         assistant.page == .conversation && assistant.current.mode != .general
@@ -83,9 +137,12 @@ extension DesktopAIAssistantPane {
                     }.font(Typography.detail).buttonStyle(.borderless)
                 }
             }
-            if assistant.phase == .sending {
+            if let run = assistant.current.investigation, run.active {
+                questionBubble(run.question)
+                investigationCard(run)
+            } else if assistant.phase == .sending {
                 questionBubble(assistant.pending?.preview.input.question ?? assistant.questionPreview)
-                progress
+                if !dockProgress { progress }
             } else if acceptingQuestion, assistant.snapshot != nil, !assistant.expired &&
                         (assistant.failures.isEmpty || assistant.current.conversationEntries.last?.id == latest?.id),
                       assistant.current.restoredEntries.isEmpty || !assistant.turns.isEmpty {
@@ -102,9 +159,12 @@ extension DesktopAIAssistantPane {
                     suggestions
                 }
             }
+            if let run = assistant.current.investigation, !run.active {
+                investigationTrace(run)
+            }
             if let plan = assistant.current.taskPlan { taskAccess(plan) }
             pendingSubmissions
-            if assistant.phase == .collecting { progress }
+            if assistant.phase == .collecting && !dockProgress { progress }
             Color.clear.frame(height: 1).accessibilityHidden(true).id("aiConversationEnd")
         }
         .scrollTargetLayout()
@@ -306,8 +366,8 @@ extension DesktopAIAssistantPane {
         Text(verbatim: question)
             .font(conversationFont).lineSpacing(Typography.lineSpacing)
             .textSelection(.enabled)
-            .padding(8)
-            .background(palette.reference.opacity(0.11), in: .rect(cornerRadius: 8))
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(palette.reference.opacity(0.085), in: .rect(cornerRadius: 12))
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
@@ -339,52 +399,32 @@ extension DesktopAIAssistantPane {
 
     func answer(_ turn: AIDiagnosisTurn, check: CrashLoopCrossCheck?) -> some View {
         let diagnosis = turn.diagnosis
-        let sideBySide = splitReply && !diagnosis.nextSteps.isEmpty
-        let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
-                                : AnyLayout(VStackLayout(alignment: .leading, spacing: 9))
-        return VStack(alignment: .leading, spacing: 7) {
-            layout {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        findingLabel(turn.configuration)
-                        Text(verbatim: "#\(turn.number)").font(Typography.chatDetail).foregroundStyle(.secondary)
-                            .help("V\(turn.revision)")
-                        Spacer(minLength: 0)
-                        Text(evidenceTime(turn.input.capturedAt)).font(Typography.detail.monospacedDigit()).foregroundStyle(.secondary)
-                            .help(turn.input.capturedAt.formatted())
-                        copyFeedback(turn)
-                        turnMenu(turn)
-                    }
-                    if check == nil && assistant.current.mode != .general &&
-                       (turn.historical || turn.input.capturedAt != assistant.snapshot?.capturedAt || assistant.isStale) {
-                        Label(studioText("结论来自较早的证据"), systemImage: "clock")
-                            .font(Typography.detail).foregroundStyle(palette.muted)
-                    }
-                    Text(verbatim: diagnosis.summary)
-                        .font(conversationFont.weight(assistant.current.mode == .general ? .regular : .medium))
-                        .lineSpacing(Typography.lineSpacing)
-                        .accessibilityIdentifier("aiDiagnosisSummary")
-                    if let item = check?.items.first(where: { $0.kind == .summary }) { verdict(item) }
-                    if !diagnosis.evidenceIDs.isEmpty {
-                        references(turn, ids: Array(diagnosis.evidenceIDs.prefix(3)))
-                    }
-                    if let missing = diagnosis.missingInformation, !missing.isEmpty {
-                        Label(missing, systemImage: "info.circle").font(.callout).foregroundStyle(palette.warning)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if !diagnosis.nextSteps.isEmpty {
-                    Divider().accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 5) {
-                        diagnosisHeading("下一步", symbol: "arrow.turn.down.right", compact: isDiagnosticConversation)
-                        Text(verbatim: diagnosis.nextSteps[0])
-                            .font(conversationFont).lineSpacing(Typography.lineSpacing)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    #if DESKTOP_GUI_REGRESSION
-                    .background(DesktopGUIRegression.probe(.aiNextStep))
-                    #endif
-                }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                findingLabel(turn.configuration)
+                Text(verbatim: "#\(turn.number)").font(Typography.chatDetail).foregroundStyle(.secondary)
+                    .help("V\(turn.revision)")
+                Spacer(minLength: 0)
+                Text(evidenceTime(turn.input.capturedAt)).font(Typography.detail.monospacedDigit()).foregroundStyle(.secondary)
+                    .help(turn.input.capturedAt.formatted())
+                copyFeedback(turn)
+                turnMenu(turn)
+            }
+            if check == nil && assistant.current.mode != .general &&
+               (turn.historical || turn.input.capturedAt != assistant.snapshot?.capturedAt || assistant.isStale) {
+                Label(studioText("结论来自较早的证据"), systemImage: "clock")
+                    .font(Typography.detail).foregroundStyle(palette.muted)
+            }
+            Text(verbatim: diagnosis.summary)
+                .font(conversationFont.weight(assistant.current.mode == .general ? .regular : .medium))
+                .lineSpacing(Typography.lineSpacing)
+                .accessibilityIdentifier("aiDiagnosisSummary")
+            if let item = check?.items.first(where: { $0.kind == .summary }) { verdict(item) }
+            if !diagnosis.evidenceIDs.isEmpty {
+                references(turn, ids: Array(diagnosis.evidenceIDs.prefix(3)))
+            }
+            if let missing = diagnosis.missingInformation, !missing.isEmpty {
+                Label(missing, systemImage: "info.circle").font(.callout).foregroundStyle(palette.warning)
             }
             answerActions(turn, check: check)
         }
@@ -406,40 +446,54 @@ extension DesktopAIAssistantPane {
             // A conflicting finding must never be hidden behind a successful summary.
             supportingFindings(turn, check: check)
         }
-        if current, !disputed, let snapshot = assistant.snapshot, !hasNewerStatus(snapshot) {
-            if followUpPlan(turn) != nil {
-                materialFollowUp(turn)
-            } else if let scope = assistant.scope, !assistant.isStale,
-                      canCheck(scope, snapshot: snapshot, turn: turn) {
-                primaryCheck(turn, scope: scope, snapshot: snapshot)
-            }
-        }
+        let snapshot = assistant.snapshot
+        let actionable = current && !disputed && snapshot.map { !hasNewerStatus($0) } == true
+        let supplement = actionable && followUpPlan(turn) != nil
+        let checkable = actionable && !supplement && !assistant.isStale && snapshot.map { snapshot in
+            guard let scope = assistant.scope, canCheck(scope, snapshot: snapshot, turn: turn) else { return false }
+            return !suggestedChecks(snapshot, turn: turn).isEmpty ||
+                (snapshot.supportsInvestigation && workspace.hasResourceBrowser && !workspace.showingCrashLoop)
+        } == true
         let findings = !showFindings && (diagnosis.observations?.isEmpty == false || diagnosis.hypotheses?.isEmpty == false)
-        if findings || diagnosis.nextSteps.count > 1 || diagnosis.evidenceIDs.count > 3
-            || diagnosis.recoveryChecks?.isEmpty == false || (allowed && isPod && !diagnosis.nextSteps.isEmpty) {
-            DisclosureGroup(studioText("依据与核验")) {
-                VStack(alignment: .leading, spacing: 7) {
-                    if diagnosis.evidenceIDs.count > 3 {
-                        references(turn, ids: Array(diagnosis.evidenceIDs.dropFirst(3)))
-                    }
-                    if findings { supportingFindings(turn, check: check) }
-                    if !diagnosis.nextSteps.isEmpty && allowed && isPod {
-                        AIVerificationRow(assistant: assistant, turn: turn, kind: .nextStep, index: 0, open: verificationAction(turn))
-                    }
-                    if diagnosis.nextSteps.count > 1 {
-                        steps("其余步骤", symbol: "arrow.turn.down.right", values: Array(diagnosis.nextSteps.dropFirst()),
-                              turn: turn, startingAt: 1)
-                    }
-                    if let recovery = diagnosis.recoveryChecks, !recovery.isEmpty {
-                        steps("怎么确认恢复", symbol: "checkmark.circle", values: recovery, turn: turn, recovery: true)
-                    }
-                    if current && isPod && turn.allowedForMemory && assistant.page == .conversation {
-                        AICaseChecklist(assistant: assistant) { assistant.current.anchor = $0 }
-                    }
+        let hasEvidence = findings || diagnosis.evidenceIDs.count > 3 || diagnosis.recoveryChecks?.isEmpty == false
+            || (allowed && isPod && !diagnosis.nextSteps.isEmpty)
+        AIAnswerDetails(turnID: turn.id, revealedDetail: $revealedDetail, hasEvidence: hasEvidence,
+                        stepCount: diagnosis.nextSteps.count, hasAction: supplement || checkable) {
+            VStack(alignment: .leading, spacing: 7) {
+                if diagnosis.evidenceIDs.count > 3 {
+                    references(turn, ids: Array(diagnosis.evidenceIDs.dropFirst(3)))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
-            }.font(Typography.detail)
+                if findings { supportingFindings(turn, check: check) }
+                if allowed && isPod && !diagnosis.nextSteps.isEmpty {
+                    AIVerificationRow(assistant: assistant, turn: turn, kind: .nextStep, index: 0, open: verificationAction(turn))
+                }
+                if let recovery = diagnosis.recoveryChecks, !recovery.isEmpty {
+                    steps("怎么确认恢复", symbol: "checkmark.circle", values: recovery, turn: turn, recovery: true)
+                }
+                if current && isPod && turn.allowedForMemory && assistant.page == .conversation {
+                    AICaseChecklist(assistant: assistant) { assistant.current.anchor = $0 }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } suggestions: {
+            VStack(alignment: .leading, spacing: 7) {
+                if let first = diagnosis.nextSteps.first {
+                    Text(verbatim: (diagnosis.nextSteps.count > 1 ? "1. " : "") + first)
+                        .font(conversationFont).lineSpacing(Typography.lineSpacing)
+                }
+                if supplement {
+                    materialFollowUp(turn)
+                } else if checkable, let scope = assistant.scope, let snapshot {
+                    primaryCheck(turn, scope: scope, snapshot: snapshot)
+                }
+                if diagnosis.nextSteps.count > 1 {
+                    steps("其余步骤", symbol: "arrow.turn.down.right", values: Array(diagnosis.nextSteps.dropFirst()),
+                          turn: turn, heading: false, startingAt: 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) { Rectangle().fill(palette.border).frame(width: 2) }
         }
     }
 

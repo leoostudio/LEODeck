@@ -50,35 +50,21 @@ extension DesktopWorkspace {
 
     var isWorkspaceInspectorVisible: Bool { isCatalogInspectorVisible || isInspectorVisible }
 
-    var isAssistantOpen: Bool { panes.showingAssistant && shows(.aiAssistant) && !showingCommandHistory }
-
-    // The console only needs a second column when there is a log session to show.
-    var showsAssistantTab: Bool {
-        isAssistantOpen && !showsAssistantSidebar && (panes.tabbedAssistant || logs.isEmpty)
-    }
-
-    var isAssistantVisible: Bool { isAssistantOpen && (!showsAssistantTab || panes.assistantTabSelected) }
-
-    // Never displace the resource inspector or a working log console.
-    var showsAssistantSidebar: Bool {
-        guard isAssistantOpen, !panes.compactSessionLayout, !panes.sessionsVisible,
-              !panes.sessionPaneExpanded, !panes.assistantFocused, !isWorkspaceInspectorVisible else { return false }
-        if isShowingPulse { return pulseScope != nil }
-        return hasResourceBrowser && !batchMode && !isShowingBatchArchive && logs.isEmpty
-    }
-
+    var isAssistantVisible: Bool { panes.assistantPresentation != .hidden && shows(.aiAssistant) && !closed }
+    var showsAIWorkbench: Bool { isAssistantVisible && panes.assistantPresentation == .workbench }
+    var showsAssistantSidebar: Bool { isAssistantVisible && !showsAIWorkbench && !panes.compactAssistantLayout }
+    var assistantCoversWorkspace: Bool { isAssistantVisible && !showsAssistantSidebar }
     var showsPulseAssistant: Bool { isShowingPulse && showsAssistantSidebar }
 
-    var isConsoleVisible: Bool { !showingCommandHistory && (panes.sessionsVisible || (isAssistantOpen && !showsAssistantSidebar)) }
-
-    var isSessionContentVisible: Bool { isConsoleVisible && !(showsAssistantTab && panes.assistantTabSelected) }
-
-    // The previous tab stays mounted behind AI to preserve its state, but must not handle input.
+    // The console remains mounted behind the AI page. Hidden terminals must
+    // never take keyboard input, including during a compact window resize.
+    var isConsoleVisible: Bool { !showingCommandHistory && panes.sessionsVisible && !assistantCoversWorkspace }
+    var isSessionContentVisible: Bool { isConsoleVisible }
     var visibleSessionTab: DesktopSessionTab? { isSessionContentVisible ? sessionTab : nil }
 
-    func updateSessionLayout(width: CGFloat) {
-        let compact = width < (panes.compactSessionLayout ? 900 : 860)
-        if panes.compactSessionLayout != compact { panes.compactSessionLayout = compact }
+    func updateAssistantLayout(width: CGFloat) {
+        let compact = width < (panes.compactAssistantLayout ? 900 : 860)
+        if panes.compactAssistantLayout != compact { panes.compactAssistantLayout = compact }
     }
 
     var usesResourceList: Bool {
@@ -103,6 +89,7 @@ extension DesktopWorkspace {
     }
 
     func showResourceInspector() {
+        revealAIOrigin()
         panes.sessionPaneExpanded = false
         guard !isShowingCustomResources else { return }
         panes.showingInspector = true
@@ -121,6 +108,7 @@ extension DesktopWorkspace {
     }
 
     func showCatalogInspector() {
+        leaveAIPage()
         guard isShowingCustomResources, !showingCommandHistory else { return }
         panes.sessionPaneExpanded = false
         catalogInspectorVisibilityOverride = true
@@ -537,6 +525,7 @@ extension DesktopWorkspace {
 
     func openXRay(_ row: DesktopResourceRow) {
         guard let connection, hasVisibleInventory, rows.contains(where: { $0.reference == row.reference }) else { return }
+        leaveAIPage()
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
@@ -612,6 +601,7 @@ extension DesktopWorkspace {
 
     func openRBACSubjects(_ subject: DesktopRBACSubject? = nil, checkResource: DesktopResourceReference? = nil) {
         guard shows(.rbac), let connection else { return }
+        leaveAIPage()
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
@@ -632,6 +622,7 @@ extension DesktopWorkspace {
     }
 
     private func showPulse() {
+        leaveAIPage()
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
@@ -678,6 +669,7 @@ extension DesktopWorkspace {
         case .helm, .snapshots:
             guard shows(.tools) else { return }
         }
+        leaveAIPage()
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()
@@ -715,10 +707,13 @@ extension DesktopWorkspace {
     }
 
     func toggleCommandHistory() {
-        if showingCommandHistory { closeCommandHistory() } else { openCommandHistory() }
+        if showingCommandHistory && assistantCoversWorkspace { leaveAIPage() }
+        else if showingCommandHistory { closeCommandHistory() }
+        else { openCommandHistory() }
     }
 
     func openCommandHistory(filter: CommandHistory.Filter? = nil) {
+        leaveAIPage()
         dismissCustomResourceMutation()
         if isShowingCustomResources {
             clearCatalogInspection()

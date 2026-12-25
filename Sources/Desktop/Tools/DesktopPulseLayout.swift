@@ -77,6 +77,7 @@ extension AIConversationSession {
     }
 
     var activityStatus: (label: String, symbol: String, color: Color) {
+        if investigation?.phase == .awaitingApproval { return (studioText("待确认"), "lock.open", .orange) }
         if phase == .sending { return (studioText("分析中"), "waveform", .accentColor) }
         if phase == .collecting { return (studioText("采集中"), "arrow.triangle.2.circlepath", .secondary) }
         if taskPlan != nil { return (studioText("等待授权"), "lock.open", .orange) }

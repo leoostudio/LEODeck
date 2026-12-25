@@ -67,7 +67,7 @@ struct AIClusterSummary: Sendable {
         }
         let isEvent = kind == .events
         evidence.append(.init(id: isEvent ? "E1" : "S\(evidence.count + 1)", kind: isEvent ? .event : .status,
-                              title: kind.title, text: parts.joined(separator: " · ")))
+                              title: kind.title, text: parts.joined(separator: " · "), source: .aggregate))
         if !issues.isEmpty {
             categories.insert(kind)
             alerts.append(kind.title + " × \(issues.count)")
@@ -93,7 +93,8 @@ struct AIClusterSummary: Sendable {
             }
         }
         if !parts.isEmpty {
-            evidence.append(.init(id: "M1", kind: .status, title: studioText("节点资源"), text: parts.joined(separator: " · ")))
+            evidence.append(.init(id: "M1", kind: .status, title: studioText("节点资源"),
+                                  text: parts.joined(separator: " · "), source: .aggregate))
         } else { notices.append(studioText("无可用的节点用量采样。")) }
     }
 

@@ -48,6 +48,11 @@ struct AITaskPlan: Sendable, Identifiable {
     let offerRelations: Bool
     let relationLabel: String?
 
+    static func existingOnly(_ text: String) -> Bool {
+        text.range(of: #"(?:只|仅)(?:分析|使用|用|看|依据|根据)(?:当前)?已有|\b(?:use|analyze|analyse) (?:only (?:the )?existing|(?:the )?existing (?:evidence|information|data) only)\b"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Restrictions can narrow a grant, never enlarge it. The UI remains the authority for adding sources.
     static func exclusions(in question: String) -> Set<AIEvidence.Kind> {
         let q = question.lowercased()
@@ -73,7 +78,7 @@ struct AITaskPlan: Sendable, Identifiable {
         func matches(_ pattern: String) -> Bool { q.range(of: pattern, options: .regularExpression) != nil }
         let diagnose = (intent == .diagnose || intent == .compare) && scope.mode == .resource
         let excluded = excluded.union(Self.exclusions(in: question))
-        let focused = matches(#"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|仅用已有|\b(?:status only|only (?:read|check) status)\b"#)
+        let focused = Self.existingOnly(question) || matches(#"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|\b(?:status only|only (?:read|check) status)\b"#)
         let events = diagnose && !focused && !excluded.contains(.event) &&
             (intent != .compare || matches(#"告警|事件|\b(?:warnings?|events?)\b"#))
         let relations = diagnose && !focused && !scope.isPod && !excluded.contains(.status) &&

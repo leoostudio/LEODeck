@@ -204,26 +204,19 @@ struct DesktopSessionPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var maintenance: MaintenanceSessions
-    let openAISettings: () -> Void
     var expandedPane = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.pixelLength) private var pixelLength
-    @State private var dividerOrigin: CGFloat?
     @State private var choosingTarget: DesktopSessionTargetChoice?
     @State private var pendingTarget: (DesktopSessionTargetChoice, DesktopSessionLaunch, DesktopResourceRow)?
     @State private var launchError: String?
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var selectedTint: Color { workspace.environmentColor(in: workbench)?.foreground ?? palette.reference }
-    private var showsAssistantTab: Bool { workspace.showsAssistantTab }
-    private var selectedTabID: String {
-        showsAssistantTab && workspace.panes.assistantTabSelected ? "aiAssistant" : workspace.sessionTab.rawValue
-    }
-
     var body: some View {
-        if workspace.panes.sessionPaneExpanded == expandedPane && !workspace.showsAssistantSidebar {
+        if workspace.panes.sessionPaneExpanded == expandedPane {
             if expandedPane {
                 content.modifier(DesktopSessionSheets(workspace: workspace, workbench: workbench, expanded: true))
             } else {
@@ -233,59 +226,9 @@ struct DesktopSessionPane: View {
     }
 
     private var content: some View {
-        GeometryReader { geometry in
-            let width = max(0, geometry.size.width)
-            let sideBySide = workspace.isAssistantOpen && !showsAssistantTab
-            let sessionWidth = sideBySide ? workspace.panes.logPaneWidth(width) : width
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    sessionBar(sideBySide: sideBySide).frame(width: sessionWidth)
-                    if sideBySide { assistantBar }
-                }
-                ZStack(alignment: .leading) {
-                    // Keep the log view mounted when switching tabs so its selection and scroll position survive.
-                    sessionContent
-                        .frame(width: sessionWidth)
-                        .frame(maxHeight: .infinity, alignment: .top)
-                        .opacity(workspace.isSessionContentVisible ? 1 : 0)
-                        .disabled(!workspace.isSessionContentVisible)
-                        .allowsHitTesting(workspace.isSessionContentVisible)
-                        .accessibilityHidden(!workspace.isSessionContentVisible)
-                    if workspace.isAssistantOpen && !workspace.showsAssistantSidebar {
-                        DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
-                                               openSettings: openAISettings)
-                            .frame(width: sideBySide ? width - sessionWidth : width)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                            .opacity(workspace.isAssistantVisible ? 1 : 0)
-                            .disabled(!workspace.isAssistantVisible)
-                            .allowsHitTesting(workspace.isAssistantVisible)
-                            .accessibilityHidden(!workspace.isAssistantVisible)
-                    }
-                }
-            }
-            .overlay(alignment: .leading) {
-                if sideBySide {
-                    Rectangle()
-                        .fill(contrast == .increased ? palette.muted : palette.border)
-                        .frame(width: pixelLength)
-                        .frame(width: 10)
-                        .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                            .onChanged { value in
-                                if dividerOrigin == nil { dividerOrigin = sessionWidth }
-                                workspace.panes.resizeAssistant(width: width, logs: (dividerOrigin ?? sessionWidth) + value.translation.width)
-                            }
-                            .onEnded { _ in dividerOrigin = nil })
-                        .onTapGesture(count: 2) { workspace.panes.assistantShare = 0.52 }
-                        .accessibilityElement()
-                        .accessibilityLabel(studioText("调整助手宽度"))
-                        .accessibilityValue(Text(verbatim: "\(Int(width - sessionWidth)) pt"))
-                        .accessibilityAdjustableAction { direction in
-                            workspace.panes.resizeAssistant(width: width, logs: sessionWidth + (direction == .increment ? -24 : 24))
-                        }
-                        .offset(x: sessionWidth - 5)
-                }
-            }
+        VStack(spacing: 0) {
+            sessionBar
+            sessionContent.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -322,53 +265,7 @@ struct DesktopSessionPane: View {
         }
     }
 
-    private var focusButton: some View {
-        let title = workspace.panes.assistantFocused ? studioText("恢复并排") : studioText("专注对话")
-        let toggle = {
-            workspace.panes.assistantTabSelected = true
-            workspace.panes.assistantFocused.toggle()
-        }
-        return Button(action: toggle) {
-            Label {
-                Text(title)
-            } icon: {
-                if workspace.panes.assistantFocused {
-                    Image(systemName: "rectangle.split.2x1")
-                } else {
-                    Image(.consoleFocus)
-                }
-            }
-            .labelStyle(.iconOnly)
-        }
-        .accessibilityIdentifier("desktopAssistantFocus")
-        .help(title)
-        #if DESKTOP_GUI_REGRESSION
-        .background(DesktopGUIRegression.probe(.aiFocus, action: toggle))
-        #endif
-    }
-
-    private var assistantBar: some View {
-        HStack(spacing: 2) {
-            Label(studioText("AI 助手"), systemImage: "sparkles").foregroundStyle(selectedTint)
-                .font(.headline)
-            Spacer(minLength: 0)
-            focusButton
-            Button(action: workspace.hideAssistant) {
-                Label(studioText("收起 AI 助手"), systemImage: "xmark").labelStyle(.iconOnly)
-            }
-            .help(studioText("收起 AI 助手"))
-            .accessibilityIdentifier("desktopAssistantCollapse")
-        }
-        .buttonStyle(DesktopSessionBarButtonStyle())
-        .font(.body)
-        .foregroundStyle(palette.muted)
-        .padding(.leading, 12).padding(.trailing, 10)
-        .frame(height: DesktopSessionBarButtonStyle.controlSize + 10)
-        .background(palette.surface)
-        .overlay(alignment: .bottom) { barSeparator }
-    }
-
-    private func sessionBar(sideBySide: Bool) -> some View {
+    private var sessionBar: some View {
         HStack(spacing: 8) {
             ViewThatFits(in: .horizontal) {
                 sessionTabs(.full).fixedSize(horizontal: true, vertical: false)
@@ -379,7 +276,7 @@ struct DesktopSessionPane: View {
                         sessionTabs(.selected).fixedSize(horizontal: true, vertical: false)
                     }
                     .frame(height: DesktopSessionBarButtonStyle.tabHeight)
-                    .onChange(of: selectedTabID, initial: true) { _, tab in
+                    .onChange(of: workspace.sessionTab.rawValue, initial: true) { _, tab in
                         proxy.scrollTo(tab)
                     }
                 }
@@ -388,7 +285,7 @@ struct DesktopSessionPane: View {
             sessionBarActions
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, sideBySide ? 5 : 3)
+        .padding(.vertical, 3)
         .background {
             ZStack {
                 if reduceTransparency {
@@ -416,15 +313,8 @@ struct DesktopSessionPane: View {
 
     private var sessionBarActions: some View {
         HStack(spacing: 2) {
-            if workspace.isAssistantOpen && workspace.panes.assistantFocused && !workspace.panes.compactSessionLayout
-                && !workspace.logs.isEmpty { focusButton }
             let expandTitle = expandedPane ? studioText("还原控制台") : studioText("最大化控制台")
             Button {
-                if !expandedPane && workspace.isSessionContentVisible {
-                    // This button belongs to the log toolbar in the split layout.
-                    workspace.panes.sessionsVisible = true
-                    workspace.panes.assistantTabSelected = false
-                }
                 workspace.panes.sessionPaneExpanded.toggle()
             } label: {
                 Label(expandTitle, systemImage: expandedPane ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -432,9 +322,6 @@ struct DesktopSessionPane: View {
             }
             .help(expandTitle)
             .accessibilityIdentifier("desktopSessionExpand")
-            #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiConsoleExpand))
-            #endif
             Button(action: workspace.hideSessions) {
                 Label(studioText("收起控制台"), systemImage: "chevron.down").labelStyle(.iconOnly)
             }
@@ -452,7 +339,7 @@ struct DesktopSessionPane: View {
         let failedRecords = maintenance.records.count(where: \.failed)
         return HStack(spacing: 2) {
             ForEach(DesktopSessionTab.allCases) { tab in
-                let selected = workspace.sessionTab == tab && !(showsAssistantTab && workspace.panes.assistantTabSelected)
+                let selected = workspace.sessionTab == tab
                 let showsTitle = titles != .selected || selected
                 let hasFailureBadge = tab == .activity && failedRecords > 0
                 HStack(spacing: 0) {
@@ -496,28 +383,6 @@ struct DesktopSessionPane: View {
                 }
                 .background { if selected { tabSelection } }
                 .id(tab.rawValue)
-            }
-            if showsAssistantTab {
-                let selected = workspace.panes.assistantTabSelected
-                Button(action: workspace.selectAssistantTab) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles").font(.system(size: 13, weight: .regular))
-                        if titles != .selected || selected {
-                            Text(titles == .full ? studioText("AI 助手") : "AI")
-                        }
-                    }
-                    .foregroundStyle(selected ? selectedTint : palette.muted)
-                    .font(.system(size: 11, weight: selected ? .medium : .regular))
-                    .lineLimit(1)
-                    .padding(.horizontal, titles == .full ? 7 : 5)
-                }
-                .buttonStyle(DesktopSessionBarButtonStyle.tab(selected: selected))
-                .background { if selected { tabSelection } }
-                .accessibilityLabel(studioText("AI 助手"))
-                .help(studioText("AI 助手"))
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("desktopSessionTab.aiAssistant")
-                .id("aiAssistant")
             }
         }
         .accessibilityElement(children: .contain)

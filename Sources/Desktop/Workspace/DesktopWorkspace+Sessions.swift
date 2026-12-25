@@ -3,6 +3,7 @@ import SwiftUI
 
 extension DesktopWorkspace {
     func showSessions(_ tab: DesktopSessionTab) {
+        revealAIOrigin()
         closeCommandHistory()
         sessionTab = tab
         panes.sessionsVisible = true
@@ -113,7 +114,7 @@ extension DesktopWorkspace {
     }
 
     var canAnalyzeInspectedPod: Bool {
-        guard isAssistantOpen, let scope = inspectedAIPodScope else { return false }
+        guard isAssistantVisible, let scope = inspectedAIPodScope else { return false }
         return scope != aiAssistant.scope || aiAssistant.expired || aiAssistant.log != nil
     }
 
@@ -127,7 +128,7 @@ extension DesktopWorkspace {
     }
 
     func canAttachLogToAssistant(_ session: DesktopLogSession, scope assistantScope: AIPodScope?, expired: Bool) -> Bool {
-        guard !session.isGroup, isAssistantOpen, let scope = aiScope(for: session.target, connection: session.connection) else { return false }
+        guard !session.isGroup, isAssistantVisible, let scope = aiScope(for: session.target, connection: session.connection) else { return false }
         return !expired && (assistantScope == nil || assistantScope == scope)
     }
 
@@ -150,30 +151,6 @@ extension DesktopWorkspace {
         guard result.opened, aiAssistant.scope == scope else { return }
         aiAssistant.page = .conversation
         showAssistant()
-    }
-
-    func showAssistant() {
-        guard shows(.aiAssistant), !closed else { return }
-        closeCommandHistory()
-        if !panes.showingAssistant {
-            panes.sessionPaneExpanded = false
-            if !logs.isEmpty { sessionTab = .logs }
-            panes.showingAssistant = true
-        }
-        selectAssistantTab()
-        if aiAssistant.scope == nil { analyzeInspectedPod() }
-    }
-
-    func selectAssistantTab() {
-        guard isAssistantOpen, !panes.assistantTabSelected else { return }
-        panes.assistantTabSelected = true
-    }
-
-    func hideAssistant() {
-        if panes.showingAssistant && !panes.sessionsVisible { panes.sessionPaneExpanded = false }
-        if panes.assistantFocused { panes.assistantFocused = false }
-        if panes.showingAssistant { panes.showingAssistant = false }
-        if panes.assistantTabSelected { panes.assistantTabSelected = false }
     }
 
     func canRevealAIScope(_ scope: AIPodScope) -> Bool {
@@ -210,13 +187,13 @@ extension DesktopWorkspace {
         if isConsoleVisible {
             hideSessions()
         } else {
+            revealAIOrigin()
             closeCommandHistory()
             panes.sessionsVisible = true
         }
     }
 
     func hideSessions() {
-        hideAssistant()
         panes.sessionsVisible = false
         panes.sessionPaneExpanded = false
         forwardDetailID = nil
@@ -543,7 +520,6 @@ extension DesktopWorkspace {
         session.stop()
         logs.removeAll { $0.id == session.id }
         if activeLog == session.id { activeLog = logs.last?.id }
-        if logs.isEmpty && sessionTab == .logs { selectAssistantTab() }
     }
 
     func updateLogScopes() {

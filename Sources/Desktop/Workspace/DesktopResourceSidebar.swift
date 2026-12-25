@@ -66,11 +66,14 @@ struct DesktopResourceSidebar: View {
     }
 
     private var navigationSections: [NavigationSection] {
-        [
+        let sections = [
             NavigationSection(id: "概览", items: [
                 NavigationItem(id: DesktopSidebarLayout.homeID, title: studioText("概览"), icon: .asset(.sidebarHome),
                                aliases: ["Home", "集群概览", "Cluster Overview"], isSelected: workspace.isShowingPulse,
-                               activate: workspace.openPulse)
+                               activate: workspace.openPulse),
+                NavigationItem(id: "desktopAIWorkbench", title: studioText("AI 工作台"), icon: .system("sparkles"),
+                               aliases: ["AI", "Assistant", "对话"], betaFeature: .aiAssistant,
+                               isSelected: workspace.showsAIWorkbench, activate: workspace.openAIWorkbench)
             ]),
             NavigationSection(id: "工作负载", items: [
                 resourceItem(.pods), resourceItem(.deployments), resourceItem(.statefulsets),
@@ -107,6 +110,14 @@ struct DesktopResourceSidebar: View {
                                activate: workspace.openCustomResources)
             ])
         ]
+        guard workspace.showsAIWorkbench else { return sections }
+        return sections.map { section in
+            NavigationSection(id: section.id, items: section.items.map { item in
+                var entry = item
+                entry.isSelected = entry.id == "desktopAIWorkbench"
+                return entry
+            })
+        }
     }
 
     private func resourceItem(_ kind: DesktopResourceKind) -> NavigationItem {
@@ -183,6 +194,17 @@ struct DesktopResourceSidebar: View {
         let hideTitle = studioText("在侧栏隐藏")
         return Button(action: item.activate) {
             railIcon(item.icon, selected: item.isSelected, title: item.title)
+                .overlay(alignment: .topTrailing) {
+                    if item.id == "desktopAIWorkbench" {
+                        DesktopSidebarAIStatus(assistant: workspace.aiAssistant)
+                            .padding(5).allowsHitTesting(false)
+                    }
+                }
+                #if DESKTOP_GUI_REGRESSION
+                .background {
+                    if item.id == "desktopAIWorkbench" { DesktopGUIRegression.probe(.aiWorkbenchEntry) }
+                }
+                #endif
         }
         .buttonStyle(.plain)
         .disabled(!item.isEnabled)
@@ -707,5 +729,20 @@ private struct DesktopSidebarLayout {
         var reordered = order
         for (slot, entry) in zip(slots, visible) { reordered[slot] = entry }
         return reordered
+    }
+}
+
+private struct DesktopSidebarAIStatus: View {
+    @ObservedObject var assistant: DesktopAIAssistant
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let status = DesktopAIActivityBadge.Status(assistant)
+        if status.running > 0 || status.unread > 0 {
+            Image(systemName: "circle.fill").font(.system(size: 7))
+                .foregroundStyle(Color.accentColor)
+                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion && status.running > 0)
+                .accessibilityLabel(status.details.joined(separator: ", "))
+        }
     }
 }

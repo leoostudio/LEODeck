@@ -461,6 +461,9 @@ struct DesktopAITimelineView: View {
     }
 
     @ViewBuilder private func details(_ a: Trace.Attempt) -> some View {
+        if let trace = a.investigation {
+            AIInvestigationTraceView(run: trace, showStage: true, palette: palette)
+        }
         Text(studioText("分阶段耗时")).font(Typography.chatTitle)
         ForEach(a.steps, id: \.phase) { step in
             HStack(spacing: 5) {

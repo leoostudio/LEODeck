@@ -51,14 +51,11 @@ enum AIResourceDiagnosis {
                 let eventScope = target.kind == .namespaces ? DesktopNamespace.named(target.name) : scope.workspaceNamespace
                 let events = try await DesktopResourceReader.eventOutput(for: target, in: scope.connection, crossNamespaceScope: eventScope)
                 let warnings = events.rows.filter { $0.warning && $0.eventDetail?.target?.uid == target.uid }
+                let check = AIPodSnapshot.warningEvidence(warnings)
                 count = warnings.count
-                for (index, warning) in warnings.prefix(15).enumerated() {
-                    let item = AIPodSnapshot.event(warning, index: index + 1)
-                    evidence.append(item)
-                    times[item.id] = warning.eventDetail?.lastObserved
-                }
-                if warnings.isEmpty { notices.append(studioText("没有 Warning 事件。")) }
-                if warnings.count > 15 { notices.append(studioText("仅包含最近 15 条 Warning 事件。")) }
+                evidence += check.items
+                times = check.times
+                notices += check.notices
             } catch {
                 try Task.checkCancellation()
                 notices.append(studioText("无法读取 Warning 事件。"))
@@ -111,6 +108,21 @@ enum AIResourceDiagnosis {
 
     // Only send counts and state distributions, never a list of related identities, addresses or labels.
     static func relatedEvidence(_ row: DesktopResourceRow, scope: AIPodScope) async -> AIEvidence? {
+        do {
+            return try await readRelated(row, scope: scope)?.evidence
+        } catch {
+            if Task.isCancelled { return nil }
+            return .init(id: "S2", kind: .status, title: studioText("关联资源"),
+                         text: studioText("无法读取关联资源，不能确认其状态。"), source: .related)
+        }
+    }
+
+    /// Preserve the error category for the runtime. Only the legacy inspector renders a failed read as a notice.
+    static func readRelated(_ row: DesktopResourceRow, scope: AIPodScope) async throws
+        -> (evidence: AIEvidence, empty: Bool)? {
+        guard row.reference == scope.pod, scope.pod.uid?.isEmpty == false,
+              scope.pod.kind.clusterScoped || scope.workspaceNamespace.contains(row.namespace)
+        else { throw ResourceMutationFailure.targetChanged }
         let target = row.reference
         let connection = scope.connection
         let namespace = DesktopNamespace.named(row.namespace)
@@ -120,65 +132,68 @@ enum AIResourceDiagnosis {
             return (["\(kind) × \(rows.count)"] + statuses).joined(separator: " · ")
         }
         let text: String
-        do {
-            switch target.kind {
-            case .services:
-                guard row.service?.type != "ExternalName" else { return nil }
-                let endpoints = try await DesktopResourceRelations.readServiceEndpoints(for: target, in: connection)
-                text = "EndpointSlice ready/total=\(endpoints.count(where: \.ready))/\(endpoints.count)"
-            case .ingresses:
-                guard let ingress = row.ingress else { return nil }
-                let backends = (ingress.rules.compactMap(\.backend) + [ingress.defaultBackend].compactMap { $0 })
-                    .filter { $0.serviceName != nil }
-                guard !backends.isEmpty else { return nil }
-                let services = try await DesktopResourceReader.list(.services, in: connection, namespace: namespace)
-                let matches = backends.count { backend in
-                    services.contains { service in
-                        guard service.namespace == target.namespace, service.name == backend.serviceName else { return false }
-                        return service.service?.ports.contains { port in
-                            switch backend.port {
-                            case .name(let name): port.name == name
-                            case .number(let number): port.number == number
-                            case nil: false
-                            }
-                        } == true
-                    }
+        let empty: Bool
+        switch target.kind {
+        case .services:
+            guard row.service?.type != "ExternalName" else { return nil }
+            let endpoints = try await DesktopResourceRelations.readServiceEndpoints(for: target, in: connection)
+            empty = endpoints.isEmpty
+            text = "EndpointSlice ready/total=\(endpoints.count(where: \.ready))/\(endpoints.count)"
+        case .ingresses:
+            guard let ingress = row.ingress else { return nil }
+            let backends = (ingress.rules.compactMap(\.backend) + [ingress.defaultBackend].compactMap { $0 })
+                .filter { $0.serviceName != nil }
+            guard !backends.isEmpty else { return nil }
+            let services = try await DesktopResourceReader.list(.services, in: connection, namespace: namespace)
+            let matches = backends.count { backend in
+                services.contains { service in
+                    guard service.namespace == target.namespace, service.name == backend.serviceName else { return false }
+                    return service.service?.ports.contains { port in
+                        switch backend.port {
+                        case .name(let name): port.name == name
+                        case .number(let number): port.number == number
+                        case nil: false
+                        }
+                    } == true
                 }
-                text = "Service + port matched/total=\(matches)/\(backends.count)"
-            case .cronjobs:
-                let history = try await DesktopResourceRelations.cronJobRunHistory(for: target, in: connection)
-                text = summary("Job", history.runs)
-            case .deployments:
-                async let replicas = DesktopResourceReader.list(.replicasets, in: connection, namespace: namespace)
-                let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: namespace)
-                let owned = try await DesktopResourceRelations.workloadChildren(of: target, among: replicas)
-                let children = DesktopResourceRelations.deploymentPods(of: target, replicas: owned, pods: pods)
-                text = summary("ReplicaSet", owned) + "\n" + summary("Pod", children)
-            case .nodes, .namespaces, .replicasets, .jobs, .daemonsets, .statefulsets, .persistentvolumeclaims:
-                let podScope: DesktopNamespace = switch target.kind {
-                case .nodes: scope.workspaceNamespace
-                case .namespaces: .named(target.name)
-                default: namespace
-                }
-                let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: podScope)
-                let related = pods.filter { pod in
-                    guard podScope.contains(pod.namespace) else { return false }
-                    switch target.kind {
-                    case .nodes: return pod.node == target.name
-                    case .namespaces: return pod.namespace == target.name
-                    case .persistentvolumeclaims: return pod.pvcVolumes.contains { $0.claim == target.name }
-                    default: return pod.controllerOwner == target
-                    }
-                }
-                text = summary(target.kind == .nodes ? studioText("当前命名空间范围内的 Pod") : "Pod", related)
-            default: return nil
             }
-        } catch {
-            if Task.isCancelled { return nil }
-            text = studioText("无法读取关联资源，不能确认其状态。")
+            empty = matches == 0
+            text = "Service + port matched/total=\(matches)/\(backends.count)"
+        case .cronjobs:
+            let history = try await DesktopResourceRelations.cronJobRunHistory(for: target, in: connection)
+            empty = history.runs.isEmpty
+            text = summary("Job", history.runs)
+        case .deployments:
+            async let replicas = DesktopResourceReader.list(.replicasets, in: connection, namespace: namespace)
+            let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: namespace)
+            let owned = try await DesktopResourceRelations.workloadChildren(of: target, among: replicas)
+            let children = DesktopResourceRelations.deploymentPods(of: target, replicas: owned, pods: pods)
+            empty = owned.isEmpty && children.isEmpty
+            text = summary("ReplicaSet", owned) + "\n" + summary("Pod", children)
+        case .nodes, .namespaces, .replicasets, .jobs, .daemonsets, .statefulsets, .persistentvolumeclaims:
+            let podScope: DesktopNamespace = switch target.kind {
+            case .nodes: scope.workspaceNamespace
+            case .namespaces: .named(target.name)
+            default: namespace
+            }
+            let pods = try await DesktopResourceReader.list(.pods, in: connection, namespace: podScope)
+            let related = pods.filter { pod in
+                guard podScope.contains(pod.namespace) else { return false }
+                switch target.kind {
+                case .nodes: return pod.node == target.name
+                case .namespaces: return pod.namespace == target.name
+                case .persistentvolumeclaims: return pod.pvcVolumes.contains { $0.claim == target.name }
+                default: return pod.controllerOwner == target
+                }
+            }
+            empty = related.isEmpty
+            text = summary(target.kind == .nodes ? studioText("当前命名空间范围内的 Pod") : "Pod", related)
+        default: return nil
         }
         let safe = AIEvidenceText.redact(text)
         let clipped = AIEvidenceText.clip(safe, bytes: 2048)
-        return .init(id: "S2", kind: .status, title: studioText("关联资源"), text: clipped, truncated: clipped != safe)
+        let evidence = AIEvidence(id: "S2", kind: .status, title: studioText("关联资源"), text: clipped,
+                                  truncated: clipped != safe, source: .related)
+        return (evidence, empty)
     }
 }

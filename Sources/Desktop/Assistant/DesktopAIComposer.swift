@@ -44,9 +44,11 @@ extension DesktopAIAssistantPane {
     // to another row must not change the width used to decide whether they fit.
     private struct ComposerLayout: Layout {
         let draftWidth: CGFloat
+        let spacious: Bool
         private let gap: CGFloat = 6
 
-        init(question: String, font: NSFont) {
+        init(question: String, font: NSFont, spacious: Bool) {
+            self.spacious = spacious
             // A hard line break always needs the full-width editor. Reserve space for the caret.
             draftWidth = question.contains(where: \.isNewline) ? .infinity
                 : ceil((question as NSString).size(withAttributes: [.font: font]).width) + 2
@@ -75,10 +77,11 @@ extension DesktopAIAssistantPane {
             }
             // Give up the service name before moving the controls below the draft.
             let inlineService = serviceSize(inlineBudget)
-            let stacked = inlineService.width > inlineBudget
+            let stacked = spacious || inlineService.width > inlineBudget
             let service = stacked ? serviceSize(serviceEnd - 24 - gap) : inlineService
-            let serviceX = serviceEnd - service.width
-            let editorWidth = max(120, stacked ? width - 8 : serviceX - 2 * gap - 1)
+            let serviceX = spacious ? 24 + gap : serviceEnd - service.width
+            // Match the editor's trailing inset to its 13pt leading inset.
+            let editorWidth = max(120, stacked ? width - (spacious ? 5 : 8) : serviceX - 2 * gap - 1)
             let editor = subviews[0].sizeThatFits(.init(width: editorWidth, height: nil))
             let toolsY = stacked ? editor.height + 2 : (editor.height - tools.height) / 2
             let accessory = stacked
@@ -94,7 +97,8 @@ extension DesktopAIAssistantPane {
         let draft = preview
         let inputFont = Typography.inputFont
         let placeholder = messagePlaceholder
-        let inputShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let spacious = tallPane && columns > 1
+        let inputShape = RoundedRectangle(cornerRadius: spacious ? 15 : 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
             if unreadBelow {
                 Button(assistant.failures.isEmpty && !isWorking && assistant.current.queue.isEmpty
@@ -149,7 +153,7 @@ extension DesktopAIAssistantPane {
                         assistant.refresh()
                         questionFocused = true
                     }
-                    .help(studioText("重新读取并保留草稿，不调用模型。"))
+                    .help(studioText("刷新资源状态，不重新读取告警、日志或关联资源。"))
                     .accessibilityIdentifier("aiReviewRefresh")
                     #if DESKTOP_GUI_REGRESSION
                     .background(DesktopGUIRegression.probe(.aiRefreshStale, action: assistant.refresh))
@@ -189,14 +193,14 @@ extension DesktopAIAssistantPane {
                 .font(Typography.detail).buttonStyle(.plain).help(warning)
                 .accessibilityIdentifier("aiRequestWarning")
             }
-            ComposerLayout(question: assistant.question, font: inputFont) {
+            ComposerLayout(question: assistant.question, font: inputFont, spacious: spacious) {
                 TextField(placeholder, text: $assistant.question,
                           prompt: Text(verbatim: placeholder).foregroundStyle(palette.muted), axis: .vertical)
                     .lineLimit(1...(shortPane ? 2 : 5))
                     .font(Font(inputFont)).lineSpacing(Typography.lineSpacing)
                     .textFieldStyle(.plain)
                     .padding(.vertical, 4)
-                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .frame(maxWidth: .infinity, minHeight: spacious ? 40 : 28, alignment: .topLeading)
                     .focused($questionFocused)
                     .accessibilityIdentifier("aiQuestion")
                     #if DESKTOP_GUI_REGRESSION
@@ -217,7 +221,7 @@ extension DesktopAIAssistantPane {
             }
             .controlSize(.regular)
             .font(Typography.control)
-            .padding(.leading, 13).padding(.trailing, 5).padding(.vertical, 5)
+            .padding(.leading, 13).padding(.trailing, spacious ? 8 : 5).padding(.vertical, spacious ? 8 : 5)
             .background(scheme == .dark ? palette.well : palette.surface, in: inputShape)
             .overlay { inputShape.strokeBorder(questionFocused ? palette.reference : palette.border) }
             #if DESKTOP_GUI_REGRESSION
@@ -242,6 +246,9 @@ extension DesktopAIAssistantPane {
     private var interventionHint: String {
         switch assistant.current.messageMode {
         case .supplement:
+            if let run = assistant.current.investigation, run.active, run.calls > 0 {
+                return studioText("原请求已发出，补充用于下一次分析。")
+            }
             if let stage = assistant.pending?.stage, stage.rawValue >= AIConversationAttempt.Stage.waiting.rawValue {
                 return studioText("原请求已发出，补充用于下一次分析。")
             }
@@ -279,13 +286,26 @@ extension DesktopAIAssistantPane {
     private func composerActions(_ draft: AIRequestPreview?) -> some View {
         HStack(spacing: 6) {
             contextControls(draft).frame(height: 28)
+            if assistant.current.mode == .resource && assistant.scope?.isPod == true && !isWorking {
+                Button { showingInvestigation = true } label: {
+                    Image(systemName: "text.magnifyingglass").frame(width: 24, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(palette.reference)
+                .accessibilityIdentifier("aiInvestigation")
+                .accessibilityLabel(studioText("只读调查…"))
+                .help(studioText("只读调查…"))
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiInvestigation))
+                #endif
+            }
             sendButton
         }
     }
 
     private func toggleContextPanel() {
         if columns == 1 { showingMemory = true }
-        else if columns == 2 && leftPanel { leftPanel = false; rightPanel = true }
         else { rightPanel.toggle() }
     }
 
@@ -434,14 +454,6 @@ extension DesktopAIAssistantPane {
             }
             if let draft = state.approval {
                 submissionReview(draft)
-            } else if let work = state.submission, work.waitingForSlot {
-                Button(studioText("撤回")) {
-                    guard assistant.current.submission?.id == work.id else { return }
-                    assistant.cancelApproval()
-                    questionFocused = true
-                }
-                .buttonStyle(.borderless)
-                .accessibilityIdentifier("aiWithdrawWaiting")
             }
             if !state.queue.isEmpty {
                 queuedMessages(state)
@@ -451,7 +463,7 @@ extension DesktopAIAssistantPane {
 
     private func queuedMessages(_ state: AIConversationSession) -> some View {
         let queue = state.queue
-        let canReplan = state.phase == .sending && queue.contains { $0.mode == .supplement }
+        let canReplan = state.phase == .sending && state.investigation?.active != true && queue.contains { $0.mode == .supplement }
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Label(studioText("待处理") + " · \(queue.count)", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -587,7 +599,7 @@ extension DesktopAIAssistantPane {
         state.approval = updated
     }
 
-    private func requestMessages(_ draft: AIRequestPreview) -> some View {
+    func requestMessages(_ draft: AIRequestPreview) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(draft.messages.enumerated()), id: \.offset) { entry in
                 Text(verbatim: entry.element.role.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(palette.reference)

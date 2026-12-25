@@ -14,6 +14,12 @@ final class DesktopSplitLayout {
     private let inspector: NSSplitViewItem
     private let console: NSSplitViewItem
     private let expandedSessions: NSViewController
+    private let assistantHost: NSViewController
+    private var contentEdges: [NSLayoutConstraint] = []
+    private let workbenchEdge: NSLayoutConstraint
+    private let quickEdge: NSLayoutConstraint
+    private var dockWidth: CGFloat = 0
+    private var resourceWidth: CGFloat { centerWidth - dockWidth }
     private let resourceHost: NSViewController
     private weak var workspace: DesktopWorkspace?
     private var widthUpdates: AnyCancellable?
@@ -29,14 +35,17 @@ final class DesktopSplitLayout {
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
                                                           openQuickCommands: openQuickCommands))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openToolsSettings: openToolsSettings, openAISettings: openAISettings), protecting: workspace.dialogs.editorSession)
+                                                       openToolsSettings: openToolsSettings), protecting: workspace.dialogs.editorSession)
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
         let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
-                                                       maintenance: workspace.maintenance, openAISettings: openAISettings))
+                                                       maintenance: workspace.maintenance))
         expandedSessions = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
-                                                        maintenance: workspace.maintenance, openAISettings: openAISettings,
+                                                        maintenance: workspace.maintenance,
                                                         expandedPane: true))
 
+        // Keep one SwiftUI tree across both AI presentations, including in-flight interactions.
+        assistantHost = Self.host(DesktopAssistantSurface(workspace: workspace, workbench: workbench,
+                                                           openSettings: openAISettings))
         sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
         sidebar.minimumThickness = DesktopResourceSidebar.width
         sidebar.maximumThickness = DesktopResourceSidebar.width
@@ -86,13 +95,28 @@ final class DesktopSplitLayout {
             let view = child.view
             view.translatesAutoresizingMaskIntoConstraints = false
             main.view.addSubview(view)
+            let edge = view.trailingAnchor.constraint(equalTo: main.view.trailingAnchor)
+            contentEdges.append(edge)
             NSLayoutConstraint.activate([
                 view.leadingAnchor.constraint(equalTo: main.view.leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: main.view.trailingAnchor),
+                edge,
                 view.topAnchor.constraint(equalTo: main.view.topAnchor),
                 view.bottomAnchor.constraint(equalTo: main.view.bottomAnchor),
             ])
         }
+        main.addChild(assistantHost)
+        let assistant = assistantHost.view
+        assistant.translatesAutoresizingMaskIntoConstraints = false
+        assistant.isHidden = true
+        main.view.addSubview(assistant)
+        workbenchEdge = assistant.leadingAnchor.constraint(equalTo: main.view.leadingAnchor)
+        quickEdge = assistant.leadingAnchor.constraint(equalTo: rows.view.trailingAnchor)
+        NSLayoutConstraint.activate([
+            workbenchEdge,
+            assistant.trailingAnchor.constraint(equalTo: main.view.trailingAnchor),
+            assistant.topAnchor.constraint(equalTo: main.view.topAnchor),
+            assistant.bottomAnchor.constraint(equalTo: main.view.bottomAnchor),
+        ])
         let status = Self.host(DesktopWindowStatusBar(workspace: workspace, workbench: workbench, refresh: refreshResources))
         for child in [main, status] {
             center.addChild(child)
@@ -149,27 +173,58 @@ final class DesktopSplitLayout {
     func updateVisibility() {
         guard let workspace else { return }
         updateSidebar(visible: workspace.panes.showingSidebar)
-        if centerWidth > 0 { updateCompactMode(centerWidth) }
-        updateInspector()
-        let showConsole = workspace.isConsoleVisible
+        let changed = updateAssistantLayout()
+        if resourceWidth > 0 { updateCompactMode(resourceWidth) }
+        updateInspector(restoreWidth: changed)
+        let showConsole = !workspace.showingCommandHistory && workspace.panes.sessionsVisible
         let openingSessions = showConsole && console.isCollapsed
         let fullPane = showConsole && workspace.panes.sessionPaneExpanded
         if !showConsole && !console.isCollapsed {
             sessionHeight = console.viewController.view.frame.height
         }
-        rows.view.isHidden = fullPane
-        expandedSessions.view.isHidden = !fullPane
-        if !fullPane { set(console, collapsed: !showConsole) }
-        if openingSessions && !fullPane {
-            let split = rows.splitView
+        setHidden(fullPane || workspace.assistantCoversWorkspace, on: rows.view)
+        setHidden(!fullPane || workspace.assistantCoversWorkspace, on: expandedSessions.view)
+        guard !fullPane else { return }
+        let split = rows.splitView
+        let frame = split.window?.frame
+        let resourcesMinimum = rows.splitViewItems[0].minimumThickness
+        let fits = split.bounds.height >= resourcesMinimum + console.minimumThickness + split.dividerThickness
+        set(console, collapsed: !showConsole)
+        if openingSessions {
             split.layoutSubtreeIfNeeded()
+            // AppKit can grow a short window by the last console height on expansion.
+            if fits, let frame, let window = split.window, window.frame.height > frame.height {
+                window.setFrame(frame, display: false)
+                split.layoutSubtreeIfNeeded()
+            }
             let available = split.bounds.height - split.dividerThickness
-            let resourcesMinimum = rows.splitViewItems[0].minimumThickness
             if available >= resourcesMinimum + console.minimumThickness {
                 let height = min(max(sessionHeight, console.minimumThickness), available - resourcesMinimum)
                 split.setPosition(available - height, ofDividerAt: 0)
             }
         }
+    }
+
+    private func setHidden(_ hidden: Bool, on view: NSView) {
+        guard hidden != view.isHidden else { return }
+        if hidden, let focused = view.window?.firstResponder as? NSView, focused.isDescendant(of: view) {
+            view.window?.makeFirstResponder(nil)
+        }
+        view.isHidden = hidden
+    }
+
+    @discardableResult
+    private func updateAssistantLayout() -> Bool {
+        guard let workspace else { return false }
+        setHidden(!workspace.isAssistantVisible, on: assistantHost.view)
+        let width = workspace.showsAssistantSidebar ? workspace.panes.assistantWidth(in: centerWidth) : 0
+        guard dockWidth != width else { return false }
+        dockWidth = width
+        contentEdges.forEach { $0.constant = -width }
+        let (active, inactive) = width > 0 ? (quickEdge, workbenchEdge) : (workbenchEdge, quickEdge)
+        inactive.isActive = false
+        active.isActive = true
+        return true
     }
 
     private func updateSidebar(visible: Bool) {
@@ -207,8 +262,9 @@ final class DesktopSplitLayout {
         }
         guard forceLayout || width != centerWidth else { return }
         centerWidth = width
-        workspace?.updateSessionLayout(width: width)
-        updateCompactMode(width)
+        workspace?.updateAssistantLayout(width: width)
+        updateAssistantLayout()
+        updateCompactMode(resourceWidth)
         updateInspector(restoreWidth: true)
     }
 
@@ -237,8 +293,8 @@ final class DesktopSplitLayout {
         let isCatalog = workspace.isShowingCustomResources
         resourceSplit.suppressesCollapsedInspectorDivider = isCatalog
         let wasCollapsed = inspector.isCollapsed
-        let available = centerWidth - resourceSplit.dividerThickness
-        guard workspace.isWorkspaceInspectorVisible, centerWidth >= activeCompactThreshold else {
+        let available = resourceWidth - resourceSplit.dividerThickness
+        guard workspace.isWorkspaceInspectorVisible, resourceWidth >= activeCompactThreshold else {
             set(inspector, collapsed: true)
             if table.minimumThickness != Self.tableMinimum { table.minimumThickness = Self.tableMinimum }
             return
@@ -387,5 +443,57 @@ private final class DesktopSessionSplitController: NSSplitViewController {
                                    forDrawnRect: drawnRect, ofDividerAt: dividerIndex)
         guard !area.isEmpty, area.height < 10 else { return area }
         return area.insetBy(dx: 0, dy: (area.height - 10) / 2)
+    }
+}
+
+private struct DesktopAssistantSurface: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    let openSettings: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var assistantResizeOrigin: CGFloat?
+
+    var body: some View {
+        if workspace.isAssistantVisible {
+            DesktopAIAssistantPane(assistant: workspace.aiAssistant, workspace: workspace, workbench: workbench,
+                                   openSettings: openSettings)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if workspace.showsAssistantSidebar {
+                        GeometryReader { proxy in assistantDivider(width: proxy.size.width) }
+                    }
+                }
+                #if DESKTOP_GUI_REGRESSION
+                .background {
+                    if workspace.showsAssistantSidebar { DesktopGUIRegression.probe(.pulseAssistant) }
+                }
+                #endif
+        }
+    }
+
+    private func assistantDivider(width: CGFloat) -> some View {
+        let resize: (CGFloat) -> Void = { next in
+            workspace.panes.preferredAssistantWidth = min(max(420, next), 640)
+        }
+        return Rectangle().fill(WorkbenchPalette(scheme: scheme).border)
+            .frame(width: 1).frame(width: 9, alignment: .leading).contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in
+                    if assistantResizeOrigin == nil { assistantResizeOrigin = width }
+                    resize((assistantResizeOrigin ?? width) - value.translation.width)
+                }
+                .onEnded { _ in assistantResizeOrigin = nil; workspace.panes.rememberAssistantWidth() })
+            .onTapGesture(count: 2) {
+                workspace.panes.preferredAssistantWidth = nil
+                workspace.panes.rememberAssistantWidth()
+            }
+            .onDisappear { assistantResizeOrigin = nil }
+            .accessibilityElement()
+            .accessibilityLabel(studioText("调整助手宽度"))
+            .accessibilityValue("\(Int(width)) pt")
+            .accessibilityAdjustableAction { direction in
+                resize(width + (direction == .increment ? 24 : -24))
+                workspace.panes.rememberAssistantWidth()
+            }
     }
 }

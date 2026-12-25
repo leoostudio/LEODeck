@@ -113,8 +113,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         else { window.contentViewController = content }
         layoutUpdates = Publishers.MergeMany([
             workspace.$panes.removeDuplicates().changed(),
+            workspace.$betaFeatures.changed(),
             workspace.$connection.changed(),
-            workspace.$logs.map(\.isEmpty).removeDuplicates().changed(),
             workspace.$batchMode.changed(),
             workspace.$batchArchiveVisible.changed(),
             workspace.$batchArchiveSelection.changed(),
@@ -428,7 +428,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
                 if request.handled { return true }
             }
         }
-        return event.type == .keyDown && handleBatchKey(event)
+        return event.type == .keyDown && !workspace.assistantCoversWorkspace && handleBatchKey(event)
     }
 
     private func clearGroupHover() {
@@ -627,7 +627,8 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     @objc func toggleAssistant() {
         guard workspace.shows(.aiAssistant), !isShowingQuickStart, window?.attachedSheet == nil else { return }
         closeResourceFinder()
-        if workspace.isAssistantVisible { workspace.hideAssistant() }
+        if workspace.showsAIWorkbench { workspace.showQuickAssistant() }
+        else if workspace.isAssistantVisible { workspace.hideAssistant() }
         else { workspace.openGlobalAI() }
     }
 
@@ -642,7 +643,6 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     fileprivate var toolbarButtonChanges: some Publisher<Void, Never> {
         Publishers.MergeMany([
             workspace.scopeChanges, workspace.$panes.removeDuplicates().changed(),
-            workspace.$logs.map(\.isEmpty).removeDuplicates().changed(),
             workspace.$betaFeatures.changed(), workbench.objectWillChange.eraseToAnyPublisher()
         ]).receive(on: DispatchQueue.main)
     }
@@ -730,6 +730,10 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func findInWorkspace() {
         closeResourceFinder()
+        if workspace.assistantCoversWorkspace {
+            workspace.assistantKeys.send(.init(.search))
+            return
+        }
         var view = window?.firstResponder as? NSView
         while workspace.isSessionContentVisible, let candidate = view {
             if candidate.identifier?.rawValue == "desktopLogConsole" {
@@ -1465,7 +1469,7 @@ private final class DesktopToolbarGroup: NSView {
     }
 }
 
-private final class DesktopAIActivityBadge: NSView {
+final class DesktopAIActivityBadge: NSView {
     struct Status: Equatable {
         let running: Int
         let unread: Int
@@ -1569,7 +1573,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
                         selected: visible, environmentColor: tint)
                 setAccessibilityExpanded(visible)
             case .assistant:
-                let visible = workspace.isAssistantVisible
+                let visible = workspace.isAssistantVisible && !workspace.showsAIWorkbench
                 present(label: studioText("AI 助手"), selected: visible, environmentColor: tint)
                 let status = DesktopAIActivityBadge.Status(workspace.aiAssistant)
                 activity?.apply(status)

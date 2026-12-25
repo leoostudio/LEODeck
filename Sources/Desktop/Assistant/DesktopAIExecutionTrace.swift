@@ -56,6 +56,61 @@ private func durationText(_ length: TimeInterval) -> String {
     return length < 1 ? String(format: "%.0f ms", length * 1000) : String(format: "%.2f s", length)
 }
 
+extension DesktopAIAssistantPane {
+    /// The investigation includes steps before and between model calls. Showing this
+    /// record must never replay a tool, reveal its raw output, or start another run.
+    func investigationTrace(_ run: AIInvestigation) -> some View {
+        AIInvestigationTraceView(run: run.trace, showStage: !run.active || assistant.page == .timeline, palette: palette)
+    }
+}
+
+struct AIInvestigationTraceView: View {
+    private typealias Typography = DesktopAIAssistantPane.Typography
+    let run: AIInvestigationTrace
+    let showStage: Bool
+    let palette: WorkbenchPalette
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(run.steps) { step in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "circle.fill").font(.system(size: 6))
+                            .foregroundStyle(palette.reference).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: step.title)
+                            if !step.detail.isEmpty {
+                                Text(verbatim: step.detail)
+                                    .font(Typography.chatDetail).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if let duration = step.duration {
+                            Text(verbatim: durationText(duration)).monospacedDigit()
+                                .fixedSize().foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                if showStage {
+                    Text(verbatim: run.stage).fontWeight(.medium)
+                }
+                Text(studioText("调查轨迹 · 模型调用 \(run.calls)/3 · 补充读取 \(run.reads)/2"))
+                    .monospacedDigit().foregroundStyle(.secondary)
+            }
+        }
+        .font(Typography.detail)
+        .fixedSize(horizontal: false, vertical: true)
+        .id(run.id)
+        .accessibilityIdentifier("aiInvestigationTrace")
+    }
+}
+
 private extension AIConversationTimeline.ToolRead {
     var command: String { "kubectl get " + (kind?.rawValue ?? studioText("自定义资源")) }
     var purpose: String { related ? studioText("核对关联资源") : studioText("核对当前资源") }

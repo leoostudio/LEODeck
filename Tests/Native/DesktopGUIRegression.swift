@@ -17,12 +17,12 @@ enum DesktopGUIRegression {
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
         case aiPreset(AIAPIPreset?)
-        case aiDiscoveredAgent, aiConnectAgent, aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiFocus
+        case aiDiscoveredAgent, aiConnectAgent, aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiWorkbenchEntry, aiWorkbenchBack
         case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
-        case aiProgressViewport, aiSparkle, aiShimmer, aiProgressToggle, aiProgressDetails, aiElapsed, aiGrant, aiCancelReview, aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale
+        case aiProgressViewport, aiWave, aiWavePhase, aiProgressToggle, aiProgressDetails, aiElapsed, aiGrant, aiCancelReview, aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale, aiInvestigation
         case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
         case aiConversationLists, aiRestoreConversation, aiRestoredAnswer, aiLastSuggestion, aiMoreSuggestions
-        case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiConsoleExpand, aiPreview
+        case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiWorkbenchQuick, aiPreview
         case aiTimelineOptions, aiTimelineExport, aiTimelineFilter, aiTimelineChannel, aiTimelineAttempt(UUID)
         case aiTraceMode, aiTraceGraph, aiTraceIssues, aiTracePlay, aiTraceSearch, aiTraceCount, aiTraceClock, aiTracePrevious, aiTraceNext
         case aiTraceMark(AIConversationTimeline.Execution.Event.ID), aiTraceEvent(AIConversationTimeline.Execution.Event.ID)
@@ -1279,35 +1279,37 @@ enum DesktopGUIRegression {
     }
 
     private static func verifyAIProgress(_ window: NSWindow, _ assistant: DesktopAIAssistant) async throws {
-        try await wait("native sparkle and stage") {
-            observations[.aiSparkle] != nil && observations[.aiProgressToggle] != nil
+        try await wait("native wave and stage") {
+            observations[.aiWave] != nil && observations[.aiProgressToggle] != nil
         }
-        let icon = try bounds(of: .aiSparkle)
-        try require(icon.size == CGSize(width: 20, height: 20), "Unexpected sparkle frame \(icon)")
+        let icon = try bounds(of: .aiWave)
+        try require(icon.size == CGSize(width: 20, height: 20), "Unexpected wave frame \(icon)")
         try require(observations[.aiElapsed] == nil, "Short requests should not show a timer")
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
            !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast, !ProcessInfo.processInfo.isLowPowerModeEnabled {
-            try await wait("sparkle shimmer") { observations[.aiShimmer]?.message != nil }
-            let first = observations[.aiShimmer]?.message
-            try await wait("sparkle changes its highlight") { observations[.aiShimmer]?.message != first }
+            try await wait("wave animation") { observations[.aiWavePhase]?.message != nil }
+            let first = observations[.aiWavePhase]?.message
+            try await wait("wave changes phase") { observations[.aiWavePhase]?.message != first }
             try require(assistant.pending.map { $0.started.duration(to: .now) >= .milliseconds(300) } == true,
-                        "Shimmer started before the debounce interval")
-            print("PASS native AI sparkle with moving highlight")
+                        "Wave animation started before the debounce interval")
+            print("PASS native AI animated activity wave")
         } else {
-            try require(observations[.aiShimmer] == nil, "Accessibility or low power mode must use a static sparkle")
+            try require(observations[.aiWavePhase] == nil, "Accessibility or low power mode must use a static wave")
         }
         try await wait("delayed elapsed time") { observations[.aiElapsed] != nil }
         try require(Int(observations[.aiElapsed]?.message ?? "") ?? 0 >= 2, "Elapsed seconds appeared too early")
-        let timedIcon = try bounds(of: .aiSparkle)
-        try require(timedIcon == icon, "Elapsed time moved the sparkle")
-        try checkControls([.aiSparkle, .aiProgressToggle, .aiElapsed, .aiStop, .aiSend], in: window)
+        let timedIcon = try bounds(of: .aiWave)
+        try require(timedIcon == icon, "Elapsed time moved the wave")
+        try checkControls([.aiWave, .aiProgressToggle, .aiElapsed, .aiStop, .aiSend], in: window)
         try captureFixture(window, "ai-waiting")
         try clickButton(.aiProgressToggle, in: window)
         try await wait("expanded AI progress with recorded steps inside the visible conversation") {
             guard let viewport = observations[.aiProgressViewport]?.frame,
                   let details = observations[.aiProgressDetails]?.frame,
                   let toggle = observations[.aiProgressToggle]?.frame else { return false }
-            return viewport.insetBy(dx: -1, dy: -1).contains(details.union(toggle))
+            guard let composer = observations[.aiComposer]?.frame else { return false }
+            let area = CGRect(x: viewport.minX, y: viewport.minY, width: viewport.width, height: composer.minY - viewport.minY)
+            return area.insetBy(dx: -1, dy: -1).contains(details.union(toggle))
         }
         try captureFixture(window, "ai-progress-details")
         try clickButton(.aiProgressToggle, in: window)
@@ -1405,14 +1407,32 @@ enum DesktopGUIRegression {
         try require(composer.minX >= 0 && composer.maxX <= window.frame.width + 1 && composer.height > 15,
                     "The AI composer is clipped in the narrow window.")
         try require(assistant.page == .conversation, "Resource diagnosis must open on the chat with a summary")
-        try captureFixture(window, "resource-summary")
         assistant.question = ""
-        try await wait("AI suggestion ready") { observations[.aiSuggestion]?.frame.isEmpty == false }
+        try await focus(window, before: "AI suggestion selection")
+        try await waitForStableFrame(.aiSuggestion, in: window)
+        try captureFixture(window, "resource-summary")
         try clickButton(.aiSuggestion, in: window)
         try await wait("fill without sending") { assistant.question == assistant.current.suggestedQuestions.first }
         try require(assistant.phase == .idle && assistant.timeline.attempts.isEmpty, "Selecting a suggestion submitted a request")
         try await focus(window, before: "AI evidence navigation")
         try await wait("service menu") { observations[.aiServiceMenu]?.message == "example.invalid" }
+        let investigationDraft = assistant.question
+        try await waitForStableFrame(.aiInvestigation, in: window)
+        try clickButton(.aiInvestigation, in: window)
+        try await wait("read-only investigation setup") { window.attachedSheet?.isKeyWindow == true }
+        guard let setup = window.attachedSheet,
+              let cancel = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: setup.windowNumber,
+                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                  isARepeat: false, keyCode: 53) else {
+            throw DesktopReadError("Cannot dismiss the investigation setup.")
+        }
+        NSApp.sendEvent(cancel)
+        try await wait("dismiss read-only investigation setup") { window.attachedSheet == nil && window.isKeyWindow }
+        try require(assistant.question == investigationDraft && assistant.phase == .idle &&
+                    assistant.current.investigation == nil && assistant.timeline.attempts.isEmpty,
+                    "Opening investigation setup submitted or changed the question")
+        print("PASS native Pod investigation setup and Escape preserve the draft without submitting")
         try await verifyAgentDiscovery(window, assistant, model)
         let unchangedDraft = assistant.question
         assistant.switchProvider(to: .api(alternate))
@@ -1434,10 +1454,12 @@ enum DesktopGUIRegression {
         try clickButton(.aiReturnToChat, in: window)
         try await wait("AI conversation") { assistant.page == .conversation && observations[.aiConversation] != nil }
         try require(assistant.turns.isEmpty && assistant.question.contains("fixture"), "Tab switch lost the draft")
+        // The activity wave intentionally pauses in inactive applications.
+        try await focus(window, before: "delayed model reply")
         focusedResources = nil
         observations[.aiWaitingCard] = nil
-        observations[.aiSparkle] = nil
-        observations[.aiShimmer] = nil
+        observations[.aiWave] = nil
+        observations[.aiWavePhase] = nil
         observations[.aiProgressToggle] = nil
         observations[.aiProgressDetails] = nil
         observations[.aiElapsed] = nil
@@ -1452,7 +1474,20 @@ enum DesktopGUIRegression {
             assistant.pending?.stage == .waiting && observations[.aiWaitingCard]?.frame.isEmpty == false
         }
         try await verifyAIProgress(window, assistant)
-        try await wait("native AI resource check") { actions[.aiCheck("resources")] != nil }
+        let activeSession = assistant.current
+        let pendingID = assistant.pending?.id
+        try clickButton(.aiSidebarFocus, in: window)
+        try await wait("workbench retains live progress") {
+            workspace.showsAIWorkbench && observations[.aiWorkbenchQuick] != nil && assistant.pending != nil
+        }
+        try clickButton(.aiWorkbenchQuick, in: window)
+        try await wait("quick assistant retains live progress") {
+            workspace.isAssistantVisible && !workspace.showsAIWorkbench && assistant.pending != nil
+        }
+        try require(assistant.current === activeSession && assistant.pending?.id == pendingID
+                    && assistant.question == "next draft during preflight", "Switching AI views restarted the task")
+        try await wait("collapsed next steps") { observations[.aiNextStep]?.message == "closed" && !assistant.turns.isEmpty }
+        try require(actions[.aiCheck("resources")] == nil, "A suggested action appeared before expanding next steps")
         try require(assistant.question == "next draft during preflight", "Reply erased an in-progress draft")
         print("PASS native AI waiting card, frozen input and drafting during a delayed request")
         try await verifyConversationControls(window: window, assistant: assistant)
@@ -1461,6 +1496,12 @@ enum DesktopGUIRegression {
         try await wait("targeted Pod resource disclosure") { focusedResources == row.reference }
         try require(workspace.foundInspection?.focusPodResources == false, "Resource focus was not consumed")
         workspace.dismissFoundResource()
+        if !workspace.isAssistantVisible {
+            observations[.aiNextStep] = nil
+            workspace.showQuickAssistant()
+            try await wait("return from resource check") { observations[.aiNextStep] != nil }
+            if observations[.aiNextStep]?.message == "closed" { try clickButton(.aiNextStep, in: window) }
+        }
         print("PASS native AI check opens the intended Pod resources and ignores unknown actions")
         guard let turn = assistant.turns.last else { throw DesktopReadError("Missing fixture answer") }
         let key = AIVerificationLedger.Key(turnID: turn.id, kind: .nextStep, index: 0)
@@ -1476,6 +1517,7 @@ enum DesktopGUIRegression {
         try require(assistant.current.verification.records[key]?.verdict == nil && assistant.timeline.attempts.count == 1,
                     "Opening a Pod inferred a verdict or sent a new question")
         workspace.dismissFoundResource()
+        workspace.showQuickAssistant()
         assistant.question = "interrupted request"
         assistant.send(configuration: .api(api), client: SlowCheck())
         guard let interrupted = assistant.pending else { throw DesktopReadError("Missing second pending request") }
@@ -1505,20 +1547,28 @@ enum DesktopGUIRegression {
         }
         // The sidebar moves to its final position on the next layout pass after resizing.
         try await waitForStableFrame(.aiSidebarFocus, in: window)
-        observations[.aiConsoleExpand] = nil
+        observations[.aiWorkbenchQuick] = nil
+        observations[.aiSessionsPanel] = nil
         observations[.aiSessions] = nil
         observations[.aiMemory] = nil
         try clickButton(.aiSidebarFocus, in: window)
         try await wait("expanded AI assistant") {
-            workspace.panes.sessionPaneExpanded && workspace.isAssistantVisible &&
-            observations[.aiConsoleExpand] != nil && observations[.aiSessions]?.message == "3" &&
+            workspace.showsAIWorkbench &&
+            observations[.aiWorkbenchQuick] != nil && observations[.aiSessions]?.message == "3" &&
             observations[.aiMemory]?.message == "3"
         }
         window.appearance = NSAppearance(named: .aqua)
-        observations[.aiSessionsPanel] = nil
-        // Opening the left panel no longer moves the trailing controls in a full-width composer.
+        try await wait("sessions docked by default") { observations[.aiSessionsPanel]?.frame.width == 240 && observations[.aiMemory] != nil }
+        try await waitForStableFrame(.aiSessions, in: window)
+        let dockedWidth = try bounds(of: .aiComposerRow).width
         try clickButton(.aiSessions, in: window)
-        try await wait("docked sessions") { observations[.aiSessionsPanel] != nil && observations[.aiMemory] != nil }
+        try await wait("collapse conversations") { (observations[.aiComposerRow]?.frame.width ?? 0) > dockedWidth + 230 }
+        observations[.aiSessionsPanel] = nil
+        try clickButton(.aiSessions, in: window)
+        try await wait("reopen conversations") {
+            observations[.aiSessionsPanel]?.frame.width == 240 && observations[.aiComposerRow]?.frame.width == dockedWidth
+        }
+        try checkComposerRow(in: window, longDraft: true)
         observations[.aiMemoryPanel] = nil
         try clickButton(.aiMemory, in: window)
         try await wait("docked context") { observations[.aiMemoryPanel] != nil }
@@ -1542,7 +1592,7 @@ enum DesktopGUIRegression {
         try require(sessions.maxX <= composer.minX && composer.maxX <= memory.minX,
                     "An assistant panel overlapped the composer")
         observations[.pulseAssistant] = nil
-        try clickButton(.aiConsoleExpand, in: window)
+        try clickButton(.aiWorkbenchQuick, in: window)
         try await wait("return to AI sidebar") { workspace.showsAssistantSidebar && observations[.pulseAssistant] != nil }
         try require(workspace.aiAssistant.current === cluster && cluster.question == "Review cluster health",
                     "Focus mode replaced the draft or changed the conversation")
@@ -1605,8 +1655,8 @@ enum DesktopGUIRegression {
             try captureFixture(window, "overview-sessions")
             window.setFrame(frame, display: true)
             workspace.panes.sessionsVisible = sessions
-            try await wait("overview assistant compact tab") {
-                !workspace.showsPulseAssistant && workspace.isAssistantVisible && workspace.isConsoleVisible
+            try await wait("overview assistant compact page") {
+                !workspace.showsPulseAssistant && workspace.assistantCoversWorkspace && !workspace.isConsoleVisible
             }
             try require(cluster.question == "Review cluster health", "Changing layout lost the draft")
         }
@@ -1704,22 +1754,31 @@ enum DesktopGUIRegression {
         let assistant = workspace.aiAssistant
         workspace.hideAssistant()
         assistant.close()
-        // The other workbench and the wide dock publish the same probe. Wait for a new
-        // layout in the original window instead of reusing their last coordinates.
         try await focus(window, before: "archive recovery")
+        // The archive is in the conversation manager sheet on a one-column layout.
+        // A previous sheet or a second window may have changed the main window size.
+        var frame = window.frame
+        frame.size = NSSize(width: 690, height: 520)
+        window.setFrame(frame, display: true)
         observations[.aiSessions] = nil
         try require(workspace.startAIChat(.general, question: "unsent draft"), "No fresh conversation")
         let untouched = assistant.current
         observations[.aiRestoreConversation] = nil
         observations[.aiRestoredAnswer] = nil
         observations[.aiConversationLists] = nil
-        try await wait("manage conversations control") {
-            guard let frame = observations[.aiSessions]?.frame else { return false }
-            return !frame.isEmpty && frame.maxX < window.frame.width
-        }
-        try clickButton(.aiSessions, in: window)
-        try await wait("conversation lists") {
-            window.attachedSheet?.isKeyWindow == true && observations[.aiConversationLists]?.frame.isEmpty == false
+        do {
+            try await wait("manage conversations control") {
+                guard let button = observations[.aiSessions] else { return false }
+                return button.message == "1" && !button.frame.isEmpty && button.frame.maxX < window.frame.width
+            }
+            try await waitForStableFrame(.aiSessions, in: window)
+            try clickButton(.aiSessions, in: window)
+            try await wait("conversation lists") {
+                window.attachedSheet?.isKeyWindow == true && observations[.aiConversationLists]?.frame.isEmpty == false
+            }
+        } catch {
+            try captureFixture(window, "archive-manager-failure")
+            throw DesktopReadError("\(error) at \(window.frame), control \(String(describing: observations[.aiSessions]))")
         }
         guard let sheet = window.attachedSheet else { throw DesktopReadError("No conversation manager") }
         let tabs = try bounds(of: .aiConversationLists)
@@ -1825,11 +1884,17 @@ enum DesktopGUIRegression {
         try await wait("AI Timeline") { observations[.aiTimeline]?.frame.isEmpty == false }
         try captureFixture(window, "timeline")
         observations[.aiConversation] = nil
+        observations[.aiNextStep] = nil
         actions[.aiCheck("resources")] = nil
         try clickButton(.aiReturnToChat, in: window)
         try await wait("return to AI conversation") {
-            observations[.aiConversation]?.frame.isEmpty == false && actions[.aiCheck("resources")] != nil
+            observations[.aiConversation]?.frame.isEmpty == false && observations[.aiNextStep]?.message == "closed"
         }
+        try clickButton(.aiNextStep, in: window)
+        try await wait("expand read-only checks on demand") {
+            observations[.aiNextStep]?.message == "open" && actions[.aiCheck("resources")] != nil
+        }
+        try captureFixture(window, "next-steps-expanded")
         try require(assistant.current.id == session && assistant.turns.map(\.id) == [turn.id]
                     && assistant.timeline.attempts.map(\.id) == [attempt.id]
                     && assistant.question == draft && assistant.phase == .idle,
@@ -1924,7 +1989,7 @@ enum DesktopGUIRegression {
             let frame = NSRect(x: 0, y: 0, width: width, height: 260)
             let panel = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
             panel.appearance = NSAppearance(named: width == 320 ? .accessibilityHighContrastAqua : width == 490 ? .darkAqua : .aqua)
-            let pane = DesktopSessionPane(workspace: preview, workbench: model, maintenance: preview.maintenance, openAISettings: {})
+            let pane = DesktopSessionPane(workspace: preview, workbench: model, maintenance: preview.maintenance)
             panel.contentView = NSHostingView(rootView: pane)
             panel.contentView?.layoutSubtreeIfNeeded()
             try captureFixture(panel, "console-\(Int(width))", topHeight: 38)
@@ -2098,7 +2163,7 @@ enum DesktopGUIRegression {
         try await wait("session panel") { observations[.aiSessionsPanel] != nil }
         actions[.aiMemory]?()
         try await wait("memory panel") { observations[.aiMemoryPanel] != nil }
-        try checkControls([.aiSessions, .aiMemory, .aiConsoleExpand], in: window)
+        try checkControls([.aiSessions, .aiMemory, .aiWorkbenchQuick], in: window)
         let left = try bounds(of: .aiSessionsPanel), right = try bounds(of: .aiMemoryPanel)
         let editor = try bounds(of: .aiComposer)
         try require(left.maxX <= editor.minX && editor.maxX <= right.minX, "Overlapping AI panels")
@@ -2109,7 +2174,7 @@ enum DesktopGUIRegression {
         workspace.panes.preferredAssistantWidth = nil
         window.setFrame(NSRect(x: 0, y: 0, width: 690, height: 520), display: true)
         try await wait("compact AI layout") {
-            workspace.isConsoleVisible && observations[.aiSessions]?.message == "1" &&
+            !workspace.isConsoleVisible && workspace.assistantCoversWorkspace && observations[.aiSessions]?.message == "1" &&
                 (observations[.aiPreview]?.frame.maxX ?? .infinity) <= window.frame.width
         }
         try checkControls([.aiComposer, .aiServiceMenu, .aiMemory, .aiPreview], in: window)
@@ -2172,14 +2237,19 @@ enum DesktopGUIRegression {
             print("PASS native 30-second expiry and refresh preserving the draft without calling the model")
         }
         workspace.hideSessions()
-        workspace.panes.sessionsVisible = true
-        window.setFrame(NSRect(x: 0, y: 0, width: 1330, height: 785), display: true)
+        workspace.hideAssistant()
+        window.setFrame(NSRect(x: 0, y: 0, width: 1330, height: 520), display: true)
+        try await waitForStableFrame(.aiWorkbenchEntry, in: window)
+        try clickButton(.aiWorkbenchEntry, in: window)
+        try await wait("workbench from sidebar") { workspace.showsAIWorkbench && observations[.aiSessions]?.message == "3" }
+        try await waitForStableFrame(.aiSessions, in: window)
+        try clickButton(.aiSessions, in: window)
         observations[.aiSuggestion] = nil
         observations[.aiLastSuggestion] = nil
         observations[.aiMoreSuggestions] = nil
         try require(workspace.startAIChat(.general), "Could not open a general conversation")
         try await wait("full-width conversation without logs") {
-            !workspace.isSessionContentVisible && workspace.isAssistantVisible && workspace.showsAssistantTab
+            !workspace.isSessionContentVisible && workspace.showsAIWorkbench
                 && (observations[.aiConversation]?.frame.width ?? 0) > 1100
                 && (observations[.aiComposerRow]?.frame.width ?? 0) > 1100
                 && observations[.aiComposer]?.frame.isEmpty == false
@@ -2257,13 +2327,14 @@ enum DesktopGUIRegression {
         try clickButton(.aiLastSuggestion, in: window)
         let selectedQuestion = assistant.current.suggestedQuestions.last
         try await wait("last inline question fills the draft") { assistant.question == selectedQuestion }
-        let share = workspace.panes.assistantShare
-        workspace.panes.assistantShare = 0.35
+        let preferred = workspace.panes.preferredAssistantWidth
+        workspace.panes.preferredAssistantWidth = 460
+        workspace.showQuickAssistant()
         workspace.openLog(row)
         guard let log = workspace.logs.first else { throw DesktopReadError("Missing split console log") }
         try await wait("log beside AI") {
             guard let editor = observations[.aiComposer]?.frame, let send = observations[.aiSend]?.frame else { return false }
-            return workspace.isSessionContentVisible && workspace.isAssistantVisible && !workspace.showsAssistantTab
+            return workspace.isSessionContentVisible && workspace.showsAssistantSidebar
                 && (observations[.aiConversation]?.frame.width ?? .infinity) < 460
                 && abs(editor.midY - send.midY) <= 1
                 && observations[.aiMoreSuggestions] != nil && observations[.aiSuggestion]?.message != "3"
@@ -2274,19 +2345,28 @@ enum DesktopGUIRegression {
         try require(first.maxX < more.minX && more.maxX <= chat.maxX + 1 && more.height >= 24,
                     "The overflow menu should fit next to the visible questions")
         try checkComposerRow(in: window)
+        try require(window.frame.size == wideFrame.size, "Opening the console resized the window to \(window.frame.size)")
         try captureFixture(window, "general-split")
         try await checkDraft(String(repeating: "日志", count: 12), stacked: true)
         try await checkDraft(selectedQuestion ?? "", stacked: false)
         workspace.closeLog(log)
-        workspace.panes.assistantShare = share
+        try require(workspace.showsAssistantSidebar && workspace.visibleSessionTab == .logs,
+                    "Closing a log unexpectedly changed AI presentation")
+        workspace.panes.preferredAssistantWidth = preferred
+        workspace.openAIWorkbench()
         try await wait("restore full-width AI after closing the last log") {
-            workspace.isAssistantVisible && !workspace.isSessionContentVisible && workspace.showsAssistantTab
+            workspace.showsAIWorkbench && !workspace.isSessionContentVisible
                 && observations[.aiConversation]?.frame.width == conversationWidth
                 && observations[.aiComposer]?.frame.width == inputWidth
                 && observations[.aiSuggestion]?.message == "3"
         }
         try require(assistant.question == selectedQuestion && assistant.timeline.attempts.isEmpty,
                     "Choosing or resizing suggestions lost or sent the draft")
+        try await waitForStableFrame(.aiWorkbenchBack, in: window)
+        try clickButton(.aiWorkbenchBack, in: window)
+        try await wait("workbench returns to the original console") {
+            !workspace.isAssistantVisible && workspace.visibleSessionTab == .logs
+        }
         print("PASS adaptive suggestions, overflow menu and draft preservation across log layouts")
     }
 
@@ -3444,7 +3524,7 @@ enum DesktopGUIRegression {
         }
         func resize(_ wide: Bool, _ name: String) async throws {
             window.setFrame(NSRect(x: 0, y: 0, width: wide ? 1370 : 1130, height: long ? 970 : 860), display: true)
-            workspace.panes.sessionPaneExpanded = wide
+            if wide { workspace.openAIWorkbench() } else { workspace.showQuickAssistant() }
             try await wait("trace width: " + name) {
                 guard let frame = observations[.aiTraceGraph]?.frame else { return false }
                 guard let viewport = observations[.aiProgressViewport]?.frame else { return false }
@@ -3713,12 +3793,18 @@ enum DesktopGUIRegression {
         for expanded in [true, false] {
             observations[.aiTraceGraph] = nil
             observations[.aiTraceEvent(selection)] = nil
-            workspace.panes.sessionPaneExpanded = expanded
+            if expanded { workspace.openAIWorkbench() } else { workspace.showQuickAssistant() }
             try await wait("trace retained when switching focus") {
                 observations[.aiTraceGraph] != nil && observations[.aiTraceEvent(selection)]?.message == "expanded"
             }
             try require(assistant.current === session, "Timeline switched conversation")
         }
+        // The trace can be restored before the docked sidebar finishes moving.
+        try await wait("timeline header back inside the original sidebar") {
+            guard let frame = observations[.aiReturnToChat]?.frame else { return false }
+            return workspace.showsAssistantSidebar && pane.contains(frame)
+        }
+        try await waitForStableFrame(.aiReturnToChat, in: window)
         try clickButton(.aiReturnToChat, in: window)
         try await wait("return from sidebar timeline") { assistant.page == .conversation }
         try require(assistant.question == draft, "Timeline changed the draft")

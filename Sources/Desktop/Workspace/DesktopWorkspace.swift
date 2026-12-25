@@ -185,7 +185,6 @@ final class DesktopWorkspace: ObservableObject {
     @Published var menuBarRouteRevision = 0
     @Published var sessionTab = DesktopSessionTab.logs {
         didSet {
-            if panes.assistantTabSelected { panes.assistantTabSelected = false }
             if let sessionIssueDetail, sessionIssueDetail.tab != sessionTab { dismissSessionIssue() }
         }
     }
@@ -800,6 +799,7 @@ final class DesktopWorkspace: ObservableObject {
 
     func setKind(_ value: DesktopResourceKind) {
         guard showsResource(value) else { return }
+        leaveAIPage()
         closeCommandHistory()
         dismissRelationInspection()
         dismissFoundResource()

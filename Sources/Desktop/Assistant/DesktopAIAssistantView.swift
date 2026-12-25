@@ -75,7 +75,6 @@ struct DesktopAIAssistantPane: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     let openSettings: () -> Void
-    var sidebar = false
     @Environment(\.colorScheme) var scheme
     @Environment(\.locale) var locale
     @Environment(\.accessibilityReduceMotion) var reduceMotion
@@ -99,11 +98,14 @@ struct DesktopAIAssistantPane: View {
     @State var staleCapture: Date?
     @State var columns = 1
     @State var shortPane = true
-    @State var splitReply = false
-    @State var leftPanel = false
+    @State var compactScope = false
+    @State var tallPane = false
+    @State var revealedDetail: UUID?
+    @State var leftPanel = true
     @State var rightPanel = false
     @State var showingSessions = false
     @State var showingMemory = false
+    @State var showingInvestigation = false
     @State var agentConnection: AIQuickConnection?
     @State var loginRequired: Set<AIAgentCLI> = []
     @State var removingTurn: UUID?
@@ -135,23 +137,45 @@ struct DesktopAIAssistantPane: View {
     var configuration: AIProviderConfiguration? { assistant.provider(for: assistant.current) }
     var latest: AIDiagnosisTurn? { assistant.turns.last }
     var isPod: Bool { assistant.scope?.isPod == true }
-    var preview: AIRequestPreview? { configuration.flatMap { assistant.preview(for: $0) } }
+    var preview: AIRequestPreview? {
+        if let run = assistant.current.investigation, run.active {
+            guard let draft = run.approval, draft.policy == assistant.policy else { return nil }
+            return draft
+        }
+        return configuration.flatMap { assistant.preview(for: $0) }
+    }
 
     static func columnCount(width: CGFloat) -> Int {
         width >= 1080 ? 3 : (width >= 720 ? 2 : 1)
     }
 
+    // Keep the user's preference when a smaller pane temporarily hides the rail.
+    private var sessionsVisible: Bool {
+        columns > 1 && leftPanel && (columns == 3 || !rightPanel) && !assistant.expired
+    }
+
+    var activityVisible: Bool {
+        appActive && workspace.isAssistantVisible && !workspace.windowMinimized
+    }
+
+    var dockProgress: Bool {
+        !shortPane && assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil
+            && assistant.current.investigation?.active != true && assistant.phase != .idle
+    }
+
     var body: some View {
         if let scope = assistant.scope {
             HStack(spacing: 0) {
-                if columns > 1 && leftPanel && !assistant.expired {
-                    AIConversationManager(assistant: assistant, closePanel: { leftPanel = false }, searchRequest: searchRequest)
+                if sessionsVisible {
+                    AIConversationManager(assistant: assistant, searchRequest: searchRequest,
+                        rail: .init(close: { leftPanel = false }, manage: { showingSessions = true },
+                                    center: workspace.showAIConversationCenter, activityVisible: activityVisible))
                         .frame(width: 240)
                     Divider()
                 }
                 ScrollViewReader { scroll in mainColumn(scope, scroll: scroll) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if columns > 1 && rightPanel && (columns == 3 || !leftPanel) && !assistant.expired {
+                if columns > 1 && rightPanel && !assistant.expired {
                     Divider()
                     AIConversationMemoryPanel(assistant: assistant, configuration: configuration,
                                               closePanel: { rightPanel = false }).frame(width: 300)
@@ -194,7 +218,10 @@ struct DesktopAIAssistantPane: View {
                 Button(studioText("取消"), role: .cancel) {}
             }
             .sheet(item: $request) { requestView($0) }
-            .onChange(of: configuration) { request = nil }
+            .onChange(of: configuration) {
+                request = nil
+                showingInvestigation = false
+            }
             .onChange(of: assistant.expired) {
                 if assistant.expired {
                     request = nil
@@ -202,6 +229,7 @@ struct DesktopAIAssistantPane: View {
                     expandedEditor = false
                     showingAttachments = false
                     showingMemory = false
+                    showingInvestigation = false
                     showingSessions = false
                     removingTurn = nil
                     suggestedDraft = nil
@@ -223,6 +251,7 @@ struct DesktopAIAssistantPane: View {
                 Button(studioText("替换草稿")) { useSuggestion(value) }
             } message: { value in Text(verbatim: value) }
             .onChange(of: assistant.current.id) {
+                showingInvestigation = false
                 agentConnection = nil
                 copiedTurn = nil
                 quoting = nil
@@ -251,22 +280,26 @@ struct DesktopAIAssistantPane: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
             .onDisappear(perform: cancelSourceNavigation)
         } else {
-            ContentUnavailableView {
-                Label(studioText("AI 助手"), systemImage: "sparkles")
-            } description: {
-                Text(studioText("选择支持诊断的资源，或附加已打开的容器日志。"))
-            } actions: {
-                Button(studioText("新建通用对话")) { workspace.startAIChat(.general) }
-                if workspace.pulseScope != nil {
-                    Button(studioText("新建集群对话")) { workspace.startAIChat(.cluster) }
-                }
-                if workspace.canAnalyzeInspectedPod {
-                    Button(action: workspace.analyzeInspectedPod) {
-                        Label(studioText("分析当前资源"), systemImage: "scope")
+            VStack(spacing: 0) {
+                presentationToolbar
+                Divider()
+                ContentUnavailableView {
+                    Label(studioText("AI 助手"), systemImage: "sparkles")
+                } description: {
+                    Text(studioText("选择支持诊断的资源，或附加已打开的容器日志。"))
+                } actions: {
+                    Button(studioText("新建通用对话")) { workspace.startAIChat(.general) }
+                    if workspace.pulseScope != nil {
+                        Button(studioText("新建集群对话")) { workspace.startAIChat(.cluster) }
                     }
-                }
-                if workbench.preferences.aiProvider(for: workspace.connection)?.isReady != true {
-                    Button(studioText("前往 AI 设置"), action: openSettings)
+                    if workspace.canAnalyzeInspectedPod {
+                        Button(action: workspace.analyzeInspectedPod) {
+                            Label(studioText("分析当前资源"), systemImage: "scope")
+                        }
+                    }
+                    if workbench.preferences.aiProvider(for: workspace.connection)?.isReady != true {
+                        Button(studioText("前往 AI 设置"), action: openSettings)
+                    }
                 }
             }
             .accessibilityIdentifier("desktopAIAssistant")
@@ -319,7 +352,7 @@ struct DesktopAIAssistantPane: View {
 
     private func assistantKey(_ request: DesktopWorkspace.AssistantKey) {
         guard !request.handled, workspace.isAssistantVisible, !assistant.expired, !showingSessions, !showingMemory,
-              !showChanges, !exporting, removingTurn == nil, suggestedDraft == nil,
+              !showChanges, !showingInvestigation, !exporting, removingTurn == nil, suggestedDraft == nil,
               !showingAttachments, !expandedEditor, quoting == nil, citation == nil, self.request == nil else { return }
         switch request.command {
         case .recall:
@@ -331,12 +364,11 @@ struct DesktopAIAssistantPane: View {
         case .back:
             if assistant.page != .conversation { assistant.page = .conversation }
             else if rightPanel && columns > 1 { rightPanel = false }
-            else if leftPanel && columns > 1 { leftPanel = false }
-            else if workspace.panes.sessionPaneExpanded && questionFocused { workspace.panes.sessionPaneExpanded = false }
+            else if sessionsVisible { leftPanel = false }
+            else if workspace.assistantCoversWorkspace { workspace.hideAssistant() }
             else { return }
         case .focus:
-            workspace.selectAssistantTab()
-            workspace.panes.sessionPaneExpanded.toggle()
+            workspace.toggleAIFocus()
         case .search:
             searchRequest += 1
             if columns == 1 { showingSessions = true }
@@ -349,15 +381,22 @@ struct DesktopAIAssistantPane: View {
 
     private func toggleSessionsPanel() {
         if columns == 1 { showingSessions = true }
-        else { leftPanel.toggle(); if columns == 2 && leftPanel { rightPanel = false } }
+        else if sessionsVisible { leftPanel = false }
+        else {
+            leftPanel = true
+            if columns == 2 { rightPanel = false }
+        }
     }
 
     @ViewBuilder private var toolbarActions: some View {
         if !assistant.expired {
             let hasUnread = assistant.sessions.contains(where: { $0.unread })
             Button(action: toggleSessionsPanel) {
-                Label(studioText("会话"), systemImage: hasUnread ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                    .foregroundStyle(hasUnread || (columns > 1 && leftPanel) ? palette.reference : palette.ink)
+                Label(studioText("会话"), systemImage: columns == 1 ? "bubble.left.and.bubble.right" : "sidebar.left")
+                    .overlay(alignment: .topTrailing) {
+                        if hasUnread { Circle().fill(palette.reference).frame(width: 6, height: 6).offset(x: 3, y: -2) }
+                    }
+                    .foregroundStyle(hasUnread || sessionsVisible ? palette.reference : palette.ink)
                     .frame(minWidth: 22, minHeight: 22).contentShape(Rectangle())
             }
             .help(studioText("管理会话") + " · " + assistant.current.displayTitle)
@@ -365,7 +404,8 @@ struct DesktopAIAssistantPane: View {
             .accessibilityValue(assistant.current.displayTitle + (hasUnread ? " · " + studioText("未读回复") : ""))
             .accessibilityIdentifier("aiSessions")
             #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiSessions, message: String(columns), action: toggleSessionsPanel))
+            .background(DesktopGUIRegression.probe(.aiSessions, message: String(columns), action: toggleSessionsPanel)
+                .id(assistant.current.id))
             #endif
         }
         Button { assistant.page = assistant.page == .timeline ? .conversation : .timeline } label: {
@@ -380,26 +420,45 @@ struct DesktopAIAssistantPane: View {
         #endif
     }
 
-    private var sidebarToolbar: some View {
+    private var presentationToolbar: some View {
         HStack(spacing: 12) {
-            Label(studioText("AI 助手"), systemImage: "sparkles").font(.headline).foregroundStyle(palette.reference)
+            if workspace.showsAIWorkbench {
+                Button(action: workspace.hideAssistant) {
+                    Label(studioText("返回原页面"), systemImage: "chevron.left").labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .help(studioText("返回原页面"))
+                .accessibilityIdentifier("desktopAIWorkbenchBack")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiWorkbenchBack))
+                #endif
+            }
+            Label(workspace.showsAIWorkbench ? studioText("AI 工作台") : studioText("快捷助手"), systemImage: "sparkles")
+                .font(.headline).foregroundStyle(palette.reference)
             Spacer(minLength: 2)
-            toolbarActions
-            Button {
-                workspace.selectAssistantTab()
-                workspace.panes.sessionPaneExpanded = true
-            } label: {
-                Label(studioText("专注对话"), systemImage: "arrow.up.left.and.arrow.down.right").labelStyle(.iconOnly)
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-            }.help(studioText("专注对话")).accessibilityIdentifier("desktopAssistantFocus")
-            #if DESKTOP_GUI_REGRESSION
-            .background(DesktopGUIRegression.probe(.aiSidebarFocus))
-            #endif
-            Button(action: workspace.hideAssistant) {
-                Label(studioText("收起 AI 助手"), systemImage: "xmark").labelStyle(.iconOnly)
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-            }.help(studioText("收起 AI 助手")).accessibilityIdentifier("desktopAssistantCollapse")
+            if assistant.scope != nil { toolbarActions.labelStyle(.iconOnly) }
+            if !workspace.showsAIWorkbench {
+                Button(action: workspace.openAIWorkbench) {
+                    Label(studioText("AI 工作台"), systemImage: "arrow.up.left.and.arrow.down.right").labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                }.help(studioText("AI 工作台")).accessibilityIdentifier("desktopAssistantFocus")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiSidebarFocus))
+                #endif
+                Button(action: workspace.hideAssistant) {
+                    Label(studioText("收起 AI 助手"), systemImage: "xmark").labelStyle(.iconOnly)
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
+                }.help(studioText("收起 AI 助手")).accessibilityIdentifier("desktopAssistantCollapse")
+            } else {
+                Button(action: workspace.showQuickAssistant) {
+                    Label(studioText("快捷助手"), systemImage: "sidebar.right").frame(minHeight: 24)
+                }.help(studioText("快捷助手")).accessibilityIdentifier("desktopAIWorkbenchQuick")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiWorkbenchQuick))
+                #endif
+            }
         }
+        .lineLimit(1)
         .buttonStyle(.borderless)
         .padding(.horizontal, 12).frame(height: 38)
         .background(palette.background)
@@ -407,10 +466,8 @@ struct DesktopAIAssistantPane: View {
 
     func mainColumn(_ scope: AIPodScope, scroll: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
-            if sidebar {
-                sidebarToolbar
-                Divider()
-            }
+            presentationToolbar
+            Divider()
             header(scope)
             if assistant.page == .conversation, !assistant.expired, assistant.failedTarget == nil {
                 scopeHandoff(scope)
@@ -419,6 +476,11 @@ struct DesktopAIAssistantPane: View {
             Divider()
             content(scroll).id(assistant.current.id)
             if assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil {
+                if dockProgress {
+                    progress
+                        .padding(.horizontal, 12)
+                        .background(palette.background)
+                }
                 Divider()
                 composer(scroll)
                     .frame(maxWidth: .infinity)
@@ -426,8 +488,10 @@ struct DesktopAIAssistantPane: View {
             }
         }
         .background(palette.surface)
+        .sheet(isPresented: $showingInvestigation) { investigationSheet(scope) }
+        .onGeometryChange(for: Bool.self) { $0.size.height >= 500 } action: { tallPane = $0 }
         .onGeometryChange(for: Bool.self) { $0.size.height < 370 } action: { shortPane = $0 }
-        .onGeometryChange(for: Bool.self) { $0.size.height < 370 && $0.size.width >= 560 } action: { splitReply = $0 }
+        .onGeometryChange(for: Bool.self) { $0.size.height < 370 && $0.size.width >= 560 } action: { compactScope = $0 }
     }
 
     @ViewBuilder private func scopeHandoff(_ scope: AIPodScope) -> some View {
@@ -471,6 +535,8 @@ struct DesktopAIAssistantPane: View {
         guard workspace.canRevealAIScope(scope) else { return }
         if workspace.hasResourceBrowser, !workspace.batchMode, workspace.foundInspection == nil,
            workspace.relationInspection == nil, let row = workspace.visibleRows.first(where: { $0.reference == scope.pod }) {
+            workspace.revealAIOrigin()
+            workspace.panes.sessionPaneExpanded = false
             workspace.selection = row.id
         } else { navigate(scope, tab: .overview) }
     }
@@ -498,7 +564,6 @@ struct DesktopAIAssistantPane: View {
             if scope.mode != .general, let snapshot = assistant.snapshot, workspace.isAssistantVisible {
                 freshness(snapshot).fixedSize()
             }
-            if !sidebar { toolbarActions.labelStyle(.iconOnly) }
             moreActions(scope)
         }
         .buttonStyle(.borderless)
@@ -514,7 +579,7 @@ struct DesktopAIAssistantPane: View {
         }
         let environment = [scope.connection.context.label, scope.mode == .cluster ? scope.workspaceNamespace.name : scope.pod.namespace, assistant.log?.container]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
-        let layout = splitReply ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
+        let layout = compactScope ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 1))
         return layout {
             if scope.mode == .resource {
                 Button { locate(scope) } label: {
@@ -541,6 +606,12 @@ struct DesktopAIAssistantPane: View {
 
     private func moreActions(_ scope: AIPodScope) -> some View {
         Menu {
+            if scope.mode == .resource && scope.isPod && assistant.page == .conversation && !assistant.expired {
+                Button { showingInvestigation = true } label: {
+                    Label(studioText("只读调查…"), systemImage: "text.magnifyingglass")
+                }
+                .disabled(assistant.phase != .idle || assistant.current.hasTask || assistant.failedTarget != nil)
+            }
             if scope.mode != .general {
                 Button { assistant.page = .overview } label: {
                     Label(studioText("概览"), systemImage: "list.clipboard")
@@ -587,6 +658,9 @@ struct DesktopAIAssistantPane: View {
                 case .conversation: conversation
                 case .evidence: evidencePage
                 case .timeline:
+                    if let run = assistant.current.investigation, run.active {
+                        investigationTrace(run)
+                    }
                     DesktopAITimelineView(timeline: assistant.timeline, canRetry: assistant.retry?.id,
                         focus: timelineFocus, visible: workspace.isAssistantVisible, locate: { turn in
                             assistant.current.anchor = turn
@@ -606,8 +680,15 @@ struct DesktopAIAssistantPane: View {
         #if DESKTOP_GUI_REGRESSION
         .background(DesktopGUIRegression.probe(.aiProgressViewport))
         #endif
+        .onChange(of: revealedDetail) { _, id in
+            guard let id else { return }
+            revealedDetail = nil
+            guard shortPane, assistant.page == .conversation else { return }
+            // Only a deliberate disclosure should move the reader toward suggestions.
+            scroll.scrollTo("aiDetails-\(id)", anchor: .center)
+        }
         .onChange(of: expandedProgress) { _, id in
-            guard let id, id == assistant.pending?.id, assistant.page == .conversation else { return }
+            guard !dockProgress, let id, id == assistant.pending?.id, assistant.page == .conversation else { return }
             scroll.scrollTo(id, anchor: .top)
         }
         .onScrollPhaseChange { _, phase in
@@ -670,6 +751,13 @@ struct DesktopAIAssistantPane: View {
         }
         .onChange(of: assistant.current.taskPresentation) {
             guard assistant.page == .conversation else { return }
+            // A finished submission also removes the task. Don't override the
+            // answer anchor with a second scroll to the end of its actions.
+            if !assistant.current.hasTask && assistant.current.queue.isEmpty,
+               assistant.phase == .idle, let latest, assistant.current.conversationEntries.last?.id == latest.id {
+                followSubmission = false
+                return
+            }
             if nearBottom || followSubmission {
                 unreadBelow = false
                 scroll.scrollTo("aiConversationEnd", anchor: .bottom)
@@ -702,7 +790,9 @@ struct DesktopAIAssistantPane: View {
                 .foregroundStyle(palette.warning)
                 .accessibilityIdentifier("aiAssistantIssue")
         }
-        if assistant.phase != .idle && assistant.page != .conversation {
+        if assistant.current.investigation?.active == true && assistant.page != .conversation {
+            Button(studioText("返回调查")) { assistant.page = .conversation }
+        } else if assistant.phase != .idle && assistant.page != .conversation {
             progress
         }
         if sourceIssue && citation == nil {
@@ -719,7 +809,7 @@ struct DesktopAIAssistantPane: View {
             let attempt = assistant.pending
             AIResponseProgress(attempt: attempt, trace: assistant.timeline.attempts.last,
                                started: attempt?.started ?? assistant.current.collectionStarted,
-                               label: assistant.progressText, appActive: appActive,
+                               label: assistant.progressText, appActive: appActive, docked: dockProgress,
                                composerVisible: assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil,
                                expandedID: $expandedProgress, openTimeline: {
                 timelineFocus = attempt?.id
@@ -956,6 +1046,7 @@ struct DesktopAIAssistantPane: View {
                     sourceIssue = true
                     return
                 }
+                workspace.revealAIOrigin()
                 workspace.startCrashLoop(row, in: scope.connection, check: check)
             case .resources, .events:
                 guard workspace.inspectFoundResource(row, in: scope.connection, workspaceNamespace: scope.workspaceNamespace) else {

@@ -226,12 +226,9 @@ final class DesktopDialogs {
 struct DesktopPaneState: Equatable {
     var sessionsVisible = false
     var showingInspector = true
-    var showingAssistant = false
-    var assistantTabSelected = false
-    var compactSessionLayout = false
-    var assistantFocused = false
-    var assistantShare: CGFloat = 0.52
-    var tabbedAssistant: Bool { compactSessionLayout || assistantFocused || sessionPaneExpanded }
+    enum AssistantPresentation { case hidden, quick, workbench }
+    var assistantPresentation = AssistantPresentation.hidden
+    var compactAssistantLayout = false
     static let assistantWidthKey = "desktop.ai.sidebarWidth"
     var preferredAssistantWidth: CGFloat?
     func rememberAssistantWidth() {
@@ -243,14 +240,6 @@ struct DesktopPaneState: Equatable {
         return min(max(420, preferred), max(0, min(640, width - 440)))
     }
 
-    func logPaneWidth(_ width: CGFloat) -> CGFloat {
-        min(max(0, width - 460), max(400, floor(width * (1 - assistantShare))))
-    }
-
-    mutating func resizeAssistant(width: CGFloat, logs: CGFloat) {
-        guard width >= 860 else { return }
-        assistantShare = 1 - min(width - 460, max(400, logs)) / width
-    }
     var compactResourceLayout = false
     var compactInspectorOpen = false
     var catalogInspectorCompactLayout = false

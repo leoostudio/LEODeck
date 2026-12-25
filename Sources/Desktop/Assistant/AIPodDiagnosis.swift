@@ -10,7 +10,7 @@ struct AIPodSnapshot: Sendable {
     let warningCount: Int?
     let eventTimes: [AIEvidence.ID: Date]
     let guide: DesktopPodTroubleshooting?
-    private let identity: DesktopResourceReference
+    let identity: DesktopResourceReference
     private let version: String?
     private let facts: PodFacts?
 
@@ -99,7 +99,7 @@ struct AIPodSnapshot: Sendable {
             if let oldCount = old.warningCount, let warningCount {
                 if !differencesOnly || oldCount != warningCount {
                     lines.append(studioText("Warning 事件条目 \(oldCount) → \(warningCount)"))
-                } else if eventTimes != old.eventTimes || evidence.filter({ $0.kind == .event }) != old.evidence.filter({ $0.kind == .event }) {
+                } else if warningCount > 0 && AIEvidenceStore.eventsChanged(from: old, to: self) {
                     lines.append(studioText("Warning 事件内容已变化"))
                 }
             } else {
@@ -200,17 +200,10 @@ struct AIPodSnapshot: Sendable {
         let facts = PodFacts(row, pod)
         let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: facts.nodeAssigned, recentWarning: warnings?.first)
         var evidence = [status(row: row, pod: pod, metric: metric, at: capturedAt)]
-        var notices = notices
-        var eventTimes: [String: Date] = [:]
-        if let warnings {
-            for (index, warning) in warnings.prefix(15).enumerated() {
-                let item = event(warning, index: index + 1)
-                evidence.append(item)
-                eventTimes[item.id] = warning.eventDetail?.lastObserved
-            }
-            if warnings.isEmpty { notices.append(studioText("没有 Warning 事件。")) }
-            if warnings.count > 15 { notices.append(studioText("仅包含最近 15 条 Warning 事件。")) }
-        }
+        let check = warnings.map { warningEvidence($0, observedAt: capturedAt) }
+        evidence += check?.items ?? []
+        let notices = notices + (check?.notices ?? [])
+        let eventTimes = check?.times ?? [:]
         var logNotices: [String] = []
         if let log {
             evidence.append(log.evidence)
@@ -291,6 +284,49 @@ struct AIPodSnapshot: Sendable {
         let excerpt = AIEvidenceText.clip(text, bytes: 4 * 1024)
         return .init(id: "S1", kind: .status, title: studioText("容器状态"), text: excerpt,
                      truncated: truncated || text != excerpt || pod.containers.count > 24 || conditions.count > 12)
+    }
+
+    /// An empty successful check is a citable fact about this target at a specific time.
+    /// A denied read must never come through this path.
+    static func warningEvidence(_ warnings: [DesktopResourceRow], observedAt: Date = .now)
+        -> (items: [AIEvidence], times: [String: Date], notices: [String]) {
+        if warnings.isEmpty {
+            let none = studioText("没有 Warning 事件。")
+            let item = AIEvidence(id: "E0", kind: .event, title: AIEvidence.Kind.event.title,
+                                  text: observedAt.ISO8601Format() + " · " + none)
+            return ([item], [:], [none])
+        }
+        var items = [AIEvidence]()
+        var times = [String: Date]()
+        for (index, warning) in warnings.prefix(15).enumerated() {
+            let item = event(warning, index: index + 1)
+            items.append(item)
+            times[item.id] = warning.eventDetail?.lastObserved
+        }
+        return (items, times, warnings.count > 15 ? [studioText("仅包含最近 15 条 Warning 事件。")] : [])
+    }
+
+    /// Append exactly one newly authorized observation without refreshing the age of any existing fact.
+    func adding(warnings: [DesktopResourceRow]) -> Self {
+        let check = Self.warningEvidence(warnings)
+        return .init(capturedAt: capturedAt, evidence: evidence + check.items, notices: notices + check.notices,
+                     status: status, ready: ready, restarts: restarts, warningCount: warnings.count, eventTimes: check.times,
+                     guide: guide, identity: identity, version: version, facts: facts, failure: failure,
+                     logNotices: logNotices, collectedEvents: true, collectedRelations: collectedRelations)
+    }
+
+    func adding(log: AILogEvidence, exit: PreviousExit) -> Self {
+        var result = self
+        result.evidence.append(log.evidence)
+        result.logNotices.append(studioText("历史日志 · 退出于 \(exit.finished) · 采集时重启 \(exit.restarts) 次。请勿将其视为当前实例输出。"))
+        return result
+    }
+
+    func adding(relation: AIEvidence) -> Self {
+        var result = self
+        result.evidence.insert(relation, at: min(1, evidence.count))
+        result.collectedRelations = true
+        return result
     }
 
     static func event(_ row: DesktopResourceRow, index: Int) -> AIEvidence {

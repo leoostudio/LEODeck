@@ -20,7 +20,7 @@ extension DesktopAIAssistantPane {
 
     func followUpPlan(_ turn: AIDiagnosisTurn) -> AITaskPlan? {
         guard let scope = assistant.scope, let snapshot = assistant.snapshot,
-              scope.mode == .resource, assistant.current.canSupplement,
+              scope.mode == .resource, assistant.current.canSupplement, assistant.current.investigation?.active != true,
               latest?.id == turn.id, turn.allowedForMemory, !turn.relatedEvidence, !turn.historical,
               turn.input.capturedAt == snapshot.capturedAt, !assistant.historicalMode,
               turn.input.chatMode != AIChatMode.general.rawValue,

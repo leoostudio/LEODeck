@@ -32,6 +32,47 @@ extension DesktopWorkspace {
         showAssistant()
     }
 
+    // Reuse the existing presentation for scope changes and session switches.
+    // Presentation alone must not select a different session or refresh a snapshot.
+    func showAssistant() {
+        guard shows(.aiAssistant), !closed else { return }
+        if !isAssistantVisible { panes.assistantPresentation = .quick }
+        if aiAssistant.scope == nil { analyzeInspectedPod() }
+    }
+
+    func openAIWorkbench() {
+        guard shows(.aiAssistant), !closed, !changingContext else { return }
+        panes.assistantPresentation = .workbench
+        if aiAssistant.scope == nil { openGlobalAI() }
+    }
+
+    func showQuickAssistant() {
+        guard shows(.aiAssistant), !closed else { return }
+        panes.assistantPresentation = .quick
+        if aiAssistant.scope == nil { openGlobalAI() }
+    }
+
+    func toggleAIFocus() {
+        if showsAIWorkbench { showQuickAssistant() }
+        else { openAIWorkbench() }
+    }
+
+    func hideAssistant() {
+        if panes.assistantPresentation != .hidden { panes.assistantPresentation = .hidden }
+    }
+
+    // A user navigating to another page should never find it hidden behind AI.
+    func leaveAIPage() {
+        if assistantCoversWorkspace { hideAssistant() }
+    }
+
+    // Follow a citation with the same conversation alongside it when space permits.
+    func revealAIOrigin() {
+        guard assistantCoversWorkspace else { return }
+        if panes.compactAssistantLayout { hideAssistant() }
+        else { showQuickAssistant() }
+    }
+
     func openGlobalAI() {
         guard !closed, shows(.aiAssistant), !changingContext else { return }
         if let scope = aiAssistant.scope, matchesAIEnvironment(scope), !aiAssistant.expired {
