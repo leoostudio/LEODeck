@@ -454,6 +454,7 @@ struct DesktopBatchOutline {
 }
 
 struct DesktopEventDetail: Sendable {
+    let involvedUID: String?
     let containerField: String?
     let target: DesktopResourceReference?
     let targetName: String
@@ -474,11 +475,12 @@ struct DesktopEventDetail: Sendable {
     init(_ object: [String: Any], lastObserved: Date?) {
         let reference = (object["involvedObject"] ?? object["regarding"]) as? [String: Any] ?? [:]
         containerField = reference["fieldPath"] as? String
+        involvedUID = reference["uid"] as? String
         let kindName = reference["kind"] as? String ?? ""
         let name = reference["name"] as? String ?? ""
         let namespace = reference["namespace"] as? String ?? ""
         targetName = [kindName, name].filter { !$0.isEmpty }.joined(separator: "/")
-        if let kind = DesktopResourceKind(spelling: kindName), KubernetesResourceKind.validName(name),
+        if let kind = DesktopResourceKind(spelling: kindName), KubernetesResourceName.valid(name, kind: kind),
            kind.clusterScoped || KubernetesResourceKind.validNamespace(namespace),
            (reference["apiVersion"] as? String).map({
                $0.contains("/") ? !$0.hasPrefix("/") && $0.hasPrefix(kind.apiGroup + "/") : kind.apiGroup.isEmpty
@@ -505,6 +507,8 @@ struct DesktopNodeStatus: Sendable {
     enum Readiness: Sendable { case ready, notReady, unknown }
 
     let readiness: Readiness
+    let transitions: [String]
+    let taints: [String]
     let schedulingDisabled: Bool
     let conditions: [String]
     let allocatable: DesktopCompute
@@ -521,6 +525,15 @@ struct DesktopNodeStatus: Sendable {
         }
         schedulingDisabled = spec["unschedulable"] as? Bool == true
         let pressureTypes: Set<String> = ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"]
+        transitions = reported.compactMap { condition in
+            guard let type = condition["type"] as? String, type == "Ready" || pressureTypes.contains(type) else { return nil }
+            return [type, condition["status"] as? String ?? "—", condition["reason"] as? String ?? "",
+                    condition["lastTransitionTime"] as? String ?? "—"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        taints = (spec["taints"] as? [[String: Any]] ?? []).compactMap { taint in
+            guard let key = taint["key"] as? String, let effect = taint["effect"] as? String else { return nil }
+            return key + ":" + effect
+        }.sorted()
         conditions = reported.compactMap { condition in
             guard condition["status"] as? String == "True", let type = condition["type"] as? String,
                   pressureTypes.contains(type) else { return nil }

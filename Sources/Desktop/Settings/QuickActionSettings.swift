@@ -323,6 +323,10 @@ struct QuickActionSettings: View {
     private var preview: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(studioText("实时预览")).font(.headline)
+            DesktopLocalGuide(label: studioText("预览执行目标"), lines: [
+                studioText("此处为示例环境。实际运行前核对 Context、命名空间、只读状态和命令中的显式目标。"),
+                studioText("切换环境或写入可能改变后续操作的范围。预览不会执行命令。")
+            ])
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Label("demo-cluster  /  demo", systemImage: "switch.2")

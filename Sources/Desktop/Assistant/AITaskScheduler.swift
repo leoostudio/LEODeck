@@ -41,6 +41,11 @@ struct AIWorkRequest {
     var refreshes = 0
     // A preflight refresh is another attempt at the same question.
     var retryIdentity: (turnID: UUID, ordinal: Int)?
+    var originalDraft: String?
+    var restoredText: String {
+        if let originalDraft, originalDraft.trimmed == text { return originalDraft }
+        return text
+    }
     var primaryOnly: Bool { Self.primaryOnly(text) }
     static func primaryOnly(_ text: String) -> Bool {
         text.range(of: #"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|(?:别|不要|无需|不用|不).{0,6}关联|\b(?:status only|only (?:read|check) status|(?:no|without|skip) related)\b"#,
@@ -57,13 +62,13 @@ extension AIConversationSession {
     func releaseSubmission(restore: Bool) {
         if restore, let work = submission {
             if question.isEmpty {
-                question = work.text
+                question = work.restoredText
                 reference = work.reference
                 itemID = work.itemID
                 includeHistory = work.history
                 remember = work.remember
             } else {
-                queue.insert(.init(text: work.text, mode: .next, configuration: work.configuration,
+                queue.insert(.init(text: work.restoredText, mode: .next, configuration: work.configuration,
                                    client: work.client, history: work.history, remember: work.remember), at: 0)
             }
         }
@@ -77,7 +82,8 @@ extension AIConversationSession {
 extension DesktopAIAssistant {
     /// Accept first, then resolve the evidence required to answer. A frozen model invocation
     /// is never mutated in place, even if a provider supports streaming.
-    func submit(_ configuration: AIProviderConfiguration?, mode: AIMessageMode, client: (any AIModelClient)? = nil) {
+    func submit(_ configuration: AIProviderConfiguration?, mode: AIMessageMode, client: (any AIModelClient)? = nil,
+                reviewTarget: Bool = false) {
         let state = current
         guard isEnabled, scope != nil, !expired, failedTarget == nil, !question.trimmed.isEmpty, !questionTooLong else { return }
         let text = question.trimmed
@@ -154,7 +160,7 @@ extension DesktopAIAssistant {
             else if state.phase == .idle && !state.hasTask { processQueue() }
             return
         }
-        beginSubmission(text, configuration: configuration, client: client, review: mode == .redirect,
+        beginSubmission(text, configuration: configuration, client: client, review: reviewTarget || mode == .redirect,
                         consumeDraft: true)
     }
 
@@ -175,6 +181,8 @@ extension DesktopAIAssistant {
             state.declinedMaterials = false
         } else { work.planned = true }
         if consumeDraft {
+            // Only restore whitespace when the original submission has not been supplemented.
+            if state.question != text && state.question.trimmed == text { work.originalDraft = state.question }
             state.question = ""
             state.restoredQuestion = restored
         }

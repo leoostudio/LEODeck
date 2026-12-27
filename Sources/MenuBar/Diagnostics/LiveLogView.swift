@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 struct LiveLogView: View {
+    let openDesktopLog: ((MenuDesktopLogSelection) -> Void)?
+    let uid: String?
     @ObservedObject var model: WorkbenchModel
     let scope: KubernetesLookupScope
     let target: KubernetesResource
@@ -24,7 +26,10 @@ struct LiveLogView: View {
     @State private var nextMatch = 0
 
     init(model: WorkbenchModel, scope: KubernetesLookupScope, target: KubernetesResource,
-         containers: [String], initialContainer: String = "", previous: Bool = false, range: PodLogRange? = nil) {
+         containers: [String], initialContainer: String = "", previous: Bool = false, range: PodLogRange? = nil,
+         uid: String? = nil, openDesktopLog: ((MenuDesktopLogSelection) -> Void)? = nil) {
+        self.openDesktopLog = openDesktopLog
+        self.uid = uid
         self.model = model
         self.scope = scope
         self.target = target
@@ -58,6 +63,17 @@ struct LiveLogView: View {
                 .labelsHidden()
                 .fixedSize()
                 Spacer(minLength: 0)
+                if let openDesktopLog, let uid, !uid.isEmpty, scope == model.kubernetesLookupScope {
+                    DesktopLocalGuide(label: studioText("在桌面查看日志"), lines: [
+                        scope.context.name + " · " + scope.namespace + "/" + target.name,
+                        (container.isEmpty ? studioText("默认容器") : container) + " · " +
+                            (previous ? studioText("上次") : studioText("当前"))
+                    ], actionTitle: studioText("在桌面查看日志"), action: {
+                        guard model.kubernetesLookupScope == scope else { return }
+                        openDesktopLog(.init(scope: scope, target: target, container: container, previous: previous,
+                                             range: range, uid: uid))
+                    }, compact: true)
+                }
                 Button(running ? studioText("停止") : previous ? studioText("重新读取") : studioText("继续跟踪")) {
                     if running { requested = false } else { begin() }
                 }

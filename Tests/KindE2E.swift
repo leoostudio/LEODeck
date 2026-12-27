@@ -38,9 +38,17 @@ enum KindE2E {
         guard let active = model.activeContext, active.name == context else {
             throw DesktopReadError("Could not load the restricted kind context.")
         }
-        try check(model.saveContextSettings(displayName: nil, readOnly: false, defaultNamespace: .set(qa),
-            namespaceChanges: [qa: .init(includeInSettings: true), ops: .init(includeInSettings: true)],
-            for: model.contextScope(for: active)), "Could not configure test namespaces.")
+        if let peer = environment["LEODECK_KIND_E2E_PEER"] {
+            for target in model.contexts where target.name == context || target.name == peer {
+                try check(model.saveContextSettings(displayName: nil, readOnly: false, defaultNamespace: .set("default"),
+                    namespaceChanges: ["default": .init(includeInSettings: true)], for: model.contextScope(for: target)),
+                    "Could not configure the default namespace for the isolation test")
+            }
+        } else {
+            try check(model.saveContextSettings(displayName: nil, readOnly: false, defaultNamespace: .set(qa),
+                namespaceChanges: [qa: .init(includeInSettings: true), ops: .init(includeInSettings: true)],
+                for: model.contextScope(for: active)), "Could not configure test namespaces.")
+        }
 
         let suite = "KindE2E." + UUID().uuidString
         guard let defaults = UserDefaults(suiteName: suite) else { throw DesktopReadError("Could not isolate test defaults.") }
@@ -53,21 +61,150 @@ enum KindE2E {
         guard let connection = workspace.connection, connection.context.name == context else {
             throw DesktopReadError("Could not open a workspace for the kind context.")
         }
+        if let peer = environment["LEODECK_KIND_E2E_PEER"] {
+            guard peer == context + "-peer", let other = model.contexts.first(where: { $0.name == peer }) else {
+                throw DesktopReadError("Missing isolated peer cluster")
+            }
+            let second = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: defaults))
+            defer { second.close() }
+            second.setContext(other, workbench: model)
+            try await verifyWindowIsolation(workspace, second, model: model, primary: context, peer: peer)
+            return
+        }
         if environment["LEODECK_CRASHLOOP_KIND_ONLY"] == "1" {
             try await CrashLoopKindE2E.run(workspace, model: model, connection: connection, admin: admin,
                                           reader: reader, directory: directory, image: environment["LEODECK_CRASHLOOP_TEST_IMAGE"])
             return
         }
+        try await verifyClusterWorkbenchWrites(admin: admin, restricted: connection, executable: wrapper.path, in: directory)
         try await verifyNamespaceAccess(workspace, connection: connection, admin: admin, reader: reader)
         try await verifySecretWrites(workspace, connection: connection, model: model, admin: admin, in: directory)
         try await verifyPodLogs(workspace, reader: reader)
         try await verifyCronJob(workspace, connection: connection, model: model, admin: admin, reader: reader)
         try await verifyGroupLogs(workspace, admin: admin)
         try await verifyPullFailure(workspace, connection: connection, admin: admin)
-        try await verifyClusterWorkbenchWrites(admin: admin, executable: wrapper.path, in: directory)
     }
 
-    private static func verifyClusterWorkbenchWrites(admin: Kubectl, executable: String, in directory: URL) async throws {
+    private static func verifyWindowIsolation(_ first: DesktopWorkspace, _ second: DesktopWorkspace,
+                                              model: WorkbenchModel, primary: String, peer: String) async throws {
+        let windows = [(first, primary), (second, peer)]
+        for (window, _) in windows {
+            try check(window.namespace == .named("default") || window.setNamespace(.named("default")),
+                      "Could not select the test namespace")
+            window.presentResourceCreation(.blank)
+        }
+        guard let a = first.dialogs.resourceCreation, let b = second.dialogs.resourceCreation,
+              a.id != b.id, a.connection.context.name == primary, b.connection.context.name == peer,
+              a.connection.context.context.cluster != b.connection.context.context.cluster else {
+            throw DesktopReadError("Expected two independent drafts on different clusters")
+        }
+        first.dialogs.editorSession.protect(a.id, active: true)
+        second.dialogs.editorSession.protect(b.id, active: true)
+        try check(!second.dialogs.editorSession.protects(a.id) && !first.dialogs.editorSession.protects(b.id),
+                  "Another window inherited a creation draft")
+        let name = "window-isolation"
+        var uids: [String] = []
+        for (window, request) in [(first, a), (second, b)] {
+            func validate() throws {
+                guard window.creationIsCurrent(request, workbench: model) else { throw CancellationError() }
+            }
+            let source = """
+            apiVersion: v1
+            kind: ConfigMap
+            metadata: {name: \(name), namespace: default}
+            data: {source: \(request.connection.context.name)}
+            """
+            let items = try await ResourceApply.prepare(source, mode: .create, connection: request.connection,
+                                                        namespace: request.namespace, validate: validate)
+            guard let item = items.first, item.ready,
+                  case .verified(let ref) = try await ResourceApply.execute(item, in: request.connection, validate: validate),
+                  let uid = ref.uid else { throw DesktopReadError(items.first?.issue ?? "Isolated creation failed") }
+            uids.append(uid)
+        }
+        try check(Set(uids).count == 2, "Same-name resources shared a UID")
+        for (index, pair) in windows.enumerated() {
+            let (window, expected) = pair
+            guard let live = window.connection, live.context.name == expected else { throw CancellationError() }
+            let value = try await DesktopResourceReader.text(["get", "configmap/" + name, "-n", "default",
+                "-o", "jsonpath={.metadata.uid}/{.data.source}"], in: live)
+            try check(value.trimmed == uids[index] + "/" + expected, "Cross-cluster read or write")
+        }
+        print("PASS kind E2E: independent drafts, same-name writes and UID readback across two clusters")
+    }
+
+    private static func verifySystemResources(_ connection: DesktopConnection, restricted: DesktopConnection,
+                                              namespace: String, admin: Kubectl, directory: URL) async throws {
+        let discovery = DesktopResourceReference(kind: .clusterroles, name: "system:discovery", namespace: "", uid: nil)
+        let role = try await DesktopResourceReader.row(discovery, in: connection)
+        let yaml = try await DesktopResourceReader.text(["get", discovery.qualifiedName, "-o", "yaml"], in: connection)
+        let basic = try await DesktopResourceReader.row(.init(kind: .clusterroles, name: "system:basic-user",
+            namespace: "", uid: nil), in: connection)
+        try check(yaml.contains(discovery.name) && basic.access?.rules.isEmpty == false, "System role YAML and rules")
+        let links = try await DesktopRBACDetails.relations(for: role, in: connection)
+        guard let target = links.links.first(where: { $0.target.kind == .clusterrolebindings && $0.target.name == discovery.name }) else {
+            throw DesktopReadError("Missing reverse role binding")
+        }
+        let binding = try await DesktopResourceReader.row(target.target, in: connection)
+        let reverse = try await DesktopRBACDetails.relations(for: binding, in: connection)
+        try check(reverse.links.contains { $0.target.name == discovery.name && $0.target.kind == .clusterroles },
+                  "System binding resolves to its role")
+        let api = DesktopAPIResource(name: "clusterroles", kind: "ClusterRole", group: discovery.kind.apiGroup,
+                                     version: "v1", namespaced: false)
+        let version = DesktopCustomResourceCatalog.Version(name: api.version, served: true, storage: true, api: api,
+                                                          columns: [], schema: [], specializedKind: .clusterroles)
+        let roles = try await DesktopCustomResourceCatalog.list(version, in: connection, namespace: .all)
+        try check(roles.contains { $0.row.name == discovery.name }, "All APIs includes system roles")
+        print("PASS kind E2E: built-in RBAC names, YAML, rules, reverse bindings and API catalog")
+
+        let denied = try await ResourceApply.prepare("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: denied}",
+            mode: .create, connection: restricted, namespace: .named(qa)) {}
+        try check(denied.first?.action == .blocked && denied.first?.issue != nil, "Restricted preview cannot write")
+        let manifest = directory.appendingPathComponent("widgets.yaml")
+        try Data("""
+        apiVersion: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        metadata: {name: widgets.testing.example.com}
+        spec:
+          group: testing.example.com
+          names: {kind: Widget, plural: widgets, singular: widget}
+          scope: Namespaced
+          versions:
+          - name: v1
+            served: true
+            storage: true
+            schema:
+              openAPIV3Schema:
+                type: object
+        """.utf8).write(to: manifest)
+        try await admin.call(["create", "-f", manifest.path])
+        try await admin.call(["wait", "--for=condition=Established", "crd/widgets.testing.example.com", "--timeout=15s"])
+        let source = "apiVersion: testing.example.com/v1\nkind: Widget\nmetadata: {name: example}"
+        let scope = DesktopNamespace.named(namespace)
+        let items = try await ResourceApply.prepare(source, mode: .create, connection: connection, namespace: scope) {}
+        guard let item = items.first, item.ready else { throw DesktopReadError(items.first?.issue ?? "Widget preview failed") }
+        guard case .verified(let ref) = try await ResourceApply.execute(item, in: connection, validate: {}) else {
+            throw DesktopReadError("Widget creation failed")
+        }
+        let catalog = try await DesktopAPIResource.discover(in: connection)
+        guard let widget = catalog.resources.first(where: { $0.argument == "widgets.v1.testing.example.com" }) else {
+            throw DesktopReadError("Widget missing from API discovery")
+        }
+        let rows = try await DesktopResourceReader.list(.discovered(widget), in: connection, namespace: scope)
+        let matches = DesktopResourceSearchInventory(rows).matches(name: "group:testing.example.com example", labels: [])
+        let detail = try await DesktopResourceReader.row(ref, in: connection)
+        try check(matches.first?.reference.uid == detail.reference.uid && detail.reference.uid != nil, "Widget search and detail")
+        try await admin.call(["-n", namespace, "delete", "widgets.testing.example.com", "example", "--wait=true"])
+        let fresh = try await ResourceApply.prepare(source, mode: .create, connection: connection, namespace: scope) {}
+        guard let newItem = fresh.first, case .verified(let replacement) = try await ResourceApply.execute(newItem, in: connection, validate: {}),
+              replacement.uid != ref.uid else { throw DesktopReadError("Expected replacement with a new UID") }
+        do {
+            _ = try await DesktopResourceReader.row(ref, in: connection)
+            throw DesktopReadError("A stale UID opened a replacement object")
+        } catch ResourceMutationFailure.targetChanged {}
+        print("PASS kind E2E: restricted manifest preview, CRD creation, discovery, Finder and UID replacement")
+    }
+
+    private static func verifyClusterWorkbenchWrites(admin: Kubectl, restricted: DesktopConnection, executable: String, in directory: URL) async throws {
         let connection = DesktopConnection(
             context: .init(name: admin.context, context: .init(cluster: admin.context, user: "kind-admin", namespace: qa)),
             executable: executable, environment: ["PATH": "/usr/bin:/bin", "KUBECONFIG": admin.config])
@@ -77,6 +214,16 @@ enum KindE2E {
         try check(preview.labels["team"] == "platform" && created.labels["team"] == "platform"
             && created.reference.uid != nil, "Preview and create the namespace with a real API server.")
         let namespace = proposal.name
+        try await verifySystemResources(connection, restricted: restricted, namespace: namespace, admin: admin, directory: directory)
+        var template = KubernetesResourceTemplate()
+        template.includeService = true
+        let yaml = try await template.yaml(namespace: namespace)
+        let previews = try await ResourceApply.prepare(yaml, mode: .create, connection: connection, namespace: .named(namespace)) {}
+        try check(previews.count == 2 && previews.allSatisfy(\.ready),
+                  "Template preview failed " + previews.compactMap(\.issue).joined(separator: ", "))
+        try await ResourceApplyRegression.kind(connection: connection, namespace: namespace)
+        print("PASS kind E2E: five manifests, image apply, duplicate protection and stale preview")
+        try await OperationPolicyRegression.kind(connection: connection, namespace: namespace)
         let manifest = directory.appendingPathComponent("cluster-workbench.json")
         try Data(#"""
         {"apiVersion":"v1","kind":"List","items":[

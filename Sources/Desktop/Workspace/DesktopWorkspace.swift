@@ -11,6 +11,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var panes = DesktopPaneState()
     let maintenance: MaintenanceSessions
     let aiAssistant: DesktopAIAssistant
+    let aiFocus = DesktopAIFocus()
     final class AssistantKey {
         enum Command { case recall, back, search, focus, evidence }
         let command: Command
@@ -53,8 +54,18 @@ final class DesktopWorkspace: ObservableObject {
     @Published var listError: String?
     @Published private(set) var updatedAt: Date?
     @Published var clusterSupplement: DesktopClusterSupplement?
+    // Only the visible, authorized inspector's supplemental read may feed the quota preview.
+    struct ScopedQuotas {
+        let source: DesktopResourceReference
+        let revision: Int
+        let access: DesktopInventoryAccess.Stamp
+        let rows: [DesktopResourceQuota]
+    }
+    @Published var scopedQuotas: ScopedQuotas?
     @Published var clusterListHasMatches: Bool?
     @Published var watching = false
+    @Published var watchSubscriptions = 0
+    @Published var watchLastSuccess: Date?
     @Published var watchIssue: String?
     @Published var watchFailureSince: ContinuousClock.Instant?
     @Published private(set) var inventoryAccess = DesktopInventoryAccess() {
@@ -78,7 +89,10 @@ final class DesktopWorkspace: ObservableObject {
         didSet { if oldValue != serviceTypeFilter { reconcileFilteredSelection() } }
     }
     @Published var podReplicaSets: [DesktopResourceReference: DesktopPodGroup.ReplicaSetInfo] = [:] {
-        didSet { listPresentation?.sections = nil }
+        didSet {
+            listPresentation?.sections = nil
+            listPresentation?.podSuggestion = nil
+        }
     }
     @Published var metricsIssue: String?
     @Published var loading = false
@@ -106,8 +120,12 @@ final class DesktopWorkspace: ObservableObject {
     var xrayPinnedTarget: DesktopResourceReference?
     @Published var xrayIssue: String?
     @Published var rbacSubjectRequest: DesktopRBACSubjectRequest?
-    @Published var foundInspection: DesktopResourceInspection?
-    @Published var relationInspection: DesktopResourceInspection?
+    @Published var foundInspection: DesktopResourceInspection? {
+        didSet { if oldValue?.id != foundInspection?.id { aiFocus.leaveDetail() } }
+    }
+    @Published var relationInspection: DesktopResourceInspection? {
+        didSet { if oldValue?.id != relationInspection?.id { aiFocus.leaveDetail() } }
+    }
     @Published var catalogInspection: DesktopCatalogInspection?
     @Published var catalogGuide: DesktopCatalogGuideState?
     @Published var catalogInspectorVisibilityOverride: Bool?
@@ -141,10 +159,16 @@ final class DesktopWorkspace: ObservableObject {
     // SwiftUI's macOS List can re-enter the NSTableView delegate when a selected
     // Pod is removed in the same pass that clears selection. Rebuild only then.
     var podListIdentity = UUID()
-    @Published var groupPodsByWorkload = true
+    @Published var groupPodsByWorkload = true {
+        didSet { listPresentation?.podSuggestion = nil }
+    }
     @Published var sortOrder: [DesktopTableSort] = [.init()]
     @Published var selection: DesktopResourceRow.ID? {
         didSet {
+            if oldValue != selection {
+                scopedQuotas = nil
+                aiFocus.leaveDetail()
+            }
             if oldValue != selection, foundInspection == nil, xrayRequest == nil {
                 // The batch page selects a fallback row after reporting a replaced Job.
                 if !isBatchPage, selection != nil, navigationIssue != nil { navigationIssue = nil }
@@ -162,8 +186,20 @@ final class DesktopWorkspace: ObservableObject {
             if selection == nil, foundInspection == nil, xrayRequest == nil { panes.compactInspectorOpen = false }
         }
     }
-    @Published var inspectorTab = DesktopInspectorTab.overview
-    @Published var activeLog: DesktopLogSession.ID?
+    @Published var inspectorTab = DesktopInspectorTab.overview {
+        didSet {
+            guard oldValue != inspectorTab else { return }
+            aiFocus.log = nil
+            // Inline inspectors translate a jump back to .overview after scrolling.
+            if inspectorTab != .overview {
+                aiFocus.section = nil
+                aiFocus.raw = nil
+            }
+        }
+    }
+    @Published var activeLog: DesktopLogSession.ID? {
+        didSet { if oldValue != activeLog { aiFocus.log = activeLog } }
+    }
     var showsSidebarLabels: Bool { panes.sidebarHasRoom && panes.prefersSidebarLabels }
     @Published var resourceFinder: DesktopResourceFinderRequest?
     @Published var findRequest = 0
@@ -185,6 +221,7 @@ final class DesktopWorkspace: ObservableObject {
     @Published var menuBarRouteRevision = 0
     @Published var sessionTab = DesktopSessionTab.logs {
         didSet {
+            if oldValue != sessionTab { aiFocus.log = sessionTab == .logs ? activeLog : nil }
             if let sessionIssueDetail, sessionIssueDetail.tab != sessionTab { dismissSessionIssue() }
         }
     }
@@ -305,6 +342,7 @@ final class DesktopWorkspace: ObservableObject {
         var matches: [DesktopResourceRow] = []
         var sorted = false
         var podCounts: [DesktopPodState: Int] = [:]
+        var podSuggestion: DesktopAIGuidance.Payload?
         var workloadCounts: [DesktopWorkloadStatus: Int] = [:]
         var sections: [DesktopPodGroup.Section]?
         var pvc: DesktopPVCOverview?
@@ -351,6 +389,9 @@ final class DesktopWorkspace: ObservableObject {
         let tab: DesktopInspectorTab
         let filters: RelationFilters?
         let workloadInspector: DesktopWorkloadInspectorState?
+        var section: DesktopAIFocus.Section?
+        var raw: DesktopInspectorTab?
+        var version: String?
     }
 
     struct RelationFilters {
@@ -403,7 +444,10 @@ final class DesktopWorkspace: ObservableObject {
             return try await self.aiClusterSummary()
         }
         aiAssistant.validSummary = { [weak self] in self?.validAISummary($0) == true }
-        aiAssistant.conversationVisible = { [weak self] in self?.isAssistantVisible == true && self?.windowMinimized == false }
+        aiAssistant.conversationVisible = { [weak self] in
+            guard let self, isAssistantVisible, !windowMinimized else { return false }
+            return currentAIHandoff?.previewsPage != true
+        }
         aiAssistant.activeInvestigation = { [weak self] in self?.crashLoop }
         aiAssistant.didDiagnose = { [weak self] turn, state, investigation in
             guard let self, let session = self.crashLoop,
@@ -413,8 +457,12 @@ final class DesktopWorkspace: ObservableObject {
         }
         aiAssistant.cachedStatus = { [weak self] scope in
             guard let self, !self.changingContext, self.listError == nil, let date = self.updatedAt,
+                  !self.resourceListAccessDenied, !self.showingListSnapshot,
                   self.aiScope(for: scope.pod, connection: scope.connection) == scope,
                   let row = self.rows.first(where: { $0.reference == scope.pod }) else { return nil }
+            // A drill-down can have newer data for the same UID than the inventory behind it.
+            if let inspected = self.inspectedRow, inspected.reference == scope.pod,
+               (inspected.resourceVersion != row.resourceVersion || CrashExit(inspected) != CrashExit(row)) { return nil }
             if scope.isPod {
                 return try? AIPodSnapshot.pod(row: row, warnings: nil,
                     metric: self.aiAssistant.metricForScope?(scope), capturedAt: date)
@@ -445,7 +493,7 @@ final class DesktopWorkspace: ObservableObject {
         aiAssistant.setEnabled(enabled.contains(.aiAssistant))
         if enabled.contains(.aiAssistant), connection != nil { autoInspection.start(self) }
         else { autoInspection.stop() }
-        if disabled.contains(.aiAssistant) { hideAssistant() }
+        if disabled.contains(.aiAssistant) { aiFocus.reset(); hideAssistant() }
         if aiAssistant.sessions.contains(where: { session in
             guard session.mode == .resource, let target = session.scope?.pod else { return false }
             return !showsResource(target.kind)
@@ -454,6 +502,7 @@ final class DesktopWorkspace: ObservableObject {
             closeAuxiliary()
         }
         if disabled.contains(.rbac) { closeRBACSubjects() }
+        if let foundInspection, !showsResource(foundInspection.target.kind) { dismissFoundResource() }
         if let request = dialogs.snapshotRequest, !shows(.tools) || !showsResource(request.resource.kind) {
             dialogs.snapshotRequest = nil
         }
@@ -688,6 +737,7 @@ final class DesktopWorkspace: ObservableObject {
         catalogGuide = nil
         resetSavedCatalogOrigin()
         endCrashLoop()
+        aiFocus.reset()
         aiAssistant.expire()
         connectionGeneration = UUID()
         revision &+= 1
@@ -714,6 +764,7 @@ final class DesktopWorkspace: ObservableObject {
         dialogs.podRebuild = nil
         // Keep modified editors visible with their original targets. Their scope checks lock writes.
         if !dialogs.editorSession.protects(dialogs.resourceMutation?.id) { dialogs.resourceMutation = nil }
+        if !dialogs.editorSession.protects(dialogs.resourceCreation?.id) { dialogs.resourceCreation = nil }
         if !dialogs.editorSession.protects(dialogs.configurationEdit?.id) { dialogs.configurationEdit = nil }
         dialogs.configurationFocus = nil
         dialogs.maintenanceRequest = nil
@@ -765,6 +816,7 @@ final class DesktopWorkspace: ObservableObject {
         resetSavedCatalogOrigin()
         discardPulseReturn()
         endCrashLoop()
+        aiFocus.reset()
         aiAssistant.expire()
         setBatchMode(false)
         for log in logs where log.running { log.setInScope(false) }
@@ -1186,6 +1238,8 @@ final class DesktopWorkspace: ObservableObject {
         dialogs.groupLogs = nil
         relatedPodTarget = nil
         listScopeGeneration = UUID()
+        watchSubscriptions = 0
+        watchLastSuccess = nil
         activeWorkloadInspector = nil
         clearRelationInspection()
         dismissFoundResource()

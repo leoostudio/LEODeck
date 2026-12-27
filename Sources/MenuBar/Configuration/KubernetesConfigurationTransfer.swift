@@ -150,6 +150,16 @@ struct ConfigurationYAMLBatchReviewView: View {
 
     @State private var submitting = false
     @State private var results: [ConfigurationYAMLBatchResult]?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { model.operationPolicy(for: batch.scope.connection) }
+    private var requiresName: Bool {
+        batch.items.contains {
+            let ref = DesktopResourceReference(kind: $0.resource.kind == .secret ? .secrets : .configmaps,
+                                               name: $0.resource.name, namespace: batch.scope.namespace, uid: nil)
+            return policy.requiresConfirmation(for: ref, batch: true)
+        }
+    }
+    private var approved: Bool { !requiresName || riskInput == batch.scope.context.name }
 
     var body: some View {
         ConfigurationTransferPanel(title: results == nil ? studioText("确认导入 YAML") : studioText("批量导入结果"), scope: batch.scope,
@@ -178,6 +188,10 @@ struct ConfigurationYAMLBatchReviewView: View {
                 }
             }
             if batch.changedCount > 0 {
+                if requiresName {
+                    DesktopRiskConfirmation(expected: batch.scope.context.name, input: $riskInput)
+                        .disabled(submitting).onChange(of: policy) { riskInput = "" }
+                }
                 Text(studioText("资源会逐项提交，结果会分别显示。"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -186,7 +200,7 @@ struct ConfigurationYAMLBatchReviewView: View {
                     if submitting { ProgressView(studioText("正在逐项提交…")).controlSize(.small) }
                     Button(studioText("确认提交 \(batch.changedCount) 个资源")) { Task { await submit() } }
                         .buttonStyle(.borderedProminent)
-                        .disabled(submitting || batch.scope != model.kubernetesLookupScope || model.isReadOnly(batch.scope.connection))
+                        .disabled(!approved || submitting || batch.scope != model.kubernetesLookupScope || model.isReadOnly(batch.scope.connection))
                 }
             }
         }
@@ -220,7 +234,7 @@ struct ConfigurationYAMLBatchReviewView: View {
     }
 
     @MainActor private func submit() async {
-        guard !submitting, results == nil, batch.changedCount > 0, batch.scope == model.kubernetesLookupScope else { return }
+        guard approved, !submitting, results == nil, batch.changedCount > 0, batch.scope == model.kubernetesLookupScope else { return }
         submitting = true
         let completed = await model.applyConfigurationBatch(batch)
         results = completed
@@ -253,6 +267,10 @@ private struct ConfigurationTransferPanel<Content: View>: View {
                     if let resource { Text(studioText("资源名称 · \(resource)")) }
                     Text("Context · \(scope.context.name)")
                     Text("Namespace · \(scope.namespace)")
+                    DesktopLocalGuide(label: studioText("核对传输范围"), lines: [
+                        scope.context.name + " · " + scope.namespace,
+                        studioText("核对 YAML 格式、对象名称和目标命名空间。提交前逐项确认同名键的变更。")
+                    ])
                 }
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)

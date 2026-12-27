@@ -83,6 +83,12 @@ extension DesktopAIAssistantPane {
                 Divider()
             } else if let analysis = assistant.current.inspectionAnalysis {
                 Label(studioText("自动巡检 · 本机建议"), systemImage: "waveform.path.ecg").font(.headline)
+                if let summary = assistant.current.clusterSummary {
+                    DesktopLocalGuide(label: studioText("查看巡检范围"), lines: [
+                        summary.capturedAt.formatted(),
+                        studioText("仅在发现新增或变化的异常时记录。未收到新提示不能证明已经恢复。")
+                    ] + summary.notices)
+                }
                 Text(verbatim: analysis).font(conversationFont).lineSpacing(Typography.lineSpacing).textSelection(.enabled)
             } else if assistant.turns.isEmpty && assistant.current.localAnswers.isEmpty && acceptingQuestion && assistant.failures.isEmpty {
                 conversationStart

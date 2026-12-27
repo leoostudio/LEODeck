@@ -229,6 +229,7 @@ enum DesktopWorkloadDetails: Sendable {
         let images: [String]
         let failureReason: String?
         let failureMessage: String?
+        var activeDeadlineSeconds: Int? = nil
         var failureTarget = false
 
         var completion: String {
@@ -281,6 +282,7 @@ enum DesktopWorkloadDetails: Sendable {
                 finished: DesktopCronJobTiming.timestamp(status["completionTime"] as? String ?? terminalFailure?["lastTransitionTime"] as? String),
                 images: Self.images(in: spec), failureReason: (failure?["reason"] as? String)?.trimmed,
                 failureMessage: (failure?["message"] as? String)?.trimmed,
+                activeDeadlineSeconds: spec["activeDeadlineSeconds"] as? Int,
                 failureTarget: conditions.contains { $0["type"] as? String == "FailureTarget" }))
         case .cronjobs:
             let template = spec["jobTemplate"] as? [String: Any]
@@ -305,5 +307,99 @@ enum DesktopWorkloadDetails: Sendable {
         let template = spec["template"] as? [String: Any]
         let pod = template?["spec"] as? [String: Any]
         return (pod?["containers"] as? [[String: Any]] ?? []).compactMap { $0["image"] as? String }
+    }
+}
+
+extension DesktopResourceRow {
+    /// Restrict summaries to the rows already selected by the caller's access and filter checks.
+    var podStage: String {
+        if podPhase == "Succeeded" { return studioText("已完成") }
+        if deletionStarted != nil { return studioText("终止中") }
+        if podPhase == "Pending" && node?.isEmpty != false { return studioText("尚未调度") }
+        if pendingInitContainer != nil { return studioText("初始化") }
+        if DesktopPodState(self) == .ready { return studioText("就绪") }
+        if pod?.applicationContainers.contains(where: { $0.health?.state == "Terminated" ||
+            (!$0.isRunning && $0.terminationExitCode != nil) }) == true { return studioText("应用容器退出") }
+        return DesktopPodState(self).title
+    }
+
+    var pendingInitContainer: PodResult.Container? {
+        guard podPhase == "Pending", node?.isEmpty == false else { return nil }
+        return pod?.containers.first {
+            $0.health?.isInitialization == true && !$0.isRunning && $0.health?.reason != "Completed"
+        }
+    }
+
+    var blockingCondition: String? {
+        let conditions = pod?.conditions ?? []
+        for type in ["PodScheduled", "PodReadyToStartContainers", "Initialized", "ContainersReady"] {
+            if conditions.contains(where: { $0.type == type && $0.status != "True" }) { return type }
+        }
+        if let gate = readinessGates.sorted().first(where: { type in
+            !conditions.contains(where: { $0.type == type && $0.status == "True" })
+        }) { return gate }
+        return conditions.first { $0.type == "Ready" && $0.status != "True" }?.type
+    }
+
+    static func stageCounts(_ pods: [Self]) -> [String] {
+        Dictionary(grouping: pods, by: \.podStage).map { $0.key + " · " + String($0.value.count) }.sorted()
+    }
+
+    static func imageDifferences(_ siblings: [Self]) -> [String] {
+        let names = Set(siblings.flatMap { $0.pod?.containers.map(\.name) ?? [] })
+        var lines = [String]()
+        for name in names.sorted() {
+            var examples = [String: String]()
+            var missing = 0
+            for sibling in siblings {
+                let value = sibling.pod?.containers.first { $0.name == name }?.imageID
+                guard let value, !value.isEmpty else { missing += 1; continue }
+                examples[value] = sibling.name
+            }
+            guard examples.count > 1 || missing > 0 else { continue }
+            lines.append(name + " · " + studioText("同修订的可见副本有 \(examples.count) 种镜像标识，未上报 \(missing) 个。先核对容器平台和镜像来源。"))
+            lines += examples.keys.sorted().prefix(3).map { (examples[$0] ?? "—") + " · " + $0 }
+        }
+        return lines
+    }
+
+    func eligibleChildren(_ children: [Self]) -> [Self] {
+        guard reference.uid?.isEmpty == false else { return [] }
+        return children.filter {
+            $0.reference.kind == .pods && $0.namespace == namespace && $0.controllerOwner == reference &&
+                $0.reference.uid?.isEmpty == false
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func batchWindow(at date: Date?, runs: [Self]?) -> [String] {
+        guard case .cronJob(let policy) = workloadDetails, let timing = cronTiming else { return [] }
+        let zone = timing.timeZoneName ?? studioText("未知")
+        let deadline = policy.startingDeadline.map { String($0) + "s" } ?? "—"
+        var lines = [
+            studioText("时区 \(zone) · 启动期限 \(deadline)"),
+            studioText("保留成功 \(policy.successfulHistoryLimit) 次 · 失败 \(policy.failedHistoryLimit) 次")
+        ]
+        if let ttl = policy.historyTTL { lines.append("TTL · \(ttl)s") }
+        if let date, !timing.suspended, let next = timing.prediction(after: date).date {
+            let remaining = Int(next.timeIntervalSince(date).rounded(.up))
+            lines.append(studioText("距离下次预计触发 \(remaining) 秒"))
+        }
+        switch timing.concurrencyPolicy {
+        case "Forbid": lines.append(studioText("Forbid · 上次仍在运行时跳过本次。"))
+        case "Replace": lines.append(studioText("Replace · 到期时替换未完成的运行。"))
+        case "Allow": lines.append(studioText("Allow · 同一计划允许并发。"))
+        default: lines.append(timing.concurrencyPolicy)
+        }
+        guard reference.uid?.isEmpty == false, let runs, let date else { return lines }
+        let owned = runs.filter { $0.cronJobOwner == reference && $0.namespace == namespace }
+        for run in owned where timing.activeJobUIDs.contains(run.reference.uid ?? "") {
+            if let started = run.jobRun?.started, started <= date, run.jobRun?.finished == nil {
+                lines.append(run.name + " · " + studioText("已运行 \(Int(date.timeIntervalSince(started))) 秒"))
+            }
+        }
+        if let last = timing.lastScheduled, !owned.contains(where: { !$0.isManuallyTriggeredJob && $0.jobScheduledAt == last }) {
+            lines.append(studioText("未匹配 \(last.formatted()) 的预定时间。核对时间戳缺失、历史清理及读取范围。"))
+        }
+        return lines
     }
 }

@@ -201,6 +201,11 @@ final class DesktopDialogs {
     var batchRequest: BatchResourceRequest?
     var nodeMaintenance: NodeMaintenanceRequest?
     var podRebuild: PodRebuildRequest?
+    var resourceCreation: DesktopResourceCreation? {
+        didSet {
+            if let id = oldValue?.id, resourceCreation?.id != id { editorSession.protect(id, active: false) }
+        }
+    }
     var resourceMutation: ResourceMutationRequest? {
         didSet {
             if let id = oldValue?.id, resourceMutation?.id != id { editorSession.protect(id, active: false) }

@@ -56,6 +56,100 @@ struct InvestigationAnswer<Content: View>: View {
     }
 }
 
+private struct CrashLoopPageGuide: View {
+    @ObservedObject var session: CrashLoopCase
+    let workspace: DesktopWorkspace
+    let compact: Bool
+
+    var body: some View {
+        DesktopAIPageGuide(workspace: workspace, suggestion: workspace.visiblePageSuggestion, compact: compact)
+    }
+}
+
+private struct DesktopAIPageGuide: View {
+    let workspace: DesktopWorkspace
+    let suggestion: DesktopAIGuidance?
+    let compact: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var toggled = false
+    private var palette: WorkbenchPalette { .init(scheme: scheme) }
+
+    var body: some View {
+        Group {
+            if let suggestion {
+                let item = suggestion.item
+                let open = compact ? toggled : !toggled
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Button { toggled.toggle() } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: open ? "chevron.down" : "chevron.right")
+                                Text(studioText("本页建议")).fixedSize()
+                                if open, workspace.aiAssistant.scope == nil, let context = workspace.connection?.context.label {
+                                    Text(verbatim: context + " ·").foregroundStyle(palette.muted)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Text(verbatim: item.title).lineLimit(1).truncationMode(.middle)
+                                if !open {
+                                    Text(verbatim: item.message).foregroundStyle(palette.muted).lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help(item.title + "\n" + item.message)
+                        .accessibilityIdentifier("aiPageSuggestion")
+                        Button { workspace.aiFocus.dismissed = item } label: {
+                            Label(studioText("暂不提示"), systemImage: "xmark").labelStyle(.iconOnly)
+                                .frame(width: 18, height: 18).contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundStyle(palette.muted).help(studioText("暂不提示"))
+                        .accessibilityIdentifier("aiDismissPageSuggestion")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background(DesktopGUIRegression.probe(.aiDismissPageSuggestion, message: item.title + " · " + item.message) {
+                            workspace.aiFocus.dismissed = item
+                        })
+                        #endif
+                    }
+                    .font(DesktopAIAssistantPane.Typography.scopeTitle).foregroundStyle(palette.reference)
+                    if open {
+                        Text(verbatim: item.message).foregroundStyle(palette.ink)
+                            .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        if item.button != nil || workspace.canReviewSuggestion(suggestion) || !item.details.isEmpty {
+                            HStack(spacing: 10) {
+                                if let button = item.button {
+                                    Button(button) { workspace.performSuggestion(suggestion) }
+                                        .buttonStyle(.bordered).lineLimit(1).truncationMode(.middle)
+                                        .accessibilityIdentifier("aiPageAction")
+                                        #if DESKTOP_GUI_REGRESSION
+                                        .background(DesktopGUIRegression.probe(.aiPageAction, message: button) {
+                                            workspace.performSuggestion(suggestion)
+                                        })
+                                        #endif
+                                }
+                                if workspace.canReviewSuggestion(suggestion) {
+                                    Button(studioText("深入分析")) { workspace.reviewSuggestion(suggestion) }
+                                        .buttonStyle(.link).fixedSize().accessibilityIdentifier("aiPageReview")
+                                        .help(studioText("先核对证据和发送范围，不自动发送。"))
+                                }
+                                if !item.details.isEmpty {
+                                    DesktopLocalGuide(label: item.detailsTitle ?? studioText("查看依据"), lines: item.details)
+                                }
+                            }.controlSize(.small)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, open ? 8 : 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.reference.opacity(0.06))
+            }
+        }
+        .onChange(of: suggestion?.item) { old, current in
+            if old?.source != current?.source || old?.title != current?.title { toggled = false }
+        }
+        .onChange(of: compact) { toggled = false }
+    }
+}
+
 struct DesktopAIAssistantPane: View {
     enum Typography {
         static let message = Font(NSFont.systemFont(ofSize: 14))
@@ -198,7 +292,10 @@ struct DesktopAIAssistantPane: View {
                 citationView(citation, scope: scope).onDisappear(perform: cancelSourceNavigation)
             }
             .onReceive(workspace.assistantKeys, perform: assistantKey)
-            .sheet(isPresented: $showingSessions) { AIConversationManager(assistant: assistant, searchRequest: searchRequest) }
+            .sheet(isPresented: $showingSessions) {
+                AIConversationManager(assistant: assistant, searchRequest: searchRequest,
+                                      openSession: workspace.resumeAIConversation)
+            }
             .sheet(isPresented: $expandedEditor) { draftEditor }
             .sheet(item: $quoting) { turn in
                 if let answer = assistant.report(for: turn) {
@@ -283,26 +380,38 @@ struct DesktopAIAssistantPane: View {
             VStack(spacing: 0) {
                 presentationToolbar
                 Divider()
-                ContentUnavailableView {
-                    Label(studioText("AI 助手"), systemImage: "sparkles")
-                } description: {
-                    Text(studioText("选择支持诊断的资源，或附加已打开的容器日志。"))
-                } actions: {
-                    Button(studioText("新建通用对话")) { workspace.startAIChat(.general) }
-                    if workspace.pulseScope != nil {
-                        Button(studioText("新建集群对话")) { workspace.startAIChat(.cluster) }
-                    }
-                    if workspace.canAnalyzeInspectedPod {
-                        Button(action: workspace.analyzeInspectedPod) {
-                            Label(studioText("分析当前资源"), systemImage: "scope")
-                        }
-                    }
-                    if workbench.preferences.aiProvider(for: workspace.connection)?.isReady != true {
-                        Button(studioText("前往 AI 设置"), action: openSettings)
-                    }
-                }
+                localPage
             }
             .accessibilityIdentifier("desktopAIAssistant")
+        }
+    }
+
+    private var localPage: some View {
+        ScrollView {
+            pageGuidance(compact: false)
+            VStack(alignment: .leading, spacing: 12) {
+                if workspace.pageSuggestion == nil && workspace.aiPageTarget == nil {
+                    Text(studioText("选择支持诊断的资源，或附加已打开的容器日志。"))
+                        .font(.callout).foregroundStyle(palette.muted)
+                }
+                if assistant.scope == nil, !workspace.batchMode, let target = workspace.aiPageTarget, let connection = workspace.connection,
+                   workspace.aiScope(for: target, connection: connection) != nil {
+                    Button {
+                        guard workspace.aiPageTarget == target else { return }
+                        workspace.openAIResource(target)
+                    } label: {
+                        Label(studioText("诊断 \(target.name)"), systemImage: "scope")
+                    }
+                }
+                Button(studioText("新建通用对话")) { workspace.startAIChat(.general) }
+                if workspace.pulseScope != nil {
+                    Button(studioText("新建集群对话")) { workspace.startAIChat(.cluster) }
+                }
+                if workbench.preferences.aiProvider(for: workspace.connection)?.isReady != true {
+                    Button(studioText("前往 AI 设置"), action: openSettings)
+                }
+            }
+            .buttonStyle(.link).frame(maxWidth: .infinity, alignment: .leading).padding(14)
         }
     }
 
@@ -465,17 +574,27 @@ struct DesktopAIAssistantPane: View {
     }
 
     func mainColumn(_ scope: AIPodScope, scroll: ScrollViewProxy) -> some View {
-        VStack(spacing: 0) {
+        let handoff = workspace.aiHandoff(for: scope)
+        let followsPage = handoff?.previewsPage == true
+        return VStack(spacing: 0) {
             presentationToolbar
             Divider()
             header(scope)
             if assistant.page == .conversation, !assistant.expired, assistant.failedTarget == nil {
-                scopeHandoff(scope)
+                if let handoff { scopeHandoff(scope, handoff) }
+                if !followsPage, scope.mode != .general, !workspace.showsAIWorkbench,
+                   handoff != nil || assistant.current.approval == nil {
+                    pageGuidance(compact: shortPane || !assistant.turns.isEmpty || assistant.keepsResourceTarget)
+                }
             }
             if let target = assistant.failedTarget { openFailure(target) }
             Divider()
-            content(scroll).id(assistant.current.id)
-            if assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil {
+            if followsPage {
+                localPage
+            } else {
+                content(scroll).id(assistant.current.id)
+            }
+            if !followsPage && assistant.page == .conversation && !assistant.expired && assistant.failedTarget == nil {
                 if dockProgress {
                     progress
                         .padding(.horizontal, 12)
@@ -494,40 +613,83 @@ struct DesktopAIAssistantPane: View {
         .onGeometryChange(for: Bool.self) { $0.size.height < 370 && $0.size.width >= 560 } action: { compactScope = $0 }
     }
 
-    @ViewBuilder private func scopeHandoff(_ scope: AIPodScope) -> some View {
-        if let selected = workspace.aiAlternative(for: scope) {
-            let replaced = selected.name == scope.pod.name && selected.namespace == scope.pod.namespace && selected.kind == scope.pod.kind
-            let targetName = selected.namespace != scope.pod.namespace && !selected.namespace.isEmpty
-                ? selected.namespace + "/" + selected.name : selected.name
-            HStack(spacing: 5) {
-                Label(replaced ? studioText("同名资源已重建，当前为原对话") :
-                        studioText("仍在分析 \(scope.pod.name)"), systemImage: "pin")
-                    .foregroundStyle(palette.warning).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                Button { switchToSelected(selected, from: scope) } label: {
-                    Text(studioText("诊断 \(targetName)")).padding(.horizontal, 6).frame(minHeight: 24)
-                        .background(palette.reference.opacity(0.10), in: .rect(cornerRadius: 5))
-                }
-                .lineLimit(1).truncationMode(.middle).help(selected.name + " · " + selected.namespace)
-                .accessibilityIdentifier("aiSwitchSelected")
-                #if DESKTOP_GUI_REGRESSION
-                .background(DesktopGUIRegression.probe(.aiSwitchSelected, message: selected.name) {
-                    switchToSelected(selected, from: scope)
-                })
-                #endif
-                if !replaced {
-                    Button { locate(scope) } label: {
-                        Label(studioText("定位"), systemImage: "scope").frame(minHeight: 24).contentShape(Rectangle())
-                    }.fixedSize()
-                }
-            }
-            .font(.caption).buttonStyle(.plain).foregroundStyle(palette.reference)
-            .padding(.horizontal, 12).padding(.bottom, 5)
+    @ViewBuilder private func pageGuidance(compact: Bool) -> some View {
+        if let session = workspace.crashLoop, workspace.showingCrashLoop {
+            CrashLoopPageGuide(session: session, workspace: workspace, compact: compact)
+        } else {
+            DesktopAIPageGuide(workspace: workspace, suggestion: workspace.visiblePageSuggestion, compact: compact)
         }
     }
 
+    private func handoffStatus(_ scope: AIPodScope, _ handoff: DesktopWorkspace.AIHandoff) -> String {
+        if let viewed = handoff.viewed, viewed.name == scope.pod.name, viewed.namespace == scope.pod.namespace,
+           viewed.kind == scope.pod.kind, viewed.uid != nil {
+            return studioText("同名资源已重建，当前为原对话")
+        }
+        let target = handoff.viewed?.name == scope.pod.name ? scope.resourceTitle + " " + scope.pod.name : scope.pod.name
+        if assistant.current.approval != nil { return studioText("等待确认发送") + " · " + target }
+        if assistant.current.taskPlan != nil { return studioText("等待确认读取") + " · " + target }
+        if assistant.hasResourceDraft { return studioText("草稿保留在 \(target)") }
+        if assistant.phase != .idle || assistant.current.hasTask { return studioText("仍在分析 \(target)") }
+        if assistant.current.unread && latest != nil { return studioText("\(target) 有新回复") }
+        if assistant.current.targetPinned { return studioText("已固定 \(target)") }
+        return handoff.previewsPage ? studioText("跟随页面") : studioText("保留原会话")
+    }
+
+    private func scopeHandoff(_ scope: AIPodScope, _ handoff: DesktopWorkspace.AIHandoff) -> some View {
+        let status = handoffStatus(scope, handoff)
+        let viewed = handoff.viewed?.aiDisplayTarget
+        let label = viewed.map { studioText("正在查看 · \($0)") }
+        let preview = handoff.previewsPage
+        return VStack(alignment: .leading, spacing: 4) {
+            if let label {
+                Text(verbatim: label).font(.callout.weight(.medium)).foregroundStyle(palette.ink)
+                    .lineLimit(2).truncationMode(.middle).help(label)
+                    .accessibilityIdentifier("aiViewingTarget")
+            }
+            HStack(spacing: 7) {
+                Label(status, systemImage: preview ? "scope" : "pin")
+                    .foregroundStyle(preview && !assistant.current.unread ? palette.reference : palette.warning)
+                    .lineLimit(1).truncationMode(.middle).help(status)
+                Spacer(minLength: 0)
+                if let selected = handoff.destination {
+                    Button { switchToSelected(selected, from: scope) } label: {
+                        Text(studioText("诊断 \(selected.name)")).padding(.horizontal, 6).frame(minHeight: 24)
+                            .background(palette.reference.opacity(0.10), in: .rect(cornerRadius: 5))
+                    }
+                    .lineLimit(1).truncationMode(.middle).help(selected.aiDisplayTarget)
+                    .accessibilityLabel(studioText("诊断 \(selected.aiDisplayTarget)"))
+                    .accessibilityIdentifier("aiSwitchSelected")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.aiSwitchSelected, message: selected.name) {
+                        switchToSelected(selected, from: scope)
+                    })
+                    #endif
+                } else if viewed != nil {
+                    Text(studioText("仅在本机核对")).foregroundStyle(palette.muted)
+                }
+                if preview && (!assistant.turns.isEmpty || !assistant.current.localAnswers.isEmpty) {
+                    Button(studioText("查看原会话")) { workspace.resumeAIConversation(assistant.current) }
+                        .accessibilityIdentifier("aiReadOriginal")
+                } else if workspace.canRevealAIScope(scope) && !(handoff.viewed?.name == scope.pod.name &&
+                    handoff.viewed?.kind == scope.pod.kind && handoff.viewed?.namespace == scope.pod.namespace) {
+                    Button { locate(scope) } label: {
+                        Label(studioText("定位"), systemImage: "scope").frame(minHeight: 24).contentShape(Rectangle())
+                    }
+                }
+            }
+            .font(.callout).buttonStyle(.plain).foregroundStyle(palette.reference)
+        }
+        .padding(.horizontal, 12).padding(.bottom, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("aiPageHandoff")
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.aiPageHandoff, message: [status, viewed ?? ""].joined(separator: " · ")))
+        #endif
+    }
+
     private func switchToSelected(_ target: DesktopResourceReference, from scope: AIPodScope) {
-        guard workspace.aiAlternative(for: scope) == target else { return }
+        guard workspace.aiHandoff(for: scope)?.destination == target else { return }
         workspace.openAIResource(target)
     }
 
@@ -561,6 +723,21 @@ struct DesktopAIAssistantPane: View {
             }
             scopeIdentity(scope)
             Spacer(minLength: 0)
+            if scope.mode == .resource, !workspace.showsAIWorkbench, assistant.page == .conversation, !assistant.expired {
+                let pinned = assistant.current.targetPinned
+                Button { workspace.toggleAIPin() } label: {
+                    Label(pinned ? studioText("取消固定对象") : studioText("固定对象"), systemImage: pinned ? "pin.fill" : "pin")
+                        .labelStyle(.iconOnly).foregroundStyle(pinned ? palette.reference : palette.muted)
+                        .frame(width: 22, height: 24).contentShape(Rectangle())
+                }
+                .help(pinned ? studioText("取消固定对象") : studioText("固定对象"))
+                .accessibilityIdentifier("aiPinResource")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.aiPinResource, message: pinned ? "on" : "off") {
+                    workspace.toggleAIPin()
+                })
+                #endif
+            }
             if scope.mode != .general, let snapshot = assistant.snapshot, workspace.isAssistantVisible {
                 freshness(snapshot).fixedSize()
             }
@@ -777,6 +954,11 @@ struct DesktopAIAssistantPane: View {
         if assistant.expired {
             Label(studioText("工作台环境已切换。这份诊断只供查看。"), systemImage: "lock")
                 .foregroundStyle(palette.warning)
+            if let scope = assistant.scope, assistant.expiredPendingCount > 0 {
+                let origin = scope.connection.context.label + " / " + scope.workspaceNamespace.title
+                Text(studioText("\(origin) 有 \(assistant.expiredPendingCount) 个未完成会话。请回到原环境重新核对，未发送内容不会自动转移。"))
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
         }
         if !assistant.expired {
             if let log = assistant.detachedLog { logChoice(log) }
@@ -1112,6 +1294,19 @@ struct DesktopAIAssistantPane: View {
         }
         if !assistant.expired, let snapshot = assistant.snapshot {
             if assistant.current.mode != .general { captureTime(snapshot) }
+            if assistant.current.mode == .cluster {
+                DesktopLocalGuide(label: studioText("核对摘要"), lines: [
+                    studioText("按当前范围核对节点、Pod、Job 和告警汇总。缺失的类别不代表正常。"),
+                    studioText("摘要不自动附带对象名称或原始输出。需要单个对象的证据时，从概览定位后单独诊断。")
+                ])
+            } else if assistant.current.mode == .resource {
+                DesktopLocalGuide(label: studioText("预览上下文"), lines: [
+                    studioText("证据版本 \(assistant.current.revision)，本轮排除 \(assistant.excluded.count) 类材料。"),
+                    studioText("已选 \(assistant.current.related.count) / 2 个同环境关联对象，发送前需逐次确认。"),
+                    assistant.includeHistory ? studioText("已排除 \(assistant.omitted.count) 条历史记录。已推翻的判断和依赖它们的结论不再自动携带。")
+                        : studioText("本轮未选择附带历史问答。")
+                ])
+            }
             attachmentOptions(onEvidencePage: true)
             Divider()
         }
@@ -1318,7 +1513,7 @@ struct DesktopAIAssistantPane: View {
     }
 
     var suggestions: some View {
-        let questions = assistant.current.suggestedQuestions
+        let questions = contextualQuestions
         return ViewThatFits(in: .horizontal) {
             // Measure the actual labels, including the menu only when questions overflow.
             ForEach(questions.indices.reversed(), id: \.self) { last in
@@ -1328,6 +1523,14 @@ struct DesktopAIAssistantPane: View {
         }
         .disabled(assistant.phase != .idle)
         .accessibilityIdentifier("aiSuggestedQuestions")
+    }
+
+    private var contextualQuestions: [String] {
+        let existing = assistant.current.suggestedQuestions
+        guard !workspace.showsAIWorkbench, let scope = assistant.scope, scope.mode == .resource,
+              let item = workspace.visiblePageSuggestion?.item, item.source == scope.pod, let question = item.question,
+              assistant.log == nil else { return existing }
+        return [question] + existing.filter { $0 != question }
     }
 
     private func suggestionRow(_ questions: [String], inlineCount: Int) -> some View {

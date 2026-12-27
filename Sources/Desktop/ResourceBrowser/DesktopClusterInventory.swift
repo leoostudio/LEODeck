@@ -59,6 +59,12 @@ struct DesktopResourceQuota: Identifiable, Decodable, Sendable {
         }).joined(separator: " · ")
     }
 
+    func podHeadroom(adding extra: Int) -> (used: Int, limit: Int, left: Int, deficit: Int)? {
+        guard extra >= 0, let limit = hardLimits["pods"].flatMap(Int.init), limit >= 0,
+              let used = status?.used?["pods"].flatMap(Int.init), used >= 0, used <= Int.max - extra else { return nil }
+        return (used, limit, max(0, limit - used), max(0, used + extra - limit))
+    }
+
     func utilization(_ key: String) -> Double? {
         guard let used = status?.used?[key].flatMap(DesktopCompute.quantity),
               let hard = hardLimits[key].flatMap(DesktopCompute.quantity), used.isFinite, hard.isFinite,

@@ -182,11 +182,14 @@ struct DesktopPulse: View {
             if let scope {
                 TimelineView(.periodic(from: .now, by: 15)) { timeline in
                     let now = max(timeline.date, .now)
-                    if let detail, detail.scope == scope {
-                        detailView(detail, now: now)
-                    } else {
-                        dashboard(scope, now: now)
+                    Group {
+                        if let detail, detail.scope == scope {
+                            detailView(detail, now: now)
+                        } else {
+                            dashboard(scope, now: now)
+                        }
                     }
+                    .onChange(of: pageGuidance(in: scope, now: now), initial: true) { _, value in workspace.aiFocus.pulse = value }
                 }
             }
         }
@@ -196,9 +199,11 @@ struct DesktopPulse: View {
         .accessibilityIdentifier("desktopPulse")
         .onChange(of: scope) {
             detail = nil
+            if scope == nil { workspace.aiFocus.pulse = nil }
             if commandFilter.context != commandContext { commandFilter.context = nil }
         }
         .onChange(of: workspace.pulseHomeRevision) { detail = nil }
+        .onDisappear { workspace.aiFocus.pulse = nil }
         .task(id: clusterPlan) { [plan = clusterPlan] in
             if let plan { await load(plan, sections: [.nodes, .nodeMetrics], concurrency: 2) }
         }
@@ -306,16 +311,21 @@ struct DesktopPulse: View {
         let entries = commandEntries.filter { filter.contains($0, ending: now) }
         let failures = entries.count { $0.status.isError }
         let successes = entries.filter { $0.status == .success }.map(\.duration)
-        let toolCounts = Dictionary(grouping: entries, by: commandTool).mapValues(\.count)
+        let grouped = Dictionary(grouping: entries, by: CommandHistory.Tool.init)
+        let toolCounts = grouped.mapValues(\.count)
         let tools = toolCounts.keys.sorted { lhs, rhs in
             let left = toolCounts[lhs, default: 0], right = toolCounts[rhs, default: 0]
-            return left == right ? lhs < rhs : left > right
+            return left == right ? lhs.title < rhs.title : left > right
         }
         return panel {
             HStack {
                 Label(studioText("本地工具命令"), systemImage: "terminal")
                     .font(.headline).foregroundStyle(palette.configuration)
                 Spacer(minLength: 4)
+                DesktopLocalGuide(label: studioText("核对命令范围"), lines: [
+                    filter.context.map { "Context · " + $0 } ?? studioText("统计包含本机各环境的命令。"),
+                    studioText("共 \(entries.count) 条，失败或超时 \(failures) 条。本机命令耗时包含工具和连接开销。")
+                ])
                 Button(studioText("查看记录")) { workspace.openCommandHistory(filter: filter) }
                     .buttonStyle(.link).font(.caption)
             }
@@ -339,7 +349,28 @@ struct DesktopPulse: View {
                 }
                 Divider()
                 ForEach(tools, id: \.self) { tool in
-                    infoRow(tool, value: toolCounts[tool, default: 0].formatted())
+                    let records = grouped[tool] ?? []
+                    Menu {
+                        Button(studioText("查看记录")) {
+                            var target = filter
+                            target.tool = tool
+                            workspace.openCommandHistory(filter: target)
+                        }
+                        ForEach(CommandHistory.Status.allCases) { status in
+                            let count = records.count { $0.status == status }
+                            if count > 0 {
+                                Button(status.title + " · " + count.formatted()) {
+                                    var target = filter
+                                    target.tool = tool
+                                    target.status = status
+                                    workspace.openCommandHistory(filter: target)
+                                }
+                            }
+                        }
+                    } label: {
+                        infoRow(tool.title, value: records.count.formatted())
+                    }
+                    .menuStyle(.borderlessButton)
                 }
             }
         }
@@ -357,17 +388,6 @@ struct DesktopPulse: View {
             ForEach([CommandHistory.Range.day, .sixHours]) { Text($0.title).tag($0) }
         }.labelsHidden().pickerStyle(.menu)
         Toggle(studioText("含后台"), isOn: $commandFilter.includeBackground).toggleStyle(.checkbox)
-    }
-
-    private func commandTool(_ entry: CommandHistory.Entry) -> String {
-        switch entry.metadata.summary.split(separator: " ", maxSplits: 1).first {
-        case "kubectl": "kubectl"
-        case "helm": "Helm"
-        case "docker": "Docker"
-        case "aws": "AWS CLI"
-        case "lsof": "lsof"
-        default: studioText("其他工具")
-        }
     }
 
     private func commandMetric(_ title: String, _ value: String, tint: Color = .primary) -> some View {
@@ -936,6 +956,55 @@ struct DesktopPulse: View {
 
     private func countsFor(_ section: PulseSection, rows: [DesktopResourceRow]) -> [PulseBucket: Int] {
         rows.reduce(into: [:]) { $0[section.bucket($1), default: 0] += 1 }
+    }
+
+    private func pageGuidance(in scope: DesktopPulseScope, now: Date) -> DesktopPulseGuidance? {
+        guard workspace.shows(.aiAssistant) else { return nil }
+        let focused = detail.flatMap { $0.scope == scope ? $0 : nil }
+        var failures: [String] = [], gaps: [String] = []
+        var stamps: [DesktopInventoryAccess.Stamp] = []
+        let sections = PulseSection.headlines + PulseSection.workloads + [.cronjobs, .nodeMetrics, .podMetrics]
+        for section in sections where focused == nil || focused?.section == section {
+            guard let value = result(section, in: scope) else { continue }
+            if value.denial != nil {
+                failures.append(section.title + " · " + studioText("权限不足"))
+                continue
+            }
+            stamps.append(workspace.inventoryAccess.stamp(for: value.access))
+            if value.error != nil || (value.updatedAt != nil && !isFresh(value, now: now)) {
+                let date = value.updatedAt.map { $0.formatted() } ?? studioText("无可用数据")
+                failures.append(section.title + " · " + studioText("上次更新 \(date)"))
+            }
+        }
+        if focused == nil, let pods = result(.pods, in: scope), isFresh(pods, now: now),
+           let value = result(.podMetrics, in: scope), isFresh(value, now: now) {
+            let count = DesktopPodMetric.summarize(value.podMetrics, for: pods.rows, now: now).samples
+            if count < pods.rows.count { gaps.append(studioText("\(count) / \(pods.rows.count) 个 Pod 有有效样本")) }
+        }
+        if focused == nil, let nodes = result(.nodes, in: scope), isFresh(nodes, now: now),
+           let value = result(.nodeMetrics, in: scope), isFresh(value, now: now) {
+            let measured = Set(value.samples.compactMap { sample -> String? in
+                guard let time = DesktopCronJobTiming.timestamp(sample.timestamp),
+                      (-10...120).contains(now.timeIntervalSince(time)) else { return nil }
+                return sample.metadata.name
+            })
+            let count = nodes.rows.filter { measured.contains($0.name) }.count
+            if count < nodes.rows.count { gaps.append(studioText("\(count) / \(nodes.rows.count) 个节点有有效样本")) }
+        }
+        var candidates = priorityIssues(in: scope, now: now).map(\.row.reference)
+        if let events = result(.events, in: scope), isFresh(events, now: now) {
+            candidates += PulseSection.events.rows(events.rows, at: now).map(\.reference)
+        }
+        if let focused {
+            candidates = candidates.filter { $0.kind == focused.section.kind && (focused.selected == nil || $0 == focused.selected) }
+            if candidates.isEmpty && failures.isEmpty { return nil }
+        }
+        let targets = candidates.filter {
+            workspace.showsResource($0.kind) && $0.uid?.isEmpty == false &&
+                ($0.kind.clusterScoped || $0.namespace == scope.namespace)
+        }
+        return .init(identity: workspace.inventoryAccess.identity, namespace: workspace.namespace,
+                     revision: workspace.revision, failures: failures, coverage: gaps, targets: Array(targets.prefix(1)), stamps: stamps)
     }
 
     private func priorityIssues(in scope: DesktopPulseScope, now: Date) -> [PulseIssue] {

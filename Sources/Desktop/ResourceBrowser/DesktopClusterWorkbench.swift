@@ -87,6 +87,12 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                 let candidates = scopedRows(now: clock.date)
                 let selected = statusFilter.wrappedValue
                 let rows = candidates.filter { matches($0, filter: selected) }
+                let page = workspace.shows(.aiAssistant) ? DesktopClusterPage(
+                    identity: workspace.inventoryAccess.identity, kind: kind, namespace: workspace.namespace,
+                    revision: workspace.revision, ids: rows.map(\.id), status: selected.rawValue,
+                    eventWindow: kind == .events ? window : 0, scope: kind == .nodes ? pool : namespace,
+                    filtered: selected != .all || !namespace.isEmpty || !pool.isEmpty || (kind == .events && window != 0),
+                    allStatuses: selected == .all, poolSelected: !pool.isEmpty) : nil
                 VStack(spacing: 0) {
                     header(rows, candidates: candidates, width: width)
                     Divider()
@@ -96,6 +102,24 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                     inventory(rows, width: width, now: clock.date)
                 }
                 .onChange(of: workspace.request) { workspace.reconcileClusterSelection(rows.map(\.id)) }
+                .onChange(of: page, initial: true) { _, value in workspace.aiFocus.clusterList = value }
+                .onChange(of: workspace.aiFocus.filterRequest) { _, request in
+                    guard let request else { return }
+                    workspace.aiFocus.filterRequest = nil
+                    guard request.page == page else { return }
+                    switch request.filter {
+                    case .reset:
+                        resetFilters()
+                        if kind == .events { window = 0 }
+                        workspace.resetListFilters()
+                    case .pool(let name): pool = name
+                    case .notReady: statusFilter.wrappedValue = .notReady
+                    case .quota: statusFilter.wrappedValue = .quota
+                    case .terminating: statusFilter.wrappedValue = .terminating
+                    case .limited: statusFilter.wrappedValue = .limited
+                    case .missing: statusFilter.wrappedValue = .missing
+                    }
+                }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -153,6 +177,9 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
                 }
                 if inlineCreation && workspace.canCreateClusterNamespace {
                     createNamespaceButton
+                }
+                if kind == .horizontalpodautoscalers {
+                    DesktopResourceCreationMenu(workspace: workspace, compact: width < 460)
                 }
                 DesktopInspectorToggle(workspace: workspace)
             }
@@ -276,8 +303,7 @@ struct DesktopClusterWorkbench<FilterMenu: View>: View {
     }
 
     private func nodePool(_ row: DesktopResourceRow) -> String {
-        row.labels["nodepool"] ?? row.labels["eks.amazonaws.com/nodegroup"] ?? row.labels["karpenter.sh/nodepool"]
-            ?? row.labels["cloud.google.com/gke-nodepool"] ?? row.labels["agentpool"] ?? ""
+        row.guidanceNodePool
     }
 
     private func nearQuota(_ row: DesktopResourceRow) -> Bool {
@@ -759,15 +785,10 @@ struct DesktopClusterInspector: View {
     @Environment(\.colorScheme) private var scheme
     @State private var tab = Tab.overview
     @State private var copied = false
-    @State private var localQuotas: [DesktopResourceQuota]?
-    @State private var localQuotaAccess: DesktopInventoryAccess.Stamp?
     @State private var history: (rows: [DesktopResourceRow], access: DesktopInventoryAccess.Stamp)?
     @State private var issue: String?
 
-    private enum Tab: String, Identifiable {
-        case overview, pods, labels, quota, fields, conditions, history, events, raw
-        var id: Self { self }
-    }
+    private typealias Tab = DesktopClusterPage.Tab
 
     private struct DetailLoad: Equatable {
         let row: DesktopResourceReference
@@ -803,12 +824,7 @@ struct DesktopClusterInspector: View {
         kind == .namespaces && (row.namespaceTerminating || row.reference.name.hasPrefix("kube-"))
     }
 
-    private var quotaInventory: [DesktopResourceQuota]? {
-        if let quotas = workspace.clusterData?.quotasByNamespace, workspace.clusterNamespaceScope.contains(row.reference.name) {
-            return quotas[row.reference.name] ?? []
-        }
-        return localQuotaAccess?.isVisible(in: workspace.inventoryAccess) == true ? localQuotas : nil
-    }
+    private var quotaInventory: [DesktopResourceQuota]? { workspace.visibleQuotas(for: row.reference) }
 
     private var hpaHistoryIsScoped: Bool {
         workspace.namespace.contains(row.namespace) && workspace.canSelectNamespace(row.namespace) && row.reference.uid != nil
@@ -832,12 +848,17 @@ struct DesktopClusterInspector: View {
                                  connection: connection, width: width, showsHeader: false)
                     .id(activeTab)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        details
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            details
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onChange(of: workspace.aiFocus.quotaPreview?.id) { _, id in
+                        if activeTab == .quota, let id { proxy.scrollTo(id, anchor: .top) }
+                    }
                 }
             }
         }
@@ -845,6 +866,17 @@ struct DesktopClusterInspector: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .foregroundStyle(palette.ink)
         .accessibilityIdentifier("desktopClusterInspector")
+        .onChange(of: activeTab, initial: true) { previous, next in
+            workspace.aiFocus.clusterTab = (row.reference, next)
+            if next != .history { workspace.aiFocus.scaleHistory = nil }
+            if next != .quota { workspace.aiFocus.quotaPreview = nil }
+            if previous != next { workspace.aiFocus.log = nil }
+        }
+        .onChange(of: workspace.aiFocus.clusterJump?.tab, initial: true) { _, requested in
+            guard let requested, workspace.aiFocus.clusterJump?.source == row.reference, tabs.contains(requested) else { return }
+            workspace.aiFocus.clusterJump = nil
+            selectTab(requested)
+        }
         .task(id: detailLoad) { [load = detailLoad] in await loadSupplement(load) }
     }
 
@@ -913,6 +945,7 @@ struct DesktopClusterInspector: View {
     }
 
     private func selectTab(_ item: Tab) {
+        workspace.aiFocus.log = nil
         switch item {
         case .raw:
             if activeTab != .raw { workspace.inspectSelection(tab: .yaml) }
@@ -1033,6 +1066,7 @@ struct DesktopClusterInspector: View {
         Button(mode.title, systemImage: symbol) {
             workspace.presentClusterEdit(mode, row: row, quota: quota)
         }
+        .buttonStyle(InspectorActionStyle())
         .disabled(!workspace.canEditClusterResource(mode, row: row, quota: quota))
         .accessibilityIdentifier("desktopClusterEdit-" + symbol)
         #if DESKTOP_GUI_REGRESSION
@@ -1096,6 +1130,7 @@ struct DesktopClusterInspector: View {
                     fact(studioText("可用区"), row.labels["topology.kubernetes.io/zone"] ?? "—")
                     fact(studioText("调度"), studioText(status.schedulingDisabled ? "禁止节点调度" : "允许调度"))
                 }
+                DesktopLocalGuide(label: studioText("核对节点条件"), lines: status.transitions)
                 if !status.conditions.isEmpty {
                     panel(studioText("条件"), icon: "checklist") {
                         ForEach(status.conditions, id: \.self) { condition in
@@ -1136,6 +1171,9 @@ struct DesktopClusterInspector: View {
                 let matching = detailed ? quotas : quotas.filter { $0.hardLimits["pods"] != nil }
                 if matching.isEmpty { note(studioText(detailed ? "此命名空间没有资源配额。" : "此命名空间没有 Pod 配额。")) }
                 ForEach(matching) { quota in
+                    let canPreview = detailed && workspace.shows(.aiAssistant) && !row.namespaceTerminating
+                        && quota.hardLimits["pods"] != nil && !quota.id.isEmpty
+                    let previewing = canPreview && workspace.aiFocus.quotaPreview?.id == quota.id
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 5) {
                             Text(quota.metadata.name).font(.caption.monospaced().weight(.semibold))
@@ -1150,7 +1188,16 @@ struct DesktopClusterInspector: View {
                             meter(key, amount: quota.status?.used?[key], limit: quota.hardLimits[key],
                                   fraction: quota.utilization(key), warningAt: 0.75)
                         }
+                        if canPreview {
+                            Button {
+                                workspace.aiFocus.quotaPreview = previewing ? nil : .init(id: quota.id)
+                            } label: {
+                                Label(studioText("预演新增副本"), systemImage: previewing ? "chevron.down" : "chevron.right")
+                            }.buttonStyle(.link).foregroundStyle(palette.reference).font(.caption.weight(.medium))
+                            if previewing { DesktopQuotaPreview(quota: quota, focus: workspace.aiFocus) }
+                        }
                     }
+                    .id(quota.id)
                 }
             } else if let issue = issue ?? workspace.clusterData?.inventoryIssue {
                 note(issue)
@@ -1179,6 +1226,8 @@ struct DesktopClusterInspector: View {
                     fact("firstTimestamp", timestamp(event.firstObserved))
                     fact("lastTimestamp", timestamp(event.lastObserved))
                     fact("involvedObject", event.targetName)
+                    fact("UID", event.involvedUID ?? "—")
+                    if let field = event.containerField { fact("fieldPath", field) }
                 }
             } else {
                 panel(studioText("发生记录"), icon: "clock") {
@@ -1189,7 +1238,11 @@ struct DesktopClusterInspector: View {
                 }
                 panel(studioText("关联对象"), icon: "link") {
                     if let target = event.target {
-                        objectLink(target, title: event.targetName)
+                        if target.uid?.isEmpty == false, target.kind.clusterScoped || target.namespace == row.namespace {
+                            // Navigation rechecks UID. A historic Event must never start a diagnosis on its own.
+                            objectLink(target, title: event.targetName)
+                        } else { note(event.targetName) }
+                        if workspace.shows(.aiAssistant), let issue = workspace.eventTargetIssue(row) { note(issue) }
                         fact(studioText("命名空间"), target.namespace.isEmpty ? studioText("集群级") : target.namespace)
                     } else { note(event.targetName.isEmpty ? "—" : event.targetName) }
                 }
@@ -1212,7 +1265,14 @@ struct DesktopClusterInspector: View {
             case .history:
                 panel(studioText("伸缩记录"), icon: "clock.arrow.circlepath") {
                     if let lastScale = hpa.lastScale { fact(studioText("上次伸缩"), timestamp(lastScale)) }
+                    if workspace.shows(.aiAssistant), hpaHistoryIsScoped {
+                        DesktopHPAHistoryImport(workspace: workspace, row: row, connection: connection, hpa: hpa)
+                            .id(row.reference).id(row.resourceVersion).id(workspace.revision).id(workspace.inventoryAccess.identity)
+                    }
                     if let history, history.access.isVisible(in: workspace.inventoryAccess) {
+                        if let trace = DesktopScaleTrace(target: row.reference, events: history.rows) {
+                            DesktopScaleHistoryView(trace: trace, stabilization: hpa.stabilization)
+                        }
                         if history.rows.isEmpty { note(studioText("未保留伸缩事件。")) }
                         ForEach(history.rows) { item in
                             fact(item.name, clusterTime(item.eventDetail?.lastObserved))
@@ -1224,6 +1284,7 @@ struct DesktopClusterInspector: View {
                 }
             default:
                 panel(studioText("当前 / 目标"), icon: "chart.bar.xaxis") {
+                    DesktopLocalGuide(label: studioText("核对伸缩指标"), lines: hpa.metricGuidance)
                     if hpa.metrics.isEmpty { note(studioText("暂无指标数据。")) }
                     ForEach(hpa.metrics) { metric in
                         let observed = metric.current.flatMap(DesktopCompute.quantity)
@@ -1247,6 +1308,12 @@ struct DesktopClusterInspector: View {
 
     private var labelPanel: some View {
         panel(studioText("标签"), icon: "tag") {
+            if kind == .namespaces {
+                DesktopLocalGuide(label: studioText("查看标签作用范围"), lines: [
+                    studioText("team 通常标记团队，environment 通常标记环境。请以团队规范为准。"),
+                    studioText("检查网络策略的 namespaceSelector 和准入规则。修改标签可能影响整个命名空间的匹配结果。")
+                ])
+            }
             if row.labels.isEmpty { note(studioText("暂无标签")) }
             ForEach(row.labels.keys.sorted(), id: \.self) { key in
                 Text(key + "=" + (row.labels[key] ?? ""))
@@ -1304,13 +1371,15 @@ struct DesktopClusterInspector: View {
         do {
             if kind == .namespaces, load.needsScopedQuota, load.tab == .overview || load.tab == .quota,
                workspace.canSelectNamespace(row.reference.name) {
-                localQuotas = nil
+                workspace.scopedQuotas = nil
                 let result = try await workspace.readClusterQuotas(in: row.reference.name, connection: connection, revision: load.revision)
                 guard !Task.isCancelled, load == detailLoad else { return }
-                localQuotas = result.rows
-                localQuotaAccess = result.access
+                guard workspace.inspectedResource == row.reference else { return }
+                workspace.scopedQuotas = .init(source: row.reference, revision: load.revision,
+                                                       access: result.access, rows: result.rows)
             } else if kind == .horizontalpodautoscalers, load.tab == .history, hpaHistoryIsScoped, let uid = row.reference.uid {
                 history = nil
+                workspace.aiFocus.scaleHistory = nil
                 let scope = DesktopInventoryAccess.Scope.list(.events, namespace: .named(row.namespace))
                 let access = workspace.inventoryAccess.stamp(for: scope)
                 let events = try await workspace.readInspectionEvents(for: row.reference, in: connection, revision: load.revision)
@@ -1319,6 +1388,10 @@ struct DesktopClusterInspector: View {
                     && ["SuccessfulRescale", "FailedRescale"].contains($0.eventDetail?.reason ?? "") }
                     .sorted { ($0.eventDetail?.lastObserved ?? .distantPast) > ($1.eventDetail?.lastObserved ?? .distantPast) }
                 history = (rows, access)
+                if let trace = DesktopScaleTrace(target: row.reference, events: rows), trace.reversals > 0 {
+                    workspace.aiFocus.scaleHistory = .init(source: row.reference, revision: load.revision,
+                                                           access: access, reversals: trace.reversals)
+                }
             }
         } catch is CancellationError {
             return
@@ -1338,6 +1411,13 @@ private struct DesktopClusterNamespaceCreationSheet: View {
     @State private var name = ""
     @State private var team = ""
     @State private var reviewed: ClusterNamespaceCreation?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: connection) }
+    private var requiresName: Bool {
+        guard let reviewed else { return false }
+        return policy.requiresConfirmation(for: reviewed.target(in: connection).resource)
+    }
+    private var approved: Bool { !requiresName || riskInput == reviewed?.name }
     @State private var returnedLabels: [String: String] = [:]
     @State private var issue: String?
     @State private var working = false
@@ -1355,6 +1435,7 @@ private struct DesktopClusterNamespaceCreationSheet: View {
             if let reviewed {
                 Label(studioText("服务端校验通过"), systemImage: "checkmark.circle").foregroundStyle(.green)
                 LabeledContent(studioText("名称"), value: reviewed.name)
+                if requiresName { DesktopRiskConfirmation(expected: reviewed.name, input: $riskInput) }
                 if !returnedLabels.isEmpty {
                     ScrollView {
                         Text(returnedLabels.keys.sorted().map { $0 + "=" + (returnedLabels[$0] ?? "") }.joined(separator: "\n"))
@@ -1382,17 +1463,19 @@ private struct DesktopClusterNamespaceCreationSheet: View {
                 Button(studioText("取消"), role: .cancel) { dismiss() }.disabled(working)
                 Button(studioText(reviewed == nil ? "预览变更" : "应用到集群")) { submit() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(working || !allowed || name.trimmed.isEmpty)
+                    .disabled(!approved || working || !allowed || name.trimmed.isEmpty)
                     .accessibilityIdentifier(reviewed == nil ? "desktopClusterNamespacePreview" : "desktopClusterNamespaceConfirm")
             }
         }
         .padding(16).frame(width: 440)
+        .onChange(of: reviewed?.name) { riskInput = "" }
+        .onChange(of: policy) { riskInput = "" }
         .disabled(working)
         .interactiveDismissDisabled(working)
     }
 
     private func submit() {
-        guard allowed, !working else { return }
+        guard approved, allowed, !working else { return }
         let dryRun = reviewed == nil
         let proposed: ClusterNamespaceCreation
         do { proposed = try (reviewed ?? ClusterNamespaceCreation(name: name, team: team)) }
@@ -1403,7 +1486,7 @@ private struct DesktopClusterNamespaceCreationSheet: View {
             defer { working = false }
             do {
                 let row = try await proposed.submit(in: connection, dryRun: dryRun) {
-                    guard allowed else { throw ResourceMutationFailure.changedScope }
+                    guard approved, allowed else { throw ResourceMutationFailure.changedScope }
                 }
                 if dryRun {
                     guard allowed else { throw ResourceMutationFailure.changedScope }

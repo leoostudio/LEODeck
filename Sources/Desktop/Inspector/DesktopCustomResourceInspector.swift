@@ -167,7 +167,9 @@ struct DesktopCustomResourceInspector: View {
     @State private var definitionYAML: Loaded<DefinitionRequest, String>?
     @State private var permission: Loaded<PermissionRequest, Bool>?
     @State private var detailReload = 0
+    @State private var fieldJump: (request: InstanceRequest, path: [String])?
     @State private var eventReload = 0
+    @State private var schemaQuery = ""
     @State private var yamlReload = 0
     @State private var permissionReload = 0
 
@@ -271,6 +273,9 @@ struct DesktopCustomResourceInspector: View {
         .background(palette.surface)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("desktopCustomResourceInspector")
+        .onChange(of: tab) { if tab != .yaml { fieldJump = nil } }
+        .onChange(of: instanceRequest) { fieldJump = nil }
+        .onChange(of: target.definitionVersion?.api) { schemaQuery = "" }
         .task(id: instanceRequest) { [request = instanceRequest] in
             guard let request else { return }
             let result = await attempt {
@@ -381,6 +386,10 @@ struct DesktopCustomResourceInspector: View {
                 }
                 Divider()
                 section(studioText("条件")) { conditions(details.conditions, health: details.health) }
+                DesktopLocalGuide(label: studioText("核对实例条件"), lines: [
+                    studioText("只按控制器报告的类型、状态和变化时间核对。缺少通用健康条件时，健康状态未知。")
+                ] + details.generationNotes + details.conditions.map { [$0.type, $0.status, $0.lastTransitionTime].filter { !$0.isEmpty }.joined(separator: " · ") },
+                actionTitle: studioText("事件"), action: { selectedTab = .events })
                 if let version = instanceVersion, !version.columns.isEmpty {
                     Divider()
                     section(studioText("关键字段")) {
@@ -430,6 +439,7 @@ struct DesktopCustomResourceInspector: View {
     private func metadata(_ details: DesktopCustomResourceDetail) -> some View {
         let row = details.row
         return Group {
+            instanceGuide(details)
             section(studioText("标识")) {
                 fact("UID", row.reference.uid ?? "")
                 fact("resourceVersion", row.resourceVersion ?? "")
@@ -439,9 +449,21 @@ struct DesktopCustomResourceInspector: View {
         }
     }
 
+    @ViewBuilder private func instanceGuide(_ details: DesktopCustomResourceDetail) -> some View {
+        let hasOwners = !details.owners.isEmpty
+        if hasOwners || tab != .events {
+            DesktopLocalGuide(label: studioText("查看上级与事件"), lines: details.owners.map {
+                $0.kind + " / " + $0.name + ($0.controller ? " · controller" : "")
+            } + [studioText("先核对控制器与 Warning 事件。仅在本机定位事件给出的 spec 或 status 路径，不发送实例和注解。")],
+            actionTitle: tab == .events ? studioText("上级对象") : studioText("事件"),
+            action: { selectedTab = tab == .events ? .overview : .events })
+        }
+    }
+
     @ViewBuilder private var eventPane: some View {
         switch events?.result(for: eventRequest) {
         case .success(let rows):
+            if case .success(let details)? = detail?.result(for: instanceRequest) { instanceGuide(details) }
             if rows.isEmpty {
                 Text(studioText("当前查询范围内没有相关事件。"))
                     .font(.callout).foregroundStyle(.secondary)
@@ -456,6 +478,19 @@ struct DesktopCustomResourceInspector: View {
                     let metadata = [event?.source ?? "", time].filter { !$0.isEmpty }.joined(separator: " · ")
                     if !metadata.isEmpty { Text(metadata).font(.caption).foregroundStyle(.secondary) }
                     if let message = event?.message, !message.isEmpty { Text(message).textSelection(.enabled) }
+                    if row.warning, let request = instanceRequest, let uid = request.reference.uid, !uid.isEmpty,
+                       event?.involvedUID == uid, case .success(let details)? = detail?.result(for: request),
+                       details.row.reference == request.reference, let version = request.version, !version.isEmpty,
+                       details.row.resourceVersion == version, let field = event?.containerField,
+                       let path = DesktopCustomEventField.path(field) {
+                        DesktopLocalGuide(label: studioText("定位事件字段"), lines: [field],
+                                          actionTitle: studioText("跳转到字段"), action: {
+                            guard request == instanceRequest, case .success(let current)? = detail?.result(for: request),
+                                  current.row.resourceVersion == version else { return }
+                            fieldJump = (request, path)
+                            selectedTab = .yaml
+                        })
+                    }
                     if let count = event?.count, count > 1 { Text(studioText("发生 \(count.formatted()) 次")).font(.caption) }
                 }
                 Divider()
@@ -468,6 +503,14 @@ struct DesktopCustomResourceInspector: View {
     }
 
     @ViewBuilder private var versions: some View {
+        let served = target.entry.versions.filter(\.served).map(\.name)
+        let storage = target.entry.versions.filter(\.storage).map(\.name)
+        DesktopLocalGuide(label: studioText("对比可用版本"), lines: [
+            "Served · " + (served.isEmpty ? "—" : served.joined(separator: ", ")),
+            target.entry.definition == nil ? studioText("仅有发现结果，无法确认存储版本。") :
+                "Storage · " + (storage.isEmpty ? "—" : storage.joined(separator: ", ")),
+            studioText("查询需使用提供服务的版本。存储版本与查询版本可以不同。")
+        ])
         if target.entry.versions.isEmpty {
             Text(studioText("没有发现可用版本")).foregroundStyle(.secondary)
         } else {
@@ -491,7 +534,19 @@ struct DesktopCustomResourceInspector: View {
             if let explanation = version.schemaDescription, !explanation.isEmpty {
                 Text(explanation).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            ForEach(version.schema) { field in
+            let lookup = DesktopCustomResourceCatalog.SchemaField.lookup(schemaQuery, in: version.schema)
+            if !version.schema.isEmpty {
+                TextField("spec.items[0].name", text: $schemaQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(studioText("字段路径"))
+                    .accessibilityIdentifier("desktopSchemaLookup")
+                if !schemaQuery.trimmed.isEmpty, lookup?.exact != true {
+                    Text(lookup == nil ? studioText("当前版本未找到该路径。") : studioText("未找到精确字段，显示最近的父级。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            let fields = schemaQuery.trimmed.isEmpty ? version.schema : [lookup?.field].compactMap { $0 }
+            ForEach(fields) { field in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(field.path).font(.callout.monospaced().bold()).textSelection(.enabled)
                     HStack(spacing: 8) {
@@ -535,11 +590,21 @@ struct DesktopCustomResourceInspector: View {
                 .font(.callout).foregroundStyle(.secondary)
         } else {
             VStack(alignment: .leading, spacing: 7) {
+                if target.row == nil, let version = target.definitionVersion {
+                    DesktopLocalGuide(label: studioText("定位 Schema 字段"), lines: [
+                        version.api.groupVersion,
+                        studioText("对照当前版本的路径、类型、必填标志和默认值。控制器行为需另行核实。")
+                    ], actionTitle: "Schema", action: { selectedTab = .schema })
+                }
+                if case .success(let details)? = detail?.result(for: instanceRequest) { instanceGuide(details) }
                 Button { workbench.copy(text) } label: {
                     Label(studioText("复制 YAML"), systemImage: "document.on.document")
                 }
                 .controlSize(.small)
-                YAMLDocumentView(text: text)
+                if let fieldJump, fieldJump.request == instanceRequest {
+                    Button(studioText("返回事件")) { selectedTab = .events }.controlSize(.small)
+                }
+                YAMLDocumentView(text: text, fieldPath: fieldJump?.request == instanceRequest ? fieldJump?.path : nil)
                     .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 6))
                     .clipShape(.rect(cornerRadius: 6))
                     .accessibilityIdentifier("desktopCustomResourceYAML")

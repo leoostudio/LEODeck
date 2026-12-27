@@ -445,6 +445,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         else { NSApp.keyWindow?.performClose(nil) }
     }
 
+    @objc private func desktopCreateResource() { activeDesktop?.workspace.presentResourceCreation(.blank) }
+    @objc private func desktopImportResources() { activeDesktop?.workspace.presentResourceCreation(.file) }
     @objc private func desktopFindResources() { activeDesktop?.showResourceFinder() }
     @objc private func desktopRefresh() { activeDesktop?.refreshResources() }
     @objc private func desktopFind() { activeDesktop?.findInWorkspace() }
@@ -658,6 +660,14 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: studioText("文件"))
         fileMenu.addItem(menuItem(studioText("新建工作台窗口"), #selector(newDesktop), "n"))
+        let creation = menuItem(studioText("新建 Kubernetes 资源…"), #selector(desktopCreateResource), "n")
+        creation.keyEquivalentModifierMask = [.command, .shift]
+        if case .key(let key) = model.desktopSearchShortcut, key.code == 45,
+           key.modifierMask == NSEvent.ModifierFlags([.command, .shift]).rawValue {
+            creation.keyEquivalent = ""
+        }
+        fileMenu.addItem(creation)
+        fileMenu.addItem(menuItem(studioText("导入 YAML 文件…"), #selector(desktopImportResources), ""))
         fileMenu.addItem(menuItem(studioText("打开工作台"), #selector(openDesktop), ""))
         fileMenu.addItem(.separator())
         fileMenu.addItem(menuItem(studioText("关闭窗口"), #selector(closeActiveWindow), "w"))
@@ -735,6 +745,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 extension LEOStudioDelegate: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(desktopCreateResource), #selector(desktopImportResources):
+            activeDesktop?.workspace.canPresentResourceCreation == true && activeDesktop?.window?.attachedSheet == nil
         case #selector(desktopFindResources): activeDesktop?.workspace.connection != nil
         case #selector(desktopInspector): activeDesktop?.workspace.canShowInspector == true
         case #selector(desktopAssistant), #selector(desktopAIConversations):

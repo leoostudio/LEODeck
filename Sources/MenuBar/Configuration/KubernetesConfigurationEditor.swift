@@ -67,6 +67,19 @@ struct KubernetesConfigurationEditor: View {
     @State private var scopeIssue: String?
     @State private var review: ConfigurationReview?
     @State private var deletion: ConfigurationDeletion?
+    @State private var impact: ResourceOperationImpact?
+    @State private var riskInput = ""
+
+    private var policy: ResourceOperationPolicy { model.operationPolicy(for: scope.connection) }
+    private var riskTarget: DesktopResourceReference {
+        .init(kind: isSecret ? .secrets : .configmaps, name: resource.name, namespace: scope.namespace, uid: nil)
+    }
+    private var requiresName: Bool { policy.requiresConfirmation(for: riskTarget, deleting: operation == .delete) }
+    private var approved: Bool { !requiresName || riskInput == resource.name }
+    private var deletionBlock: String? { policy.deletionBlock(for: riskTarget, impact: impact) }
+    private var canDelete: Bool {
+        approved && impact != nil && deletionBlock == nil && !saving && !loading && failure == nil && canWrite
+    }
     @State private var secretType = "Opaque"
     @State private var revealed: Set<UUID> = []
     @State private var loading = true
@@ -158,6 +171,8 @@ struct KubernetesConfigurationEditor: View {
                 }
             }
         }
+        .onChange(of: review?.id) { riskInput = "" }
+        .onChange(of: policy) { riskInput = "" }
         .interactiveDismissDisabled(activity.protected || review != nil)
         .disabled(pendingDeparture != nil)
         .overlay {
@@ -300,9 +315,15 @@ struct KubernetesConfigurationEditor: View {
                 }
                 .padding(11)
             }
+            if let impact { DesktopImpactPreview(impact: impact) }
+            if deletion.terminalCommand() != nil { DesktopTerminalRiskWarning() }
+            if let deletionBlock { Text(deletionBlock).foregroundStyle(.red) }
+            if requiresName, deletionBlock == nil {
+                DesktopRiskConfirmation(expected: resource.name, input: $riskInput).disabled(saving || !canWrite)
+            }
             HStack {
                 if saving { ProgressView().controlSize(.small) }
-                if failure != nil {
+                if failure != nil || impact?.unknown == true {
                     Button(studioText("重新核对资源")) { Task { await load() } }
                         .buttonStyle(.plain)
                         .disabled(saving)
@@ -310,11 +331,14 @@ struct KubernetesConfigurationEditor: View {
                 Spacer()
                 if let command = deletion.terminalCommand() {
                     Button(studioText("复制删除命令")) { model.copy(command) }
-                        .disabled(saving || failure != nil || !canWrite || scope != model.kubernetesLookupScope)
+                        .disabled(!canDelete || scope != model.kubernetesLookupScope)
                         .accessibilityIdentifier("configurationCopyDeletionCommand")
                 }
                 primaryAction(studioText("确认删除"), destructive: true) { Task { await delete(deletion) } }
-                    .disabled(saving || failure != nil || !canWrite)
+                    .disabled(!canDelete)
+#if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.menuApproval, message: canDelete ? "ready" : "blocked") }
+#endif
             }
         } else if !loading {
             primaryAction(studioText("重新读取")) { Task { await load() } }
@@ -502,9 +526,12 @@ struct KubernetesConfigurationEditor: View {
 
     private func reviewContent(_ review: ConfigurationReview, document: KubernetesConfiguration) -> some View {
         let needsConfirmation = mergeHistory.touchesRemote(review)
-        let blocked = saving || needsReload || !canWrite || (needsConfirmation && !overwriteConfirmed)
+        let blocked = !approved || saving || needsReload || !canWrite || (needsConfirmation && !overwriteConfirmed)
         return VStack(alignment: .leading, spacing: 10) {
             ConfigurationDiffView(document: document, review: review, submitting: saving)
+            if requiresName {
+                DesktopRiskConfirmation(expected: resource.name, input: $riskInput).disabled(saving || !canWrite)
+            }
             if needsConfirmation && !needsReload {
                 Toggle(studioText("我已核对并确认覆盖集群改动"), isOn: $overwriteConfirmed)
                     .toggleStyle(.checkbox)
@@ -512,6 +539,7 @@ struct KubernetesConfigurationEditor: View {
                     .accessibilityIdentifier("configurationConfirmOverwrite")
             }
             if needsReload { reloadDraftButton }
+            if review.terminalCommand(in: scope) != nil { DesktopTerminalRiskWarning() }
             HStack {
                 Button(studioText("继续编辑"), action: navigateBack)
                     .disabled(saving || parsingYAML)
@@ -715,6 +743,8 @@ struct KubernetesConfigurationEditor: View {
         failure = nil
         document = nil
         deletion = nil
+        impact = nil
+        riskInput = ""
         entries = []
         originalEntries = []
         importedDraft = false
@@ -741,7 +771,15 @@ struct KubernetesConfigurationEditor: View {
                 originalEntries = entries
                 if startsInYAML { await switchMode(to: .yaml, document: fresh) }
             case .delete:
-                deletion = try await model.prepareConfigurationDeletion(resource, in: scope)
+                guard canWrite else { throw ConfigurationFailure.readOnly }
+                let target = MaintenanceTarget(connection: scope.connection, resource: riskTarget)
+                guard try await WorkloadMaintenance.canAccess("delete", resource: resource.argument, target: target) else {
+                    throw ConfigurationFailure.permission
+                }
+                let prepared = try await model.prepareConfigurationDeletion(resource, in: scope)
+                impact = try await ResourceOperationImpact.analyze(target)
+                guard canWrite else { throw ConfigurationFailure.environmentChanged }
+                deletion = prepared
             }
         } catch is CancellationError {
             return
@@ -751,7 +789,7 @@ struct KubernetesConfigurationEditor: View {
     }
 
     @MainActor private func save(_ review: ConfigurationReview) async {
-        guard self.review?.id == review.id, !activity.busy, !needsReload, failure == nil, canWrite,
+        guard approved, self.review?.id == review.id, !activity.busy, !needsReload, failure == nil, canWrite,
               !mergeHistory.touchesRemote(review) || overwriteConfirmed else { return }
         saving = true
         defer { saving = false }
@@ -768,7 +806,7 @@ struct KubernetesConfigurationEditor: View {
     }
 
     @MainActor private func delete(_ deletion: ConfigurationDeletion) async {
-        guard !saving, failure == nil, canWrite else { return }
+        guard canDelete else { return }
         saving = true
         defer { saving = false }
         do {
@@ -810,6 +848,9 @@ struct ConfigurationDiffView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            DesktopLocalGuide(label: studioText("预览受影响键"), lines: [
+                studioText("先核对目标和同名键的覆盖或删除。这里只列出字段名。")
+            ] + review.changes.map(\.id))
             if let type = review.secretType {
                 Text(studioText("Secret 类型 · ") + type)
                     .font(.system(size: 11))

@@ -231,6 +231,20 @@ struct ParsedYAML: Sendable {
 }
 
 enum ConfigurationYAMLParser {
+    /// Keep resource manifests separate from the configuration import format.
+    /// Preserve source positions before expanding List items and document streams.
+    static func manifests(_ source: String) async throws -> [ParsedYAML] {
+        let bytes = try await convert(Data(source.utf8), mode: "manifests")
+        let lines = bytes.split(separator: 0x0A)
+        guard !lines.isEmpty, lines.count.isMultiple(of: 2) else { throw ConfigurationFailure.invalidYAML }
+        return try stride(from: 0, to: lines.count, by: 2).map { index in
+            let fields = try JSONDecoder().decode([ParsedYAML.Field].self, from: lines[index])
+            return ParsedYAML(data: Data(lines[index + 1]),
+                              fields: Dictionary(fields.map { ($0.path, $0.position) }, uniquingKeysWith: { first, _ in first }),
+                              implicit: fields.first?.implicit)
+        }
+    }
+
     static func parseBatch(_ source: String) async throws -> Data {
         try await convert(Data(source.utf8), mode: "batch")
     }
@@ -242,6 +256,13 @@ enum ConfigurationYAMLParser {
         return ParsedYAML(data: Data(bytes.suffix(from: bytes.index(after: separator))),
                           fields: Dictionary(fields.map { ($0.path, $0.position) }, uniquingKeysWith: { first, _ in first }),
                           implicit: fields.first?.implicit)
+    }
+
+    /// Events refer to array indices. Editing uses stable named entries for merge conflicts.
+    static func eventPosition(_ path: [String], in source: String) async throws -> YAMLPosition? {
+        let bytes = try await convert(Data(source.utf8), mode: "event")
+        let fields = try JSONDecoder().decode([ParsedYAML.Field].self, from: bytes)
+        return fields.first { $0.path == path }?.position
     }
 
     static func renderResource(_ json: Data) async throws -> String {
@@ -266,7 +287,7 @@ enum ConfigurationYAMLParser {
         try Task.checkCancellation()
         guard !result.truncated else { throw ConfigurationFailure.invalidYAML }
         if !result.succeeded {
-            if mode == "single" || mode == "resource" || mode == "render",
+            if mode == "single" || mode == "resource" || mode == "render" || mode == "manifests",
                let diagnostic = try? JSONDecoder().decode(ParserDiagnostic.self, from: result.stderr) {
                 throw diagnostic.localized
             }
@@ -401,8 +422,14 @@ enum ConfigurationYAMLParser {
               nested.call(value, field) unless value.is_a?(Psych::Nodes::Scalar)
             end
           elsif node.is_a?(Psych::Nodes::Sequence)
-            node.children.each do |item|
+            node.children.each_with_index do |item, index|
               break if locations.size >= 8192
+              if ARGV.first == 'event'
+                field = path + [index.to_s]
+                locations << {path: field, position: position(item)}
+                nested.call(item, field) unless item.is_a?(Psych::Nodes::Scalar)
+                next
+              end
               next unless item.is_a?(Psych::Nodes::Mapping)
               pair = item.children.each_slice(2).find { |key, _| key.value == 'name' }
               next unless pair && pair.last.is_a?(Psych::Nodes::Scalar) && pair.last.value.bytesize <= 512
@@ -422,6 +449,10 @@ enum ConfigurationYAMLParser {
       root = tree.children.first.root
       reject_node('mapping', root || tree.children.first) unless root.is_a?(Psych::Nodes::Mapping)
       validate(root, scanner, 0, resource)
+      if ARGV.first == 'event'
+        STDOUT.write(JSON.generate(source_fields(root, true)))
+        return
+      end
       values = JSON.generate(Psych.safe_load(source))
       STDOUT.write(JSON.generate(source_fields(root, resource)), "\n", values)
     end
@@ -479,13 +510,31 @@ enum ConfigurationYAMLParser {
       end
       tree = Psych.parse_stream(source)
       scanner = Psych::ScalarScanner.new(Psych::ClassLoader::Restricted.new([], []))
-      if ARGV.first == 'batch'
+      if ARGV.first == 'manifests'
+        tree.children.each do |doc|
+          root = doc.root
+          next if root.nil? || (root.is_a?(Psych::Nodes::Scalar) && root.plain && root.value.empty?)
+          reject_node('mapping', root) unless root.is_a?(Psych::Nodes::Mapping)
+          @implicit = nil
+          validate(root, scanner, 0, true)
+          nodes = resources(root)
+          reject_node('mapping', root) if nodes.empty?
+          nodes.each do |node|
+            reject_node('mapping', node) unless node.is_a?(Psych::Nodes::Mapping)
+            document = Psych::Nodes::Document.new
+            document.children << node
+            stream = Psych::Nodes::Stream.new
+            stream.children << document
+            STDOUT.write(JSON.generate(source_fields(node, true)), "\n", JSON.generate(Psych.safe_load(stream.yaml)), "\n")
+          end
+        end
+      elsif ARGV.first == 'batch'
         roots = tree.children.map(&:root).reject { |node| node.nil? || (node.is_a?(Psych::Nodes::Scalar) && node.plain && node.value.empty?) }
         nodes = roots.flat_map { |root| resources(root) }
         raise if nodes.empty?
         STDOUT.write(JSON.generate(nodes.map { |node| import_resource(node, scanner) }))
       else
-        edit_document(tree, scanner, source, ARGV.first == 'resource')
+        edit_document(tree, scanner, source, %w[resource event].include?(ARGV.first))
       end
     rescue ValidationError => error
       STDERR.write(JSON.generate(error.diagnostic))
@@ -600,6 +649,7 @@ extension WorkbenchModel {
 
     func applyConfigurationBatch(_ batch: ConfigurationYAMLBatch) async -> [ConfigurationYAMLBatchResult] {
         var results: [ConfigurationYAMLBatchResult] = []
+        let reviewedPolicy = operationPolicy(for: batch.scope.connection)
         for item in batch.items {
             let outcome: ConfigurationYAMLBatchResult.Outcome
             switch item {
@@ -607,6 +657,9 @@ extension WorkbenchModel {
                 outcome = .unchanged
             case .change(let change):
                 do {
+                    guard operationPolicy(for: batch.scope.connection) == reviewedPolicy else {
+                        throw ConfigurationFailure.environmentChanged
+                    }
                     _ = try await saveConfiguration(change.review, resource: change.resource, in: batch.scope)
                     outcome = .saved
                 } catch {

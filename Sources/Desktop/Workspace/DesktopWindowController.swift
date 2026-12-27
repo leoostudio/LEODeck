@@ -185,7 +185,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         let frame = window.frame
         closeResourceFinder()
         let host = NSHostingController(rootView: DesktopQuickStartView(
-            workbench: workbench, openToolsSettings: openToolsSettings, openAWSSettings: openAWSSettings,
+            workbench: workbench, workspace: workspace, openToolsSettings: openToolsSettings, openAWSSettings: openAWSSettings,
             openAISettings: openAISettings, openTerminalSettings: openTerminalSettings,
             openPods: { [weak self] in self?.openQuickStartPods(connection: $0, namespace: $1) ?? false },
             dismiss: { [weak self] in self?.dismissQuickStart() }
@@ -407,6 +407,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             case .disabled:
                 doubleShift.reset()
             }
+        }
+        // Route the command to the key workbench even when an AppKit field
+        // editor owns the responder chain. Custom search shortcuts take precedence.
+        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "n",
+           event.modifierFlags.intersection(DesktopSearchShortcut.Key.modifiers) == [.command, .shift] {
+            guard (window.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+            if !event.isARepeat { workspace.presentResourceCreation(.blank) }
+            return true
         }
         if event.type == .keyDown, workspace.isAssistantVisible, !event.isARepeat,
            (window.firstResponder as? NSTextView)?.hasMarkedText() != true,

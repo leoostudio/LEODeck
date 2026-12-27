@@ -19,7 +19,7 @@ extension DesktopInspector {
                     VStack(alignment: .leading, spacing: 6) { cronScheduleControls }
                 }
                 Text(timing.cadenceDescription(language: .preference))
-                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .font(.callout).foregroundStyle(palette.muted).textSelection(.enabled)
                 if workspace.panes.compactResourceLayout || !isListSelection {
                     DesktopBatchTimeZonePicker(workbench: workbench, connection: connection)
                         .id(connection.environmentScope)
@@ -36,6 +36,9 @@ extension DesktopInspector {
         }
         .controlSize(.small)
         .accessibilityIdentifier("desktopBatchInspectorHeader")
+        #if DESKTOP_GUI_REGRESSION
+        .background { DesktopGUIRegression.probe(.batchHeader) }
+        #endif
     }
 
     @ViewBuilder private var cronScheduleControls: some View {
@@ -45,7 +48,7 @@ extension DesktopInspector {
         Button { workspace.presentResourceMutation(action, for: row) } label: {
             Label(action.title + "…", systemImage: action.icon)
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(InspectorActionStyle())
         .disabled(blocked != nil)
         .help(blocked ?? action.title)
         .accessibilityIdentifier("desktopCronConfigureCadence")
@@ -53,8 +56,7 @@ extension DesktopInspector {
             Button { workspace.presentResourceMutation(.triggerCronJob, for: row) } label: {
                 Label(studioText("立即执行…"), systemImage: ResourceMutation.triggerCronJob.icon)
             }
-            .buttonStyle(.bordered)
-            .tint(palette.reference)
+            .buttonStyle(InspectorActionStyle())
             .disabled(workspace.readOnly || row.reference.uid == nil || workspace.dialogs.resourceMutation != nil)
             .accessibilityIdentifier("desktopCronJobRunNow")
         }
@@ -70,7 +72,7 @@ extension DesktopInspector {
         }
     }
 
-    private enum BatchAnchor: Hashable { case relations, events, raw }
+    private enum BatchAnchor: Hashable { case parameters, relations, events, raw }
 
     var batchOverview: some View {
         ScrollViewReader { proxy in
@@ -85,6 +87,13 @@ extension DesktopInspector {
                             }
                         }
                         workloadSection(.parameters, title: "调度设置", symbol: "calendar") { cronSettings(timing) }
+                            .id(BatchAnchor.parameters)
+                        if workspace.shows(.aiAssistant) {
+                            TimelineView(.periodic(from: .now, by: 15)) { context in
+                                DesktopLocalGuide(label: studioText("核对调度窗口"),
+                                                  lines: row.batchWindow(at: context.date, runs: cronHistory?.runs))
+                            }
+                        }
                         DesktopCronLogTracking(archive: workbench.batchLogArchive, cron: row.reference, connection: connection)
                         if case .cronJob(let schedule) = row.workloadDetails { cronRetention(schedule) }
                         workloadSection(.history, title: "执行记录", symbol: "clock.arrow.circlepath") { cronRuns }
@@ -100,11 +109,15 @@ extension DesktopInspector {
                             .accessibilityIdentifier("desktopBatchPods")
                         workloadSection(.parameters, title: "来源及配置", symbol: "point.3.connected.trianglepath.dotted") {
                             field(studioText("来源"), row.jobSource)
+                            if let comparison = workspace.jobComparison(for: row) {
+                                DesktopJobHistoryView(comparison: comparison)
+                            }
                             if let owner = row.owner {
                                 resourceLink(studioText(owner.kind == .cronjobs ? "上级 CronJob" : "上级资源"), target: owner)
                             }
                             if let images = nonemptyList(job.images) { field(studioText("容器镜像"), images) }
                         }
+                        .id(BatchAnchor.parameters)
                     }
                     batchTroubleshooting
                     batchEvents.id(BatchAnchor.events)
@@ -121,15 +134,37 @@ extension DesktopInspector {
                     ? cronHistory != nil || cronHistoryIssue != nil : matchesLoadedRequest) }
             }
             .accessibilityIdentifier("desktopBatchInspectorDetails")
+            .onChange(of: workloadState.output) { _, format in
+                if workloadState.openSections.contains(.raw) {
+                    workspace.aiFocus.focusOutput(format, in: row.reference)
+                }
+            }
+            .onChange(of: workspace.aiFocus.jump, initial: true) { _, jump in
+                guard let jump, jump.source == row.reference else { return }
+                if jump.section == .summary {
+                    workspace.aiFocus.jump = nil
+                    workspace.aiFocus.focusOutput(nil, in: row.reference)
+                    workloadState.openSections.remove(.raw)
+                    proxy.scrollTo(BatchAnchor.parameters, anchor: .top)
+                    return
+                }
+                guard jump.section == .schedule || jump.section == .jobSource else { return }
+                workspace.aiFocus.jump = nil
+                workloadState.openSections.insert(.parameters)
+                proxy.scrollTo(BatchAnchor.parameters, anchor: .top)
+            }
             .onChange(of: workspace.inspectorTab, initial: true) { _, target in
                 switch target {
                 case .events:
+                    workspace.aiFocus.focus(.events, in: row.reference)
                     workloadState.openSections.insert(.events)
                     proxy.scrollTo(BatchAnchor.events, anchor: .top)
                 case .relations:
+                    workspace.aiFocus.focus(.references, in: row.reference)
                     workloadState.openSections.insert(row.reference.kind == .cronjobs ? .history : .relations)
                     proxy.scrollTo(BatchAnchor.relations, anchor: .top)
                 case .yaml, .describe:
+                    workspace.aiFocus.focusOutput(target, in: row.reference)
                     workloadState.output = target
                     workloadState.openSections.insert(.raw)
                     proxy.scrollTo(BatchAnchor.raw, anchor: .top)

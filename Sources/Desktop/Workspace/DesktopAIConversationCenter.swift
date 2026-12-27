@@ -69,6 +69,10 @@ private struct DesktopAIConversationCenter: View {
             HStack {
                 Label(studioText("所有工作台窗口"), systemImage: "macwindow.on.rectangle")
                     .font(.headline)
+                DesktopLocalGuide(label: studioText("核对会话来源"), lines: [
+                    studioText("先核对窗口、环境和最近活动时间。回到原窗口后，在证据页查看采集时间。"),
+                    studioText("隐藏会话与本机存档分开管理。恢复后不会自动发送历史摘要。")
+                ])
                 Spacer()
                 Button(studioText("完成"), action: close).keyboardShortcut(.cancelAction)
             }

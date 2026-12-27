@@ -40,6 +40,18 @@ Also drag the divider in the conflict view and the YAML preview. Confirm both pa
 
 The test also switches between namespaces with the Helm browser open and verifies that saving a resource snapshot opens its YAML.
 
+## Focused workspace checks
+
+Run one command at a time from the repository root in an unlocked macOS session. Each command uses the offline fixture in both languages.
+
+| Check | Command |
+| --- | --- |
+| Resource search and keyboard navigation | `LEODECK_TEST_FINDER_ONLY=1 ./scripts/test-desktop-ui.command` |
+| Resource creation and dry run | `LEODECK_TEST_CREATION_ONLY=1 ./scripts/test-desktop-ui.command` |
+| Operation protection and confirmations | `LEODECK_TEST_PROTECTION_ONLY=1 ./scripts/test-desktop-ui.command` |
+
+See the [resource search](../../docs/workspace.md#extended-search), [creation](../../docs/workspace.md#create-or-apply-resources) and [operation protection](../../docs/workspace.md#operation-protection) guides for the user-facing steps. For checks that require a disposable cluster, see the [Kubernetes test guide](../../docs/development.md#kubernetes-end-to-end-tests).
+
 ## Menu bar health and alerts
 
 Run `LEODECK_TEST_HEALTH_ONLY=1 ./scripts/test-desktop-ui.command` to limit the native suite to the menu, monitoring and settings. Keep the test window in focus during the run. Clicking outside the menu dismisses it.
@@ -90,6 +102,8 @@ For a manual check with a disposable profile, enable local conversation storage 
 - Apply a tested profile to one disposable cluster. Verify the cluster name, unchanged default in a second cluster, and an explicit HTTP warning for a plain HTTP fixture. Switch clusters between testing and applying, then verify the previous test cannot authorize the new target.
 
 Run `LEODECK_TEST_AI_LAYOUT_ONLY=1 LEODECK_TEST_AI_EXPIRY=1 ./scripts/test-desktop-ui.command` to measure the 420 pt sidebar, long draft, the three-column workbench and compact layout in both languages. This checks sidebar search aliases, toolbar activity, resource handoff, the 30-second refresh path, and how suggestions and editor controls adapt as logs open and close. The interactive suite also tests the focus button and return to the sidebar.
+
+Add `LEODECK_TEST_AI_FOCUS_LOSS=1` to reproduce focus loss before request preview. The fixture hides its own app and waits for it to relinquish keyboard focus. The original window must regain focus before the native preview click. Check that Escape returns to the evidence page with the draft and request count unchanged. Run one GUI suite at a time in an unlocked desktop session.
 
 Run `LEODECK_TEST_TRACE_ONLY=1 ./scripts/test-desktop-ui.command` for the 920 pt and 340 pt native execution trace. In both languages, select a model phase on a later page, isolate a blocked attempt and start and pause replay. Set `LEODECK_REVIEW_FIXTURES` to an existing output directory to capture the views. No live model or cluster is required.
 

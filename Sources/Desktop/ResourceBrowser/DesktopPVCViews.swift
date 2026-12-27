@@ -137,6 +137,10 @@ struct DesktopPVCInspectorOverview: View {
             if let metric = entry.metric {
                 Text(studioText("Kubelet 卷指标") + " · " + metric.sampledAt.formatted(date: .omitted, time: .standard))
                     .font(.caption2).foregroundStyle(.secondary).help(metric.sampledAt.formatted())
+                DesktopLocalGuide(label: studioText("查看用量来源"), lines: [
+                    "Kubelet · " + metric.sampledAt.formatted() + " · " + metric.percent,
+                    studioText("先核对卷指标容量、申请量和剩余空间。单次采样无法预测耗尽时间或判断是否支持扩容。")
+                ])
             }
         }
     }

@@ -29,6 +29,7 @@ struct DesktopPodActions: View {
         Button(ResourceMutation.editYAML.title + "…") { workspace.presentResourceMutation(.editYAML, for: row) }
             .disabled(!inList || operationIssue != nil)
             .accessibilityIdentifier("resourceMutation.editYAML")
+        DesktopDuplicateAction(workspace: workspace, row: row)
         if workspace.shows(.tools) {
             Button(studioText("保存资源快照…")) { workspace.presentSnapshot(row) }
                 .disabled(!inList)
@@ -67,6 +68,9 @@ struct DesktopResourceActions: View {
             Button(studioText("编辑配置…")) { workspace.presentConfiguration(row) }
                 .disabled(workspace.readOnly || row.reference.uid == nil)
                 .accessibilityIdentifier("desktopEditConfiguration")
+        }
+        if ![.nodes, .events].contains(row.reference.kind) {
+            DesktopDuplicateAction(workspace: workspace, row: row)
         }
         if row.reference.kind == .nodes {
             ForEach(NodeMaintenanceAction.allCases) { action in

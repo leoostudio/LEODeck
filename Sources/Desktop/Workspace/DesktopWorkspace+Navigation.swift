@@ -186,8 +186,8 @@ extension DesktopWorkspace {
                               workspaceNamespace: DesktopNamespace, source: DesktopInventoryAccess.Stamp? = nil) -> Bool {
         guard !closed, self.connection == connection, namespace == workspaceNamespace,
               inventoryAccess.authenticationIssue == nil, source?.isVisible(in: inventoryAccess) ?? true,
-              DesktopResourceSearchInventory.supportedKinds.contains(row.reference.kind),
-              Self.validNamespace(row.namespace) else { return false }
+              showsResource(row.reference.kind),
+              row.reference.kind.clusterScoped ? row.namespace.isEmpty : Self.validNamespace(row.namespace) else { return false }
         closeCommandHistory()
         if isShowingBatchArchive { closeBatchArchive() }
         if isShowingCustomResources { closeAuxiliary() }
@@ -197,6 +197,17 @@ extension DesktopWorkspace {
         inspectorTab = .overview
         showResourceInspector()
         return true
+    }
+
+    func finderResources(_ kind: DesktopResourceKind, in connection: DesktopConnection,
+                         namespace: DesktopNamespace, revision: Int) async throws -> DesktopInventorySnapshot<[DesktopResourceRow]> {
+        guard showsResource(kind) else { throw CancellationError() }
+        if kind.supportsSharedSnapshot {
+            return try await sharedResources(kind, in: connection, namespace: namespace, revision: revision, freshFor: .seconds(12))
+        }
+        let request = resourceQuery(kind, in: connection, namespace: namespace)
+        let response = try await readInventory(request, revision: revision)
+        return response.map { $0.rows.map(\.sharedSummary) }
     }
 
     func readFinderResource(_ resource: DesktopResourceReference, in connection: DesktopConnection,
@@ -263,12 +274,18 @@ extension DesktopWorkspace {
 
     var relationPath: [DesktopResourceReference] { relationHistory.map(\.source) }
 
-    var inspectedResource: DesktopResourceReference? {
-        if let relationInspection { return relationInspection.row?.reference }
-        if let foundInspection { return foundInspection.row?.reference }
-        if xrayRequest != nil { return xrayRow?.reference }
-        if isCatalogInspectorVisible { return catalogInspection?.specializedRow?.reference }
-        return hasResourceBrowser ? selectedRow?.reference : nil
+    var relationBreadcrumb: String {
+        relationHistory.map { $0.source.aiDisplayTarget + " · " + $0.tab.title() }.joined(separator: " › ")
+    }
+
+    var inspectedResource: DesktopResourceReference? { inspectedRow?.reference }
+
+    var inspectedRow: DesktopResourceRow? {
+        if let relationInspection { return relationInspection.row }
+        if let foundInspection { return foundInspection.row }
+        if xrayRequest != nil { return xrayRow }
+        if isCatalogInspectorVisible { return catalogInspection?.specializedRow }
+        return hasResourceBrowser ? selectedRow : nil
     }
 
     func workloadInspector(for resource: DesktopResourceReference) -> DesktopWorkloadInspectorState {
@@ -285,14 +302,16 @@ extension DesktopWorkspace {
 
     func inspectRelation(_ target: DesktopResourceReference, from source: DesktopResourceReference, in connection: DesktopConnection) {
         guard !closed, connection == self.connection, source == inspectedResource, source != target,
-              showsResource(target.kind), KubernetesResourceKind.validName(target.name),
+              showsResource(target.kind), KubernetesResourceName.valid(target.name, kind: target.kind),
               target.kind.clusterScoped ? target.namespace.isEmpty : Self.validNamespace(target.namespace) else { return }
         let filters = relationHistory.isEmpty && foundInspection == nil && hasResourceBrowser
             ? RelationFilters(search: search, mode: searchMode, inverted: invertSearch, warningsOnly: warningsOnly,
                               podStatuses: podStatusFilters) : nil
         let state = activeWorkloadInspector.flatMap { $0.resource == source ? $0 : nil }
+        let section = aiFocus.section.flatMap { $0.source == source ? $0.value : nil }
+        let raw = aiFocus.raw.flatMap { $0.source == source ? $0.format : nil }
         relationHistory.append(.init(source: source, inspection: relationInspection, tab: inspectorTab, filters: filters,
-                                     workloadInspector: state))
+                                     workloadInspector: state, section: section, raw: raw, version: inspectedRow?.resourceVersion))
         activeWorkloadInspector = nil
         relationInspection = .init(target: target, connection: connection)
         inspectorTab = .overview
@@ -353,6 +372,18 @@ extension DesktopWorkspace {
         relationInspection = step.inspection
         inspectorTab = step.tab
         reconcileFilteredSelection()
+        guard shows(.aiAssistant), inspectedResource == step.source, step.source.uid?.isEmpty == false,
+              inspectedRow?.resourceVersion == step.version else { return }
+        if let raw = step.raw {
+            aiFocus.focusOutput(raw, in: step.source)
+        } else if let section = step.section {
+            switch section {
+            case .addresses, .ports, .endpoints, .selectors, .conditions, .resources, .references, .schedule, .jobSource:
+                aiFocus.focus(section, in: step.source)
+                if step.tab == .overview { aiFocus.jump = .init(source: step.source, section: section) }
+            default: break
+            }
+        }
     }
 
     func dismissRelationInspection() {
@@ -400,12 +431,10 @@ extension DesktopWorkspace {
     @discardableResult
     func openMenuBarResources(_ route: MenuBarResourceRoute, scope: KubernetesLookupScope) -> Bool {
         guard connection == scope.connection, namespace == .named(scope.namespace), showsResource(route.kind) else { return false }
-        if route.showEvents && route.selecting == nil { return false }
+        guard route.isValid(in: scope.namespace) else { return false }
         if let target = route.selecting {
-            guard target.kind == route.kind, target.uid?.isEmpty == false,
-                  target.namespace == (route.kind.clusterScoped ? "" : scope.namespace) else { return false }
             setBatchMode(false)
-            navigate(to: target, remember: true, tab: route.showEvents ? .events : .overview)
+            navigate(to: target, remember: true, tab: route.showEvents ? .events : route.showYAML ? .yaml : .overview)
             menuBarRouteRevision &+= 1
             return true
         }

@@ -465,6 +465,13 @@ struct DesktopAITimelineView: View {
             AIInvestigationTraceView(run: trace, showStage: true, palette: palette)
         }
         Text(studioText("分阶段耗时")).font(Typography.chatTitle)
+        if a.ended != nil, let longest = a.steps.max(by: { (a.seconds($0.phase) ?? 0) < (a.seconds($1.phase) ?? 0) }) {
+            DesktopLocalGuide(label: studioText("定位耗时阶段"), lines: [
+                longest.phase.label + " · " + traceTime(a.seconds(longest.phase) ?? 0),
+                a.wasCalled ? studioText("分开核对采集、模型等待与回复校验。总耗时不能单独定位故障。")
+                    : studioText("本轮尚未调用模型，先核对采集和访问权限。")
+            ])
+        }
         ForEach(a.steps, id: \.phase) { step in
             HStack(spacing: 5) {
                 Circle().fill(step.phase.color(palette)).frame(width: 7, height: 7)

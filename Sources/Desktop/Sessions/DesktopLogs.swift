@@ -248,6 +248,8 @@ struct DesktopLogView<SessionTabs: View>: View {
     let searchFocusChanged: (Bool) -> Void
     let attachLog: ((AILogEvidence) -> Void)?
     var logAction: ((AILogEvidence, LogAction) -> Void)? = nil
+    let aiFocus: DesktopAIFocus
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     var canAppend = false
     @AppStorage(AIEvidenceText.customKeysDefaultsKey) private var logPrivacyKeys = ""
     @State private var comparison: LogComparison?
@@ -275,6 +277,21 @@ struct DesktopLogView<SessionTabs: View>: View {
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
 
     var body: some View {
+        let group = guidance ? session.groupSnapshot?.guidance(id: session.id, output: session.outputID,
+                                                               pod: session.groupPod, revision: session.groupRevision) : nil
+        return logContent
+            .onChange(of: group, initial: true) { old, current in
+                guard let current else {
+                    if aiFocus.group?.id == session.id { aiFocus.group = nil }
+                    return
+                }
+                aiFocus.group = current
+                if old?.pod != current.pod || old?.revision != current.revision { aiFocus.log = session.id }
+            }
+            .onDisappear { if aiFocus.group?.id == session.id { aiFocus.group = nil } }
+    }
+
+    private var logContent: some View {
         let source = session.aiSource
         let presentation = session.presentation
         let term = session.search.trimmed
@@ -286,6 +303,9 @@ struct DesktopLogView<SessionTabs: View>: View {
         }
         let citationRanges = session.citationRanges
         let outputID = session.outputID
+        let focus = DesktopAIFocus.Log(id: session.id, output: outputID, container: session.container,
+                                       previous: session.previous, selection: selectedLog?.range,
+                                       state: session.state, empty: session.output.isEmpty, truncated: session.truncated)
         let citationID = session.citation?.id
         let active = presentation.index(for: session.matchAnchor)
         let display = shown.isEmpty && filtering ? studioText("没有匹配的日志") : shown
@@ -346,6 +366,9 @@ struct DesktopLogView<SessionTabs: View>: View {
                    selectionCommands: logCommands(source, shown: shown, lines: filtering ? presentation.matchingLines : nil)) {
                     session.followTail = false
                 }
+                .simultaneousGesture(TapGesture().onEnded {
+                    if guidance { aiFocus.log = session.id }
+                })
                 .accessibilityIdentifier("desktopLogOutput")
                 .overlay(alignment: .topLeading) {
                     if display.isEmpty {
@@ -380,6 +403,23 @@ struct DesktopLogView<SessionTabs: View>: View {
             session.clearCitation()
             if !session.search.isEmpty { session.followTail = false }
         }
+        .onChange(of: focus, initial: true) { old, current in
+            guard logAction != nil else { return }
+            aiFocus.visibleLog = current
+            if old.container != current.container || old.previous != current.previous ||
+                (current.selection != nil && old.selection != current.selection) {
+                aiFocus.log = current.id
+            }
+        }
+        .onReceive(aiFocus.explainLog) { request in
+            guard let logAction, request == focus, let selectedLog, session.outputID == focus.output else { return }
+            prepare(.init(source: source, portion: .selection, shown: shown,
+                          matchingLines: filtering ? presentation.matchingLines : nil,
+                          selection: (selectedLog.text, selectedLog.range), strict: strictPrivacy)) { log in
+                guard aiFocus.log == request.id, aiFocus.visibleLog == request else { return }
+                logAction(log, .explain)
+            }
+        }
         .onChange(of: session.container) { selection = nil }
         .onChange(of: session.previous) { selection = nil }
         .onChange(of: session.range) { selection = nil }
@@ -393,7 +433,11 @@ struct DesktopLogView<SessionTabs: View>: View {
         .onChange(of: attachLog == nil) { cancelAttachment() }
         .onChange(of: strictPrivacy) { cancelAttachment() }
         .onChange(of: logPrivacyKeys) { cancelAttachment() }
-        .onDisappear { searchFocusChanged(false); cancelAttachment() }
+        .onDisappear {
+            if aiFocus.visibleLog?.id == session.id { aiFocus.visibleLog = nil }
+            searchFocusChanged(false)
+            cancelAttachment()
+        }
         .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
                       defaultFilename: session.exportName) { result in
             exportFile = nil
@@ -439,6 +483,14 @@ struct DesktopLogView<SessionTabs: View>: View {
                 .focused($searchFocused)
                 .onSubmit { moveMatch(backwards: NSEvent.modifierFlags.contains(.shift)) }
                 .accessibilityIdentifier("desktopLogSearch")
+            if hasTerm && presentation.hits.isEmpty {
+                DesktopLocalGuide(label: studioText("检查筛选条件"), lines: [
+                    session.regularExpression ? studioText("先核对正则语法和转义，再用普通文本对照。")
+                        : studioText("先核对日志来源、时间范围和关键字。"),
+                    session.invertMatches ? studioText("已启用反向筛选，匹配行会被排除。")
+                        : studioText("再核对当前连接与快照时间。暂停滚动仍可接收日志。")
+                ], compact: true)
+            }
             if case .failure(let issue)? = presentation.pattern {
                 DesktopSessionStatusNotice(title: studioText("无效的正则表达式"), symbol: "exclamationmark.triangle",
                                            tint: palette.warning, detail: issue.localizedDescription)
@@ -754,7 +806,10 @@ struct DesktopLogView<SessionTabs: View>: View {
 
     private func logExcerpt(_ title: String, _ log: AILogEvidence) -> some View {
         VStack(alignment: .leading) {
+            let summary = DesktopLogSummary(log.evidence.text)
             Text(title).font(.callout.bold())
+            Text(summary.window).font(.caption).foregroundStyle(.secondary)
+            Text(studioText("片段内错误行 \(summary.errors)")).font(.caption.monospacedDigit())
             ConsoleTextView(text: log.evidence.text, search: "", wraps: true)
         }.frame(maxWidth: .infinity)
     }

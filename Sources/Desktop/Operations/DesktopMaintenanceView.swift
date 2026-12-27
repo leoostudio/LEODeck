@@ -32,6 +32,12 @@ struct DesktopMaintenanceSheet: View {
     @State private var presetName = ""
     @State private var presetMessage: String?
     @State private var resolvedRestart: MaintenanceRequest?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: target.connection) }
+    private var needsConfirmation: Bool {
+        action != .forward && policy.requiresConfirmation(for: target.resource,
+            scalingToZero: action == .scale && Int32(replicas.trimmed) == 0)
+    }
 
     private var target: MaintenanceTarget { resolvedRestart?.target ?? request.target }
     private var action: MaintenanceAction { request.action }
@@ -56,7 +62,8 @@ struct DesktopMaintenanceSheet: View {
     }
 
     private var canSubmit: Bool {
-        guard let preview, !submitting, !workbench.isReadOnly(target.connection),
+        guard !needsConfirmation || riskInput == target.resource.name,
+              let preview, !submitting, !workbench.isReadOnly(target.connection),
               current else { return false }
         switch action {
         case .restart: return true
@@ -71,7 +78,44 @@ struct DesktopMaintenanceSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: action.preset.icon).font(.headline)
+            HStack {
+                Label(title, systemImage: action.preset.icon).font(.headline)
+                Spacer()
+                if workspace.shows(.aiAssistant), let preview {
+                    switch action {
+                    case .scale:
+                        let current = preview.replicas.map(String.init) ?? "—"
+                        DesktopLocalGuide(label: studioText("查看容量影响"), lines: [
+                            current + " → " + (Int32(replicas.trimmed).map(String.init) ?? "—"),
+                            Int32(replicas.trimmed) == 0 ? studioText("缩至零会移除全部期望副本，先确认流量和恢复方案。")
+                                : studioText("核对 HPA、资源配额与调度容量。当前数据不足以推荐副本数。")
+                        ] + capacityChecks(preview))
+                    case .restart:
+                        DesktopLocalGuide(label: studioText("查看替代路径"), lines: [
+                            preview.replicas == 1 ? studioText("当前仅一个期望副本，重启可能中断服务。")
+                                : studioText("核对可用副本、就绪探针和滚动更新限制。"),
+                            preview.updateStrategy == "OnDelete" ? studioText("OnDelete 策略需要另行替换旧 Pod。")
+                                : studioText("检查分区与更新策略，操作后验证新实例。")
+                        ] + restartChecks(preview))
+                    case .rollback:
+                        let from = preview.currentRevision.map(String.init) ?? "—"
+                        let to = revision.map(String.init) ?? "—"
+                        DesktopLocalGuide(label: studioText("对比目标修订"), lines: [
+                            "Revision \(from) → \(to)",
+                            studioText("对照历史镜像与模板。回滚不会同步恢复外部配置、数据或依赖。")
+                        ] + (preview.revisions.first { $0.id == revision }?.images ?? []))
+                    case .forward:
+                        DesktopLocalGuide(label: studioText("预览映射"), lines: [
+                            ports.map { "127.0.0.1:" + ($0.local.map(String.init) ?? studioText("自动端口"))
+                                + " → " + forwardTarget.resource.name + ":" + $0.remote }
+                                ?? studioText("映射尚未通过本机校验，请核对端口或重新选择预设。"),
+                            forwardTarget.resource.kind == .services
+                                ? studioText("先核对 Service 端口，再沿 targetPort 检查就绪端点和容器监听。")
+                                : studioText("按当前 Pod 核对实际监听端口。旧预设不能证明当前实例仍可用。")
+                        ] + forwardChecks(preview))
+                    }
+                }
+            }
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
             if restartsPodWorkload {
@@ -118,7 +162,10 @@ struct DesktopMaintenanceSheet: View {
         }
         .padding(20).frame(width: 470)
         .interactiveDismissDisabled(submitting)
-        .task(id: attempt) { await load() }
+        .onChange(of: replicas) { riskInput = "" }
+        .onChange(of: revision) { riskInput = "" }
+        .onChange(of: policy) { riskInput = "" }
+        .task(id: attempt) { riskInput = ""; await load() }
         .task(id: forwardPodLookupAttempt) { await loadForwardPods() }
         .onChange(of: ports) {
             if action == .forward, preview != nil, !submitting { error = nil }
@@ -139,6 +186,9 @@ struct DesktopMaintenanceSheet: View {
             }
             if let preview {
                 inputs(preview)
+                if needsConfirmation {
+                    DesktopRiskConfirmation(expected: target.resource.name, input: $riskInput).disabled(submitting)
+                }
             } else if error == nil {
                 ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
             }
@@ -358,6 +408,57 @@ struct DesktopMaintenanceSheet: View {
         attempt += 1
     }
 
+    private func capacityChecks(_ preview: MaintenancePreview) -> [String] {
+        let ref = target.resource
+        guard current, let desired = Int32(replicas.trimmed), desired >= 0, let initial = preview.replicas else { return [] }
+        var lines = [String]()
+        let query = workspace.resourceQuery(.horizontalpodautoscalers, in: target.connection, namespace: workspace.namespace)
+        if workspace.showsResource(.horizontalpodautoscalers),
+           workspace.inventoryAccess.allows(.list(.horizontalpodautoscalers, namespace: query.namespace)),
+           let snapshot = workspace.listSnapshots[query], snapshot.issue == nil, !snapshot.isExpired(at: .now) {
+            for item in snapshot.rows where item.namespace == ref.namespace {
+                guard let hpa = item.autoscaler, let candidate = hpa.target(in: ref.namespace),
+                      candidate.name == ref.name, candidate.kind == ref.kind else { continue }
+                let bounds = (hpa.minimum.map(String.init) ?? "—") + "…" + (hpa.maximum.map(String.init) ?? "—")
+                lines.append(studioText("缓存中的 HPA \(item.name) 指向同名目标，范围 \(bounds)。请核对 UID 和控制器是否仍在调节。"))
+            }
+        }
+        let extra = Int(desired) - initial
+        if extra > 0, let quotas = workspace.clusterData?.quotasByNamespace?[ref.namespace] {
+            for quota in quotas {
+                guard let forecast = quota.podHeadroom(adding: extra) else { continue }
+                let scope = quota.scopeDescription
+                lines.append([quota.metadata.name, scope, studioText("若适用，新增 \(extra) 个 Pod 后缺口 \(forecast.deficit)。另查发布额外副本。")]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
+            }
+        }
+        if lines.isEmpty { lines.append(studioText("未取得可用的配额或 HPA 对照，不能确认容量充足。")) }
+        return lines
+    }
+
+    private func restartChecks(_ preview: MaintenancePreview) -> [String] {
+        if let partition = preview.updatePartition, partition > 0, preview.updateStrategy == "RollingUpdate" {
+            return [studioText("先验证序号不低于 \(partition) 的新实例，再决定是否调整分区。")]
+        }
+        if preview.replicas == 1 {
+            return [studioText("先核对配额和存储能否支持临时副本。无法并行服务时，安排维护窗口。")]
+        }
+        if target.resource.kind == .daemonsets {
+            return [studioText("先选一个节点池核对可用性，检查节点级服务是否有替代路径。")]
+        }
+        return []
+    }
+
+    private func forwardChecks(_ preview: MaintenancePreview) -> [String] {
+        guard let selected = request.sourcePort, forwardTarget.resource == request.target.resource,
+              selected.number == Int(remotePort.trimmed) else { return [] }
+        let label = selected.container + " · " + String(selected.number) + "/" + selected.transport
+        guard preview.forwardPorts.contains(where: { $0.number == selected.number && $0.container == selected.container }) else {
+            return [label, studioText("当前预览未匹配原容器声明，请重新核对端口。")]
+        }
+        return [label, studioText("转发到 Pod 网络。启动后请连接本机端口并核对应用响应，监听成功不代表业务可用。")]
+    }
+
     private func forwardPortOptions(_ options: [ForwardPortOption]) -> some View {
         let selection = remotePort.trimmed
         let matching = options.filter { !$0.hasConflictingTarget && $0.matches(selection) }
@@ -485,6 +586,7 @@ struct DesktopMaintenanceSheet: View {
         }
         let desired = action == .scale ? replicas.trimmed : revision.map(String.init) ?? ""
         let operation = resolvedRestart ?? request
+        let approvedPolicy = policy
         submitting = true
         error = nil
         Task {
@@ -500,6 +602,9 @@ struct DesktopMaintenanceSheet: View {
                     guard let session = workspace.crashLoop else { throw ResourceMutationFailure.changedScope }
                     try await session.revalidate(request.id, rollback: preview, revision: Int64(desired))
                     guard current, !workbench.isReadOnly(target.connection) else { throw ResourceMutationFailure.changedScope }
+                }
+                guard current, !workbench.isReadOnly(target.connection), policy == approvedPolicy else {
+                    throw ResourceMutationFailure.changedScope
                 }
                 try await WorkloadMaintenance.execute(operation, preview: preview, value: desired)
                 if action == .rollback {
@@ -591,6 +696,9 @@ struct DesktopPodRebuildSheet: View {
     @ObservedObject var workbench: WorkbenchModel
     @Environment(\.dismiss) private var dismiss
     @State private var preview: PodMaintenance.RebuildPreview?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: target.connection) }
+    private var needsConfirmation: Bool { policy.requiresConfirmation(for: target.resource, deleting: true) }
     @State private var problem: String?
     @State private var progress: String?
     @State private var submitting = false
@@ -606,11 +714,21 @@ struct DesktopPodRebuildSheet: View {
     }
     private var canConfirm: Bool {
         preview != nil && !submitting && !accepted && !unverified && (try? validate()) != nil
+            && (!needsConfirmation || riskInput == target.resource.name)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(title, systemImage: "arrow.clockwise").font(.headline)
+            HStack {
+                Label(title, systemImage: "arrow.clockwise").font(.headline)
+                Spacer()
+                if workspace.shows(.aiAssistant) {
+                    DesktopLocalGuide(label: studioText("查看替代路径"), lines: [
+                        studioText("核对控制器、可用副本和驱逐限制。独立 Pod 删除后可能不会补建。"),
+                        studioText("重建后确认新实例已就绪，并核对流量是否恢复。")
+                    ])
+                }
+            }
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
             LabeledContent("Pod", value: target.resource.name)
@@ -624,6 +742,9 @@ struct DesktopPodRebuildSheet: View {
                 LabeledContent(studioText("就绪副本"), value: count(preview.replicas.ready, preview.replicas.desired))
                 if !accepted {
                     Text(studioText("驱逐此 Pod，由控制器补充副本。"))
+                    if needsConfirmation {
+                        DesktopRiskConfirmation(expected: target.resource.name, input: $riskInput).disabled(submitting)
+                    }
                     if preview.replicas.ready <= 1 {
                         Text(studioText("当前就绪副本不足两个，驱逐可能中断服务。")).foregroundStyle(.orange)
                     }
@@ -654,7 +775,8 @@ struct DesktopPodRebuildSheet: View {
         }
         .padding(20).frame(width: 470)
         .interactiveDismissDisabled(submitting)
-        .task(id: attempt) { await load() }
+        .onChange(of: policy) { riskInput = "" }
+        .task(id: attempt) { riskInput = ""; await load() }
     }
 
     private func count(_ current: Int, _ desired: Int?) -> String {
@@ -663,7 +785,9 @@ struct DesktopPodRebuildSheet: View {
 
     private func validate() throws {
         guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
-        guard scopeIsCurrent else { throw ResourceMutationFailure.changedScope }
+        guard scopeIsCurrent, !submitting || !needsConfirmation || riskInput == target.resource.name else {
+            throw ResourceMutationFailure.changedScope
+        }
     }
 
     private func load() async {

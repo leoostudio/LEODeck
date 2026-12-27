@@ -115,10 +115,12 @@ struct ConfigurationKeyOverwrite {
 }
 
 struct DesktopConfigurationEditor: View {
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     @ObservedObject var model: WorkbenchModel
     let edit: DesktopConfigurationEdit
     let namespaceChoices: [String]
     let isCurrent: () -> Bool
+    var usage: [String] = []
     let onCancel: () -> Void
     let onSaved: (DesktopResourceReference, ConfigurationKey?, Bool) -> Void
     var draftChanged: (Bool) -> Void = { _ in }
@@ -126,6 +128,14 @@ struct DesktopConfigurationEditor: View {
     @Environment(\.colorScheme) private var scheme
     @State private var document: KubernetesConfiguration?
     @State private var staged: Staged?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { model.operationPolicy(for: edit.connection) }
+    private var requiresName: Bool {
+        guard let staged, let kind = edit.kind else { return false }
+        return policy.requiresConfirmation(for: .init(kind: kind, name: staged.resource.name,
+                                                       namespace: staged.scope.namespace, uid: nil))
+    }
+    private var approved: Bool { !requiresName || riskInput == staged?.resource.name }
     @State private var name = ""
     @State private var namespace = ""
     @State private var secretType = SecretType.opaque
@@ -220,6 +230,12 @@ struct DesktopConfigurationEditor: View {
                             .font(.callout).foregroundStyle(palette.warning)
                             .accessibilityIdentifier("desktopConfigurationQuickError")
                     }
+                    if let staged, staged.review.terminalCommand(in: staged.scope) != nil {
+                        DesktopTerminalRiskWarning()
+                    }
+                    if let staged, requiresName {
+                        DesktopRiskConfirmation(expected: staged.resource.name, input: $riskInput).disabled(busy || !canWrite)
+                    }
                     if staged != nil, overwrite.changed, !failedWrite {
                         Label(studioText("此键的集群值已更改。"), systemImage: "exclamationmark.triangle")
                             .foregroundStyle(palette.warning)
@@ -270,6 +286,8 @@ struct DesktopConfigurationEditor: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in showValue = false }
         .interactiveDismissDisabled(busy || filePicker != nil || hasDraft)
+        .onChange(of: staged?.review.id) { riskInput = "" }
+        .onChange(of: policy) { riskInput = "" }
         .onChange(of: hasDraft, initial: true) { _, active in draftChanged(active) }
         .alert(studioText("放弃未保存的修改？"), isPresented: $confirmingDiscard) {
             Button(studioText("继续编辑"), role: .cancel) {}
@@ -289,8 +307,22 @@ struct DesktopConfigurationEditor: View {
         let scope = [edit.connection.context.name, edit.reference?.namespace ?? namespace.trimmed,
                      edit.reference?.name ?? name.trimmed].filter { !$0.isEmpty }.joined(separator: " / ")
         return VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: isSecret ? "lock.fill" : "list.bullet.rectangle")
-                .font(.headline).foregroundStyle(appearance.kindColor)
+            HStack {
+                Label(title, systemImage: isSecret ? "lock.fill" : "list.bullet.rectangle")
+                    .font(.headline).foregroundStyle(appearance.kindColor)
+                Spacer()
+                if guidance {
+                    DesktopLocalGuide(label: studioText("核对引用变化"), lines: [
+                        document?.immutable == true ? ConfigurationFailure.immutable.localizedDescription
+                            : failure != nil ? studioText("核对当前版本及写入结果，保留草稿后再处理冲突。")
+                            : removedKey != nil ? studioText("删除前检查环境变量、挂载与必需键，确认使用方已迁移。")
+                            : writeEmpty ? studioText("键存在但值为空，请检查使用方是否允许空值。")
+                            : studioText("核对必需键是否存在，再区分空值、覆盖和删除。配置内容留在本机。"),
+                        isSecret ? studioText("仅在本机核对类型与必需键。键名、密文和明文均不发送。")
+                            : studioText("环境变量需在新实例中验证。卷挂载需另查更新方式和应用重载行为。")
+                    ] + (isCurrent() ? usage : []))
+                }
+            }
                 .accessibilityAddTraits(.isHeader)
             Label(scope, systemImage: "square.stack.3d.up")
                 .font(.caption).foregroundStyle(appearance.namespaceColor).textSelection(.enabled)
@@ -511,11 +543,11 @@ struct DesktopConfigurationEditor: View {
                 if let command = staged.review.terminalCommand(in: staged.scope) {
                     ConfigurationPatchCopyActions(command: command, patchTemplate: staged.review.terminalPatchTemplate,
                                                   identifier: "desktopConfigurationCopyPatchCommand", copy: model.copy)
-                        .disabled(busy || !canWrite || failedWrite || overwrite.blocked)
+                        .disabled(!approved || busy || !canWrite || failedWrite || overwrite.blocked)
                 }
                 Button(studioText(removedKey != nil ? "确认删除" : creating ? "确认新建" : "确认保存"),
                        role: removedKey == nil ? nil : .destructive) { Task { await save(staged) } }
-                    .buttonStyle(.borderedProminent).disabled(busy || !canWrite || failedWrite || overwrite.blocked)
+                    .buttonStyle(.borderedProminent).disabled(!approved || busy || !canWrite || failedWrite || overwrite.blocked)
                     .accessibilityIdentifier("desktopConfigurationQuickSave")
             } else if removedKey == nil {
                 Button(studioText(creating ? "预览创建" : "预览改动")) { Task { await prepareReview() } }
@@ -621,7 +653,7 @@ struct DesktopConfigurationEditor: View {
     }
 
     private func save(_ staged: Staged) async {
-        guard self.staged?.review.id == staged.review.id, !busy, !failedWrite, !overwrite.blocked,
+        guard approved, self.staged?.review.id == staged.review.id, !busy, !failedWrite, !overwrite.blocked,
               canWrite, let kind = edit.kind else { return }
         busy = true
         defer { busy = false }

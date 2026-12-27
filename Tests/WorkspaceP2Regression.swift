@@ -9,6 +9,7 @@ enum WorkspaceP2Regression {
     }
 
     static func run(in root: URL) async throws {
+        try await verifyCreationIsolation(in: root)
         try await verifyGroupLogs(in: root)
         if ProcessInfo.processInfo.environment["LEODECK_BENCHMARK_LISTS"] == "1" {
             try await benchmarkLists(in: root)
@@ -44,6 +45,78 @@ enum WorkspaceP2Regression {
         try await verifyConfiguredNamespaces(in: root)
         try await verifyMenuBarHandoff(in: root)
         print("PASS workspace connection replacement, versioned configuration, and Finder and relation refresh")
+    }
+
+    private static func verifyCreationIsolation(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let beta = DesktopBetaPreferences(defaults: fixture.defaults)
+        let model = fixture.model
+        let first = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: beta)
+        let peer = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: beta)
+        defer { first.close(); peer.close() }
+        try await fixture.changeConnection(to: "creation", in: first)
+        peer.synchronize(with: model)
+        let connection = try require(first.connection, "manifest connection")
+        let other = try Fixture(in: root)
+        defer { other.close() }
+        let remote = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: beta)
+        defer { remote.close() }
+        try await other.changeConnection(to: "remote", in: remote, contextName: "remote")
+        let remoteConnection = try require(remote.connection, "second cluster")
+        for kind in [DesktopResourceKind.statefulsets, .daemonsets] {
+            let name = "sample-" + kind.rawValue
+            try fixture.writeFinderWorkload(kind, name: name, uid: "first")
+            try other.writeFinderWorkload(kind, name: name, uid: "remote")
+            for (window, active, uid) in [(first, connection, "first"), (remote, remoteConnection, "remote")] {
+                let part = try await window.finderResources(kind, in: active, namespace: .named("qa"), revision: window.revision)
+                let index = DesktopResourceSearchInventory(part.value)
+                let hit = try require(index.matches(name: name, labels: []).first, "workload search")
+                let stamp = window.inventoryAccess.stamp(for: .list(kind, namespace: .named("qa")))
+                let row = try await window.readFinderResource(hit.reference, in: active, source: stamp)
+                try check(row.reference.uid == uid && window.inspectFoundResource(row, in: active,
+                    workspaceNamespace: window.namespace, source: stamp) && window.foundResource?.reference.uid == uid,
+                    "same-name workloads open on their own cluster")
+                window.dismissFoundResource()
+            }
+        }
+        beta.setEnabled(false, for: .rbac)
+        do {
+            _ = try await first.finderResources(.clusterroles, in: connection, namespace: .all, revision: first.revision)
+            throw Failure(message: "disabled RBAC was read")
+        } catch is CancellationError {}
+        first.presentResourceCreation(.blank)
+        peer.presentResourceCreation(.template(.deployments))
+        let a = try require(first.dialogs.resourceCreation, "first creation draft")
+        let b = try require(peer.dialogs.resourceCreation, "second creation draft")
+        first.dialogs.editorSession.protect(a.id, active: true)
+        peer.dialogs.editorSession.protect(b.id, active: true)
+        try check(first.creationIsCurrent(a, workbench: model) && peer.creationIsCurrent(b, workbench: model)
+            && !first.creationIsCurrent(b, workbench: model) && !peer.creationIsCurrent(a, workbench: model),
+            "draft authorization is window-specific")
+        let scope = model.contextScope(for: connection.context)
+        try check(model.saveContextSettings(displayName: nil, readOnly: true, for: scope), "enable read-only from peer")
+        try check(!first.creationIsCurrent(a, workbench: model), "read-only invalidates submission before workspace sync")
+        first.synchronize(with: model)
+        peer.dialogs.resourceCreation = nil
+        peer.synchronize(with: model)
+        peer.presentResourceCreation(.blank)
+        try check(peer.dialogs.resourceCreation == nil && first.dialogs.editorSession.protects(a.id),
+                  "read-only blocks new drafts without releasing another window's draft")
+        try check(model.saveContextSettings(displayName: nil, readOnly: false, for: scope), "restore writable fixture")
+        peer.synchronize(with: model)
+        peer.search = "does-not-match"
+        peer.applyLabels("team=old")
+        peer.presentResourceCreation(.blank)
+        let review = try require(peer.dialogs.resourceCreation, "navigation review")
+        let created = DesktopResourceReference(kind: .deployments, name: "web", namespace: "qa", uid: "created")
+        peer.openCreated(created, request: review, workbench: model, created: true)
+        try check(peer.search.isEmpty && peer.labelSelector.isEmpty && peer.pendingSelection == created
+            && peer.dialogs.configurationCreationMessage?.contains("web") == true, "show created resource hidden by filters")
+        try await fixture.changeConnection(to: "other", in: first, contextName: "second")
+        try check(!first.creationIsCurrent(a, workbench: model) && first.dialogs.editorSession.protects(a.id)
+            && first.connection != connection && a.connection == connection, "connection changes preserve but invalidate old drafts")
+        print("PASS manifest window isolation, read-only revocation, Beta gating, scoped drafts and filter-aware navigation")
     }
 
     private static func verifyMenuBarHandoff(in root: URL) async throws {
@@ -1409,11 +1482,15 @@ enum WorkspaceP2Regression {
                   && presentation(query: newSearch, count: 1, refreshing: true).showsMatchCount(preserving: nil),
                   "a changed query waits for a fresh zero result and can immediately show positive matches")
         coverage.fail(services, accessDenied: false)
+        try check(both.filter { !coverage.isConfirmed($0, access: access) } == [services],
+                  "Finder retries only unconfirmed sources and preserves successful scope coverage")
         try check(coverage.parts.count == 2 && !coverage.covers(both, access: access),
                   "a temporary failure retains results without claiming full coverage")
         try check(!presentation(query: missing, refreshing: false).showsMatchCount(preserving: confirmed),
                   "an incomplete or denied scope cannot continue reporting a confirmed zero result")
         coverage.fail(services, accessDenied: true)
+        try check(!coverage.isConfirmed(services, access: access) && coverage.isConfirmed(pods, access: access),
+                  "denied scopes remain distinct from authorized empty scopes")
         try check(coverage.parts[services] == nil && coverage.parts[pods] != nil,
                   "losing authorization removes only the matching Finder fragment")
         print("PASS stable verified empty pages and progressive Finder coverage")
@@ -2410,6 +2487,14 @@ enum WorkspaceP2Regression {
         try FileManager.default.removeItem(at: denied)
         group.retryFailed()
         try await MaintenanceSmoke.wait { group.groupSnapshot?.succeeded == 2 && !group.running }
+        let merged = try require(group.groupSnapshot, "completed group collection")
+        let summary = merged.guidance(id: group.id, output: group.outputID, pod: nil, revision: nil)
+        try check(summary.errors.map(\.name) == ["group-green"] && summary.revisions == ["#8": 1] &&
+                  summary.lines == 1 && summary.visible == 2 && !String(describing: summary).contains("earlier"),
+                  "group guidance indexes error levels and UID without retaining line contents")
+        let filtered = merged.guidance(id: group.id, output: group.outputID, pod: nil, revision: "#7")
+        try check(filtered.errors.isEmpty && filtered.visible == 1 && filtered.lines == 0,
+                  "group revision cannot reuse errors from hidden sources")
         try check(group.output.hasPrefix("[#8 group-green/app]") && group.output.components(separatedBy: "group-blue/app").count == 2
                   && group.connectionIssue == nil && !group.displayedOutput.contains("2026-01-01T"),
                   "retry failed sources only and merge by timestamp without breaking timestamp display")
@@ -2995,6 +3080,494 @@ enum WorkspaceP2Regression {
         }
     }
 
+    private static func verifyHistoricalGuidance(_ pod: DesktopResourceRow) async throws {
+        func stamp(_ minute: Int) -> String { "2025-01-01T00:0\(minute):00Z" }
+        func job(_ uid: String, _ start: Int, _ end: Int, owner: String = "plan", image: String = "worker:1",
+                 retries: Int = 0) throws -> DesktopResourceRow {
+            let controller: [String: Any] = ["apiVersion": "batch/v1", "kind": "CronJob", "name": "daily",
+                                             "uid": owner, "controller": true]
+            let container: [String: Any] = ["name": "main", "image": image, "resources": ["requests": ["cpu": "250m"]]]
+            return try require(DesktopResourceRow(kind: .jobs, object: [
+                "metadata": ["name": uid, "namespace": "qa", "uid": uid, "ownerReferences": [controller]],
+                "spec": ["completions": 1, "template": ["spec": ["containers": [container]]]],
+                "status": ["succeeded": 1, "failed": retries, "startTime": stamp(start), "completionTime": stamp(end),
+                           "conditions": [["type": "Complete", "status": "True"]]]
+            ]), "completed scheduled job")
+        }
+        let run = try job("current", 4, 7)
+        let previous = try job("previous", 0, 1)
+        let invalid = try [job("recreated", 0, 1, owner: "new"), job("overlap", 3, 5), job("later", 8, 9), run]
+        try check(DesktopJobComparison(run, runs: invalid) == nil, "single run, recreated plans, overlaps and future runs")
+        let history = try require(DesktopJobComparison(run, runs: invalid + [previous, previous]), "comparable jobs")
+        try check(history.previous.count == 1 && history.median == 60 && !history.noteworthy &&
+                  history.previous.first?.budget?.contains("250m") == true && previous.sharedSummary.jobRequestSummary == nil,
+                  "successful job comparison stays local and distinct")
+        let pair = try [previous, job("second", 1, 2)]
+        let stable = pair + [try job("third", 2, 3)]
+        let changed = pair + [try job("other-image", 2, 3, image: "worker:2")]
+        let retried = pair + [try job("retry", 2, 3, retries: 1)]
+        try check(DesktopJobComparison(run, runs: stable)?.noteworthy == true &&
+                  DesktopJobComparison(run, runs: changed)?.noteworthy == false &&
+                  DesktopJobComparison(run, runs: retried)?.noteworthy == false &&
+                  DesktopJobComparison(run, runs: stable.map(\.sharedSummary))?.noteworthy == false,
+                  "Job baselines need three complete, comparable templates without retries")
+
+        let scaler = try require(DesktopResourceRow(kind: .horizontalpodautoscalers, object: [
+            "metadata": ["name": "api", "namespace": "qa", "uid": "hpa"],
+            "spec": ["targetCPUUtilizationPercentage": 50, "maxReplicas": 10,
+                     "scaleTargetRef": ["kind": "Deployment", "name": "api", "apiVersion": "apps/v1"]]
+        ]), "CPU autoscaler")
+        func event(_ time: Int, _ size: Int, uid: String = "hpa", count: Int = 1) throws -> DesktopResourceRow {
+            try require(DesktopResourceRow(kind: .events, object: [
+                "metadata": ["name": "event-\(time)", "namespace": "qa", "uid": "event-\(time)"],
+                "involvedObject": ["kind": "HorizontalPodAutoscaler", "apiVersion": "autoscaling/v2",
+                                   "name": "api", "namespace": "qa", "uid": uid],
+                "lastTimestamp": stamp(time), "reason": "SuccessfulRescale", "count": count,
+                "message": "New size: \(size); reason: sample"
+            ]), "scale event")
+        }
+        let changes = try [event(2, 5), event(3, 3), event(1, 2), event(4, 6, uid: "unrelated")]
+        let trace = DesktopScaleTrace(target: scaler.reference, events: changes)
+        let merged = try event(4, 6, count: 2)
+        try check(trace?.reversals == 1 && trace?.points.map(\.replicas) == [2, 5, 3] &&
+                  DesktopScaleTrace(target: scaler.reference, events: changes + [merged])?.reversals == 0 &&
+                  DesktopScaleTrace(target: scaler.reference, events: []) == nil, "direction requires unambiguous events")
+
+        typealias History = DesktopUsageHistory
+        let scope = try require(History.Scope(row: pod, context: "local", container: "web"), "pod container")
+        try ContextHistoryRegression.verify(pod: scope, scaler: scaler)
+        func data(_ identity: History.Scope, times: [Int] = [0, 1, 2]) throws -> Data {
+            let samples = times.map { t -> [String: Any] in
+                if identity.kind == "Pod" {
+                    return ["time": stamp(t), "cpuMilli": 50 + t, "memoryMiB": 90, "restarts": t]
+                }
+                return ["time": stamp(t), "replicas": 4, "utilizationPercent": t == 2 ? 25 : 90]
+            }
+            return try JSONSerialization.data(withJSONObject: [
+                "scope": JSONSerialization.jsonObject(with: JSONEncoder().encode(identity)),
+                "intervalSeconds": 60, "peakStart": stamp(0), "peakEnd": stamp(2), "samples": samples
+            ])
+        }
+        let file = try data(scope)
+        let summary = try History.validate(file, for: scope, created: nil)
+        try check(summary.cpu?.p95 == 52 && summary.restarts == 3 && summary.latency == nil && !summary.canPreview,
+                  "short series stays observational and legacy samples use interval deltas")
+        try check((try? History.validate(file, for: scope, created: .now)) == nil, "reject pre-creation samples")
+        for times in [[0, 1, 2, 2], [0, 1, 2, 4], [1, 2, 3]] {
+            let invalid = try data(scope, times: times)
+            try check((try? History.validate(invalid, for: scope, created: nil)) == nil, "reject duplicates, gaps and missing peak")
+        }
+        let path = try require(DesktopCustomEventField.path("spec.items[0].name"), "event path")
+        let document = "apiVersion: example.org/v1\nkind: Example\nmetadata:\n  name: api\nspec:\n  items:\n    - name: api\n"
+        let position = try await ConfigurationYAMLParser.eventPosition(path, in: document)
+        try check(position?.line == 7 && DesktopCustomEventField.path("metadata.annotations.secret") == nil &&
+                  DesktopCustomEventField.path("spec.foo value") == nil, "only exact structured event paths")
+        print("PASS scoped Job, HPA, Pod history and custom resource field guidance")
+    }
+
+    private static func verifyPageSuggestions(_ fixture: Fixture, betaPreferences: DesktopBetaPreferences) async throws {
+        let addedFeatures = Set<DesktopBetaFeature>([.cluster, .rbac]).subtracting(betaPreferences.enabled)
+        for feature in addedFeatures { betaPreferences.setEnabled(true, for: feature) }
+        defer { for feature in addedFeatures { betaPreferences.setEnabled(false, for: feature) } }
+        let page = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: betaPreferences)
+        defer { page.close() }
+        page.synchronize(with: fixture.model)
+        _ = page.setNamespace(.named("qa"))
+        page.setKind(.pods)
+        let connection = try require(page.connection, "page suggestion context")
+        let request = try require(page.request, "Pod page")
+        await page.load(request, revision: page.revision)
+        page.selection = nil
+        page.search = "no-matching-pod-for-suggestion"
+        page.openGlobalAI()
+        let empty = try require(page.pageSuggestion, "filtered list guidance")
+        try check(empty.item.action == .clearFilters && page.aiAssistant.sessions.isEmpty, "local preview keeps all session slots")
+        page.search = "a-different-empty-filter"
+        page.performSuggestion(empty)
+        try check(page.search == "a-different-empty-filter", "equal result counts do not make two filters interchangeable")
+        page.search = "diagnose"
+        page.performSuggestion(empty)
+        try check(page.search == "diagnose", "stale filter actions cannot clear a new search")
+        let first = try require(page.pageSuggestion, "filtered pending Pod")
+        page.performSuggestion(first)
+        try check(page.inspectedResource?.name == "diagnose" && page.aiAssistant.scope == nil, "locate without creating a chat")
+        page.listError = "unavailable"
+        try check(page.pageSuggestion?.item.action == .retry, "failed read takes precedence over cached rows")
+        page.listError = nil
+        page.loading = true
+        page.selection = nil
+        try check(page.pageSuggestion?.item.action == nil, "loading cannot infer a failure")
+        page.loading = false
+
+        func inspect(_ row: DesktopResourceRow) throws {
+            try check(page.inspectFoundResource(row, in: connection, workspaceNamespace: page.namespace), "open diagnostic preview")
+        }
+        func blocked(_ reason: String, exit: String? = nil, uid: String = "one") throws -> DesktopResourceRow {
+            var object = pod("api", uid: uid, version: "1", phase: "Running")
+            var container: [String: Any] = ["name": "web", "ready": false, "restartCount": 3,
+                                             "state": ["waiting": ["reason": reason]]]
+            if let exit {
+                container["lastState"] = ["terminated": ["reason": exit, "exitCode": 137, "finishedAt": "2026-01-01T00:00:00Z"]]
+            }
+            object["status"] = ["phase": "Running", "containerStatuses": [container], "conditions": [["type": "Ready", "status": "False"]]]
+            return try require(DesktopResourceRow(kind: .pods, object: object), "Pod fixture")
+        }
+        let crash = try blocked("CrashLoopBackOff", exit: "Error")
+        try await verifyHistoricalGuidance(crash)
+        try inspect(crash)
+        let old = try require(page.pageSuggestion, "crash exit action")
+        let exit = try require(CrashExit(crash), "matched crash exit")
+        try check(old.item.action == .previous(exit), "exit code 137 alone is not OOMKilled")
+        let scope = try require(page.aiScope(for: crash.reference, connection: connection), "scope for local investigation")
+        let incident = CrashLoopCase(scope: scope, exit: exit)
+        page.crashLoop = incident
+        page.showingCrashLoop = true
+        try check(page.pageSuggestion?.item.action == .investigation(exit, .previousLog), "diagnosis uses the original exit")
+        incident.step = .compare
+        try check(page.pageSuggestion?.item.action == nil, "unconfirmed causes do not offer repairs")
+        incident.confirmedCause = .configuration
+        try check(page.pageSuggestion?.item.action == .investigation(exit, .plan), "confirmed cause offers the existing plan")
+        incident.step = .submitted
+        try check(page.pageSuggestion?.item.action == .investigation(exit, .verify), "submitted is not recovered")
+        incident.step = .verifying
+        try check(page.pageSuggestion?.item.action == nil, "observation cannot restart itself")
+        incident.step = .report
+        try check(page.pageSuggestion?.item.action == .investigation(exit, .review), "report is a preview, not an export")
+        page.endCrashLoop()
+        try inspect(blocked("CrashLoopBackOff", exit: "OOMKilled", uid: "replacement"))
+        page.performSuggestion(old)
+        try check(page.logs.isEmpty && page.pageSuggestion?.item.action == .section(.resources), "same name with new UID rejects old log")
+        try inspect(blocked("CrashLoopBackOff"))
+        try check(page.pageSuggestion?.item.action == .section(.events), "no previous log without a matching exit")
+        try inspect(blocked("ImagePullBackOff"))
+        try check(page.pageSuggestion?.item.action == .section(.events), "image pull error points to events")
+        var unready = pod("ready", uid: "ready", version: "1", phase: "Running")
+        unready["status"] = ["phase": "Running", "conditions": [["type": "Ready", "status": "False"]],
+                             "containerStatuses": [["name": "web", "ready": false, "state": ["running": [String: String]()]]]]
+        let waiting = try require(DesktopResourceRow(kind: .pods, object: unready), "unready Pod")
+        try check(page.resourceSuggestion(waiting)?.action == .section(.conditions), "Ready=False is not proof of restart")
+        var pending = pod("unscheduled", uid: "unscheduled", version: "1", phase: "Pending")
+        pending["status"] = ["phase": "Pending", "conditions": [
+            ["type": "PodScheduled", "status": "False", "reason": "Unschedulable"]
+        ]]
+        let unscheduled = try require(DesktopResourceRow(kind: .pods, object: pending), "unschedulable Pod")
+        try check(page.resourceSuggestion(unscheduled)?.button == studioText("查看调度事件"), "failed scheduling has explicit evidence")
+        try inspect(blocked("CreateContainerConfigError"))
+        try check(page.pageSuggestion?.item.action == .section(.references), "missing configuration points to references")
+        page.aiFocus.focus(.events, in: crash.reference)
+        try check(page.pageSuggestion?.item.action == .section(.conditions), "explicit section overrides the object hint")
+        page.aiFocus.focus(.events, in: crash.reference, expanded: false)
+        try check(page.pageSuggestion?.item.action == .section(.references), "collapse restores the resource hint")
+
+        let metadata = ["name": "api", "namespace": "qa", "uid": "svc"]
+        let service = try require(DesktopResourceRow(kind: .services, object: [
+            "metadata": metadata, "spec": ["selector": ["app": "api"]]
+        ]), "Service fixture")
+        try inspect(service)
+        func endpoints(_ total: Int, failed: Bool = false) {
+            page.aiFocus.endpoints = .init(resource: service.reference, revision: page.revision, access: nil, failed: failed,
+                                           counts: .init(ready: 0, total: total), backend: total > 0 ? crash.reference : nil)
+        }
+        endpoints(1)
+        try check(page.pageSuggestion?.item.action == .related(crash.reference), "unready endpoint with Pod identity")
+        endpoints(0)
+        try check(page.pageSuggestion?.item.action == .section(.selectors), "empty endpoints and a selector")
+        endpoints(0, failed: true)
+        try check(page.pageSuggestion?.item.action == .section(.endpoints), "denied endpoint read is not zero endpoints")
+        let alias = try require(DesktopResourceRow(kind: .services, object: [
+            "metadata": metadata, "spec": ["type": "ExternalName", "externalName": "example.invalid"]
+        ]), "DNS alias")
+        try check(page.resourceSuggestion(alias)?.action == .section(.addresses), "ExternalName bypasses Pod checks")
+        for kind in [DesktopResourceKind.deployments, .replicasets] {
+            for desired in [0, 2] {
+                let row = try require(DesktopResourceRow(kind: kind, object: [
+                    "metadata": metadata, "spec": ["replicas": desired], "status": ["replicas": desired, "readyReplicas": 0]
+                ]), "replica counters")
+                let action = page.resourceSuggestion(row)?.action
+                try check(action == (desired == 0 ? nil : .section(kind == .deployments ? .revisions : .references)),
+                          "zero and under-ready replicas have distinct outcomes")
+            }
+        }
+        let event = try require(DesktopResourceRow(kind: .events, object: [
+            "metadata": metadata, "lastTimestamp": Date.now.ISO8601Format(), "reason": "BackOff",
+            "involvedObject": ["kind": "Pod", "name": "api", "namespace": "qa", "uid": "one"]
+        ]), "event with target")
+        let podQuery = page.resourceQuery(.pods, in: connection, namespace: .named("qa"))
+        let replacement = try blocked("CrashLoopBackOff", uid: "replacement")
+        page.sharedLists.store(.init([replacement], revision: page.revision), for: podQuery, cost: 1)
+        try check(page.resourceSuggestion(event)?.action == nil && !page.canDiagnose(event),
+                  "same-name Pod with another UID cannot receive an Event diagnosis")
+        page.sharedLists.store(.init([crash], revision: page.revision), for: podQuery, cost: 1)
+        let staleEvent = try require(DesktopResourceRow(kind: .events, object: [
+            "metadata": metadata, "lastTimestamp": Date.now.addingTimeInterval(-7200).ISO8601Format(),
+            "involvedObject": ["kind": "Pod", "name": "api", "namespace": "qa", "uid": "one"]
+        ]), "stale event")
+        try check(!page.canDiagnose(staleEvent) && page.resourceSuggestion(staleEvent)?.action == nil,
+                  "stale event remains local even when the UID matches")
+        try check(page.canDiagnose(event), "recent Event matches the verified Pod")
+        try check(page.resourceSuggestion(event)?.action == .diagnose(crash.reference), "an event hands off only to its valid target")
+        page.aiFocus.focus(.ports, in: service.reference)
+        try check(page.resourceSuggestion(service)?.action == .section(.endpoints), "service port mapping points to endpoint ports")
+        page.aiFocus.focus(.ports, in: service.reference, expanded: false)
+        let ingress = try require(DesktopResourceRow(kind: .ingresses, object: [
+            "metadata": ["name": "gateway", "namespace": "qa", "uid": "gateway"],
+            "spec": ["rules": [["host": "api.example.org", "http": ["paths": [[
+                "path": "/", "pathType": "Prefix", "backend": ["service": ["name": "api", "port": ["number": 80]]]
+            ]]]]]]
+        ]), "ingress fixture")
+        try inspect(ingress)
+        try check(page.pageSuggestion?.item.action == .page(.tab(.ingressSettings)), "unbound host points to TLS settings")
+        let route = try require(ingress.ingress?.rules.first, "route in fixture")
+        page.aiFocus.focusRoute(route, in: ingress.reference)
+        let backend = DesktopResourceReference(kind: .services, name: "api", namespace: "qa", uid: nil)
+        try check(page.pageSuggestion?.item.action == .related(backend), "explicit route takes precedence over TLS summary")
+        func refreshedIngress(_ destinations: [String], port: Int = 80, pathType: String = "Prefix") throws -> DesktopResourceRow {
+            let paths: [[String: Any]] = destinations.map { name in
+                ["path": "/", "pathType": pathType, "backend": ["service": ["name": name, "port": ["number": port]]]]
+            }
+            return try require(DesktopResourceRow(kind: .ingresses, object: [
+                "metadata": ["name": "gateway", "namespace": "qa", "uid": "gateway", "resourceVersion": "2"],
+                "spec": ["rules": [["host": "api.example.org", "http": ["paths": paths]]]]
+            ]), "refreshed routes")
+        }
+        let reordered = try refreshedIngress(["other", "api"])
+        let changedRoute = try refreshedIngress(["other"])
+        let ambiguous = try refreshedIngress(["api", "api"])
+        try check(page.resourceSuggestion(reordered)?.action == .related(backend),
+                  "selected route follows the same tuple after reordering")
+        try check(page.resourceSuggestion(changedRoute)?.action == nil && page.resourceSuggestion(ambiguous)?.action == nil,
+                  "removed or ambiguous routes cannot inherit the first backend")
+        let changedPort = try refreshedIngress(["api"], port: 8080)
+        let changedMatch = try refreshedIngress(["api"], pathType: "Exact")
+        let defaultOnly = try require(DesktopResourceRow(kind: .ingresses, object: [
+            "metadata": ["name": "gateway", "namespace": "qa", "uid": "gateway", "resourceVersion": "3"],
+            "spec": ["defaultBackend": ["service": ["name": "api", "port": ["number": 80]]]]
+        ]), "default backend only")
+        for candidate in [changedPort, changedMatch, defaultOnly] {
+            let suggestion = try require(page.resourceSuggestion(candidate), "reselect changed route")
+            try check(suggestion.action == nil && suggestion.message.contains("重新选择"),
+                      "a changed port, path type or default backend cannot inherit the old route")
+        }
+        page.inspectorTab = .ingressSettings
+        try check(page.resourceSuggestion(defaultOnly) == nil, "C22 no TLS warning when no Host lacks a binding")
+        page.inspectorTab = .overview
+        page.aiFocus.focusOutput(.yaml, in: ingress.reference)
+        try check(page.pageSuggestion?.item.action == .section(.events), "Ingress YAML prioritizes controller events over the previous route")
+        page.aiFocus.focusRoute(route, in: ingress.reference)
+        try check(page.pageSuggestion?.item.action == .related(backend), "explicit route focus supersedes YAML")
+        page.aiFocus.focusOutput(.describe, in: ingress.reference)
+        page.aiFocus.focus(.conditions, in: crash.reference)
+        try check(page.aiFocus.raw == nil, "a newly focused section supersedes raw output")
+        let secret = try require(DesktopResourceRow(kind: .secrets, object: [
+            "metadata": ["name": "credentials", "namespace": "qa", "uid": "secret"],
+            "data": ["sensitive-key": "dmFsdWU="]
+        ]), "Secret fixture")
+        try inspect(secret)
+        let local = try require(page.pageSuggestion, "local Secret guidance")
+        try check(local.item.question == nil && local.item.action == .page(.tab(.relations)) &&
+                  !String(describing: local).contains("sensitive-key") && !String(describing: local).contains("dmFsdWU="),
+                  "Secret guidance excludes key names, values and model prompts")
+        try inspect(service)
+        page.performSuggestion(local)
+        try check(page.inspectorTab != .relations, "old detail action cannot change replacement inspector")
+        let coverage = DesktopPulseGuidance(identity: page.inventoryAccess.identity, namespace: page.namespace,
+                                           revision: page.revision, failures: [], coverage: ["1/3"], targets: [], stamps: [])
+        page.aiFocus.pulse = coverage
+        try check(page.pulseSuggestion?.details == ["1/3"] && page.pulseSuggestion?.action == nil, "partial coverage stays unknown")
+        page.aiFocus.pulse = .init(identity: UUID(), namespace: page.namespace, revision: page.revision,
+                                   failures: [], coverage: [], targets: [crash.reference], stamps: [])
+        try check(page.pulseSuggestion == nil, "previous environment cannot expose overview targets")
+        let groupID = UUID(), buffer = UUID()
+        let summary = DesktopGroupLogFocus(id: groupID, output: buffer, pod: nil, revision: nil, visible: 2, failed: 1,
+                                           total: 3, truncated: true, errors: [crash.reference], revisions: ["#3": 2], lines: 2)
+        let group = page.groupSuggestion(summary)
+        try check(group.action == .page(.singleLog(groupID, buffer, crash.reference)) && group.question == nil &&
+                  group.details == ["#3 · 2"], "group summary narrows to a single Pod without attaching logs")
+        let lists = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: betaPreferences)
+        defer { lists.close() }
+        lists.synchronize(with: fixture.model)
+        _ = lists.setNamespace(.named("qa"))
+        lists.setKind(.deployments)
+        let timedOut = try require(DesktopResourceRow(kind: .deployments, object: [
+            "metadata": ["name": "web", "namespace": "qa", "uid": "deploy", "generation": 2],
+            "spec": ["replicas": 3],
+            "status": ["observedGeneration": 2, "replicas": 3, "readyReplicas": 1,
+                       "conditions": [["type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"]]]
+        ]), "rollout failure")
+        try check(lists.inventorySuggestion([timedOut], title: "qa")?.action == .page(.blocked),
+                  "blocked deployment offers a list filter")
+        lists.setKind(.replicasets)
+        let retired = try require(DesktopResourceRow(kind: .replicasets, object: [
+            "metadata": metadata, "spec": ["replicas": 0], "status": ["replicas": 0, "readyReplicas": 0]
+        ]), "zero replica revision")
+        try check(lists.inventorySuggestion([retired], title: "qa") == nil, "retired revisions stay quiet")
+        lists.setKind(.persistentvolumeclaims)
+        let bound = try require(DesktopResourceRow(kind: .persistentvolumeclaims, object: [
+            "metadata": metadata, "spec": ["volumeName": "pv-api"], "status": ["phase": "Bound"]
+        ]), "unsampled volume")
+        try check(lists.inventorySuggestion([bound], title: "qa")?.action == .page(.volumes(.missingMetrics)),
+                  "missing volume metrics are not zero utilization")
+        let rolling = try require(DesktopResourceRow(kind: .deployments, object: [
+            "metadata": metadata, "spec": ["replicas": 5, "strategy": ["type": "RollingUpdate",
+                "rollingUpdate": ["maxSurge": "25%", "maxUnavailable": "25%"]]]
+        ]), "rolling capacity")
+        try check(rolling.rolloutCapacity?.peak == 7 && rolling.rolloutCapacity?.minimum == 4 &&
+                  timedOut.rolloutCapacity == nil, "round surge up, unavailable down, preserve missing limits")
+        lists.setKind(.daemonsets)
+        let gap = try require(DesktopResourceRow(kind: .daemonsets, object: [
+            "metadata": metadata, "status": ["desiredNumberScheduled": 8, "currentNumberScheduled": 7, "numberReady": 6]
+        ]), "daemon coverage")
+        let full = try require(DesktopResourceRow(kind: .daemonsets, object: [
+            "metadata": metadata, "status": ["desiredNumberScheduled": 2, "currentNumberScheduled": 2, "numberReady": 2]
+        ]), "fully covered node subset")
+        try check(lists.inventorySuggestion([gap], title: "qa")?.action == .select(gap.reference) &&
+                  lists.inventorySuggestion([full], title: "qa") == nil, "daemon coverage uses desired nodes only")
+        let suspended = try require(DesktopResourceRow(kind: .cronjobs, object: [
+            "metadata": metadata, "spec": ["schedule": "*/5 * * * *", "suspend": true, "concurrencyPolicy": "Forbid"]
+        ]), "suspended schedule")
+        try check(lists.extendedDetail(suspended, title: "qa", section: nil)?.action == .section(.schedule) &&
+                  suspended.cronTiming?.replacingExpression("0 * * * *").concurrencyPolicy == "Forbid",
+                  "suspended schedules retain concurrency policy, no missed run assertion")
+        let broad = try require(DesktopResourceRow(kind: .roles, object: [
+            "metadata": metadata, "rules": [["apiGroups": [""], "resources": ["*"], "verbs": ["*"]],
+                                           ["apiGroups": [""], "resources": ["pods"], "verbs": ["list"]]]
+        ]), "wildcard role")
+        try check(broad.access?.wildcardCount == 1 && lists.extendedDetail(broad, title: "qa", section: nil)?.action == .page(.tab(.relations)),
+                  "count wildcard rules once and trace grants")
+        func quota(used: String?) -> DesktopResourceQuota {
+            .init(metadata: .init(name: "pods", namespace: "qa", uid: "budget"),
+                  spec: .init(hard: ["pods": "40"], scopes: nil, scopeSelector: nil),
+                  status: .init(hard: nil, used: used.map { ["pods": $0] }))
+        }
+        try check(quota(used: "31").podHeadroom(adding: 10)?.deficit == 1 &&
+                  quota(used: "41").podHeadroom(adding: 2)?.deficit == 3 &&
+                  quota(used: "40").podHeadroom(adding: 1)?.left == 0 && quota(used: nil).podHeadroom(adding: 1) == nil,
+                  "quota distinguishes unavailable, exhausted and already over budget")
+        lists.setKind(.namespaces)
+        let nsRow = try require(DesktopResourceRow(kind: .namespaces, object: [
+            "metadata": ["name": "qa", "uid": "ns-qa"], "status": ["phase": "Active"]
+        ]), "namespace with scoped quota")
+        let nsRequest = try require(lists.request, "namespace request")
+        lists.apply([nsRow], request: nsRequest)
+        lists.selection = nsRow.id
+        lists.showResourceInspector()
+        lists.aiFocus.clusterTab = (nsRow.reference, .quota)
+        let stamp = lists.inventoryAccess.stamp(for: .list(.resourceQuota, namespace: .named("qa")))
+        lists.scopedQuotas = .init(source: nsRow.reference, revision: lists.revision, access: stamp, rows: [quota(used: "31")])
+        let previewQuota = try require(lists.resourceSuggestion(nsRow), "scoped quota preview")
+        try check(previewQuota.action == .page(.previewQuota("budget")), "inspector and assistant agree on scoped quota")
+        lists.performPageAction(.previewQuota("budget"), source: nsRow.reference)
+        lists.aiFocus.quotaPreview?.extra = 10
+        try check(lists.aiFocus.quotaPreview?.id == "budget" && lists.resourceSuggestion(nsRow)?.message.contains("还缺 1") == true,
+                  "scoped quota preview uses the same 31 of 40 and 10 additional Pods")
+        lists.scopedQuotas = .init(source: nsRow.reference, revision: lists.revision - 1, access: stamp, rows: [quota(used: "31")])
+        try check(lists.visibleQuotas(for: nsRow.reference) == nil, "stale scoped quota is unavailable")
+        lists.setKind(.horizontalpodautoscalers)
+        try check(lists.kind == .horizontalpodautoscalers, "HPA suggestions require the cluster page to be enabled")
+        let missingMetrics = try require(DesktopResourceRow(kind: .horizontalpodautoscalers, object: [
+            "metadata": metadata, "spec": ["maxReplicas": 10], "status": ["conditions": [
+                ["type": "ScalingActive", "status": "False", "reason": "FailedGetResourceMetric"]
+            ]]
+        ]), "autoscaler missing metrics")
+        try check(lists.inventorySuggestion([missingMetrics], title: "qa")?.action == .select(missingMetrics.reference),
+                  "metrics failure can be located without treating it as a zero reading")
+        try inspect(missingMetrics)
+        try check(page.resourceSuggestion(missingMetrics)?.action == .section(.events),
+                  "generic HPA inspector targets events instead of an unavailable cluster subtab")
+        let changed = try await DesktopHelmComparison.paths(previous: "config:\n  token: hidden-before\n",
+                                                            current: "config:\n  token: hidden-after\n", tab: .values)
+        try check(changed == ["/config/token"], "Helm returns paths only")
+        let one = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\ndata:\n  token: old\n"
+        let two = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: b\n"
+        let paths = try await DesktopHelmComparison.paths(previous: one + "---\n" + two,
+            current: two + "---\n" + one.replacingOccurrences(of: "old", with: "new"), tab: .manifest)
+        try check(paths.count == 1 && paths.first?.hasSuffix("/data/token") == true,
+                  "manifest order stays independent of changed paths")
+        print("PASS extended page guidance, rollout capacity, daemon coverage, cron, roles and local Helm paths")
+        try check(page.aiAssistant.sessions.isEmpty, "all previews remain local")
+        try inspect(crash)
+        let review = try require(page.pageSuggestion, "evidence preview")
+        page.reviewSuggestion(review)
+        try check(page.aiAssistant.page == .evidence && page.aiAssistant.scope?.pod == crash.reference &&
+                  page.aiAssistant.current.timeline.attempts.isEmpty, "review opens evidence without sending")
+        let logs = DesktopLogSession(connection: connection, target: crash.reference, containers: ["web"],
+                                     container: "web", previous: false)
+        page.logs.append(logs)
+        page.activeLog = logs.id
+        page.showSessions(.logs)
+        let selection = DesktopAIFocus.Log(id: logs.id, output: logs.outputID, container: logs.container, previous: false,
+                                           selection: NSRange(location: 0, length: 4), state: .following, empty: false, truncated: true)
+        page.aiFocus.visibleLog = selection
+        try check(page.pageSuggestion?.item.action == .explain(selection), "only the active log selection takes precedence")
+        try inspect(service)
+        page.aiFocus.log = logs.id
+        try check(page.pageSuggestion?.item.source == crash.reference && page.inspectedResource == service.reference,
+                  "C04 explicitly reselecting the Pod log retains a different inspector")
+        endpoints(0)
+        for tab in [DesktopInspectorTab.events, .relations, .yaml, .describe, .overview] {
+            page.aiFocus.log = logs.id
+            try check(page.pageSuggestion?.item.action == .explain(selection), "C04 preserved log selection before \(tab)")
+            page.inspectorTab = tab
+            try check(page.aiFocus.log == nil && page.aiPageTarget == service.reference &&
+                      page.pageSuggestion?.item.source == service.reference && page.aiAssistant.scope?.pod == crash.reference,
+                      "C04 \(tab) must focus the Service without retargeting the Pod conversation")
+        }
+        page.aiFocus.log = logs.id
+        page.aiFocus.focus(.ports, in: service.reference)
+        try check(page.aiPageTarget == service.reference && page.pageSuggestion?.item.action == .section(.endpoints) &&
+                  page.aiFocus.visibleLog == selection && page.aiAssistant.scope?.pod == crash.reference,
+                  "C04 focused ports use the Service and preserve the Pod and its selection")
+        page.aiFocus.log = logs.id
+        logs.setInScope(false)
+        try check(page.pageSuggestion?.item.action != .explain(selection), "out of scope log cannot be attached")
+        page.closeLog(logs)
+        page.aiAssistant.question = "retain this text"
+        page.aiAssistant.current.targetPinned = true
+        try inspect(service)
+        try check(page.aiAssistant.keepsResourceTarget && page.aiAssistant.scope?.pod == crash.reference &&
+                  page.aiAssistant.question == "retain this text", "browsing preserves the pinned target and draft")
+        page.aiAssistant.page = .conversation
+        let handoff = try require(page.currentAIHandoff, "C05 same-name Service handoff")
+        try check(handoff.viewed == service.reference && handoff.destination == service.reference &&
+                  !handoff.previewsPage && service.reference.aiDisplayTarget != crash.reference.aiDisplayTarget,
+                  "C05 same-name Pod and Service remain distinct")
+        try inspect(secret)
+        let localOnly = try require(page.currentAIHandoff, "C05 local-only handoff")
+        try check(localOnly.viewed == secret.reference && localOnly.destination == nil && !localOnly.previewsPage &&
+                  page.aiAssistant.question == "retain this text" && page.aiAssistant.scope?.pod == crash.reference,
+                  "C05 Secret remains local beside a separate Pod draft")
+        page.toggleAIPin()
+        try check(!page.aiAssistant.current.targetPinned && page.currentAIHandoff?.previewsPage == false,
+                  "C06 unpin must preserve a draft")
+        page.aiAssistant.question = ""
+        page.aiAssistant.current.phase = .collecting
+        try check(page.currentAIHandoff?.previewsPage == false, "C06 pending collection must stay on A")
+        page.aiAssistant.current.phase = .idle
+        page.toggleAIPin()
+        try check(page.currentAIHandoff?.previewsPage == false, "C06 blank pinned session remains on A")
+        page.toggleAIPin()
+        try check(page.currentAIHandoff?.previewsPage == true, "C06 blank unpinned session follows B")
+        page.aiAssistant.current.investigation = .init(id: UUID(), question: "Inspect A")
+        page.toggleAIPin()
+        page.toggleAIPin()
+        try check(page.currentAIHandoff?.previewsPage == false && page.aiAssistant.current.investigation?.active == true,
+                  "C06 unpinning must not detach an investigation")
+        page.aiAssistant.current.investigation?.phase = .completed
+        try check(page.currentAIHandoff?.previewsPage == true, "C08 idle follows a local-only resource")
+        page.aiAssistant.current.investigation = nil
+        try inspect(event)
+        try check(page.pageSuggestion?.item.action == .diagnose(crash.reference) && page.currentAIHandoff == nil,
+                  "an Event keeps the matching Pod conversation available for its verified target")
+        page.aiFocus.focusOutput(.yaml, in: event.reference)
+        try check(page.currentAIHandoff?.previewsPage == true, "raw Event fields have no implicit diagnosis target")
+        page.aiAssistant.current.targetPinned = true
+        _ = page.setNamespace(.named("ops"))
+        page.reviewSuggestion(review)
+        try check(page.aiAssistant.expired && !page.aiAssistant.current.targetPinned && page.aiAssistant.sessions.isEmpty,
+                  "environment change invalidates old suggestions and pins")
+        print("PASS local page diagnostics, active selection, snapshot and scope guards, pinned drafts and investigation stages")
+    }
+
     private static func verifyAIAssistant(_ workspace: DesktopWorkspace, fixture: Fixture,
                                           betaPreferences: DesktopBetaPreferences) async throws {
         let connection = try require(workspace.connection, "AI workspace connection")
@@ -3003,10 +3576,12 @@ enum WorkspaceP2Regression {
         let row = try await DesktopResourceReader.row(target, in: connection)
         try check(workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace), "open diagnostic Pod in Finder")
         workspace.showAssistant()
+        try check(workspace.pageSuggestion == nil, "no guidance with AI disabled")
         try check(!workspace.shows(.aiAssistant) && !workspace.isAssistantVisible && workspace.aiAssistant.scope == nil
                   && !workspace.canAnalyzeInspectedPod, "AI is disabled by default")
         betaPreferences.setEnabled(true, for: .aiAssistant)
         try check(!workspace.isAssistantVisible, "enabling AI leaves the console closed")
+        try await verifyPageSuggestions(fixture, betaPreferences: betaPreferences)
         let assistant = workspace.aiAssistant
         let configuration = try AIProviderConfiguration.api(.init(address: "https://model.example.invalid/v1/chat/completions",
                                                                   model: "fixture-model"))
@@ -3567,6 +4142,8 @@ enum WorkspaceP2Regression {
                             printf '%s\n' 'Error from server (Forbidden): fixture deployments denied' >&2; exit 1
                         fi
                         read_inventory deployments.json ;;
+                    statefulsets|daemonsets) read_inventory "$1.json" ;;
+                    statefulsets.apps/*|daemonsets.apps/*) exec /bin/cat "${0%/*}/${1#*/}.json" ;;
                     replicasets) read_inventory replicasets.json ;;
                     replicaset/*|replicasets/*|replicasets.apps/*) exec /bin/cat "${0%/*}/${1#*/}.json" ;;
                     cronjobs)
@@ -3678,6 +4255,13 @@ enum WorkspaceP2Regression {
                 let name = try require(metadata?["name"] as? String, "fixture ReplicaSet name")
                 try write(replica, to: name + ".json")
             }
+        }
+
+        func writeFinderWorkload(_ kind: DesktopResourceKind, name: String, uid: String) throws {
+            let row: [String: Any] = ["apiVersion": "apps/v1", "kind": kind.objectKind,
+                "metadata": ["name": name, "uid": uid, "namespace": "qa", "resourceVersion": "1"]]
+            try write(["items": [row]], to: kind.rawValue + ".json")
+            try write(row, to: name + ".json")
         }
 
         func writeDeployments(_ deployments: [[String: Any]]) throws {

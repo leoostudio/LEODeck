@@ -47,6 +47,12 @@ extension DesktopAIAssistantPane {
                   systemImage: attempt.stopped ? "stop.circle" : "exclamationmark.circle")
                 .font(.callout.weight(.medium)).foregroundStyle(attempt.stopped ? palette.muted : palette.warning)
                 .accessibilityIdentifier("aiAssistantIssue")
+            DesktopLocalGuide(label: studioText("核对恢复方式"), lines: [
+                attempt.preview.input.capturedAt.formatted(),
+                retryable ? studioText("重试前比较原问题与当前对象、范围和采集时间。需要最新状态时先更新证据。")
+                    : studioText("原证据已不可直接重试。更新后请核对对象、范围与问题，再决定是否发送。"),
+                studioText("停止本机等待无法撤回已发出的请求。")
+            ])
             if let reason = attempt.reason { Text(verbatim: reason).textSelection(.enabled) }
             Text(verbatim: attempt.configuration.selectionLabel + " · " + attempt.preview.input.capturedAt.formatted())
                 .font(.caption).foregroundStyle(.secondary)

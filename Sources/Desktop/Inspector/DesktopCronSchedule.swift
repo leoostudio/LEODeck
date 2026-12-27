@@ -7,6 +7,7 @@ struct DesktopCronJobTiming: Sendable {
 
     let lastScheduled: Date?
     let activeJobUIDs: Set<String>
+    let concurrencyPolicy: String
     let suspended: Bool
     let timeZoneName: String?
     let expression: String
@@ -15,6 +16,7 @@ struct DesktopCronJobTiming: Sendable {
 
     init(spec: [String: Any], status: [String: Any], created: String) {
         lastScheduled = Self.timestamp(status["lastScheduleTime"] as? String)
+        concurrencyPolicy = spec["concurrencyPolicy"] as? String ?? "Allow"
         let active = status["active"] as? [[String: Any]] ?? []
         activeJobUIDs = Set(active.compactMap { $0["uid"] as? String }.filter { !$0.isEmpty })
         self.created = Self.timestamp(created)
@@ -40,6 +42,7 @@ struct DesktopCronJobTiming: Sendable {
         timeZoneName = timing.timeZoneName
         lastScheduled = timing.lastScheduled
         activeJobUIDs = timing.activeJobUIDs
+        concurrencyPolicy = timing.concurrencyPolicy
         created = timing.created
         self.suspended = suspended
     }

@@ -46,12 +46,17 @@ for language in "${languages[@]}"; do
             --env "PATH=$fixture:$PATH" --env "LEODECK_DESKTOP_GUI_FIXTURE=$fixture" \
             --env "LEODECK_TEST_ARCHIVE_PHASE=$phase" --env "LEODECK_TEST_ARCHIVE_KEY=$archive_key" \
             --env "LEODECK_TEST_GROUP_LOGS_ONLY=${LEODECK_TEST_GROUP_LOGS_ONLY:-0}" \
+            --env "LEODECK_TEST_CREATION_ONLY=${LEODECK_TEST_CREATION_ONLY:-0}" \
+            --env "LEODECK_TEST_PROTECTION_ONLY=${LEODECK_TEST_PROTECTION_ONLY:-0}" \
+            --env "LEODECK_TEST_FINDER_ONLY=${LEODECK_TEST_FINDER_ONLY:-0}" \
             --env "LEODECK_TEST_HEALTH_ONLY=${LEODECK_TEST_HEALTH_ONLY:-0}" \
             --env "LEODECK_TEST_AI_LAYOUT_ONLY=${LEODECK_TEST_AI_LAYOUT_ONLY:-0}" \
+            --env "LEODECK_TEST_PAGE_GUIDANCE_ONLY=${LEODECK_TEST_PAGE_GUIDANCE_ONLY:-0}" \
             --env "LEODECK_TEST_TRACE_ONLY=${LEODECK_TEST_TRACE_ONLY:-0}" \
             --env "LEODECK_TEST_TRACE_CODEX=${LEODECK_TEST_TRACE_CODEX:-}" \
             --env "LEODECK_TEST_AI_ONLY=${LEODECK_TEST_AI_ONLY:-0}" \
             --env "LEODECK_TEST_AI_EXPIRY=${LEODECK_TEST_AI_EXPIRY:-0}" \
+            --env "LEODECK_TEST_AI_FOCUS_LOSS=${LEODECK_TEST_AI_FOCUS_LOSS:-0}" \
             --env "LEODECK_REVIEW_FIXTURES=${LEODECK_REVIEW_FIXTURES:-}" \
             "$test_app" --args -studioLanguage "$language"
         cat "$errors" >&2

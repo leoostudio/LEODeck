@@ -77,7 +77,7 @@ struct DesktopWorkspaceRightPane: View {
                         }
                         #endif
                         if source != nil {
-                            let path = workspace.relationPath.map(\.name).joined(separator: " › ")
+                            let path = workspace.relationBreadcrumb
                             Text(path).font(.caption).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.middle).help(path)
                                 .accessibilityIdentifier("desktopRelationDetailPath")
@@ -86,6 +86,21 @@ struct DesktopWorkspaceRightPane: View {
                         Text(studioText("检查器"))
                     }
                     Spacer(minLength: 0)
+                    if workspace.relationBackTarget != nil && backToResources == nil {
+                        Button(action: workspace.navigateBackInInspector) {
+                            Label(studioText("返回来源"), systemImage: "arrow.uturn.backward")
+                        }.buttonStyle(.link).lineLimit(1)
+                    }
+                    if workspace.shows(.aiAssistant), !workspace.isAssistantVisible,
+                       workspace.inspectedResource != nil || workspace.showingCrashLoop {
+                        Button(action: workspace.openGlobalAI) {
+                            Label(studioText("快捷助手"), systemImage: "sparkles")
+                                .labelStyle(.iconOnly).frame(width: 22, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .help(studioText("查看本页建议"))
+                        .accessibilityIdentifier("desktopInspectorAssistant")
+                    }
                     if workspace.isShowingCustomResources {
                         closeButton(title: studioText("关闭检查器"))
                             .keyboardShortcut(.cancelAction)
@@ -161,7 +176,7 @@ struct DesktopInspectorPane: View {
     }
 
     private func relationBackBar(_ source: DesktopResourceReference) -> some View {
-        let path = workspace.relationPath.map(\.name).joined(separator: " › ")
+        let path = workspace.relationBreadcrumb
         return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button(action: workspace.navigateBackInInspector) {

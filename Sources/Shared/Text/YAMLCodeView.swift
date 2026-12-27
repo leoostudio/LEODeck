@@ -4,6 +4,13 @@ import SwiftUI
 struct YAMLDocumentView: View {
     let text: String
     var wraps = true
+    var selectionChanged: ((NSRange) -> Void)?
+    var fieldPath: [String]?
+    @State private var missingField = false
+    private struct Lookup: Equatable {
+        let text: String
+        let path: [String]?
+    }
     @State private var outline: Outline?
     @State private var position: YAMLPosition?
     @State private var jump = 0
@@ -36,15 +43,25 @@ struct YAMLDocumentView: View {
                 .controlSize(.small)
                 .accessibilityIdentifier("yamlFieldJump")
             }
-            YAMLCodeView(text: text, wraps: wraps, jumpPosition: position, jump: jump)
+            if missingField { Text(studioText("当前 YAML 中无法定位该事件字段。")).font(.callout) }
+            YAMLCodeView(text: text, wraps: wraps, jumpPosition: position, jump: jump, selectionChanged: selectionChanged)
         }
-        .task(id: text) {
+        .task(id: Lookup(text: text, path: fieldPath)) {
             position = nil
+            missingField = false
             let source = text
             let worker = Task.detached(priority: .utility) { Self.fields(in: source) }
             let fields = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
             outline = Outline(text: source, fields: fields)
+            if let fieldPath {
+                let location = try? await ConfigurationYAMLParser.eventPosition(fieldPath, in: source)
+                guard !Task.isCancelled else { return }
+                if let location {
+                    position = location
+                    jump += 1
+                } else { missingField = true }
+            }
         }
     }
 
@@ -289,9 +306,13 @@ struct YAMLCodeView: NSViewRepresentable {
 
     @Environment(\.colorScheme) private var scheme
 
-    init(text: String, wraps: Bool = true, jumpPosition: YAMLPosition? = nil, jump: Int = 0) {
+    private var selectionChanged: ((NSRange) -> Void)?
+
+    init(text: String, wraps: Bool = true, jumpPosition: YAMLPosition? = nil, jump: Int = 0,
+         selectionChanged: ((NSRange) -> Void)? = nil) {
         self.init(text: .constant(text), wraps: wraps, jump: jump)
         self.jumpPosition = jumpPosition
+        self.selectionChanged = selectionChanged
     }
 
     init(text: Binding<String>, editable: Bool = false, wraps: Bool = true, label: String = "YAML",
@@ -360,6 +381,7 @@ struct YAMLCodeView: NSViewRepresentable {
               let ruler = scroll.verticalRulerView as? LineNumberRuler else { return }
         let coordinator = context.coordinator
         coordinator.binding = $text
+        coordinator.selectionChanged = selectionChanged
         if view.isEditable != editable { view.isEditable = editable }
         view.setAccessibilityLabel(label)
 
@@ -420,6 +442,14 @@ struct YAMLCodeView: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
+        var selectionChanged: ((NSRange) -> Void)?
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView, let selectionChanged else { return }
+            let range = view.selectedRange()
+            DispatchQueue.main.async { selectionChanged(range) }
+        }
+
         weak var session: YAMLEditorSession?
         var initialized = false
         var changes = IndexSet()

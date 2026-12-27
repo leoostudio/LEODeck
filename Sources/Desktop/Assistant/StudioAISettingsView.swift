@@ -223,6 +223,33 @@ struct StudioAISettingsView: View {
         }
     }
 
+    private var connectionChecks: [String] {
+        var lines = [cluster?.context.name ?? studioText("全局默认")]
+        if let effective {
+            lines.append(studioText("当前生效") + " · " + effective.connectionSummary)
+            lines.append(verifiedAt.map { studioText("此接入上次验证于 \($0.formatted())") }
+                ?? studioText("当前接入没有匹配的验证记录。"))
+        }
+        switch connectionTest.state {
+        case .failed(let stage, let error):
+            lines.append(stage.failureTitle + " · " + error.localizedDescription)
+        case .running(let stage): lines.append(stage.title)
+        case .verified:
+            lines.append(canApply ? studioText("完整测试通过，尚未切换接入。") : studioText("配置已变化，请重新测试。"))
+        default: lines.append(studioText("核对所选服务、模型与访问方式。仅在点击测试时发起连接测试。"))
+        }
+        if UserDefaults.standard.bool(forKey: AIAutoInspection.enabledKey) {
+            let approved = UserDefaults.standard.string(forKey: AIAutoInspection.offlineKey) ?? ""
+            let offline = workbench.preferences.aiLocalCLI.flatMap { try? AIConnectionIdentity(.cli($0)).digest }
+            lines.append(!approved.isEmpty && approved == offline
+                ? studioText("巡检已获准使用当前离线 CLI。") : studioText("巡检只提供本机建议，未授权当前离线 CLI。"))
+        }
+        lines.append(UserDefaults.standard.integer(forKey: AIConversationArchive.daysKey) == 0
+            ? studioText("会话与隐私") + " · " + studioText("仅内存")
+            : studioText("会话存档解锁失败时请核对本机钥匙串，重新测试模型不会解锁存档。"))
+        return lines
+    }
+
     private var settingsHeader: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
@@ -233,6 +260,9 @@ struct StudioAISettingsView: View {
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(.quaternary, in: .rect(cornerRadius: 5))
                 Spacer()
+                if isEnabled {
+                    DesktopLocalGuide(label: studioText("查看连接诊断"), lines: connectionChecks)
+                }
                 Toggle(isOn: Binding(get: { isEnabled }, set: {
                     betaPreferences.setEnabled($0, for: .aiAssistant)
                 })) {

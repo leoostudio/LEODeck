@@ -65,6 +65,10 @@ enum CommandHistoryRegression {
                     "The overview filter excludes background refresh and counts cancellation only in the total")
         try require(!entries.contains { CommandHistory.Filter(context: "other").contains($0, ending: .now) },
                     "A command filter must keep histories for different Contexts separate")
+        let tool = CommandHistory.Filter(tool: .kubectl, status: .failed)
+        try require(entries.count { tool.contains($0, ending: .now) } == 1 &&
+                    !entries.contains { CommandHistory.Filter(tool: .helm).contains($0, ending: .now) },
+                    "Tool and failure filters intersect inside the selected time range")
         let denied = entries.first { $0.status == .failed }
         try require(denied?.exitCode == 3 && denied?.diagnosis == .permission && denied?.source == .menuBar,
                     "Permission failures must retain their safe diagnosis and exit code")

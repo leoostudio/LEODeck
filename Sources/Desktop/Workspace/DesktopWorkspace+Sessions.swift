@@ -93,12 +93,13 @@ extension DesktopWorkspace {
     }
 
     func canDiagnose(_ row: DesktopResourceRow) -> Bool {
-        guard let connection else { return false }
+        guard let connection, eventTargetIssue(row) == nil else { return false }
         let target = row.eventDetail?.target ?? row.reference
         return aiScope(for: target, connection: connection) != nil
     }
 
     func diagnose(_ row: DesktopResourceRow, in connection: DesktopConnection) {
+        guard eventTargetIssue(row) == nil else { return }
         let target = row.eventDetail?.target ?? row.reference
         guard let scope = aiScope(for: target, connection: connection) else { return }
         let result = aiAssistant.open(scope)
@@ -179,6 +180,7 @@ extension DesktopWorkspace {
         }), let anchor = log.anchor, session.reveal(anchor) else { return false }
         panes.sessionPaneExpanded = false
         activeLog = session.id
+        aiFocus.log = session.id
         showSessions(.logs)
         return true
     }
@@ -291,7 +293,8 @@ extension DesktopWorkspace {
         guard podOperationIssue(for: row, in: connection) == nil else { return }
         if let port, !port.canForward || row.pod?.declaredPorts.contains(port) != true { return }
         dialogs.maintenanceRequest = .init(action: .forward, target: .init(connection: connection, resource: row.reference),
-                                   input: .forward(local: "", remote: port.map { String($0.number) } ?? ""), workspaceNamespace: namespace)
+                                   input: .forward(local: "", remote: port.map { String($0.number) } ?? ""),
+                                   workspaceNamespace: namespace, sourcePort: port)
     }
 
     func presentPodDeletion(_ row: DesktopResourceRow, in connection: DesktopConnection) {
@@ -482,26 +485,28 @@ extension DesktopWorkspace {
         startLog(connection: connection, row: row, pod: pod, container: container, previous: false, range: nil)
     }
 
-    func openLog(_ row: DesktopResourceRow, container: String? = nil, previous: Bool = false, range: PodLogRange? = nil) {
+    func openLog(_ row: DesktopResourceRow, container: String? = nil, previous: Bool = false,
+                 range: PodLogRange? = nil, matching exit: PreviousExit? = nil) {
         guard let connection, let pod = row.pod, canOpenLog(row) else { return }
-        startLog(connection: connection, row: row, pod: pod, container: container, previous: previous, range: range)
+        startLog(connection: connection, row: row, pod: pod, container: container, previous: previous, range: range, matching: exit)
     }
 
     func startLog(connection: DesktopConnection, row: DesktopResourceRow, pod: PodResult,
-                          container: String?, previous: Bool, range: PodLogRange?) {
+                  container: String?, previous: Bool, range: PodLogRange?, matching exit: PreviousExit? = nil) {
         let session: DesktopLogSession
         if let existing = logs.first(where: { !$0.isGroup && $0.connection == connection && $0.target == row.reference }) {
             session = existing
-            session.change(container: container ?? session.container, previous: previous, range: range)
+            session.change(container: container ?? session.container, previous: previous, range: range, matching: exit)
             if !session.running { session.start(keepingOutput: true) }
         } else {
             session = DesktopLogSession(connection: connection, target: row.reference,
                                         containers: pod.containers.map(\.name), container: container, previous: previous,
                                         range: range ?? .tail, isJobLog: row.controllerOwner?.kind == .jobs)
             logs.append(session)
-            session.start()
+            session.start(matching: exit)
         }
         activeLog = session.id
+        aiFocus.log = session.id
         showSessions(.logs)
     }
 

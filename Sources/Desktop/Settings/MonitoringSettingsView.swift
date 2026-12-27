@@ -75,6 +75,12 @@ struct MonitoringSettingsView: View {
         Group {
             Section {
                 Toggle(studioText("启用后台健康监控"), isOn: $health.settings.background)
+                DesktopLocalGuide(label: studioText("查看监控状态"), lines: [
+                    health.settings.background ? studioText("观察中 \(health.observing.count) · 静音 \(health.muted.count)")
+                        : studioText("后台监控已关闭。按需查看无法保证连续采样。"),
+                    "Pods · " + (health.pods.lastSuccessAt?.formatted() ?? "—"),
+                    "Nodes · " + (health.nodes.lastSuccessAt?.formatted() ?? "—")
+                ])
                     .accessibilityIdentifier("monitoringBackground")
                 if let scope = health.scope {
                     LabeledContent(studioText("当前目标")) {
@@ -248,6 +254,9 @@ private struct MonitoringNotificationSettings: View {
                     Text(studioText("后台监控已关闭，告警通知已暂停。")).foregroundStyle(.secondary)
                 }
                 if notifications.authorization == .denied {
+                    DesktopLocalGuide(label: studioText("查看监控状态"), lines: [
+                        studioText("系统通知未授权。另查后台监控、触发阈值、静音和应用内通知开关。")
+                    ])
                     Label(studioText("通知权限已关闭。请在「系统设置 → 通知 → LEO Deck」中允许通知。"),
                           systemImage: "exclamationmark.triangle")
                 }

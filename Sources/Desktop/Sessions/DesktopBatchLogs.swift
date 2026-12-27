@@ -274,6 +274,14 @@ struct DesktopBatchArchiveDetail: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if let issue = run.issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
+                    if run.removed == true || run.issue != nil || streams.contains(where: { $0.state == .interrupted }) {
+                        let captured = streams.count { $0.bytes > 0 }
+                        let interrupted = streams.count { $0.state == .interrupted }
+                        DesktopLocalGuide(label: studioText("核对采集范围"), lines: [
+                            "Job UID · " + run.jobUID,
+                            studioText("本机有输出 \(captured) / \(streams.count) 路，采集中断 \(interrupted) 路。仅按原 Job 核对。")
+                        ] + streams.map { $0.pod + "/" + $0.container + " · #" + String($0.attempt + 1) + " · " + String($0.bytes) + " B" })
+                    }
                     if let stream {
                         Picker(studioText("日志来源"), selection: Binding(get: { stream.id }, set: { streamID = $0 })) {
                             ForEach(streams) { item in
@@ -386,8 +394,18 @@ private struct DesktopBatchArchiveManagement: View {
             Picker(studioText("容量上限"), selection: $capacity) {
                 ForEach([256, 512, 1024], id: \.self) { value in Text("\(value) MiB").tag(value) }
             }
-            Text(studioText("应用后将清理 \(archive.cleanupCount(days: days, capacityMiB: capacity)) 份归档。"))
+            let preview = archive.policyPreview(days: days, capacityMiB: capacity)
+            Text(studioText("应用后将清理 \(preview.removable) 份归档。"))
                 .font(.caption).foregroundStyle(.secondary)
+            if archive.canArchive {
+                let freed = ByteCountFormatter.string(fromByteCount: Int64(clamping: preview.reclaimed), countStyle: .file)
+                let remaining = ByteCountFormatter.string(fromByteCount: Int64(clamping: preview.remaining), countStyle: .file)
+                DesktopLocalGuide(label: studioText("查看归档状态"), lines: [
+                    studioText("采集中 \(preview.recording) · 标记保留 \(preview.pinned) · 策略内保留 \(preview.kept) · 可清理 \(preview.removable)"),
+                    studioText("其中 \(preview.interrupted) 份有采集异常。预计释放 \(freed)，剩余 \(remaining)。"),
+                    studioText("按当前选择估算所有连接的本机日志。预览不执行清理，应用策略不删除集群任务。")
+                ])
+            }
             if let issue = archive.issue { Text(issue).font(.caption).foregroundStyle(.secondary) }
             HStack {
                 Spacer()

@@ -33,6 +33,22 @@ struct DesktopResourceMutationSheet: View {
     @State private var overwriteApproved = false
     @State private var notice: String?
     @State private var confirmingDiscard = false
+    @State private var riskInput = ""
+    @State private var impact: ResourceOperationImpact?
+    @State private var reviewedPolicy: ResourceOperationPolicy?
+
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: target.connection) }
+    private var deletionBlock: String? {
+        action == .delete ? policy.deletionBlock(for: target.resource, impact: impact) : nil
+    }
+    private var needsConfirmation: Bool {
+        policy.requiresConfirmation(for: target.resource, deleting: action == .delete,
+                                    scalingToZero: ResourceOperationPolicy.scalesToZero(review?.patch))
+    }
+    private var riskApproved: Bool {
+        reviewedPolicy == policy && (action != .delete || (impact != nil && deletionBlock == nil))
+            && (!needsConfirmation || riskInput == target.resource.name)
+    }
 
     private var target: MaintenanceTarget { request.target }
     private var action: ResourceMutation { request.action }
@@ -73,14 +89,86 @@ struct DesktopResourceMutationSheet: View {
         } message: {
             Text(verbatim: target.argument)
         }
+        .onChange(of: review == nil) { riskInput = "" }
+        .onChange(of: policy) {
+            riskInput = ""
+            requiresReload = true
+            problem = studioText("操作保护已更改，请重新核对。")
+        }
         .task(id: attempt) { await load() }
         .task(id: preview?.requestID) { await loadIngressServices() }
+    }
+
+    @ViewBuilder private var localCheck: some View {
+        if workspace.shows(.aiAssistant) {
+            if action == .delete {
+                let advice = target.resource.kind == .persistentvolumeclaims
+                    ? studioText("核对 PV 回收策略、挂载、备份及恢复条件。")
+                    : studioText("核对控制器是否会重建资源，并确认依赖方和中断窗口。")
+                DesktopLocalGuide(label: studioText("检查删除影响"), lines: [
+                    target.argument, advice, impact == nil || impact?.unknown == true
+                        ? studioText("依赖信息不完整，不能据此断定删除安全。")
+                        : studioText("按下方已读取的影响逐项确认，另查集群外依赖。")
+                ] + (impact?.messages ?? []))
+            } else if requiresReload || resolving || needsApproval {
+                let count = recovery?.engine.conflicts.count ?? 0
+                DesktopLocalGuide(label: studioText("核对版本差异"), lines: [
+                    resolving ? studioText("发现 \(count) 个冲突字段。逐项比较原值、本地与集群版本后选择。")
+                        : studioText("保留草稿并核对最新版本，再确认是否覆盖远端改动。")
+                ] + (recovery?.engine.conflicts.map(\.path) ?? []),
+                    actionTitle: count > 0 && resolving && review == nil ? studioText("定位待核对项") : nil,
+                    action: { if let first = recovery?.engine.conflicts.first { locateField(first) } })
+            } else if action == .editIngress, let ingressDraft {
+                DesktopIngressCheck(ingress: ingressDraft.configuration, draft: true)
+            } else if let timing = preview?.cronTiming {
+                let active = timing.activeJobUIDs.count
+                DesktopLocalGuide(label: studioText("查看冲突运行"), lines: [
+                    timing.expression + " · " + (timing.timeZoneName ?? "—"),
+                    studioText("上次调度") + " · " + (timing.lastScheduled?.formatted() ?? "—"),
+                    studioText("活跃运行 \(active) · 并发策略 \(timing.concurrencyPolicy)"),
+                    action == .triggerCronJob ? studioText("手动任务可能与现有运行重叠。提交后先核对 Job 名称，不要重复创建。")
+                        : action == .suspendCronJob ? studioText("暂停后已有运行仍会继续。")
+                        : studioText("恢复或改期前核对截止时间和错过的周期，可能触发补跑。")
+                ])
+            } else if let clusterDraft, let preview, clusterDraft.mode != .labels {
+                DesktopLocalGuide(label: studioText("预览变更影响"), lines: limitImpact(clusterDraft, preview))
+            } else {
+                DesktopLocalGuide(label: studioText("核对改动影响"), lines: [
+                    studioText("预览变更字段，核对选择器、模板发布及标签使用方。差异预览不包含全部外部依赖。")
+                ] + DesktopChangeChecklist.paths(fieldChanges.map(\.path)))
+            }
+        }
+    }
+
+    private func limitImpact(_ draft: ClusterResourceDraft, _ preview: ResourceMutationPreview) -> [String] {
+        var lines = [studioText("按本次读取与当前草稿估算。另查工作负载需求和服务端校验结果。")]
+        if draft.mode == .quota {
+            lines += draft.fields.map { field in
+                let used = preview.clusterQuotaUsage[field.id] ?? "—"
+                let summary = field.label + " · " + studioText("已用 \(used) / 新上限 \(field.value)")
+                if let current = Int(used), let limit = Int(field.value), current > limit {
+                    return summary + " · " + studioText("低于当前用量")
+                }
+                return summary
+            }
+        } else if let hpa = preview.autoscaler {
+            let current = hpa.current.map(String.init) ?? "—"
+            let desired = hpa.desired.map(String.init) ?? "—"
+            lines.append(studioText("当前副本 \(current) · 建议副本 \(desired)"))
+            if let value = draft.fields.first(where: { $0.id == "maxReplicas" })?.value,
+               let maximum = Int(value), let target = hpa.desired, target > maximum {
+                lines.append(studioText("新上限低于当前建议副本，请核对指标和扩容需求。"))
+            }
+            lines += draft.fields.map { $0.label + " · " + $0.value + $0.unit }
+        }
+        return lines
     }
 
     private var yamlSheet: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Label(request.title, systemImage: action.icon).font(.headline)
+                localCheck
                 Text(verbatim: target.argument).font(.callout.monospaced())
                     .lineLimit(1).truncationMode(.middle).help(target.argument).textSelection(.enabled)
                 Spacer()
@@ -108,9 +196,13 @@ struct DesktopResourceMutationSheet: View {
 
     private var standardSheet: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(editsMetadata ? studioText("编辑标签与注解") :
-                      action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : request.title,
-                  systemImage: action.icon).font(.headline)
+            HStack {
+                Label(editsMetadata ? studioText("编辑标签与注解") :
+                          action == .delete && target.resource.kind == .pods ? studioText("删除 Pod") : request.title,
+                      systemImage: action.icon).font(.headline)
+                Spacer()
+                localCheck
+            }
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace.isEmpty ? studioText("集群级") : target.resource.namespace)
             LabeledContent(studioText("资源"), value: target.argument)
@@ -134,8 +226,12 @@ struct DesktopResourceMutationSheet: View {
         let palette = WorkbenchPalette(scheme: scheme)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Label(request.title, systemImage: action.icon).font(.headline)
-                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Label(request.title, systemImage: action.icon).font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    localCheck
+                }
                 Text(target.argument)
                     .font(.callout.monospaced())
                     .lineLimit(1).truncationMode(.middle)
@@ -217,6 +313,10 @@ struct DesktopResourceMutationSheet: View {
         }
         if let preview {
             input(preview)
+            if (!action.editsManifest || review != nil), needsConfirmation, deletionBlock == nil {
+                DesktopRiskConfirmation(expected: target.resource.name, input: $riskInput)
+                    .disabled(working || requiresReload || readOnly || !current)
+            }
         } else if problem == nil, current, !readOnly {
             ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
         }
@@ -261,7 +361,7 @@ struct DesktopResourceMutationSheet: View {
                 #endif
             if let preview, let command = ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) {
                 Button(studioText("复制删除命令")) { workbench.copy(command) }
-                    .disabled(working || requiresReload || !current || readOnly || problem != nil)
+                    .disabled(working || !riskApproved || requiresReload || !current || readOnly || problem != nil)
                     .accessibilityIdentifier("resourceMutationCopyDeletionCommand")
             }
             if action == .editIngress, review == nil, ingressDraft?.changed == true {
@@ -282,11 +382,12 @@ struct DesktopResourceMutationSheet: View {
             } else {
                 Button(confirmLabel, role: action == .delete ? .destructive : nil) { confirm() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(preview == nil || working || requiresReload || needsApproval || !current || readOnly ||
+                    .disabled(preview == nil || working || !riskApproved || requiresReload || needsApproval || !current || readOnly ||
                               (action == .configureCronSchedule && scheduleChange == nil))
                     .accessibilityIdentifier("resourceMutationConfirm")
                     #if DESKTOP_GUI_REGRESSION
                     .background { if request.clusterEditMode != nil || editsYAML { DesktopGUIRegression.probe(.mutationConfirm) } }
+                    .background { DesktopGUIRegression.probe(.namespaceApproval, message: riskApproved ? "ready" : "blocked") }
                     #endif
             }
         }
@@ -353,6 +454,14 @@ struct DesktopResourceMutationSheet: View {
         case .delete:
             Text(studioText("由集群按普通删除流程处理此资源及其依赖对象。"))
                 .foregroundStyle(.secondary)
+            if let impact { DesktopImpactPreview(impact: impact) }
+            if ResourceMutations.configurationDeletionTerminalCommand(request, preview: preview) != nil {
+                DesktopTerminalRiskWarning()
+            }
+            if let deletionBlock {
+                Text(deletionBlock).foregroundStyle(.red)
+                Button(studioText("重新读取并核对")) { attempt += 1 }.disabled(working || !current || readOnly)
+            }
             if let controller = preview.podController {
                 LabeledContent(studioText("上级控制器"), value: controller)
                 Text(studioText("控制器可能创建替代 Pod。"))
@@ -624,10 +733,13 @@ struct DesktopResourceMutationSheet: View {
 
     private func validate() throws {
         guard !readOnly else { throw ConfigurationFailure.readOnly }
-        guard current else { throw ResourceMutationFailure.changedScope }
+        guard current, reviewedPolicy == policy else { throw ResourceMutationFailure.changedScope }
     }
 
     private func load() async {
+        riskInput = ""
+        reviewedPolicy = policy
+        impact = nil
         let previous = editsYAML ? preview : nil
         if previous == nil { preview = nil }
         // A first read is cancellable. Lock an existing draft only while a
@@ -647,6 +759,8 @@ struct DesktopResourceMutationSheet: View {
         do {
             try validate()
             let result = try await ResourceMutations.prepare(request)
+            try validate()
+            if action == .delete { impact = try await ResourceOperationImpact.analyze(target, scope: workspace.crossNamespaceScope) }
             try Task.checkCancellation()
             try validate()
             if let previous, protectsDraft {
@@ -774,7 +888,7 @@ struct DesktopResourceMutationSheet: View {
 
     private func confirm() {
         guard let preview, !working, !requiresReload, !resolving else { return }
-        guard !needsApproval, !action.editsManifest || review != nil else { return }
+        guard riskApproved, !needsApproval, !action.editsManifest || review != nil else { return }
         let expression = scheduleChange
         guard action != .configureCronSchedule || expression != nil else { return }
         working = true
@@ -830,7 +944,7 @@ struct DesktopResourceMutationSheet: View {
                 requiresReload = true
             }
             if failure == .manifestUnverified { workspace.resourceDidChange(target) }
-            let outcome = (error as? ResourceMutationFailure)?.maintenanceOutcome ?? .failed
+            let outcome = BatchAction.failureOutcome(error)
             workspace.maintenance.record(request.title, target: target, detail: error.localizedDescription.split(separator: "\n", maxSplits: 1).first.map(String.init)
                                              ?? studioText("提交失败。"), outcome: outcome)
         }

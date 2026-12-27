@@ -186,7 +186,15 @@ private struct AIInvestigationSetup<Destination: View>: View {
     var body: some View {
         let verified = assistant.canInvestigate(provider)
         return VStack(alignment: .leading, spacing: 12) {
-            Label(studioText("只读调查"), systemImage: "text.magnifyingglass").font(.headline)
+            HStack {
+                Label(studioText("只读调查"), systemImage: "text.magnifyingglass").font(.headline)
+                Spacer()
+                DesktopLocalGuide(label: studioText("确认材料"), lines: [
+                    studioText("本次将核对资源状态，最多调用模型 3 次、补充读取 2 次。"),
+                    canReadMore && events ? studioText("允许按需读取一次告警事件") : studioText("新增读取需另行确认。"),
+                    studioText("日志仅在本机读取，发送前将另行确认。")
+                ])
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(verbatim: scope.resourceTitle + " · " + scope.title).fontWeight(.medium)

@@ -67,6 +67,7 @@ struct DesktopContextSettings: Codable, Sendable {
     // An empty name explicitly clears a legacy alias.
     var displayName: String?
     var readOnly: Bool?
+    var operationPolicy: ResourceOperationPolicy?
     var defaultNamespace: String?
     var appearance: DesktopScopeAppearance?
     var namespaceAppearances: [String: DesktopScopeAppearance]?

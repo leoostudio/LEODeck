@@ -127,6 +127,16 @@ struct DesktopPulseAI: View {
                 HStack { title(items.count); Spacer(minLength: 8); actions }
                 VStack(alignment: .leading, spacing: 5) { title(items.count); actions }
             }
+            let approvals = items.filter { $0.approval != nil || $0.taskPlan != nil || $0.investigation?.approval != nil }
+            let checks = items.filter { $0.verification.records.values.contains { $0.verdict == nil || $0.verdict == .insufficient } }
+            let unread = items.filter(\.unread)
+            if !approvals.isEmpty || !checks.isEmpty || !unread.isEmpty {
+                HStack(spacing: 10) {
+                    pendingMenu(studioText("待确认"), approvals)
+                    pendingMenu(studioText("待核验"), checks)
+                    pendingMenu(studioText("未读"), unread)
+                }
+            }
             ForEach(items.prefix(3)) { item in
                 Divider()
                 session(item)
@@ -179,6 +189,24 @@ struct DesktopPulseAI: View {
                 Label(studioText("新对话"), systemImage: "plus")
             }.accessibilityIdentifier("pulseAINew")
         }.fixedSize().controlSize(.small)
+    }
+
+    @ViewBuilder private func pendingMenu(_ title: String, _ sessions: [AIConversationSession]) -> some View {
+        if !sessions.isEmpty {
+            Menu {
+                forEachSession(sessions)
+            } label: {
+                Text(title + " · " + String(sessions.count))
+            }.menuStyle(.borderlessButton).fixedSize().font(.caption)
+        }
+    }
+
+    private func forEachSession(_ sessions: [AIConversationSession]) -> some View {
+        ForEach(sessions) { item in
+            Button { workspace.resumeAIConversation(item) } label: {
+                Text(verbatim: item.displayTitle + " · " + (item.scope?.title ?? "—"))
+            }
+        }
     }
 
     private func session(_ item: AIConversationSession) -> some View {

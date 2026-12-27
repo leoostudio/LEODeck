@@ -16,10 +16,23 @@ struct DesktopRBACDetails: Sendable {
     let subjects: [DesktopRBACSubject]
     var principals: [String] { subjects.filter { $0.kind != .serviceAccount }.map(\.title) }
     let rules: [String]
+    let wildcardCount: Int
+    let sensitiveRules: [String]
+    let aggregation: Bool
+
+    var bindingSummary: [String] {
+        let counts = Dictionary(grouping: subjects, by: { $0.kind.rawValue })
+        let scopes = Set(serviceAccounts.map(\.namespace)).sorted()
+        var details = counts.map { $0.key + " · " + String($0.value.count) }.sorted()
+        if !scopes.isEmpty { details.append("ServiceAccount · " + scopes.joined(separator: ", ")) }
+        if let role { details.append(role.aiDisplayTarget) }
+        else { details.append(studioText("角色引用无法解析，需核对类型和 API 组。")) }
+        return details
+    }
 
     init(_ object: [String: Any], source: DesktopResourceReference) {
         if let ref = object["roleRef"] as? [String: String], let name = ref["name"],
-           ref["apiGroup"] == "rbac.authorization.k8s.io", KubernetesResourceKind.validName(name) {
+           ref["apiGroup"] == "rbac.authorization.k8s.io", KubernetesResourceName.valid(name, kind: .roles) {
             switch ref["kind"] {
             case "Role" where source.kind == .rolebindings:
                 role = .init(kind: .roles, name: name, namespace: source.namespace, uid: nil)
@@ -42,7 +55,25 @@ struct DesktopRBACDetails: Sendable {
             guard subject.kind == .serviceAccount else { return nil }
             return .init(kind: .serviceaccounts, name: subject.name, namespace: subject.namespace, uid: nil)
         }
-        rules = (object["rules"] as? [[String: [String]]] ?? []).map { rule in
+        let policyRules = object["rules"] as? [[String: [String]]] ?? []
+        aggregation = source.kind == .clusterroles && object["aggregationRule"] is [String: Any]
+        let sensitive: Set<String> = ["secrets", "pods/exec", "pods/attach", "pods/portforward", "nodes/proxy",
+                                      "serviceaccounts/token", "roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+        sensitiveRules = policyRules.compactMap { rule in
+            let resources = Set(rule["resources"] ?? []).intersection(sensitive)
+            let verbs = rule["verbs"] ?? []
+            guard !resources.isEmpty || !Set(verbs).isDisjoint(with: ["bind", "escalate", "impersonate"]) else { return nil }
+            let groups = (rule["apiGroups"] ?? []).map { $0.isEmpty ? "core" : $0 }
+            let names = resources.isEmpty ? (rule["resources"] ?? []) : resources.sorted()
+            return [verbs, groups, names, rule["resourceNames"] ?? []].map { $0.joined(separator: ", ") }
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        wildcardCount = policyRules.count { rule in
+            ["apiGroups", "resources", "verbs", "nonResourceURLs"].contains { key in
+                rule[key]?.contains(where: { $0.contains("*") }) == true
+            }
+        }
+        rules = policyRules.map { rule in
             let verbs = (rule["verbs"] ?? []).joined(separator: ", ")
             let groups = (rule["apiGroups"] ?? []).map { $0.isEmpty ? "core" : $0 }.joined(separator: ", ")
             let resources = (rule["resources"] ?? []).joined(separator: ", ")
@@ -178,6 +209,9 @@ struct DesktopRBACDetails: Sendable {
             return .init(label: "授权绑定", target: row.reference)
         }.sorted { ($0.target.namespace, $0.target.name) < ($1.target.namespace, $1.target.name) }
         let issues = ([warning] + results.map(\.issue)).compactMap { $0 }
-        return .init(links: links, issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"))
+        let grants = results.flatMap(\.rows).filter { $0.access?.role == target }.flatMap { row in
+            (row.access?.subjects ?? []).map { Grant(subject: $0, binding: row.reference, role: target) }
+        }
+        return .init(links: links, roleGrants: grants, issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"))
     }
 }

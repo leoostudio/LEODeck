@@ -236,6 +236,12 @@ private struct ForwardSessionRow: View {
 
     private var details: some View {
         VStack(alignment: .leading, spacing: 6) {
+            DesktopLocalGuide(label: studioText("检查转发状态"), lines: [
+                mapping,
+                session.state == .bindingFailed ? studioText("先检查本机端口占用与绑定权限，再考虑自动端口。")
+                    : browserOpenFailed && session.state == .listening ? studioText("本机仍在监听。核对浏览器和协议，再检查后端响应。")
+                    : studioText("先核对目标实例、就绪端点与远端监听，再检查连接中断原因。")
+            ])
             if issue != session.statusText {
                 Text(session.statusText).font(.callout.weight(.medium)).foregroundStyle(status.tint)
             }

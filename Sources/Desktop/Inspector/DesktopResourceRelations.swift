@@ -101,8 +101,10 @@ struct DesktopResourceRelations: Sendable {
     typealias Inventory = @Sendable (DesktopResourceKind, DesktopNamespace) async throws -> [DesktopResourceRow]
 
     var links: [DesktopResourceRelation] = []
+    var roleGrants: [DesktopRBACDetails.Grant] = []
     var issue: String?
     var workloadChildren: [DesktopResourceRow] = []
+    var usage: [String] = []
     var inventoryFailure: InventoryFailure?
     static let endpointSlice = DesktopResourceKind.discovered(.init(name: "endpointslices",
         kind: "EndpointSlice", group: "discovery.k8s.io", version: "v1", namespaced: true))
@@ -299,6 +301,7 @@ struct DesktopResourceRelations: Sendable {
         var links = directLinks(for: row)
         var issues: [String] = []
         var workloadChildren: [DesktopResourceRow] = []
+        var usage = [String]()
         var inventoryFailure: InventoryFailure?
         if source.kind == .serviceaccounts && !tree {
             let access = try await DesktopRBACDetails.relations(for: row, in: connection, crossNamespaceScope: crossNamespaceScope)
@@ -351,11 +354,18 @@ struct DesktopResourceRelations: Sendable {
                 targets = pods.filter { $0.node == source.name }.map(\.reference)
                 label = "节点上的 Pod"
             case .configmaps, .secrets, .persistentvolumeclaims, .serviceaccounts:
-                targets = try await usedBy(source, in: connection, inventory: inventory)
+                let pods = try await list(.pods, namespace: .named(source.namespace), in: connection, inventory: inventory)
+                targets = users(of: source, among: pods)
+                if !tree && source.kind != .serviceaccounts {
+                    usage = DesktopPodConnections.summary(source, among: pods)
+                }
                 label = "引用此配置的 Pod"
             case .deployments, .replicasets, .statefulsets, .daemonsets, .jobs, .cronjobs:
                 if source.kind.hasReplicaWorkbench {
                     workloadChildren = try await Self.workloadChildren(of: source, in: connection, inventory: inventory)
+                    targets = workloadChildren.map(\.reference)
+                } else if source.kind == .statefulsets || source.kind == .daemonsets {
+                    workloadChildren = try await owned(.pods, by: source, in: connection, inventory: inventory)
                     targets = workloadChildren.map(\.reference)
                 } else {
                     targets = try await children(of: source, in: connection, inventory: inventory)
@@ -373,7 +383,7 @@ struct DesktopResourceRelations: Sendable {
             if inventoryScope(for: source) != nil { inventoryFailure = .init(error) }
         }
         return .init(links: sorted(links), issue: issues.isEmpty ? nil : issues.joined(separator: "\n\n"),
-                     workloadChildren: workloadChildren, inventoryFailure: inventoryFailure)
+                     workloadChildren: workloadChildren, usage: usage, inventoryFailure: inventoryFailure)
     }
 
     static func usedBy(_ source: DesktopResourceReference, in connection: DesktopConnection,

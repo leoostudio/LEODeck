@@ -22,6 +22,9 @@ extension MaintenanceSmoke {
             [ "$6" = --namespace ] && [ "$8" = get ] && [ "$9" = pods ] && [ "${10}" = -o ] && [ "${11}" = name ] || exit 3
         case "$7" in
           empty) exit 0 ;;
+          populated) printf 'pod/one\npod/two\n'; exit 0 ;;
+          partial) printf 'pod/one\n'; printf 'Error from server (Forbidden)\n' >&2 ;;
+          unexpected) printf 'not a pod response\n'; exit 0 ;;
           private) printf 'Error from server (Forbidden)\n' >&2 ;;
           expired) printf 'Error from server (Unauthorized)\n' >&2 ;;
           unreachable) printf 'Unable to connect to the server: connection refused\n' >&2 ;;
@@ -38,6 +41,17 @@ extension MaintenanceSmoke {
             let result = try await DesktopResourceReader.checkPodAccess(in: connection, namespace: namespace)
             check(result == expected, "quick-start validation uses the selected snapshot and namespace: \(namespace)")
         }
+        let cases: [(String, CommandHistory.Diagnosis, Int?)] = [
+            ("empty", .success, 0), ("populated", .success, 2), ("unexpected", .success, nil),
+            ("partial", .permission, nil), ("private", .permission, nil),
+            ("expired", .authentication, nil), ("unreachable", .connection, nil)
+        ]
+        for (name, expected, count) in cases {
+            let result = try await DesktopResourceReader.podAccessResult(in: connection, namespace: name)
+            check(result.diagnosis == expected && result.count == count,
+                  "quick-start only counts a complete authorized Pod list: \(name)")
+        }
+        print("PASS quick-start distinguishes empty, populated, unauthorized, partial and unavailable Pod inventories")
     }
 
     static func verifyDefaultNamespace() throws {

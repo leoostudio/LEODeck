@@ -15,6 +15,7 @@ struct StudioSettingsView: View {
     @AppStorage(StudioLanguage.defaultsKey) private var language = StudioLanguage.system
     @FocusState private var focusedMenuBarField: MenuBarField?
     @State private var copied = false
+    @State private var terminalCheck: String?
     @State private var shortcutRecorder: Any?
     @State private var shortcutIssue: String?
 
@@ -25,6 +26,7 @@ struct StudioSettingsView: View {
         // both columns to the entire list, placing the pinned actions outside the window.
         GeometryReader { bounds in
             splitView(height: bounds.size.height)
+                .environment(\.desktopGuidanceEnabled, betaPreferences.enabled.contains(.aiAssistant))
         }
     }
 
@@ -133,12 +135,14 @@ struct StudioSettingsView: View {
                     Text(studioText("深色")).tag(WorkbenchTheme.dark)
                 }
                 .accessibilityIdentifier("studioAppearancePicker")
+                .help(studioText("外观仅影响应用界面，不会改变工作台的当前环境和会话。"))
             }
             Section(studioText("更新")) {
                 Toggle(studioText("每天自动检查更新"), isOn: $updates.automaticallyChecks)
                     .accessibilityIdentifier("automaticUpdateChecks")
                 Toggle(studioText("检查更新时包含测试版"), isOn: $updates.includesPrereleases)
                     .accessibilityIdentifier("includePrereleaseUpdates")
+                    .help(studioText("启用后检查更新时也会查找测试版。更改此项不会立即安装更新。"))
                 githubUpdateConnection
             }
         }
@@ -190,6 +194,11 @@ struct StudioSettingsView: View {
             Section {
                 refreshRow(.resourceList)
                 refreshRow(.watchReconnect)
+                let intervals = model.preferences.desktopRefreshIntervals ?? .init()
+                DesktopLocalGuide(label: studioText("查看刷新策略"), lines: [
+                    studioText("列表轮询 \(intervals[.resourceList]) 秒 · Watch 重连 \(intervals[.watchReconnect]) 秒"),
+                    studioText("先确认自动刷新、最后更新时间和中断原因。频繁重连时先核对连接与权限。")
+                ] + refreshEvidence)
             } header: {
                 Text(studioText("资源列表"))
             } footer: {
@@ -202,6 +211,26 @@ struct StudioSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var refreshEvidence: [String] {
+        guard betaPreferences.enabled.contains(.aiAssistant),
+              let workspace = NSApp.orderedWindows.compactMap({ ($0.windowController as? DesktopWindowController)?.workspace })
+                .first(where: { $0.hasResourceBrowser && $0.connection != nil }) else { return [] }
+        let scope = [workspace.contextName ?? "—", workspace.namespace.title, workspace.kind.title].joined(separator: " / ")
+        let state = !workspace.autoRefresh ? studioText("手动更新") :
+            workspace.watching ? studioText("实时更新") : workspace.hasWatchCheckpoint ? studioText("正在连接实时更新…") : studioText("定时刷新")
+        var lines = [scope + " · " + state]
+        if workspace.inventoryAccess.authenticationIssue != nil { lines.append(studioText("身份验证失败")) }
+        else if workspace.resourceListAccessDenied { lines.append(studioText("权限不足")) }
+        else if workspace.listError != nil { lines.append(studioText("读取失败")) }
+        else if workspace.watchIsDisconnected() { lines.append(studioText("连接已中断")) }
+        if let date = workspace.watchLastSuccess { lines.append("Watch · " + studioText("更新于 ") + date.formatted()) }
+        else if let date = workspace.updatedAt, workspace.listError == nil { lines.append(studioText("更新于 ") + date.formatted()) }
+        if workspace.watchSubscriptions > 0 {
+            lines.append(studioText("当前列表已重新订阅 Watch \(workspace.watchSubscriptions - 1) 次，包含正常续订。"))
+        }
+        return lines
     }
 
     private func refreshRow(_ source: DesktopRefreshIntervals.Source) -> some View {
@@ -243,6 +272,11 @@ struct StudioSettingsView: View {
                     ForEach(PodLogColorMode.allCases) { Text($0.title).tag($0) }
                 }
                 .accessibilityIdentifier("podLogColorMode")
+                DesktopLocalGuide(label: studioText("估算日志读取量"), lines: [
+                    studioText("默认每个容器最近 200 行。若有 10 个容器，初次最多约 2000 行，后续实时输出另计。"),
+                    studioText("按时间读取时，行数随日志频率变化。扩大时间范围或选择全部容器会增加读取量。"),
+                    studioText("组日志实时跟随上限为 \(DesktopGroupLogCollector.liveLimit) 个 Pod。")
+                ])
                 VStack(alignment: .leading, spacing: 4) {
                     logPreview("TRACE", "poll complete")
                     logPreview("DEBUG", "loaded configuration")
@@ -284,6 +318,9 @@ struct StudioSettingsView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if let shortcutIssue {
                     StudioStatusLabel(StudioStatus(title: shortcutIssue, severity: .attention))
+                    DesktopLocalGuide(label: studioText("查看冲突配置"), lines: [
+                        shortcutIssue, studioText("当前生效") + " · " + model.desktopSearchShortcut.title
+                    ])
                 }
             } footer: {
                 Text(studioText("在工作台中，⌘K 打开「查找资源」。可录制包含 ⌘ 或 ⌃ 的其他组合键。终端输入时，⌃ 组合键优先发给终端。"))
@@ -445,12 +482,30 @@ struct StudioSettingsView: View {
                     }
                     .controlSize(.small)
                     if model.iTermURL == nil { note(studioText("找不到 iTerm2 时会打开系统 Terminal。")) }
+                    DesktopLocalGuide(label: studioText("查看终端集成"), lines: [
+                        model.terminalPreference.title,
+                        terminalCheck ?? studioText("终端程序与同步脚本尚未检查。"),
+                        model.isReadOnly(model.activeContext?.name) ? studioText("此 Context 已启用只读模式。")
+                            : studioText("打开终端后核对实际 Context 和命名空间。"),
+                        studioText("如需同步，核对下方 zsh 设置是否已在新终端生效。这里不读取 Shell 配置。")
+                    ], actionTitle: studioText("本机检查"), action: checkTerminal)
+                    .onChange(of: model.terminalPreference) { terminalCheck = nil }
+                    if let terminalCheck, betaPreferences.enabled.contains(.aiAssistant) { note(terminalCheck) }
                     note(studioText("命令会先复制，打开终端后可检查并粘贴执行。"))
                 }
                 .padding(12)
             }
             zshSection
         }
+    }
+
+    private func checkTerminal() {
+        let preferred = model.terminalPreference == .terminal ? nil : model.iTermURL
+        let url = preferred ?? URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
+        let app = FileManager.default.fileExists(atPath: url.path) ? url.lastPathComponent : studioText("未找到终端程序")
+        let script = FileManager.default.isReadableFile(atPath: model.files.shellScript.path)
+            ? studioText("同步脚本可读，尚未验证新终端是否加载。") : studioText("同步脚本不存在或不可读。")
+        terminalCheck = app + " · " + script
     }
 
     private var zshSection: some View {

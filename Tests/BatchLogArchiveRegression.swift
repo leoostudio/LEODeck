@@ -54,6 +54,18 @@ enum BatchLogArchiveRegression {
               let retry = run.streams.first(where: { $0.podUID == "pod-2" }), retry.podWasRemoved else {
             throw DesktopReadError("Offline archives must retain both Pod attempts")
         }
+        let before = offline.bytes
+        let preview = offline.policyPreview(days: 7, capacityMiB: 0)
+        guard preview.removable == 1, preview.reclaimed == before, preview.remaining == 0, offline.bytes == before,
+              preview.removable == offline.cleanupCount(days: 7, capacityMiB: 0) else {
+            throw DesktopReadError("Policy preview must estimate without deleting any logs")
+        }
+        offline.pin(run.id)
+        let pinned = offline.policyPreview(days: 7, capacityMiB: 0)
+        offline.pin(run.id)
+        guard pinned.pinned == 1, pinned.removable == 0, pinned.remaining == before else {
+            throw DesktopReadError("Policy preview must preserve pinned logs")
+        }
         let firstText = try offline.text(run: run.id, stream: first.id)
         let retryText = try offline.text(run: run.id, stream: retry.id)
         guard first.bytes > 512 * 1024, firstText.contains("payload 0000"), firstText.contains("payload 3099"),

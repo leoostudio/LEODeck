@@ -27,7 +27,7 @@ enum DesktopResourceReader {
     """#
 
     static func row(_ target: DesktopResourceReference, in connection: DesktopConnection) async throws -> DesktopResourceRow {
-        guard KubernetesResourceKind.validName(target.name),
+        guard KubernetesResourceName.valid(target.name, kind: target.kind),
               target.kind.clusterScoped ? target.namespace.isEmpty : KubernetesResourceKind.validNamespace(target.namespace)
         else { throw ResourceMutationFailure.targetChanged }
         let scope = DesktopNamespace.named(target.namespace)
@@ -170,20 +170,29 @@ enum DesktopResourceReader {
     }
 
     static func checkPodAccess(in connection: DesktopConnection, namespace: String) async throws -> CommandHistory.Diagnosis {
-        guard KubernetesResourceKind.validNamespace(namespace) else { return .failed }
+        try await podAccessResult(in: connection, namespace: namespace).diagnosis
+    }
+
+    static func podAccessResult(in connection: DesktopConnection, namespace: String) async throws
+        -> (diagnosis: CommandHistory.Diagnosis, count: Int?) {
+        guard KubernetesResourceKind.validNamespace(namespace) else { return (.failed, nil) }
         let command = connection.command(["get", "pods", "-o", "name"], namespace: ["--namespace", namespace],
                                          historySource: .settings)
         let result = try await CommandRunner.runInMemory(command, outputLimit: 64 * 1024)
         if !result.timedOut, !result.succeeded {
             switch DesktopAccessDenial(diagnostic: result.errorText) {
-            case .forbidden: return .permission
-            case .unauthorized: return .authentication
+            case .forbidden: return (.permission, nil)
+            case .unauthorized: return (.authentication, nil)
             case nil: break
             }
             // AWS CLI can report an expired SSO session before Kubernetes returns an HTTP status.
-            if result.errorText.localizedCaseInsensitiveContains("sso session") { return .authentication }
+            if result.errorText.localizedCaseInsensitiveContains("sso session") { return (.authentication, nil) }
         }
-        return CommandHistory.Diagnosis(result)
+        let diagnosis = CommandHistory.Diagnosis(result)
+        guard diagnosis == .success else { return (diagnosis, nil) }
+        // Only count complete name-format responses. Never retain names for this check.
+        let names = String(decoding: result.stdout, as: UTF8.self).split(whereSeparator: \.isNewline)
+        return (diagnosis, names.allSatisfy { $0.hasPrefix("pod/") } ? names.count : nil)
     }
 
     static func events(for resource: DesktopResourceReference, in connection: DesktopConnection)

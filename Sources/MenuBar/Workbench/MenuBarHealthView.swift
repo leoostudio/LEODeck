@@ -85,6 +85,7 @@ struct MenuBarHealthView: View {
     @State private var issue: AlertSelection?
     @State private var expanded: AlertSelection?
     @State private var member: DesktopResourceReference?
+    @State private var handoffIssue = false
     @Environment(\.colorScheme) private var scheme
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
     private var pods: HealthSummary { health.pods }
@@ -158,10 +159,28 @@ struct MenuBarHealthView: View {
                 MenuBarHealthHeadline(pods: pods, nodes: nodes, active: health.alerts.count,
                                       critical: health.alerts.first?.severity == .failure,
                                       watching: health.observing.count, muted: health.muted.count)
+                if let first = health.alerts.first ?? health.observing.first {
+                    let sample = first.resource.kind == .nodes ? nodes : pods
+                    let canRoute = openResource != nil && sample.available && currentAlert(for: first.resource, in: first) != nil
+                    DesktopLocalGuide(label: studioText("查看优先异常"), lines: [
+                        first.resource.name + " · " + first.reason,
+                        studioText("最近采样") + " · " + ((sample.lastSuccessAt ?? sample.updatedAt)?.formatted() ?? "—")
+                    ] + (canRoute ? [] : [studioText("请核对当前环境、资源 UID 和工作台模块是否可用。")]),
+                    actionTitle: canRoute ? studioText("在工作台查看") : nil, action: {
+                        guard let openResource, currentAlert(for: first.resource, in: first) != nil,
+                              summary(first.resource.kind).available else { handoffIssue = true; return }
+                        handoffIssue = false
+                        openResource(.init(kind: first.resource.kind, selecting: first.resource), scope)
+                    }, compact: true)
+                }
                 Spacer(minLength: 0)
                 if pods.available || nodes.available { rangeControl }
             }
             .frame(minHeight: 23)
+            if handoffIssue {
+                Button(studioText("资源状态已变化，请返回列表查看。")) { handoffIssue = false }
+                    .buttonStyle(.link).font(.caption)
+            }
             if let podError = pods.error, let nodeError = nodes.error {
                 PanelCard {
                     VStack(spacing: 10) {
@@ -414,7 +433,10 @@ struct MenuBarHealthView: View {
                                 #if DESKTOP_GUI_REGRESSION
                                 .background { DesktopGUIRegression.probe(.dashboardChart) }
                                 #endif
-                            HealthCoverageLine(samples: samples(kind), hours: period, gap: gap)
+                            HealthCoverageLine(samples: samples(kind), hours: period, gap: gap, isPod: isPod)
+                            DesktopLocalGuide(label: studioText("核对趋势覆盖"), lines: [
+                                studioText("仅比较连续采样区间。中断时段状态未知，同节点的异常需要对照各自发生时间。")
+                            ])
                         } else {
                             Button(studioText("启用健康趋势…"), action: openSettings).buttonStyle(.link)
                         }
@@ -705,7 +727,10 @@ struct MenuBarHealthView: View {
             }
             HealthAlertTimeline(alert: alert)
             if node && !recovered && pods.available {
-                HealthNodePods(alert: alert, canOpen: openResource != nil) { show($0, in: alert) }
+                HealthNodePods(alert: alert, canOpen: openResource != nil, issues: health.issues,
+                               observedUntil: min(pods.updatedAt ?? alert.since, nodes.updatedAt ?? alert.since)) {
+                    show($0, in: alert)
+                }
                     .id(alert.id)
             }
         }

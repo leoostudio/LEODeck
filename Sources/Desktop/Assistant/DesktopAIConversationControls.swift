@@ -192,6 +192,7 @@ struct AIConversationManager: View {
     }
     var searchRequest = 0
     var rail: Rail? = nil
+    var openSession: ((AIConversationSession) -> Void)?
     @FocusState private var searchFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -542,8 +543,11 @@ struct AIConversationManager: View {
                 TextField(item.mode == .resource ? (item.scope?.pod.name ?? "") : item.mode.title, text: Binding(get: { item.title }, set: { item.title = String($0.prefix(80)) }))
                     .textFieldStyle(.roundedBorder).accessibilityLabel(studioText("重命名会话"))
                 Button(studioText("打开")) {
-                    assistant.select(item)
-                    if assistant.current === item { assistant.page = .conversation }
+                    if let openSession { openSession(item) }
+                    else {
+                        assistant.select(item)
+                        if assistant.current === item { assistant.page = .conversation }
+                    }
                     dismiss()
                 }
                     .accessibilityLabel(studioText("打开") + " · " + item.displayTitle)

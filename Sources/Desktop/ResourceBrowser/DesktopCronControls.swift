@@ -22,6 +22,7 @@ struct DesktopBatchTimeZonePicker: View {
             Label(studioText("显示时区") + " · " + label, systemImage: "globe")
                 .lineLimit(1).truncationMode(.middle)
         }
+        .buttonStyle(InspectorActionStyle())
         .help(studioText("显示时区") + " · " + label)
         .accessibilityIdentifier("desktopBatchDisplayTimeZone")
         .popover(isPresented: $open) {

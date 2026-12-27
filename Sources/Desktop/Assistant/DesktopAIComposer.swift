@@ -100,6 +100,16 @@ extension DesktopAIAssistantPane {
         let spacious = tallPane && columns > 1
         let inputShape = RoundedRectangle(cornerRadius: spacious ? 15 : 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
+            if let handoff = workspace.currentAIHandoff, !handoff.previewsPage, let scope = assistant.scope {
+                let target = scope.pod.aiDisplayTarget
+                Label(studioText("本轮提问对象 · \(target)"), systemImage: "scope")
+                    .font(.callout.weight(.medium)).foregroundStyle(palette.warning)
+                    .lineLimit(2).truncationMode(.middle).help(scope.title)
+                    .accessibilityIdentifier("aiComposerTarget")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.aiComposerTarget, message: target))
+                    #endif
+            }
             if unreadBelow {
                 Button(assistant.failures.isEmpty && !isWorking && assistant.current.queue.isEmpty
                        ? studioText("查看新回复 ↓") : studioText("查看新动态 ↓")) {
@@ -422,8 +432,10 @@ extension DesktopAIAssistantPane {
 
     private func submitMessage() {
         if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return }
-        guard canSubmit else { return }
-        assistant.submit(configuration, mode: isWorking ? assistant.current.messageMode : .next)
+        let handoff = workspace.currentAIHandoff
+        guard canSubmit, handoff?.previewsPage != true else { return }
+        assistant.submit(configuration, mode: isWorking ? assistant.current.messageMode : .next,
+                         reviewTarget: handoff != nil)
         followSubmission = assistant.question.isEmpty && (isWorking || !assistant.current.queue.isEmpty)
         expandedEditor = false
         questionFocused = true
@@ -524,6 +536,9 @@ extension DesktopAIAssistantPane {
         return VStack(alignment: .leading, spacing: 7) {
             Text(studioText(draft.canSend ? "确认发送内容" : "请核对本次请求"))
                 .font(Typography.conversation.weight(.medium))
+            if let scope = state.scope, scope.mode == .resource {
+                Text(verbatim: scope.pod.aiDisplayTarget).font(.callout.weight(.medium))
+            }
             destinationDetails(draft.configuration)
             if usesHTTP(draft.configuration) { StudioHTTPWarning() }
             if draft.plan.historical {

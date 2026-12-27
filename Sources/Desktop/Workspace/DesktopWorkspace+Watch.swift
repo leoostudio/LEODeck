@@ -37,6 +37,7 @@ extension DesktopWorkspace {
             guard let version = watchVersion else { return false }
             loading = false
             let subscription = try source.subscribe(version: version)
+            watchSubscriptions += 1
             let subscribedAt = inventoryNow()
             let baseline = watchBaseline
             watchSubscription = subscription
@@ -179,6 +180,7 @@ extension DesktopWorkspace {
     func confirmWatch(_ version: String, request: DesktopListRequest) {
         watchVersion = version
         watchConfirmedAt = inventoryNow()
+        if watchLastSuccess.map({ Date.now.timeIntervalSince($0) >= 1 }) ?? true { watchLastSuccess = .now }
         if filledRequest != request {
             filledRequest = request
             if pendingSelection != nil { selectPending(reportMissing: true) }

@@ -21,6 +21,11 @@ struct DesktopSnapshotSheet: View {
             LabeledContent("Context", value: request.connection.context.name)
             LabeledContent("Namespace", value: request.resource.namespace.isEmpty ? studioText("集群级") : request.resource.namespace)
             LabeledContent(studioText("资源"), value: request.resource.qualifiedName)
+            DesktopLocalGuide(label: studioText("核对快照范围"), lines: [
+                "UID · " + (request.resource.uid ?? "—"),
+                request.resource.kind == .secrets ? studioText("Secret 快照仅保存脱敏后内容。")
+                    : studioText("先核对本机保存内容是否含敏感字段。快照只代表采集时刻。")
+            ])
             if let issue { StudioStatusLabel(.init(title: issue, severity: .failure)).textSelection(.enabled) }
             if let yaml {
                 if request.resource.kind == .secrets {
@@ -215,6 +220,11 @@ struct DesktopSnapshotHistory: View {
         if let item {
             VStack(alignment: .leading, spacing: 7) {
                 Text(item.kind + "/" + item.name).font(.headline).textSelection(.enabled)
+                if let baseline, mode == .yaml {
+                    DesktopLocalGuide(label: studioText("定位前一份快照"), lines: [
+                        "UID · " + item.uid, baseline.date.formatted() + " → " + item.date.formatted()
+                    ], actionTitle: studioText("字段差异"), action: { mode = .differences })
+                }
                 LabeledContent("Namespace", value: item.namespace.isEmpty ? studioText("集群级") : item.namespace)
                     .font(.caption)
                 LabeledContent(studioText("采集时间"), value: item.date.formatted(date: .abbreviated, time: .standard))
@@ -261,6 +271,10 @@ struct DesktopSnapshotHistory: View {
             case .success(let rows) where rows.isEmpty:
                 StudioStatusLabel(.init(title: studioText("未发现字段变更"), severity: .healthy))
             case .success(let rows):
+                let preferred = rows.filter { $0.path.first != "status" && $0.path.first != "metadata" }
+                DesktopLocalGuide(label: studioText("查看关键字段"), lines: [
+                    studioText("共 \(rows.count) 处变化。优先核对配置，再检查标签、注解和状态。仅在本机比较。")
+                ] + preferred.map(\.pointer))
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 9) {
                         ForEach(rows) { row in

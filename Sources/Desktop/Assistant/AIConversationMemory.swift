@@ -249,6 +249,8 @@ final class AIConversationSession: Identifiable {
     var reference: UUID? { willSet { notify?() } }
     var needsReview = false { willSet { notify?() } }
     var locked = false { willSet { notify?() } }
+    // Only controls page following. Independent of saving a chat or locking its snapshot.
+    var targetPinned = false { willSet { notify?() } }
     var compare = false { willSet { notify?() } }
     var collectionStarted = ContinuousClock.now
     var progressText = "" { willSet { notify?() } }

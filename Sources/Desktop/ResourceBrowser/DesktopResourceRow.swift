@@ -11,12 +11,21 @@ struct DesktopResourceRow: Identifiable, Sendable {
     let labels: [String: String]
     let annotations: [String: String]
     private(set) var configurationKeyCount: Int?
+    private(set) var deletionStarted: Date?
+    private(set) var immutableConfiguration = false
+    private(set) var updateStrategy: String?
+    private(set) var updatePartition: Int?
+    private(set) var mixedRevisions = false
+    private(set) var podManagementPolicy: String?
+    private(set) var targetRevision: String?
+    private(set) var readinessGates: Set<String> = []
     var pod: PodResult? = nil
     var owner: DesktopResourceReference? = nil
     var controllerOwner: DesktopResourceReference? = nil
     private(set) var hasUnresolvedController = false
     var access: DesktopRBACDetails? = nil
     var configurationReferences: Set<DesktopResourceReference> = []
+    var connections = DesktopPodConnections()
     var serviceSelector: [String: String] = [:]
     var containerResources: [String: (requests: DesktopCompute, limits: DesktopCompute)] = [:]
     var containerProbes: [String: [String]] = [:]
@@ -32,6 +41,8 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var ingress: IngressConfiguration?
     var ingressAddresses: [String] = []
     var service: DesktopServiceDetails?
+    private(set) var finderImages: [String] = []
+    private(set) var finderAddresses: [String] = []
     var servicePorts: [String] = []
     var eventDetail: DesktopEventDetail?
     var autoscaler: DesktopHPADetails?
@@ -40,6 +51,9 @@ struct DesktopResourceRow: Identifiable, Sendable {
     var workloadDetails: DesktopWorkloadDetails?
     private(set) var workloadHealth: DesktopWorkloadHealth?
     private(set) var batchStatus: DesktopBatchStatus?
+    private(set) var jobRequestSummary: String?
+    // A process-local comparison key only. Do not retain command arguments or environment values.
+    private(set) var jobTemplateKey: Int?
     private var reportedStatus: StudioStatus?
     private var reportedPodPhase: String?
     private var reportedSchedulingBlocked = false
@@ -99,10 +113,14 @@ struct DesktopResourceRow: Identifiable, Sendable {
         summary.controllerOwner = controllerOwner
         summary.hasUnresolvedController = hasUnresolvedController
         summary.configurationReferences = configurationReferences
+        summary.connections = connections
         summary.serviceSelector = serviceSelector
         summary.ingress = ingress
         summary.ingressAddresses = ingressAddresses
+        summary.pvc = pvc
         summary.service = service
+        summary.finderImages = finderImages
+        summary.finderAddresses = finderAddresses
         summary.servicePorts = servicePorts
         summary.node = node
         summary.nodeStatus = nodeStatus
@@ -189,10 +207,24 @@ struct DesktopResourceRow: Identifiable, Sendable {
                       .filter { $0.key != "kubectl.kubernetes.io/last-applied-configuration" },
                   resourceVersion: metadata["resourceVersion"] as? String)
         if kind == .configmaps {
+            immutableConfiguration = object["immutable"] as? Bool == true
             configurationKeyCount = ((object["data"] as? [String: String])?.count ?? 0)
                 + ((object["binaryData"] as? [String: String])?.count ?? 0)
         }
         pod = rendered?.pod
+        if let time = metadata["deletionTimestamp"] as? String { deletionStarted = DesktopCronJobTiming.timestamp(time) }
+        if kind == .statefulsets || kind == .daemonsets {
+            if kind == .statefulsets {
+                podManagementPolicy = spec["podManagementPolicy"] as? String ?? "OrderedReady"
+                targetRevision = state["updateRevision"] as? String
+            }
+            let strategy = spec["updateStrategy"] as? [String: Any]
+            updateStrategy = strategy?["type"] as? String
+            updatePartition = (strategy?["rollingUpdate"] as? [String: Any])?["partition"] as? Int
+            if let before = state["currentRevision"] as? String, let after = state["updateRevision"] as? String {
+                mixedRevisions = before != after
+            }
+        }
         reportedStatus = rendered?.presentationStatus
         if kind == .events { eventDetail = .init(object, lastObserved: rendered?.time) }
         if kind == .horizontalpodautoscalers { autoscaler = .init(spec: spec, status: state) }
@@ -234,8 +266,17 @@ struct DesktopResourceRow: Identifiable, Sendable {
             }.filter { !$0.isEmpty }
         }
         if kind == .persistentvolumeclaims { pvc = .init(spec: spec, status: state, metadata: metadata) }
+        if kind == .nodes {
+            finderAddresses = (state["addresses"] as? [[String: String]] ?? []).compactMap {
+                ["InternalIP", "ExternalIP"].contains($0["type"] ?? "") ? $0["address"] : nil
+            }
+        }
         if kind == .pods {
+            readinessGates = Set((spec["readinessGates"] as? [[String: Any]] ?? []).compactMap { $0["conditionType"] as? String })
+            finderAddresses = pod?.addresses ?? []
+            finderImages = Self.images(in: spec)
             configurationReferences = Self.configurationReferences(in: spec, namespace: namespace)
+            connections = DesktopPodConnections(spec)
             pvcVolumes = DesktopPodPVCVolume.read(from: spec, podName: name)
             if let resources = spec["resources"] as? [String: [String: String]] {
                 podResources = Self.computeResources(resources)
@@ -252,11 +293,32 @@ struct DesktopResourceRow: Identifiable, Sendable {
         }
         if let template = spec["template"] as? [String: Any], let podSpec = template["spec"] as? [String: Any],
            [.deployments, .replicasets, .statefulsets, .daemonsets, .jobs].contains(kind) {
+            finderImages = Self.images(in: podSpec)
             configurationReferences = Self.configurationReferences(in: podSpec, namespace: namespace)
+            connections = DesktopPodConnections(podSpec)
+            if kind == .jobs, let containers = podSpec["containers"] as? [[String: Any]] {
+                if !containers.isEmpty, containers.allSatisfy({ ($0["image"] as? String)?.isEmpty == false }) {
+                    var inputs = spec.filter { !["selector", "template"].contains($0.key) }
+                    inputs["pod"] = podSpec
+                    if JSONSerialization.isValidJSONObject(inputs) {
+                        jobTemplateKey = (try? JSONSerialization.data(withJSONObject: inputs, options: .sortedKeys))?.hashValue
+                    }
+                }
+                let requests = containers.compactMap { container -> String? in
+                    guard let name = container["name"] as? String,
+                          let resources = container["resources"] as? [String: Any],
+                          let values = resources["requests"] as? [String: String] else { return nil }
+                    let budget = DesktopCompute(cpu: values["cpu"], memory: values["memory"]).title
+                    return budget.isEmpty ? nil : name + " · " + budget
+                }
+                if !requests.isEmpty { jobRequestSummary = requests.joined(separator: "\n") }
+            }
         }
         if kind == .cronjobs, let job = spec["jobTemplate"] as? [String: Any], let jobSpec = job["spec"] as? [String: Any],
            let template = jobSpec["template"] as? [String: Any], let podSpec = template["spec"] as? [String: Any] {
+            finderImages = Self.images(in: podSpec)
             configurationReferences = Self.configurationReferences(in: podSpec, namespace: namespace)
+            connections = DesktopPodConnections(podSpec)
         }
         if let references = metadata["ownerReferences"] as? [[String: Any]] {
             let controller = references.first { $0["controller"] as? Bool == true }
@@ -319,6 +381,12 @@ struct DesktopResourceRow: Identifiable, Sendable {
             else if let nested = value as? [String: Any] {
                 collectTableFields(nested, path: field, depth: depth + 1, into: &fields)
             }
+        }
+    }
+
+    private static func images(in spec: [String: Any]) -> [String] {
+        ["containers", "initContainers", "ephemeralContainers"].flatMap { key in
+            (spec[key] as? [[String: Any]] ?? []).compactMap { $0["image"] as? String }
         }
     }
 

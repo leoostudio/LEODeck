@@ -5,6 +5,8 @@ struct CommandResultsView: View {
     let output: QueryOutput
     @ObservedObject var model: WorkbenchModel
     let back: () -> Void
+    var openDesktopLog: ((MenuDesktopLogSelection) -> Void)? = nil
+    var openResource: ((MenuBarResourceRoute, KubernetesLookupScope) -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
     @FocusState private var searchFocused: Bool
@@ -43,7 +45,8 @@ struct CommandResultsView: View {
             if stale {
                 ProgressView(studioText("正在切换环境…")).controlSize(.small)
             } else if let inspection, let scope = output.environment {
-                PodInspectionView(model: model, pod: inspection.pod, scope: scope, initialTab: inspection.initialTab)
+                PodInspectionView(model: model, pod: inspection.pod, scope: scope, initialTab: inspection.initialTab,
+                                  openDesktopLog: openDesktopLog, openResource: openResource)
             } else {
                 resultBody
             }
@@ -160,6 +163,18 @@ struct CommandResultsView: View {
     }
 
     @ViewBuilder private var resultBody: some View {
+        if let result = output.result, result.truncated || !result.succeeded {
+            DesktopLocalGuide(label: studioText("查看诊断信息"), lines: [
+                result.timedOut ? studioText("命令超时。先核对本机工具、连接和查询范围。") :
+                    studioText("退出码") + " · " + (result.exitCode.map(String.init) ?? "—"),
+                result.truncated ? studioText("输出已截断，无法根据可见内容判断全部结果。")
+                    : studioText("先区分工具启动、认证连接和集群响应。完整命令与输出留在本机。")
+            ])
+        } else if output.error != nil {
+            DesktopLocalGuide(label: studioText("查看诊断信息"), lines: [
+                studioText("未得到完整结果。先核对工具是否可用，再检查连接和查询权限。")
+            ])
+        }
         if let result = output.result, !result.succeeded {
             let usesAWS = output.query == .identity || output.environment.map { model.awsAuthentication(for: $0.context) != nil } == true
             Label(usesAWS ? AWSIntegration.diagnosis(result) : commandDiagnosis(result), systemImage: "exclamationmark.triangle")

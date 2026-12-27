@@ -72,6 +72,7 @@ struct DesktopPodPVCVolume: Sendable {
     let claim: String
     let paths: [String]
     let ephemeral: Bool
+    var volumeName: String? = nil
 
     static func read(from spec: [String: Any], podName: String) -> [Self] {
         let volumes = (spec["volumes"] as? [[String: Any]] ?? []).filter {
@@ -94,7 +95,7 @@ struct DesktopPodPVCVolume: Sendable {
             let ephemeral = volume["ephemeral"] is [String: Any]
             let claim = ephemeral ? podName + "-" + name : (volume["persistentVolumeClaim"] as? [String: Any])?["claimName"] as? String
             guard let claim, KubernetesResourceKind.validName(claim) else { return nil }
-            return .init(claim: claim, paths: pathsByVolume[name, default: []].sorted(), ephemeral: ephemeral)
+            return .init(claim: claim, paths: pathsByVolume[name, default: []].sorted(), ephemeral: ephemeral, volumeName: name)
         }
     }
 }

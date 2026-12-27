@@ -232,6 +232,9 @@ struct DesktopWorkspaceView: View {
         .sheet(item: $dialogs.resourceMutation) { request in
             DesktopResourceMutationSheet(request: request, workspace: workspace, workbench: workbench)
         }
+        .sheet(item: $dialogs.resourceCreation) { request in
+            DesktopResourceCreationSheet(request: request, workspace: workspace, workbench: workbench)
+        }
         .sheet(item: $dialogs.configurationEdit) { edit in configurationEditor(edit) }
         .sheet(item: $dialogs.menuBarMaintenanceChoice, onDismiss: openReviewedMenuBarTarget) { choice in
             DesktopMenuBarMaintenancePicker(choice: choice, workspace: workspace, workbench: workbench) { request in
@@ -260,6 +263,7 @@ struct DesktopWorkspaceView: View {
         } message: {
             Text(workspace.dialogs.podActionError ?? "")
         }
+        .environment(\.desktopGuidanceEnabled, workspace.shows(.aiAssistant))
     }
 
     private func openReviewedMenuBarTarget() {
@@ -429,6 +433,7 @@ struct DesktopWorkspaceView: View {
         case .addKey, .changeKey, .removeKey, .create:
             let editor = DesktopConfigurationEditor(model: workbench, edit: edit, namespaceChoices: workspace.namespaceChoices,
                 isCurrent: { workspace.configurationIsCurrent(edit) },
+                usage: edit.reference.map { workspace.editorChecks($0) } ?? [],
                 onCancel: { workspace.dialogs.configurationEdit = nil },
                 onSaved: { workspace.completeConfiguration(edit, reference: $0, key: $1, createdTLS: $2) },
                 draftChanged: { active in

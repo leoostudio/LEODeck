@@ -45,6 +45,9 @@ struct MaintenanceSmoke {
                 exit(EXIT_FAILURE)
             }
         }
+        try ContextWorkloadRegression.run()
+        try ContextLocalRegression.run()
+        try await ContextToolRegression.run()
         try await CommandRunnerRegression.run(in: root)
         try await CommandHistoryRegression.run(in: root)
         try HealthMonitorRegression.run(in: root)
@@ -98,6 +101,10 @@ struct MaintenanceSmoke {
         verifyPodDescribe()
         verifyDescribeLabel()
         verifyResourceSearch()
+        try verifyFinderAndSystemRoles()
+        try verifyResourceTemplates()
+        try await ResourceApplyRegression.run(in: root)
+        try await OperationPolicyRegression.run(in: root)
         try verifyResourceSearchHistory()
         try verifyResourceDiscovery()
         try verifyYAMLMerge()

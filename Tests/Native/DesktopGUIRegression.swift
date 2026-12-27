@@ -9,17 +9,21 @@ enum DesktopGUIRegression {
         case groupUsage(Int?), stopGroupUsage(UUID)
         case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
         case groupShortfall(UUID), panelShortfall(UUID), groupElapsed(UUID)
-        case finderDuplicates, compactBack, relationBack, inspectorLoaded
+        case creationPreview, creationLocate, secretConsent, riskName, namespaceApproval, menuApproval
+        case templateName, templateGenerate, templateReturn
+        case creationPartial, creationRetry, creationStop, creationSubmit, finderState, finderDuplicates, compactBack, relationBack, inspectorLoaded
         case podMetric, nodeMetric, dashboardChart, commandSearch, monitoringSettings, monitoringPages
         case dashboardRow(Int), dashboardActions, dashboardMute, dashboardEvents, dashboardLogs
         case dashboardRecovery, dashboardUnavailable, dashboardDetails
         case trendIncident, trendGroupFirst, incidentDetail
         case healthTimeline, healthCoverage, healthRelations, relatedIssue(String)
         case healthBack, healthTarget
+        case ingressCheck, ingressPath, ingressCandidate, ingressTLS
         case aiPreset(AIAPIPreset?)
         case aiDiscoveredAgent, aiConnectAgent, aiOnlyTest, aiEnableDraft, aiApplyCluster, aiEffectiveProvider, aiApplyDefault, aiWorkbenchEntry, aiWorkbenchBack
         case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
         case aiProgressViewport, aiWave, aiWavePhase, aiProgressToggle, aiProgressDetails, aiElapsed, aiGrant, aiCancelReview, aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale, aiInvestigation
+        case aiPinResource, aiPageAction, aiComposerTarget, aiPageHandoff, aiDismissPageSuggestion
         case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
         case aiConversationLists, aiRestoreConversation, aiRestoredAnswer, aiLastSuggestion, aiMoreSuggestions
         case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiWorkbenchQuick, aiPreview
@@ -29,7 +33,8 @@ enum DesktopGUIRegression {
         case crashEntry, crashPane, crashRead, crashRollback, crashTimeline, aiCitation(UUID, String), aiCitationDetail
         case crashCause(String), crashFacts, crashMissing
         case inlineDisclosure, inspectorViewport, inspectorGuide, diagnosticDisclosure, retry, allAPIs
-        case clusterQuotaTab, clusterQuotaEdit
+        case clusterQuotaTab, clusterQuotaEdit, quotaEstimate, batchHeader
+        case historyImport, historyResult, historyCandidate, historyP95(String)
         case snapshotDocument, yamlText, yamlReload, yamlLocal, yamlApply, yamlChanges, yamlGrip, yamlApprove
         case mutationField(String), mutationReview, mutationBack, mutationCancel, mutationConfirm
         case mutationDifferences, mutationError, quotaWarning
@@ -49,11 +54,22 @@ enum DesktopGUIRegression {
 
     private static var observations: [Element: Observation] = [:]
     private static var actions: [Element: () -> Void] = [:]
+    static var historyFixture: URL?
+    private static var pageGuidanceOnly: Bool {
+        ProcessInfo.processInfo.environment["LEODECK_TEST_PAGE_GUIDANCE_ONLY"] == "1"
+    }
 
-    private static func captureFixture(_ window: NSWindow, _ name: String, toolbar: Bool = false, topHeight: CGFloat? = nil) throws {
+    private static func captureFixture(_ window: NSWindow, _ name: String, toolbar: Bool = false,
+                                       topHeight: CGFloat? = nil, region: Element? = nil) throws {
         guard let directory = ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"], !directory.isEmpty,
               let view = toolbar ? window.contentView?.superview : window.contentView else { return }
         var rect = view.bounds
+        if let region {
+            var area = try bounds(of: region).insetBy(dx: -10, dy: -10)
+            area.origin.y -= window.frame.height - window.contentLayoutRect.height
+            if !view.isFlipped { area.origin.y = rect.maxY - area.maxY }
+            rect = rect.intersection(area.integral)
+        }
         if toolbar || topHeight != nil {
             let height = topHeight ?? (window.frame.height - window.contentLayoutRect.height)
             if !view.isFlipped { rect.origin.y = rect.maxY - height }
@@ -113,6 +129,16 @@ enum DesktopGUIRegression {
                 observations[element] = observation
                 actions[element] = action
             }
+            .onDisappear {
+                // These assertions must follow mounted controls, not cached frames from a previous page.
+                switch element {
+                case .aiDismissPageSuggestion, .aiComposerTarget, .aiPageHandoff, .aiSwitchSelected,
+                     .ingressCheck, .ingressPath, .ingressCandidate, .ingressTLS:
+                    observations[element] = nil
+                    actions[element] = nil
+                default: break
+                }
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -134,28 +160,46 @@ enum DesktopGUIRegression {
     }
 
     private static func focus(_ window: NSWindow, before step: String) async throws {
-        window.makeKeyAndOrderFront(nil)
-        if !NSApp.isActive { NSApp.activate() }
-        let recheck = ContinuousClock.now + .seconds(1)
-        var requestedAgain = false
+        func requestKeyWindow() {
+            guard window.attachedSheet == nil, NSApp.modalWindow == nil else { return }
+            if !NSApp.isActive { NSApp.activate() }
+            window.makeKeyAndOrderFront(nil)
+        }
+        requestKeyWindow()
+        var recheck = ContinuousClock.now + .seconds(1)
+        var reopened = false
         var wasReady = false
         do {
             try await wait("active window before " + step) {
                 let visible = window.isVisible && window.occlusionState.contains(.visible)
-                let ready = visible && NSApp.isActive && window.isKeyWindow
+                let ready = visible && NSApp.isActive && window.isKeyWindow && window.attachedSheet == nil
                 defer { wasReady = ready }
-                // LaunchServices can complete activation after the first key-window request.
-                // Reassert focus once for an unobscured test window, never over a sheet.
-                if !ready, visible, !requestedAgain, ContinuousClock.now >= recheck,
-                   window.attachedSheet == nil, NSApp.modalWindow == nil {
-                    requestedAgain = true
-                    if !NSApp.isActive { NSApp.activate() }
-                    window.makeKey()
+                if ready { return wasReady }
+                guard ContinuousClock.now >= recheck, window.attachedSheet == nil,
+                      NSApp.modalWindow == nil else { return false }
+                // A second launch or a closing panel can consume the first activation.
+                // Keep retries bounded by wait() and never start a second test process.
+                recheck = ContinuousClock.now + .seconds(2)
+                // Activation is cooperative. A covered test app may never receive a key window
+                // from activate() alone. Reopen this exact test bundle once via LaunchServices.
+                if !NSApp.isActive && !reopened, let id = Bundle.main.bundleIdentifier,
+                   NSRunningApplication.runningApplications(withBundleIdentifier: id).count == 1 {
+                    reopened = true
+                    let options = NSWorkspace.OpenConfiguration()
+                    options.createsNewApplicationInstance = false
+                    options.allowsRunningApplicationSubstitution = false
+                    options.activates = true
+                    options.addsToRecentItems = false
+                    options.promptsUserIfNeeded = false
+                    NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: options,
+                                                       completionHandler: nil)
+                } else {
+                    requestKeyWindow()
                 }
-                return ready && wasReady
+                return false
             }
         } catch {
-            throw DesktopReadError("Focus timeout before \(step) (active=\(NSApp.isActive), key=\(window.isKeyWindow), visible=\(window.isVisible), sheet=\(window.attachedSheet != nil), occluded=\(!window.occlusionState.contains(.visible))).")
+            throw DesktopReadError("Focus timeout before \(step) (active=\(NSApp.isActive), key=\(window.isKeyWindow), visible=\(window.isVisible), sheet=\(window.attachedSheet != nil), occluded=\(!window.occlusionState.contains(.visible)), hidden=\(NSApp.isHidden), reopened=\(reopened)).")
         }
     }
 
@@ -174,8 +218,15 @@ enum DesktopGUIRegression {
                 complete()
                 return
             }
-            if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_LAYOUT_ONLY"] == "1" {
+            if pageGuidanceOnly || ProcessInfo.processInfo.environment["LEODECK_TEST_AI_LAYOUT_ONLY"] == "1" {
+                if !pageGuidanceOnly { try await focus(window, before: "assistant layout startup") }
                 try await verifyAILayout(window, controller.workspace, model)
+                complete()
+                return
+            }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_PROTECTION_ONLY"] == "1" {
+                try await prepareConnection(workspace: controller.workspace, model: model)
+                try await verifyCreationProtection(window: window, workspace: controller.workspace, model: model)
                 complete()
                 return
             }
@@ -190,6 +241,21 @@ enum DesktopGUIRegression {
             if ProcessInfo.processInfo.environment["LEODECK_TEST_GROUP_LOGS_ONLY"] == "1" {
                 try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
                 try await verifyGroupLogs(window: window, workspace: controller.workspace, fixture: model.files.directory)
+                complete()
+                return
+            }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_FINDER_ONLY"] == "1" {
+                let workspace = controller.workspace
+                try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
+                workspace.setKind(.pods)
+                try await wait("fixture Pods") { workspace.rows.count == 4 && !workspace.loading }
+                try await verifyKeyboard(window: window, workspace: workspace, model: model)
+                complete()
+                return
+            }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_CREATION_ONLY"] == "1" {
+                try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
+                try await verifyResourceCreation(window: window, workspace: controller.workspace, model: model)
                 complete()
                 return
             }
@@ -389,12 +455,17 @@ enum DesktopGUIRegression {
         try require(last.maxY <= panel.frame.height - 32, "Fourth dashboard issue overlaps the footer: \(last).")
 
         let first = qa[0].name
-        func openRow(_ index: Int) async throws {
+        func openRow(_ index: Int, named name: String) async throws {
+            // The panel reflows after mute, recovery and regrouping. A new label can
+            // already be mounted while its row still reports the previous position.
+            let row = Element.dashboardRow(index)
+            try await waitForStableFrame(row, in: panel)
+            try require(observations[row]?.message == name, "Dashboard row changed before opening \(name).")
             let controls: [Element] = [.dashboardActions, .dashboardEvents, .dashboardLogs, .dashboardMute, .dashboardDetails]
             for element in controls { observations[element] = nil }
             try clickButton(.dashboardRow(index), in: panel)
             var previous: CGRect?
-            try await wait("inline controls for \(first) at row \(index)") {
+            try await wait("inline controls for \(name) at row \(index)") {
                 guard let actions = observations[.dashboardActions], actions.message == first,
                       controls.allSatisfy({ observations[$0] != nil }) else { return false }
                 defer { previous = actions.frame }
@@ -402,7 +473,7 @@ enum DesktopGUIRegression {
             }
             try checkControls(controls, in: panel)
         }
-        try await openRow(0)
+        try await openRow(0, named: first)
         try require(observations[.dashboardLogs]?.message == "previousLog" && observations[.dashboardEvents]?.message == "events"
                     && (try bounds(of: .dashboardLogs)).minX < (try bounds(of: .dashboardEvents)).minX,
                     "A confirmed restart must prioritize previous logs before resource events.")
@@ -410,7 +481,7 @@ enum DesktopGUIRegression {
         try await wait("muted issue moves below live alerts") {
             health.muted.first?.resource.name == first && health.alerts.count == 3 && observations[.dashboardRow(3)]?.message == first
         }
-        try await openRow(3)
+        try await openRow(3, named: first)
         try clickButton(.dashboardMute, in: panel)
         try await wait("inline unmute") { health.muted.isEmpty && health.alerts.count == 4 }
 
@@ -456,7 +527,7 @@ enum DesktopGUIRegression {
         group.findings[alert.id] = .init(alert: alert, rule: .crash)
         health.accept(group, kind: .pods, at: .now)
         try await wait("controller name") { observations[.dashboardRow(0)]?.message == "api-rs" }
-        try await openRow(0)
+        try await openRow(0, named: "api-rs")
         try require(observations[.dashboardLogs]?.message == "currentLog" && observations[.dashboardEvents]?.message == "events",
                     "Do not offer previous logs without restart evidence.")
         let replacement = DesktopResourceReference(kind: .pods, name: first, namespace: scope.namespace, uid: "new-uid")
@@ -1331,8 +1402,14 @@ enum DesktopGUIRegression {
     }
 
     private struct SuggestedCheck: AIModelClient {
+        var release: AsyncStream<Void>?
+
         func complete(_ messages: [AIModelMessage]) async throws -> String {
-            #"{"summary":"Inspect container limits","evidenceIDs":["S1"],"nextSteps":["Check resources"],"checks":["resources","delete"]}"#
+            if let release {
+                for await _ in release { break }
+                try Task.checkCancellation()
+            }
+            return #"{"summary":"Inspect container limits","evidenceIDs":["S1"],"nextSteps":["Check resources"],"checks":["resources","delete"]}"#
         }
     }
 
@@ -2037,6 +2114,469 @@ enum DesktopGUIRegression {
         print("PASS titlebar sidebar toggle and icon-only assistant")
     }
 
+    private static func verifyQuotaGuidance(_ window: NSWindow, _ workspace: DesktopWorkspace) async throws {
+        workspace.setKind(.namespaces)
+        try await wait("namespace with quota in current scope") {
+            workspace.rows.contains { $0.reference.kind == .namespaces && $0.name == "qa" } &&
+                workspace.clusterData?.quotasByNamespace?["qa"]?.first?.podHeadroom(adding: 10)?.deficit == 1
+        }
+        guard let row = workspace.rows.first(where: { $0.name == "qa" }) else { throw DesktopReadError("Missing quota fixture") }
+        workspace.selection = row.id
+        workspace.inspectSelection(tab: .overview)
+        workspace.openGlobalAI()
+        try await wait("local quota hint on current namespace") {
+            workspace.pageSuggestion?.item.action == .page(.clusterTab(.quota)) &&
+                observations[.aiPageAction]?.message == studioText("配额")
+        }
+        actions[.aiPageAction]?()
+        try await wait("jump to quota without opening edit sheet") {
+            workspace.aiFocus.clusterTab?.tab == .quota && workspace.inspectedResource == row.reference &&
+                observations[.clusterQuotaTab]?.message == "selected" && window.attachedSheet == nil &&
+                observations[.aiPageAction]?.message == studioText("预演新增副本")
+        }
+        actions[.aiPageAction]?()
+        try await wait("quota preview opens with one additional pod") { observations[.quotaEstimate]?.message == "0" }
+        actions[.quotaEstimate]?()
+        try await wait("quota preview detects one pod over budget") {
+            observations[.quotaEstimate]?.message == "1" && workspace.inspectedResource == row.reference &&
+                workspace.pageSuggestion?.item.message == studioText("按 \("team-budget") 估算，新增 \(10) 个 Pod 还缺 \(1) 个名额。") &&
+                window.attachedSheet == nil
+        }
+        try require(workspace.aiAssistant.sessions.isEmpty, "Quota preview started a model session")
+        try captureFixture(window, "namespace-quota")
+        workspace.performPageAction(.clusterTab(.labels), source: row.reference)
+        try await wait("namespace label guidance replaces quota preview") {
+            workspace.aiFocus.clusterTab?.tab == .labels && workspace.aiFocus.quotaPreview == nil &&
+                observations[.aiPageAction]?.message == studioText("概览")
+        }
+        try captureFixture(window, "namespace-labels")
+        print("PASS scoped namespace label guidance")
+        workspace.panes.showingInspector = false
+        workspace.setKind(.pods)
+        try await wait("restore Pod list after quota") { workspace.rows.contains { $0.name == "api-01" } }
+        workspace.openGlobalAI()
+        print("PASS quota warning, scoped namespace jump and read-only capacity preview")
+    }
+
+    private static func verifyScheduleGuidance(_ window: NSWindow, _ workspace: DesktopWorkspace,
+                                               _ connection: DesktopConnection) async throws {
+        let object: [String: Any] = [
+            "metadata": ["name": "archive", "namespace": "qa", "uid": "ui-plan", "resourceVersion": "1"],
+            "spec": ["schedule": "*/5 * * * *", "suspend": true, "concurrencyPolicy": "Forbid"]
+        ]
+        guard let row = DesktopResourceRow(kind: .cronjobs, object: object),
+              workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace) else {
+            throw DesktopReadError("Missing CronJob inspector fixture")
+        }
+        defer { workspace.dismissFoundResource(); workspace.panes.showingInspector = false }
+        try await wait("suspended CronJob local preview") {
+            observations[.aiPageAction]?.message == studioText("查看调度设置") &&
+                workspace.pageSuggestion?.item.details.first == "*/5 * * * *"
+        }
+        let state = workspace.workloadInspector(for: row.reference)
+        state.openSections.remove(.parameters)
+        try checkControls([.aiPageAction], in: window)
+        actions[.aiPageAction]?()
+        try await wait("open current schedule without invoking a model") {
+            workspace.inspectedResource == row.reference && state.openSections.contains(.parameters) &&
+                observations[.aiPageAction]?.message == studioText("展开执行记录") &&
+                workspace.aiAssistant.sessions.isEmpty
+        }
+        if ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"] != nil {
+            let original = window.appearance
+            defer { window.appearance = original }
+            for (mode, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(300))
+                try checkControls([.batchHeader], in: window)
+                try captureFixture(window, "cron-header-" + mode, region: .batchHeader)
+                try captureFixture(window, "cron-" + mode)
+            }
+        }
+        try captureFixture(window, "cron-guidance")
+        actions[.aiPageAction]?()
+        try await wait("follow schedule to run history") {
+            state.openSections.contains(.history) && observations[.aiPageAction]?.message == studioText("查看调度事件")
+        }
+        actions[.aiPageAction]?()
+        try await wait("follow run history to events") {
+            state.openSections.contains(.events) && workspace.inspectedResource == row.reference &&
+                observations[.aiPageAction]?.message == studioText("展开执行记录") && workspace.aiAssistant.sessions.isEmpty
+        }
+        print("PASS CronJob scope, suspended schedule and inline navigation without a model session")
+    }
+
+    private static func verifyRouteGuidance(_ window: NSWindow, _ workspace: DesktopWorkspace,
+                                            _ connection: DesktopConnection) async throws {
+        let object: [String: Any] = [
+            "metadata": ["name": "public-api", "namespace": "qa", "uid": "ui-gateway", "resourceVersion": "1"],
+            "spec": ["ingressClassName": "nginx", "rules": [
+                ["host": "api.example.org", "http": ["paths": [
+                    ["path": "/v1", "pathType": "Prefix", "backend": ["service": ["name": "api", "port": ["number": 80]]]]
+                ]]]
+            ]]
+        ]
+        guard let row = DesktopResourceRow(kind: .ingresses, object: object),
+              workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace) else {
+            throw DesktopReadError("Missing Ingress inspector fixture")
+        }
+        defer { workspace.dismissFoundResource(); workspace.panes.showingInspector = false }
+        try await wait("TLS suggestion for uncovered host") {
+            observations[.aiPageAction]?.message == studioText("核对 TLS 绑定") &&
+                workspace.pageSuggestion?.item.details == ["api.example.org"]
+        }
+        try checkControls([.aiPageAction], in: window)
+        try captureFixture(window, "ingress-guidance")
+        actions[.aiPageAction]?()
+        try await wait("open TLS settings in the original inspector") {
+            workspace.inspectorTab == .ingressSettings &&
+                observations[.aiPageAction]?.message == studioText("查看路由规则")
+        }
+        actions[.aiPageAction]?()
+        try await wait("return to the same Ingress rules") {
+            workspace.inspectorTab == .overview && workspace.inspectedResource == row.reference
+        }
+        try await waitForStableFrame(.ingressCheck, in: window)
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        try clickButton(.ingressCheck, in: window)
+        func panel() -> NSWindow? {
+            NSApp.windows.first { $0.isVisible && !before.contains(ObjectIdentifier($0)) && $0.frame.width >= 320 }
+        }
+        try await wait("local Ingress route preview") { panel() != nil && observations[.ingressPath] != nil }
+        guard let popover = panel() else { throw DesktopReadError("Missing route preview") }
+        try await waitForStableFrame(.ingressPath, in: popover)
+        try await enter("/v1/orders", in: .ingressPath, sheet: popover)
+        try await wait("Ingress prefix points to api and reports missing explicit TLS") {
+            observations[.ingressCandidate]?.message == "api" &&
+                observations[.ingressTLS]?.message == studioText("此 Host 未显式绑定 TLS")
+        }
+        try await waitForStableFrame(.ingressCandidate, in: popover)
+        try await waitForStableFrame(.ingressTLS, in: popover)
+        try checkControls([.ingressCandidate, .ingressTLS], in: popover)
+        let route = try bounds(of: .ingressCandidate)
+        let tls = try bounds(of: .ingressTLS)
+        try require(tls.minY >= route.maxY && tls.maxY <= popover.frame.height - 35,
+                    "TLS summary overlaps the matched route or the privacy footer.")
+        try captureFixture(popover, "ingress-route-match")
+        try await enter("/v11", in: .ingressPath, sheet: popover)
+        try await wait("Ingress prefix rejects a partial segment") {
+            observations[.ingressPath]?.message == "/v11" && observations[.ingressCandidate] == nil
+        }
+        try clickButton(.ingressCheck, in: window)
+        try await wait("dismiss local Ingress preview") { !popover.isVisible }
+        try require(workspace.aiAssistant.sessions.isEmpty, "TLS navigation created a model session")
+        print("PASS native Ingress route candidate, path segment boundary and local preview dismissal")
+        print("PASS Ingress coverage, TLS settings and return to routes without a model session")
+    }
+
+    private static func verifyPodHistory(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
+        guard let row = workspace.rows.first(where: { $0.name == "api-01" }), let connection = workspace.connection,
+              let scope = DesktopUsageHistory.Scope(row: row, context: connection.context.name, container: "app") else {
+            throw DesktopReadError("Missing application container for history")
+        }
+        let file = model.files.directory.appendingPathComponent("local-history.json")
+        defer {
+            try? FileManager.default.removeItem(at: file)
+            historyFixture = nil
+            workspace.selection = nil
+            workspace.panes.showingInspector = false
+        }
+        let start = Date.now.addingTimeInterval(-21 * 60)
+        let times = (0..<21).map { start.addingTimeInterval(Double($0 * 60)).formatted(.iso8601) }
+        let samples = times.enumerated().map { i, time -> [String: Any] in
+            ["time": time, "cpuMilli": i == 10 ? 180 : (i == 11 ? 140 : 100), "memoryMiB": 128,
+             "latencyMs": 16, "restarts": 0]
+        }
+        let data = try JSONSerialization.data(withJSONObject: [
+            "scope": JSONSerialization.jsonObject(with: JSONEncoder().encode(scope)),
+            "peakStart": times[5], "peakEnd": times[15], "intervalSeconds": 60, "samples": samples
+        ])
+        try data.write(to: file)
+        historyFixture = file
+        workspace.selection = row.id
+        workspace.showResourceInspector()
+        workspace.aiFocus.jump = .init(source: row.reference, section: .resources)
+        try await wait("active container history") { observations[.historyImport]?.message == scope.uid }
+        actions[.historyImport]?()
+        try await wait("history percentile and local context without a send action") {
+            observations[.historyResult]?.message == "140.0" && workspace.pageSuggestion?.item.question == nil &&
+                observations[.aiPageAction]?.message == studioText("查看 Pod 条件")
+        }
+        actions[.historyResult]?()
+        try await wait("preview CPU and memory requests") {
+            observations[.historyCandidate] != nil && actions[.historyP95("cpu")] != nil && actions[.historyP95("memory")] != nil
+        }
+        actions[.historyP95("cpu")]?()
+        actions[.historyP95("memory")]?()
+        try await wait("use observed P95 for candidate input") {
+            observations[.historyP95("cpu")]?.message == "140.0" && observations[.historyP95("memory")]?.message == "128.0"
+        }
+        workspace.aiFocus.jump = .init(source: row.reference, section: .resources)
+        try await waitForStableFrame(.historyCandidate, in: window)
+        try captureFixture(window, "pod-local-history")
+        try require(workspace.aiAssistant.sessions.isEmpty && workspace.dialogs.resourceMutation == nil,
+                    "Local history started a model session or mutation")
+        print("PASS local Pod history import, percentile and request preview without a model session")
+    }
+
+    private static func verifyQuietPage(_ window: NSWindow, _ workspace: DesktopWorkspace) async throws {
+        guard let row = workspace.rows.first(where: { $0.name == "api-01" && DesktopPodState($0) == .ready })
+        else { throw DesktopReadError("C22 needs a healthy Pod") }
+        workspace.hideAssistant()
+        workspace.selection = row.id
+        workspace.showResourceInspector()
+        try await wait("C22 healthy Pod in the inspector") {
+            workspace.inspectedResource == row.reference && workspace.pageSuggestion == nil
+        }
+        try require(!workspace.isAssistantVisible && workspace.aiAssistant.sessions.isEmpty, "C22 unsolicited assistant")
+        // Move the real inspector viewport without changing the user's active section.
+        workspace.aiFocus.jump = .init(source: row.reference, section: .conditions)
+        try await wait("C22 inspector scroll completed") { workspace.aiFocus.jump == nil }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_FOCUS_LOSS"] == "1" {
+            window.orderOut(nil)
+            try await wait("C22 window is no longer key") { !window.isKeyWindow }
+            try await focus(window, before: "C22 return to healthy inspector")
+        }
+        try require(workspace.pageSuggestion == nil && !workspace.isAssistantVisible && workspace.aiAssistant.sessions.isEmpty,
+                    "C22 scrolling or switching windows opened a suggestion or a conversation")
+        workspace.openGlobalAI()
+        try await wait("C22 explicit local assistant") { workspace.isAssistantVisible }
+        try require(workspace.aiAssistant.sessions.isEmpty, "C22 preview created a conversation")
+        workspace.aiFocus.focus(.conditions, in: row.reference)
+        try await wait("C22 explicit section suggestion") {
+            guard let item = workspace.pageSuggestion?.item else { return false }
+            return observations[.aiDismissPageSuggestion]?.message == item.title + " · " + item.message &&
+                actions[.aiDismissPageSuggestion] != nil
+        }
+        try await waitForStableFrame(.aiDismissPageSuggestion, in: window)
+        try clickButton(.aiDismissPageSuggestion, in: window)
+        try await wait("C22 same item dismissed") { workspace.aiFocus.dismissed == workspace.pageSuggestion?.item }
+        let dismissed = workspace.aiFocus.dismissed
+        try await wait("C22 dismissal removes the control") {
+            workspace.visiblePageSuggestion == nil && observations[.aiDismissPageSuggestion] == nil
+        }
+        try require(dismissed != nil && dismissed?.source == row.reference, "C22 wrong dismissal")
+        let lastRead = workspace.updatedAt
+        workspace.refresh()
+        try await wait("C22 refreshed the same healthy Pod") {
+            workspace.updatedAt != lastRead && !workspace.loading && workspace.inspectedResource == row.reference &&
+                workspace.pageSuggestion?.item == dismissed
+        }
+        try require(workspace.visiblePageSuggestion == nil, "C22 refresh resurfaced the same suggestion")
+        workspace.aiFocus.jump = .init(source: row.reference, section: .resources)
+        try await wait("C22 scroll after dismissal") { workspace.aiFocus.jump == nil }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_FOCUS_LOSS"] == "1" {
+            window.orderOut(nil)
+            try await wait("C22 relinquish key window after dismissal") { !window.isKeyWindow }
+            try await focus(window, before: "C22 refocus after dismissal")
+        }
+        try require(workspace.visiblePageSuggestion == nil && workspace.aiFocus.dismissed == dismissed,
+                    "C22 scroll or window focus restored a dismissed suggestion")
+        workspace.aiFocus.focus(.conditions, in: row.reference, expanded: false)
+        try await wait("C22 return to quiet overview") { workspace.pageSuggestion == nil }
+        workspace.hideAssistant()
+        workspace.selection = workspace.rows.first(where: { $0.reference != row.reference })?.id
+        try await wait("C22 navigate away") { workspace.inspectedResource != row.reference }
+        workspace.selection = row.id
+        try await wait("C22 return to healthy overview") {
+            workspace.inspectedResource == row.reference && workspace.pageSuggestion == nil
+        }
+        workspace.openGlobalAI()
+        workspace.aiFocus.focus(.conditions, in: row.reference)
+        try await wait("C22 same evidence after reopening") { workspace.pageSuggestion?.item == dismissed }
+        try await Task.sleep(for: .milliseconds(250))
+        try require(workspace.visiblePageSuggestion == nil && observations[.aiDismissPageSuggestion] == nil,
+                    "C22 same suggestion was shown twice")
+        try require(workspace.aiFocus.dismissed == dismissed && workspace.aiAssistant.sessions.isEmpty,
+                    "C22 repeated the same notification or created a model session")
+        workspace.selection = nil
+        workspace.panes.showingInspector = false
+        print("PASS C22 quiet healthy page, explicit help and stable dismissal without a chat")
+    }
+
+    private static func verifyLogFocus(_ window: NSWindow, _ workspace: DesktopWorkspace,
+                                       target: DesktopResourceReference) async throws {
+        func console(_ view: NSView?) -> NSTextView? {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let scroll = view as? NSScrollView, scroll.identifier?.rawValue == "desktopLogConsole" {
+                return scroll.documentView as? NSTextView
+            }
+            for child in view.subviews { if let text = console(child) { return text } }
+            return nil
+        }
+        guard let other = workspace.rows.first(where: { $0.reference != target && workspace.canDiagnose($0) })
+        else { throw DesktopReadError("C04 needs a second resource") }
+        workspace.selection = other.id
+        try await wait("C04 B inspector and previous log A") {
+            workspace.aiPageTarget == other.reference && console(window.contentView)?.string.isEmpty == false
+        }
+        guard let view = console(window.contentView) else { throw DesktopReadError("C04 missing log console") }
+        let range = (view.string as NSString).rangeOfComposedCharacterSequences(for: NSRange(location: 0, length: 1))
+        window.makeFirstResponder(view)
+        view.setSelectedRange(range)
+        try await wait("C04 selected previous instance, not the visible inspector") {
+            guard let item = workspace.pageSuggestion?.item, case .explain(let log) = item.action else { return false }
+            return item.source == target && log.previous && log.container == "app" && log.selection == range &&
+                item.title.contains(target.name) && item.title.contains(studioText("上次")) &&
+                observations[.aiPageAction]?.message == studioText("解释所选日志")
+        }
+        try require(workspace.inspectedResource == other.reference && workspace.aiPageTarget == target,
+                    "C04 selection changed the inspector")
+        try captureFixture(window, "context-log-selection")
+        let stale = workspace.pageSuggestion
+        workspace.inspectorTab = .events
+        try await wait("C04 the active inspector wins over the visible console") {
+            workspace.aiPageTarget == other.reference && workspace.aiFocus.log == nil
+        }
+        if let stale { workspace.performSuggestion(stale) }
+        try require(workspace.aiAssistant.sessions.isEmpty && view.selectedRange() == range,
+                    "C04 stale log action attached evidence or lost the selection")
+        // Clicking inside an already active console must not require switching tabs.
+        let point = view.convert(NSPoint(x: view.visibleRect.midX, y: view.visibleRect.midY), to: nil)
+        try click(NSPoint(x: point.x, y: window.frame.height - point.y), in: window)
+        try await wait("C04 refocus unchanged console") {
+            workspace.aiPageTarget == target && workspace.inspectedResource == other.reference
+        }
+        print("PASS C04 previous log selection belongs to A, B inspector retains focus after navigation")
+    }
+
+    private static func verifyPageLogAction(_ window: NSWindow, _ workspace: DesktopWorkspace,
+                                            _ model: WorkbenchModel) async throws {
+        let flag = model.files.directory.appendingPathComponent("crash-loop")
+        try Data().write(to: flag)
+        defer {
+            try? FileManager.default.removeItem(at: flag)
+            workspace.selection = nil
+            workspace.panes.showingInspector = false
+            workspace.hideSessions()
+        }
+        workspace.refresh()
+        try await wait("updated Pod list for local guidance") {
+            workspace.rows.contains { $0.name == "api-01" && CrashExit($0) != nil }
+        }
+        guard let row = workspace.rows.first(where: { $0.name == "api-01" }) else {
+            throw DesktopReadError("Missing diagnostic target")
+        }
+        let target = row.reference
+        workspace.selection = row.id
+        workspace.showResourceInspector()
+        try await wait("previous instance suggestion in the inspector") {
+            observations[.aiPageAction]?.message == studioText("查看上次日志") && observations[.crashEntry] != nil
+        }
+        try checkControls([.aiPageAction], in: window)
+        try captureFixture(window, "pod-page-suggestion")
+        actions[.aiPageAction]?()
+        try await wait("the suggested container and instance are active") {
+            workspace.logs.contains { $0.id == workspace.activeLog && $0.target == target && $0.previous && $0.container == "app" &&
+                !$0.output.isEmpty && $0.aiSource.exit == CrashExit(row)?.previous }
+                && observations[.aiPageAction]?.message == studioText("查看当前日志")
+        }
+        try require(workspace.aiAssistant.sessions.isEmpty, "Local log navigation created a model session")
+        try await verifyLogFocus(window, workspace, target: target)
+        if let log = workspace.logs.first(where: { $0.id == workspace.activeLog }) { workspace.closeLog(log) }
+        print("PASS current Pod suggestion opens the matched previous container log without creating a chat")
+    }
+
+    private static func verifyAnswerHandoff(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel,
+                                            row: DesktopResourceRow, api: AIModelConfiguration) async throws {
+        let assistant = workspace.aiAssistant
+        let original = assistant.current
+        guard let other = workspace.rows.first(where: { $0.reference != row.reference && workspace.canDiagnose($0) }),
+              let scope = original.scope else { throw DesktopReadError("C07 needs two Pods") }
+        workspace.selection = row.id
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        assistant.question = "Check the last restart"
+        assistant.send(configuration: .api(api), client: SuggestedCheck(release: gate.stream))
+        try await wait("C07 controlled model request") { assistant.phase == .sending && assistant.turns.isEmpty }
+        workspace.selection = other.id
+        workspace.showResourceInspector()
+        workspace.aiFocus.focus(.conditions, in: other.reference)
+        try await wait("C07 local B suggestion while A is pending") {
+            workspace.pageSuggestion?.item.source == other.reference &&
+                observations[.aiComposerTarget]?.message == row.reference.aiDisplayTarget &&
+                observations[.aiPageHandoff]?.message?.contains(other.reference.aiDisplayTarget) == true
+        }
+        let title = workspace.pageSuggestion?.item.title
+        workspace.toggleAIPin()
+        workspace.toggleAIPin()
+        try require(workspace.currentAIHandoff?.previewsPage == false && assistant.current === original,
+                    "C06 unpin during an active request detached it")
+        gate.continuation.yield(())
+        try await wait("C07 late reply stays in A while B is previewed") {
+            original.turns.count == 1 && original.unread && workspace.currentAIHandoff?.previewsPage == true &&
+                observations[.aiPageHandoff]?.message?.contains(studioText("\(row.name) 有新回复")) == true &&
+                observations[.aiComposerTarget] == nil
+        }
+        try require(assistant.current === original && original.scope?.pod == row.reference && title != nil &&
+                    workspace.pageSuggestion?.item.title == title && workspace.inspectedResource == other.reference,
+                    "C07 late answer changed the page or its evidence")
+        try captureFixture(window, "context-late-reply")
+        print("PASS C07 gated reply retained in A, completion notice and local B suggestion preserved")
+
+        assistant.locked = true
+        actions[.aiPinResource]?()
+        try await wait("C06 pin opens the original conversation") {
+            original.targetPinned && observations[.aiComposerTarget]?.message == row.reference.aiDisplayTarget
+        }
+        actions[.aiPinResource]?()
+        try await wait("C06 unpin follows B without unlocking snapshot") {
+            !original.targetPinned && workspace.currentAIHandoff?.previewsPage == true && observations[.aiComposerTarget] == nil
+        }
+        try require(assistant.locked && workspace.pageSuggestion?.item.source == other.reference, "C06 lock and pin conflated")
+        assistant.locked = false
+        actions[.aiPinResource]?()
+        assistant.question = "Keep my draft"
+        try await wait("C06 draft pinned") { original.targetPinned && observations[.aiPinResource]?.message == "on" }
+        actions[.aiPinResource]?()
+        try await wait("C06 draft survives unpin") {
+            !original.targetPinned && observations[.aiComposerTarget]?.message == row.reference.aiDisplayTarget
+        }
+        try require(!assistant.question.isEmpty && workspace.currentAIHandoff?.previewsPage == false,
+                    "C06 draft was detached")
+        assistant.question = ""
+        print("PASS C06 unpin follows while idle, retains drafts and leaves snapshot locking independent")
+
+        var fillers = [AIConversationSession]()
+        for _ in assistant.sessions.count..<8 {
+            try require(assistant.create(.chat(.general, connection: scope.connection, namespace: scope.workspaceNamespace)),
+                        "C08 could not prepare session capacity")
+            fillers.append(assistant.current)
+        }
+        assistant.select(original)
+        let ids = Set(assistant.sessions.map(\.id))
+        let attempts = original.timeline.attempts.count
+        let flag = model.files.directory.appendingPathComponent("context-browsing")
+        try Data().write(to: flag)
+        defer {
+            try? FileManager.default.removeItem(at: flag)
+            workspace.refresh()
+        }
+        workspace.refresh()
+        try await wait("C08 ten distinct fixture Pods") {
+            workspace.rows.filter { $0.name.hasPrefix("browse-") }.count == 10
+        }
+        let candidates = workspace.rows.filter { $0.name.hasPrefix("browse-") && workspace.canDiagnose($0) }
+        try require(Set(candidates.map(\.reference)).count == 10, "C08 needs ten distinct destinations")
+        for target in candidates {
+            workspace.selection = target.id
+            try await wait("C08 local preview at capacity") {
+                workspace.currentAIHandoff?.previewsPage == true &&
+                    observations[.aiSwitchSelected]?.message == target.name
+            }
+            try require(Set(assistant.sessions.map(\.id)) == ids && assistant.failedTarget == nil &&
+                        original.timeline.attempts.count == attempts && assistant.current === original && original.turns.count == 1,
+                        "C08 navigation created work or replaced history")
+        }
+        for item in fillers { assistant.deleteSession(item) }
+        workspace.selection = row.id
+        workspace.panes.showingInspector = false
+        try await wait("C08 original answer restored") {
+            workspace.currentAIHandoff == nil && observations[.aiNextStep] != nil && assistant.turns.count == 1
+        }
+        print("PASS C08 ten local previews at eight-session capacity, no new sessions or requests, history restored")
+    }
+
     private static func verifyAILayout(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
         try verifyLogSelectionMenu()
         try await prepareConnection(workspace: workspace, model: model)
@@ -2052,6 +2592,28 @@ enum DesktopGUIRegression {
         window.setFrame(NSRect(x: 0, y: 0, width: 1440, height: 760), display: true)
         try verifyResourceSidebar(workspace, model)
         try await verifyToolbar(window, workspace, model)
+        workspace.search = "unmatched-page-suggestion-fixture"
+        workspace.openGlobalAI()
+        try await wait("local filter suggestion") { observations[.aiPageAction]?.message == studioText("清除筛选") }
+        try require(workspace.aiAssistant.sessions.isEmpty, "Local page preview created an AI session")
+        try captureFixture(window, "page-suggestion")
+        actions[.aiPageAction]?()
+        try await wait("return to visible Pods without creating a chat") {
+            workspace.search.isEmpty && !workspace.visibleRows.isEmpty && workspace.aiAssistant.sessions.isEmpty
+        }
+        print("PASS local page suggestion and filter action without a new chat")
+        try await verifyRouteGuidance(window, workspace, connection)
+        try await verifyScheduleGuidance(window, workspace, connection)
+        try await verifyQuotaGuidance(window, workspace)
+        try await verifyPodHistory(window, workspace, model)
+        try await verifyQuietPage(window, workspace)
+        try await verifyPageLogAction(window, workspace, model)
+        if pageGuidanceOnly { return }
+        workspace.refresh()
+        try await wait("restore layout fixture") {
+            workspace.rows.contains { $0.name == "api-01" && CrashExit($0) == nil }
+        }
+        workspace.hideAssistant()
         workspace.diagnose(row, in: connection)
         let assistant = workspace.aiAssistant
         try await wait("layout sidebar") {
@@ -2086,9 +2648,7 @@ enum DesktopGUIRegression {
         assistant.current.unread = false
         try await wait("idle AI toolbar icon") { !icon.isHidden && count.isHidden && !progress.isDisplayedWhenStopped }
         print("PASS centered AI activity and upper-right unread count")
-        assistant.question = "Check the last restart"
-        assistant.send(configuration: .api(api), client: SuggestedCheck())
-        try await wait("layout answer") { observations[.aiNextStep] != nil && assistant.turns.count == 1 }
+        try await verifyAnswerHandoff(window, workspace, model, row: row, api: api)
         let draft = String(repeating: "Inspect the previous restart and verify the container limit. ", count: 5)
         assistant.question = draft
         workspace.panes.preferredAssistantWidth = 420
@@ -2113,17 +2673,87 @@ enum DesktopGUIRegression {
         guard let other = workspace.rows.first(where: { $0.reference != row.reference && workspace.canDiagnose($0) }) else {
             throw DesktopReadError("Missing second Pod for resource handoff")
         }
+        actions[.aiPinResource]?()
+        try await wait("pin the current diagnostic target") { observations[.aiPinResource]?.message == "on" }
+        let countBeforeBrowsing = assistant.sessions.count
         workspace.selection = other.id
         try await wait("different selected resource") { observations[.aiSwitchSelected]?.message == other.name }
         try require(assistant.current === original && original.question == draft, "Selection silently changed diagnosis")
+        try require(original.targetPinned && assistant.sessions.count == countBeforeBrowsing, "Browsing changed pinned chat")
+        try await wait("C05 visible sending target separate from page") {
+            observations[.aiComposerTarget]?.message == row.reference.aiDisplayTarget &&
+                observations[.aiPageHandoff]?.message?.contains(other.reference.aiDisplayTarget) == true
+        }
+        let sameName = model.files.directory.appendingPathComponent("context-same-name")
+        try Data().write(to: sameName)
+        defer { try? FileManager.default.removeItem(at: sameName) }
+        for kind in [DesktopResourceKind.services, .configmaps, .secrets] {
+            guard let local = DesktopResourceRow(kind: kind, object: [
+                "metadata": ["name": row.name, "namespace": row.namespace, "uid": "same-name-\(kind.rawValue)"]
+            ]), workspace.inspectFoundResource(local, in: connection, workspaceNamespace: workspace.namespace)
+            else { throw DesktopReadError("C05 same-name fixture unavailable for \(kind)") }
+            let destination = kind == .services ? local.reference : nil
+            try await wait("C05 same-name \(kind) handoff") {
+                workspace.currentAIHandoff?.viewed == local.reference && workspace.currentAIHandoff?.destination == destination &&
+                    observations[.aiPageHandoff]?.message?.contains(local.reference.aiDisplayTarget) == true &&
+                    observations[.aiComposerTarget]?.message == row.reference.aiDisplayTarget &&
+                    observations[.aiSwitchSelected]?.message == destination?.name
+            }
+            try require(assistant.current === original && assistant.question == draft && assistant.sessions.count == countBeforeBrowsing &&
+                        original.timeline.attempts.count == 1, "C05 browsing \(kind) affected the Pod draft or sent a request")
+            if kind == .secrets {
+                try await wait("C05 Secret inspector read key names") {
+                    ((try? auditCount("context-secret-keys", in: model.files.directory)) ?? 0) > 0
+                }
+                try await waitForStableFrame(.aiComposerTarget, in: window)
+                try captureFixture(window, "context-local-only")
+            }
+        }
+        let valueReads = try auditCount("context-secret-value", in: model.files.directory)
+        try require(valueReads == 0, "C05 Secret preview attempted to read a value")
+        workspace.dismissFoundResource()
+        workspace.panes.showingInspector = false
+        try await wait("C05 back to B with A's untouched draft") {
+            observations[.aiSwitchSelected]?.message == other.name && assistant.question == draft
+        }
+        try await waitForStableFrame(.aiSend, in: window)
+        try clickButton(.aiSend, in: window)
+        try await wait("C05 material gate or review") { original.taskPlan != nil || original.approval != nil }
+        if original.taskPlan != nil { assistant.useExistingMaterials() }
+        try await wait("C05 approval for original draft") {
+            original.approval != nil &&
+                observations[.aiPageHandoff]?.message?.contains(studioText("等待确认发送")) == true
+        }
+        workspace.toggleAIPin()
+        try require(!original.targetPinned && original.approval != nil && workspace.currentAIHandoff?.previewsPage == false,
+                    "C06 unpin bypassed approval or detached the pending question")
+        workspace.toggleAIPin()
+        let expectedPod = assistant.strictPrivacy ? "[RESOURCE]" : row.name
+        let encoded = String(decoding: try JSONEncoder().encode(original.approval?.input), as: UTF8.self)
+        try require(!encoded.contains("fixture-key") && !encoded.contains("local-only") && !encoded.contains("same-name-"),
+                    "C05 request contains local configuration material")
+        try require(original.scope?.pod == row.reference && original.approval?.input.question == draft.trimmed &&
+                    original.approval?.input.pod == expectedPod && original.approval?.input.resourceKind == "Pod" &&
+                    original.approval?.plan.related.isEmpty == true && original.timeline.attempts.count == 1 &&
+                    workspace.inspectedResource == other.reference, "C05 wrong question, mixed evidence or unsolicited send")
+        assistant.cancelApproval()
+        try await wait("C05 cancel returns the draft") { assistant.question == draft && !assistant.current.hasTask }
+        try await waitForStableFrame(.aiComposerTarget, in: window)
         try captureFixture(window, "resource-handoff")
         actions[.aiSwitchSelected]?()
         try await wait("switch resource without sending") { assistant.scope?.pod == other.reference && assistant.phase == .idle }
         try require(assistant.turns.isEmpty && assistant.timeline.attempts.isEmpty, "Resource switch sent a model request")
+        assistant.question = "Independent B draft"
         workspace.selection = row.id
         try await wait("previous Pod available") { observations[.aiSwitchSelected]?.message == row.name }
         actions[.aiSwitchSelected]?()
         try await wait("return with draft") { assistant.current === original && assistant.question == draft }
+        try await wait("return with pinned target") { observations[.aiPinResource]?.message == "on" }
+        actions[.aiPinResource]?()
+        try await wait("follow page again") { !assistant.current.targetPinned }
+        try require(assistant.sessions.contains { $0.scope?.pod == other.reference && $0.question == "Independent B draft" },
+                    "C05 the second draft was merged or lost")
+        print("PASS C05 review stays scoped to A and both drafts survive the round trip")
         print("PASS explicit resource handoff and return with draft, answer and scope intact")
         func command(_ command: DesktopWorkspace.AssistantKey.Command) throws {
             let input = DesktopWorkspace.AssistantKey(command)
@@ -2136,6 +2766,12 @@ enum DesktopGUIRegression {
             assistant.page == .evidence && observations[.aiReturnToChat] != nil &&
             (observations[.aiPreview]?.frame.height ?? 0) >= 26
         }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_AI_FOCUS_LOSS"] == "1" {
+            NSApp.hide(nil)
+            try await wait("test app relinquishes focus") { NSApp.isHidden && !NSApp.isActive && !window.isKeyWindow }
+        }
+        try await focus(window, before: "full request preview")
+        try await waitForStableFrame(.aiPreview, in: window)
         try checkControls([.aiReturnToChat, .aiPreview], in: window)
         try captureFixture(window, "evidence-sidebar")
         let attemptsBeforePreview = assistant.timeline.attempts.count
@@ -2205,6 +2841,7 @@ enum DesktopGUIRegression {
             try captureFixture(window, "refreshed-snapshot")
             // Exercise the production button and the inline review in the smallest console.
             assistant.question = "Why did this Pod restart?"
+            try await focus(window, before: "material access after snapshot expiry")
             try await waitForStableFrame(.aiSend, in: window)
             try clickButton(.aiSend, in: window)
             try await wait("material access before optional event read") {
@@ -2398,6 +3035,191 @@ enum DesktopGUIRegression {
         try await wait("690-point window") { window.frame.size == frame.size && workspace.panes.compactResourceLayout }
     }
 
+    private static func creationEditor(_ view: NSView?) -> NSTextView? {
+        guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+        if let text = view as? NSTextView, !text.isFieldEditor && text.isEditable { return text }
+        for child in view.subviews {
+            if let found = creationEditor(child) { return found }
+        }
+        return nil
+    }
+
+    private static func verifyResourceCreation(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        func key(_ code: UInt16, _ text: String, _ flags: NSEvent.ModifierFlags, in target: NSWindow) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
+                characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code) else {
+                throw DesktopReadError("Cannot construct creation shortcut")
+            }
+            NSApp.sendEvent(event)
+        }
+        observations[.creationSubmit] = nil
+        try require(workspace.canPresentResourceCreation, "Expected writable fixture")
+        try key(45, "N", [.command, .shift], in: window)
+        try await wait("resource creation shortcut") { window.attachedSheet?.isKeyWindow == true }
+        guard let sheet = window.attachedSheet, let request = workspace.dialogs.resourceCreation else {
+            throw DesktopReadError("Missing creation request")
+        }
+        try await wait("editable manifest") { creationEditor(sheet.contentView) != nil }
+        guard let view = creationEditor(sheet.contentView), sheet.makeFirstResponder(view) else { throw DesktopReadError("No creation editor") }
+        let manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ui-probe}\ndata: {probe: ok}"
+        view.insertText(manifest, replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await wait("protected creation draft") { workspace.dialogs.editorSession.protects(request.id) }
+        let initial = try auditCount("manifest-write", in: model.files.directory)
+        try key(36, "\r", .command, in: sheet)
+        try await wait("preview without submission") { observations[.creationSubmit]?.message == "ready" }
+        try checkControls([.creationSubmit], in: sheet)
+        try captureFixture(sheet, "creation-preview")
+        try key(36, "\r", .command, in: sheet)
+        try await Task.sleep(for: .milliseconds(180))
+        try require(try auditCount("manifest-write", in: model.files.directory) == initial &&
+                    auditCount("manifest-dry-run", in: model.files.directory) == 1, "Command-Return must only preview once")
+        try key(53, "\u{1b}", [], in: sheet)
+        try await wait("return to creation draft") { creationEditor(sheet.contentView)?.string == manifest }
+        try key(53, "\u{1b}", [], in: sheet)
+        try await wait("confirm discarding creation draft") { sheet.attachedSheet != nil }
+        if let alert = sheet.attachedSheet { try key(53, "\u{1b}", [], in: alert) }
+        try await wait("draft preserved after cancelling discard") {
+            sheet.attachedSheet == nil && creationEditor(sheet.contentView)?.string == manifest
+        }
+        guard let batchEditor = creationEditor(sheet.contentView), sheet.makeFirstResponder(batchEditor) else {
+            throw DesktopReadError("Creation editor did not return")
+        }
+        try await verifyBatch(window: window, sheet: sheet, workspace: workspace, model: model,
+                              batchEditor: batchEditor, initial: initial, locate: false)
+        print("PASS native creation shortcut, draft protection, preview-only Command-Return, Escape and discard confirmation")
+        workspace.presentResourceCreation(.template(.deployments))
+        try await wait("template editor") { window.attachedSheet?.isKeyWindow == true && observations[.templateName] != nil }
+        guard let form = window.attachedSheet else { throw DesktopReadError("Missing template sheet") }
+        func choose(_ element: Element) async throws {
+            try await waitForStableFrame(element, in: form)
+            try clickButton(element, in: form)
+        }
+        try await choose(.templateName)
+        try await wait("template field editor") { (form.firstResponder as? NSTextView)?.isFieldEditor == true }
+        guard let name = form.firstResponder as? NSTextView else { throw DesktopReadError("No template name field") }
+        name.insertText("created-from-form", replacementRange: NSRange(location: 0, length: name.string.utf16.count))
+        try await wait("updated form field") { observations[.templateGenerate]?.message == "created-from-form" }
+        try await choose(.templateGenerate)
+        try await wait("editable template") { creationEditor(form.contentView)?.string.contains("created-from-form") == true }
+        let original = creationEditor(form.contentView)?.string
+        observations[.templateGenerate] = nil
+        try await choose(.templateReturn)
+        try await wait("retained form field") { observations[.templateGenerate]?.message == "created-from-form" }
+        try await choose(.templateGenerate)
+        try await wait("unchanged YAML") { creationEditor(form.contentView)?.string == original }
+        guard let manual = creationEditor(form.contentView) else { throw DesktopReadError("Missing generated YAML") }
+        manual.insertText("\ncustomField: keep-me\n", replacementRange: NSRange(location: manual.string.utf16.count, length: 0))
+        try await wait("manual changes block lossy conversion") { observations[.templateReturn]?.message == "manual" }
+        try await choose(.templateReturn)
+        try await Task.sleep(for: .milliseconds(180))
+        try require(creationEditor(form.contentView)?.string.contains("keep-me") == true, "Manual YAML edit lost during conversion")
+        workspace.dialogs.resourceCreation = nil
+        try await wait("template dismissal") { window.attachedSheet == nil && !workspace.dialogs.editorSession.hasDraft }
+        print("PASS Deployment form and YAML round trip, manual field preservation")
+    }
+
+    private static func verifyBatch(window: NSWindow, sheet: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel,
+                                    batchEditor: NSTextView, initial: Int, locate: Bool) async throws {
+        let batch = (1...5).map { "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: ui-batch-\($0)}" }
+            .joined(separator: "\n---\n")
+        var refreshes = 0
+        let changes = workspace.maintenance.workloadChanged.sink { _ in refreshes += 1 }
+        defer { changes.cancel() }
+        observations[.creationSubmit] = nil
+        batchEditor.insertText(batch, replacementRange: NSRange(location: 0, length: batchEditor.string.utf16.count))
+        func press(_ element: Element) async throws {
+            try await waitForStableFrame(element, in: sheet)
+            try clickButton(element, in: sheet)
+        }
+        func selectPassingItems() async throws {
+            try await wait("block submission with a rejected document") { observations[.creationSubmit]?.message == "blocked" }
+            try await press(.creationPartial)
+            try await wait("explicit partial approval") { observations[.creationSubmit]?.message == "ready" }
+        }
+        try await press(.creationPreview)
+        try await selectPassingItems()
+        try require(try auditCount("manifest-write", in: model.files.directory) == initial, "Batch preview wrote live data")
+        try await press(.creationSubmit)
+        try await wait("one refresh and individual results") { refreshes == 1 && observations[.creationRetry] != nil }
+        let outcomes = workspace.maintenance.records.prefix(5).map(\.outcome)
+        try require(outcomes == [.failed, .skipped, .failed, .succeeded, .succeeded],
+                    "Expected two successful writes followed by conflict, stop and rejected item")
+        observations[.creationSubmit] = nil
+        try await press(.creationRetry)
+        try await selectPassingItems()
+        try await press(.creationSubmit)
+        try await wait("retry third item") { (try? auditCount("manifest-write", resource: "ui-batch-3", in: model.files.directory)) == 2 }
+        try await press(.creationStop)
+        try await wait("stop after in-flight write") { refreshes == 2 }
+        for index in 1...2 {
+            try require(try auditCount("manifest-write", resource: "ui-batch-\(index)", in: model.files.directory) == 1,
+                        "Retry repeated successful writes")
+        }
+        try require(try auditCount("manifest-write", resource: "ui-batch-4", in: model.files.directory) == 0,
+                    "Stop failed to prevent a queued write")
+        try require(workspace.maintenance.records.prefix(3).map(\.outcome) == [.failed, .skipped, .succeeded],
+                    "An in-flight write should finish verification after stop")
+        print("PASS native five-item batch, explicit partial approval, stop, per-item results, retry and one refresh per batch")
+        if locate {
+            try await press(.creationLocate)
+            try await wait("locate verified batch result") { workspace.selectedRow?.reference.uid == "desktop-ui-batch-3" }
+            print("PASS locate a verified batch result by UID")
+        } else {
+            workspace.dialogs.resourceCreation = nil
+        }
+        try await wait("close creation fixture") { window.attachedSheet == nil && !workspace.dialogs.editorSession.hasDraft }
+    }
+
+    private static func verifyCreationProtection(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        guard let connection = workspace.connection else { throw DesktopReadError("No fixture connection") }
+        workspace.presentResourceCreation(.blank)
+        try await wait("new batch editor") { creationEditor(window.attachedSheet?.contentView) != nil }
+        guard let sheet = window.attachedSheet, let view = creationEditor(sheet.contentView), sheet.makeFirstResponder(view) else {
+            throw DesktopReadError("No batch editor")
+        }
+        try await verifyBatch(window: window, sheet: sheet, workspace: workspace, model: model,
+                              batchEditor: view, initial: 0, locate: true)
+        workspace.dialogs.resourceCreation = .init(connection: connection, generation: workspace.connectionGeneration,
+            namespace: workspace.namespace, configured: workspace.configuredNamespaces, accessIdentity: workspace.inventoryAccess.identity,
+            source: .duplicate(.init(kind: .secrets, name: "sample", namespace: "qa", uid: "sample-secret")))
+        try await wait("copy requires explicit Secret consent") { observations[.secretConsent]?.message == "protected" }
+        guard let consent = window.attachedSheet else { throw DesktopReadError("Missing Secret consent") }
+        try require(creationEditor(consent.contentView) == nil, "Secret leaked to an editor")
+        workspace.dialogs.resourceCreation = nil
+        try await wait("dismiss Secret consent") { window.attachedSheet == nil }
+        workspace.setKind(.namespaces)
+        try await wait("namespace deletion fixture") { workspace.hasVisibleInventory && workspace.rows.contains { $0.name == "qa" } }
+        guard let row = workspace.rows.first(where: { $0.name == "qa" }) else { throw DesktopReadError("Missing namespace") }
+        workspace.presentResourceMutation(.delete, for: row)
+        try await wait("namespace confirmation field") { observations[.riskName]?.message == "qa" }
+        guard let deletion = window.attachedSheet else { throw DesktopReadError("Missing namespace deletion review") }
+        try await enter("other", in: .riskName, sheet: deletion)
+        try require(observations[.namespaceApproval]?.message == "blocked", "Wrong namespace enabled deletion")
+        try await enter("qa", in: .riskName, sheet: deletion)
+        try await wait("correct namespace approval") { observations[.namespaceApproval]?.message == "ready" }
+        workspace.dialogs.resourceMutation = nil
+        try await wait("dismiss namespace confirmation") { window.attachedSheet == nil }
+        print("PASS protected Secret duplication and exact namespace deletion confirmation")
+        var policy = model.operationPolicy(for: connection)
+        policy.confirmDeletion = true
+        try require(model.saveContextSettings(displayName: nil, readOnly: nil, operationPolicy: policy,
+                                              for: model.contextScope(for: connection.context)), "Enable protected deletion")
+        guard let menuScope = model.kubernetesLookupScope else { throw DesktopReadError("Missing configuration scope") }
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 610),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        let menu = KubernetesConfigurationEditor(model: model, resource: .init(kind: .configMap, name: "menu-probe"),
+                                                  scope: menuScope, operation: .delete, back: {}, onCompleted: {})
+        panel.contentView = NSHostingView(rootView: menu)
+        panel.makeKeyAndOrderFront(nil)
+        defer { panel.orderOut(nil) }
+        try await wait("menu configuration protection") { observations[.riskName]?.message == "menu-probe" }
+        try require(observations[.menuApproval]?.message == "blocked", "Menu deletion must require the resource name")
+        try await enter("menu-probe", in: .riskName, sheet: panel)
+        try await wait("menu approval") { observations[.menuApproval]?.message == "ready" }
+        print("PASS menu configuration deletion uses the context confirmation policy")
+    }
+
     private static func verifyKeyboard(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
         guard let controller = window.windowController as? DesktopWindowController, let context = model.activeContext else {
             throw DesktopReadError("Missing window or keyboard fixture")
@@ -2464,6 +3286,19 @@ enum DesktopGUIRegression {
         observations[.compactBack] = nil
         observations[.finderDuplicates] = nil
         try await wait("filter focus before Finder") { workspace.resourceSearchActive && window.firstResponder is NSTextView }
+        if ProcessInfo.processInfo.environment["LEODECK_TEST_FINDER_ONLY"] == "1" {
+            // Time just the synchronous event and overlay installation, before the focus polling interval.
+            let start = ContinuousClock.now
+            try key(40, "k", .command)
+            let elapsed = start.duration(to: .now)
+            try require(workspace.resourceFinder != nil, "Command-K did not install the Finder overlay")
+            print("Finder Command-K event to overlay installation: \(elapsed)")
+            try await wait("default Finder focus") { !workspace.resourceSearchActive && window.firstResponder is NSTextView }
+            try key(53, "\u{1b}")
+            try await wait("return from default Finder") {
+                workspace.resourceFinder == nil && workspace.resourceSearchActive && window.firstResponder is NSTextView
+            }
+        }
         let shortcut = try keyEvent(40, "k", .control)
         let previousShortcut = model.desktopSearchShortcut
         guard let binding = DesktopSearchShortcut.Key(event: shortcut), model.setDesktopSearchShortcut(.key(binding)) else {
@@ -2491,8 +3326,12 @@ enum DesktopGUIRegression {
         try await openFinder()
         guard let editor = window.firstResponder as? NSTextView else { throw DesktopReadError("No Finder field editor") }
         editor.insertText("api-02", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await wait("identical Pod names across verified namespaces") {
-            observations[.finderDuplicates]?.message == "2"
+        do {
+            try await wait("identical Pod names across verified namespaces") {
+                observations[.finderDuplicates]?.message == "2"
+            }
+        } catch {
+            throw DesktopReadError("Finder duplicate search timed out. " + (observations[.finderState]?.message ?? "No Finder state"))
         }
         try key(36, "\r")
         try await wait("confirmation for duplicate names") {
@@ -2636,6 +3475,7 @@ enum DesktopGUIRegression {
                 workspace.sessionTab == .logs && workspace.panes.sessionsVisible
         }
         func pressShortcut(_ id: String) async throws {
+            if !window.isKeyWindow { try await focus(window, before: "group log shortcut " + id) }
             let selection = workspace.selection
             let existing = workspace.logs.contains { $0.target.uid == id }
             let count = workspace.logs.count + (existing ? 0 : 1)
@@ -2645,24 +3485,28 @@ enum DesktopGUIRegression {
                 defer { previous = current }
                 return current != nil && current == previous && window.isKeyWindow
             }
-            guard let bounds = previous, let content = window.contentView,
-                  let marker = DesktopGroupLogTarget.marker(in: content, at: NSPoint(x: bounds.midX, y: bounds.midY)),
-                  marker.target?.owner.uid == id
+            guard let bounds = previous, let content = window.contentView
             else { throw DesktopReadError("No shortcut marker for " + id) }
-            // Post native window events without moving the user's pointer.
-            func hover(_ entering: Bool) async throws {
+            // Dispatch each move before AppKit can coalesce it with the next one.
+            // Resolve the live row each time since SwiftUI can replace its marker.
+            @discardableResult
+            func hover(_ entering: Bool) throws -> DesktopGroupLogTarget.Marker {
+                let center = NSPoint(x: bounds.midX, y: bounds.midY)
+                guard let marker = DesktopGroupLogTarget.marker(in: content, at: center),
+                      marker.target?.owner.uid == id else { throw DesktopReadError("Missing live marker for " + id) }
                 guard let event = NSEvent.mouseEvent(with: .mouseMoved,
                     location: NSPoint(x: entering ? bounds.midX : bounds.minX - 4, y: bounds.midY), modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                     context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
                 else { throw DesktopReadError("No hover event") }
-                NSApp.postEvent(event, atStart: false)
-                try await wait("native mouse hover \(entering) on " + id) { marker.shortcut.isHidden != entering }
+                NSApp.sendEvent(event)
+                try require(marker.shortcut.isHidden != entering, "Unexpected native mouse hover \(entering) on " + id)
+                return marker
             }
-            try await hover(false)
-            try await hover(true)
-            try await hover(false)
-            try await hover(true)
+            try hover(false)
+            try hover(true)
+            try hover(false)
+            let marker = try hover(true)
             let icon = marker.shortcut.convert(marker.shortcut.bounds, to: nil)
             try require(!marker.shortcut.isHidden && marker.shortcut.image != nil && !icon.isEmpty &&
                         bounds.contains(icon) && cell(id, in: content) == bounds,
@@ -2681,6 +3525,14 @@ enum DesktopGUIRegression {
         try await press(deployment, double: true)
         try await wait("collapsed group logs") {
             active(deployment) && workspace.logs.first?.output.contains("desktop fixture ready") == true
+        }
+        if workspace.shows(.aiAssistant) {
+            try await wait("group log summary follows the active buffer") {
+                guard let group = workspace.focusedGroup, group.visible > 0 else { return false }
+                return group.id == workspace.activeLog && group.errors.isEmpty &&
+                    workspace.pageSuggestion?.item == workspace.groupSuggestion(group) && workspace.aiPageTarget == nil
+            }
+            print("PASS group guidance follows the visible buffer without targeting the background inspector")
         }
         try require(workspace.logs.count == 1 && !visible(revision) && workspace.selection == nil,
                     "Opening the collapsed group changed the disclosure or selection.")
@@ -2825,6 +3677,12 @@ enum DesktopGUIRegression {
         }
         guard let panel = popover() else { throw DesktopReadError("Missing live usage popover.") }
         let timer = Element.groupElapsed(remote.id)
+        // The first tick can arrive during the popover's opening animation.
+        // Measure a full tick with both controls in their final positions.
+        let openingTime = observations[timer]?.message
+        try await wait("live usage popover settles") {
+            panel.isVisible && panel.alphaValue == 1 && observations[timer]?.message != openingTime
+        }
         try checkControls([stop, .stopGroupUsage(local.id), timer, .groupElapsed(local.id)], in: panel)
         guard let firstTime = observations[timer]?.message, firstTime.range(of: #"^\d{2,}:\d{2}:\d{2}$"#,
                                                                          options: .regularExpression) != nil else {
@@ -3026,6 +3884,7 @@ enum DesktopGUIRegression {
     private static func verify(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
         try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
         let frame = window.frame
+        try await verifyResourceCreation(window: window, workspace: workspace, model: model)
         workspace.setKind(.daemonsets)
         let expandedEmpty = try await verifyInlineGuide(.empty, in: window)
         try require(expandedEmpty.maxY < 385, "The empty guide covers the list area.")

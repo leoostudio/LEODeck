@@ -252,15 +252,43 @@ enum CommandHistory {
         }
     }
 
+    enum Tool: CaseIterable, Identifiable, Sendable {
+        case kubectl, helm, aws, docker, lsof, other
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .kubectl: "kubectl"
+            case .helm: "Helm"
+            case .aws: "AWS CLI"
+            case .docker: "Docker"
+            case .lsof: "lsof"
+            case .other: studioText("其他工具")
+            }
+        }
+        init(_ entry: Entry) {
+            switch entry.metadata.summary.split(separator: " ", maxSplits: 1).first {
+            case "kubectl": self = .kubectl
+            case "helm": self = .helm
+            case "aws": self = .aws
+            case "docker": self = .docker
+            case "lsof": self = .lsof
+            default: self = .other
+            }
+        }
+    }
+
     struct Filter: Equatable, Sendable {
         var range = Range.day
         var context: String?
         var includeBackground = true
+        var tool: Tool?
+        var status: Status?
 
         func contains(_ entry: Entry, ending now: Date) -> Bool {
             entry.startedAt >= now.addingTimeInterval(-range.seconds) && entry.startedAt <= now &&
                 (context == nil || context == (entry.metadata.context ?? "")) &&
-                (includeBackground || entry.source != .backgroundRefresh)
+                (includeBackground || entry.source != .backgroundRefresh) &&
+                (tool == nil || tool == Tool(entry)) && (status == nil || status == entry.status)
         }
     }
 

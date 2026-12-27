@@ -199,6 +199,7 @@ struct StudioEnvironmentSettings: View {
 }
 
 private struct StudioEnvironmentDetail: View {
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     private enum Pane: String, CaseIterable {
         case identity, namespaces
 
@@ -208,6 +209,7 @@ private struct StudioEnvironmentDetail: View {
     private struct ContextDraft: Equatable {
         var alias: String
         var readOnly: Bool
+        var operationPolicy: ResourceOperationPolicy
         var appearance: DesktopScopeAppearance
     }
 
@@ -254,12 +256,14 @@ private struct StudioEnvironmentDetail: View {
         self.scope = scope
         _draft = State(initialValue: ContextDraft(alias: model.preferences.contextAlias(for: scope) ?? "",
                                                   readOnly: model.isReadOnly(scope),
+                                                  operationPolicy: model.preferences.contextSettings?[scope]?.operationPolicy ?? .init(),
                                                   appearance: model.preferences.contextAppearance(in: scope)))
         _defaultNamespaceDraft = State(initialValue: model.preferences.contextSettings?[scope]?.defaultNamespace)
     }
 
     private var saved: ContextDraft {
         ContextDraft(alias: model.preferences.contextAlias(for: scope) ?? "", readOnly: model.isReadOnly(scope),
+                     operationPolicy: model.preferences.contextSettings?[scope]?.operationPolicy ?? .init(),
                      appearance: model.preferences.contextAppearance(in: scope))
     }
     private var connection: KubernetesConnection? { model.connection(for: context) }
@@ -267,7 +271,8 @@ private struct StudioEnvironmentDetail: View {
     private var proposedDefaultNamespace: String? { defaultNamespaceDraft?.trimmed }
     private var validDefaultNamespace: Bool { proposedDefaultNamespace.map(KubernetesResourceKind.validNamespace) ?? true }
     private var hasChanges: Bool {
-        draft.alias.trimmed != saved.alias || draft.readOnly != saved.readOnly || draft.appearance != saved.appearance
+        draft.alias.trimmed != saved.alias || draft.readOnly != saved.readOnly
+            || draft.operationPolicy != saved.operationPolicy || draft.appearance != saved.appearance
             || proposedDefaultNamespace != savedDefaultNamespace || !namespaceChanges.isEmpty
     }
     private var namespaceDefault: NamespaceDefault {
@@ -333,6 +338,7 @@ private struct StudioEnvironmentDetail: View {
         .onDisappear { navigation.updateDraftStatus(false, in: .environment) }
         .onChange(of: saved) { old, new in
             if draft.alias == old.alias { draft.alias = new.alias }
+            if draft.operationPolicy == old.operationPolicy { draft.operationPolicy = new.operationPolicy }
             if draft.readOnly == old.readOnly { draft.readOnly = new.readOnly }
             if draft.appearance.color == old.appearance.color { draft.appearance.color = new.appearance.color }
             if draft.appearance.icon == old.appearance.icon { draft.appearance.icon = new.appearance.icon }
@@ -429,11 +435,31 @@ private struct StudioEnvironmentDetail: View {
                         .accessibilityIdentifier("settingsEnvironmentContextName")
                 }
             }
+            if guidance {
+                DesktopLocalGuide(label: studioText("查看操作保护"), lines: [
+                    draft.readOnly ? studioText("此环境仅允许读取。请核对目标环境与操作权限。")
+                        : studioText("操作仍需通过集群权限、名称确认和风险保护。"),
+                    context.name + " / " + namespaceDefault.name,
+                    namespaceCheck
+                ])
+            }
             if draft.readOnly {
                 Label(studioText("只读模式"), systemImage: "lock").font(.caption).foregroundStyle(palette.warning)
                     .fixedSize()
             }
         }
+    }
+
+    private var namespaceCheck: String {
+        if !validDefaultNamespace { return studioText("请输入有效的 Namespace。") }
+        if loadingNamespaces { return studioText("正在读取 Namespace") }
+        if namespaceIssue != nil { return studioText("读取失败，无法判断默认命名空间是否存在。") }
+        guard connection != nil, refreshRequest != nil else {
+            return studioText("默认范围尚未验证。可在 Namespace 页主动读取清单。")
+        }
+        return loadedNamespaces.contains(namespaceDefault.name)
+            ? studioText("上次清单包含默认命名空间，仍需单独核对资源权限。")
+            : studioText("上次清单未列出默认命名空间，请确认名称和可见范围。")
     }
 
     private var previewLabel: some View {
@@ -487,6 +513,26 @@ private struct StudioEnvironmentDetail: View {
                 }
                 .toggleStyle(.switch).controlSize(.small).padding(10)
                 .accessibilityIdentifier("settingsEnvironmentReadOnly")
+                Divider()
+                DisclosureGroup(studioText("操作保护")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker(studioText("环境"), selection: $draft.operationPolicy.environment) {
+                            Text(studioText("标准")).tag(ResourceOperationPolicy.Environment.standard)
+                            Text(studioText("重要")).tag(ResourceOperationPolicy.Environment.important)
+                            Text(studioText("生产")).tag(ResourceOperationPolicy.Environment.production)
+                        }
+                        .pickerStyle(.segmented)
+                        Toggle(studioText("所有删除均确认名称"), isOn: $draft.operationPolicy.confirmDeletion)
+                        Toggle(studioText("批量操作确认 Context"), isOn: $draft.operationPolicy.confirmBatch)
+                        Toggle(studioText("缩容至零确认名称"), isOn: $draft.operationPolicy.confirmScaleZero)
+                        Toggle(studioText("集群级修改确认名称"), isOn: $draft.operationPolicy.confirmCluster)
+                        Toggle(studioText("禁止删除命名空间"), isOn: $draft.operationPolicy.prohibitNamespaceDeletion)
+                        Text(studioText("重要环境加强删除、批量、缩容至零和集群级保护。生产环境写入及高风险删除始终确认名称。保护仅限应用内，无法限制外部终端。"))
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }.padding(.top, 6)
+                }
+                .controlSize(.small).padding(10)
+                .accessibilityIdentifier("settingsOperationPolicy")
                 if let authentication = model.awsAuthentication(for: context) {
                     Divider()
                     HStack(spacing: 7) {
@@ -759,6 +805,7 @@ private struct StudioEnvironmentDetail: View {
         guard model.saveContextSettings(displayName: name == saved.alias ? nil : name,
                                         readOnly: draft.readOnly == saved.readOnly ? nil : draft.readOnly,
                                         appearance: draft.appearance == saved.appearance ? nil : draft.appearance,
+                                        operationPolicy: draft.operationPolicy == saved.operationPolicy ? nil : draft.operationPolicy,
                                         defaultNamespace: defaultUpdate, namespaceChanges: namespaceChanges,
                                         for: scope) else { return false }
         resetDraft()

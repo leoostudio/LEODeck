@@ -9,6 +9,7 @@ private enum MaintenanceActivityColumns {
 }
 
 struct MaintenanceActivity: View {
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     private enum Filter: Hashable { case all, failed }
 
     @ObservedObject var maintenance: MaintenanceSessions
@@ -42,7 +43,8 @@ struct MaintenanceActivity: View {
                     list(filtered, wide: wide)
                 }
                 Divider()
-                footer(count: filtered.count, failed: filtered.count(where: \.failed))
+                footer(count: filtered.count, failed: filtered.count(where: \.failed),
+                       latest: filtered.first { $0.failed || $0.outcome == .attention || $0.outcome == .stopped }?.id)
             }
         }
         .onChange(of: findRequest) { searchFocused = true }
@@ -117,13 +119,19 @@ struct MaintenanceActivity: View {
         .accessibilityIdentifier("desktopActivityList")
     }
 
-    private func footer(count: Int, failed: Int) -> some View {
+    private func footer(count: Int, failed: Int, latest: MaintenanceRecord.ID?) -> some View {
         HStack(spacing: 8) {
             Text(studioText("显示 \(count) 条 · \(failed) 失败"))
                 .foregroundStyle(palette.muted)
                 .monospacedDigit()
                 .accessibilityIdentifier("desktopActivityCounts")
             Spacer(minLength: 0)
+            if guidance, let latest {
+                DesktopLocalGuide(label: studioText("核对实际状态"), lines: [
+                    studioText("超时或停止后写入仍可能生效。先检查目标、操作时间和最新资源状态。"),
+                    studioText("按目标核对成功和未确定项，避免重复执行。")
+                ], actionTitle: studioText("展开最近异常"), action: { reveal(latest) })
+            }
             if let copyFeedback {
                 Text(copyFeedback).foregroundStyle(palette.ink)
             }

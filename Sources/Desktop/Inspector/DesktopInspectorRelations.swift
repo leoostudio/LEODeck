@@ -51,9 +51,31 @@ extension DesktopInspector {
                     workloadPodsSection(preview: false)
                 }
                 if let content = activeContent {
+                    if workspace.shows(.aiAssistant), matchesLoadedRequest, !content.isPreview,
+                       [.statefulsets, .daemonsets].contains(row.reference.kind),
+                       content.relations.issue == nil, content.error == nil {
+                        let pods = row.eligibleChildren(content.relations.workloadChildren)
+                        if !pods.isEmpty {
+                            replicaCoverage(pods)
+                        }
+                    }
                     if !row.reference.kind.hasReplicaWorkbench, let issue = content.relations.issue ?? content.error { errorLabel(issue) }
                     if let subjects = row.access?.subjects {
                         subjectLinks(subjects)
+                    }
+                    if [.roles, .clusterroles].contains(row.reference.kind) && !content.isPreview {
+                        let bindings = content.relations.links.map(\.target)
+                        let local = bindings.count { $0.kind == .rolebindings }
+                        let global = bindings.count { $0.kind == .clusterrolebindings }
+                        DesktopLocalGuide(label: studioText("核对授权范围"), lines: [
+                            studioText("命名空间绑定 \(local) · 集群级绑定 \(global)"),
+                            studioText("仅统计可见来源，清单不全时不能排除其他授权。")
+                        ])
+                    }
+                    if workspace.shows(.rbac), workspace.shows(.aiAssistant), !content.isPreview,
+                       !content.relations.roleGrants.isEmpty, let access = row.access {
+                        DesktopRolePaths(workspace: workspace, rules: access.rules, grants: content.relations.roleGrants)
+                            .id(row.reference)
                     }
                     if content.relations.links.isEmpty && content.relations.issue == nil && content.error == nil
                         && (row.access?.principals.isEmpty ?? true) && !row.reference.kind.hasReplicaWorkbench {
@@ -182,7 +204,19 @@ extension DesktopInspector {
 
     private func eventTimeline(_ content: Content) -> some View {
         let visibleEvents = warningsOnly ? content.events.filter(\.warning) : content.events
-        return ScrollView {
+        return ScrollViewReader { proxy in
+            eventList(content, visibleEvents: visibleEvents)
+                .onChange(of: workspace.aiFocus.eventJump, initial: true) { _, jump in
+                    guard let jump, jump.source == row.reference else { return }
+                    workspace.aiFocus.eventJump = nil
+                    guard visibleEvents.contains(where: { $0.id == jump.event && $0.eventDetail?.target == row.reference }) else { return }
+                    proxy.scrollTo(jump.event, anchor: .top)
+                }
+        }
+    }
+
+    private func eventList(_ content: Content, visibleEvents: [DesktopResourceRow]) -> some View {
+        ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
                 if let error = content.error {
                     errorLabel(error)
@@ -193,12 +227,17 @@ extension DesktopInspector {
                     Toggle(studioText("仅 Warning"), isOn: $warningsOnly)
                         .toggleStyle(.button).controlSize(.small)
                         .accessibilityIdentifier("desktopEventWarningsOnly")
+                    if !content.isPreview, content.error == nil, let hpa = row.autoscaler,
+                       let trace = DesktopScaleTrace(target: row.reference, events: visibleEvents) {
+                        DesktopScaleHistoryView(trace: trace, stabilization: hpa.stabilization)
+                    }
                     if visibleEvents.isEmpty && content.error == nil {
                         emptyInventory("没有 Warning 事件", preview: content.isPreview)
                     }
                     ForEach(visibleEvents) { event in
                         Divider()
                         eventTimelineItem(event, allowNavigation: false)
+                            .id(event.id)
                     }
                 }
             }
@@ -253,6 +292,12 @@ extension DesktopInspector {
                let topic = DesktopBatchTroubleshooting.event(reason: detail?.reason, message: message, for: row.reference.kind) {
                 batchGuidance(topic)
             }
+            if event.warning, showsMessage || expansion.wrappedValue.contains(event.id) {
+                DesktopLocalGuide(label: studioText("核对告警对象"), lines: [
+                    [detail?.targetName, detail?.reason, time].compactMap { $0 }.joined(separator: " · "),
+                    studioText("先核对对象标识与事件来源，再比较最后发生时间和当前状态。历史事件可能已经恢复。")
+                ])
+            }
             if !message.isEmpty && showsMessage {
                 Text(message).font(.callout).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -260,6 +305,9 @@ extension DesktopInspector {
                 DisclosureGroup(isExpanded: Binding(get: { expansion.wrappedValue.contains(event.id) }, set: {
                     if $0 { expansion.wrappedValue.insert(event.id) }
                     else { expansion.wrappedValue.remove(event.id) }
+                    if workspace.shows(.aiAssistant), event.warning, detail?.target == row.reference {
+                        workspace.aiFocus.focus(.warning(event.id), in: row.reference, expanded: $0)
+                    }
                 })) {
                     Text(message).font(.caption).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -276,5 +324,77 @@ extension DesktopInspector {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
+    }
+}
+
+extension DesktopInspector {
+    @ViewBuilder private func replicaCoverage(_ pods: [DesktopResourceRow]) -> some View {
+        if row.reference.kind == .statefulsets {
+            let strategy = row.podManagementPolicy ?? "—"
+            let target = row.targetRevision ?? "—"
+            let partition = row.updatePartition.map(String.init) ?? "—"
+            DesktopLocalGuide(label: studioText("核对实例顺序"), lines: [
+                strategy + " · " + studioText("目标修订 \(target) · 分区 \(partition)"),
+                studioText("按可见实例的序号检查就绪和挂载。卷引用不能单独证明挂载失败。")
+            ])
+            DisclosureGroup(studioText("实例与卷")) {
+                if strategy == "OrderedReady", let first = pods.first(where: { DesktopPodState($0) != .ready }) {
+                    Text(studioText("按升序首个非就绪实例 \(first.name)。另查更新方向及缺失序号。"))
+                        .foregroundStyle(palette.warning)
+                }
+                ForEach(pods) { pod in
+                    VStack(alignment: .leading, spacing: 4) {
+                        resourceLinkValue(pod.reference)
+                        Text(verbatim: pod.podStage + " · " + (pod.labels["controller-revision-hash"] ?? "—"))
+                        ForEach(pod.pvcVolumes.indices, id: \.self) { index in
+                            let volume = pod.pvcVolumes[index]
+                            Text(verbatim: (volume.volumeName ?? "—") + " → " + volume.claim)
+                            if !volume.paths.isEmpty { Text(verbatim: volume.paths.joined(separator: " · ")) }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }.font(.caption)
+        } else {
+            let nodes = workspace.cachedResources(.nodes, in: connection, namespace: workspace.namespace)
+            let visible = workspace.showsResource(.nodes) && nodes?.revision == workspace.revision &&
+                nodes?.isRecent(within: .seconds(30)) == true ? nodes?.value ?? [] : []
+            let pool = Dictionary(visible.map {
+                ($0.name, [$0.guidanceNodePool, $0.labels["topology.kubernetes.io/zone"] ?? ""]
+                    .filter { !$0.isEmpty }.joined(separator: " / "))
+            }, uniquingKeysWith: { first, _ in first })
+            let groups = Dictionary(grouping: pods) { pod in pool[pod.node ?? ""] ?? "" }
+            let lines = groups.keys.sorted().map { key in
+                (key.isEmpty ? studioText("未知") : key) + " · " + DesktopResourceRow.stageCounts(groups[key] ?? []).joined(separator: " / ")
+            }
+            DesktopLocalGuide(label: studioText("核对节点覆盖"), lines: lines + [
+                studioText("仅统计可见 Pod，无法据此推算符合调度条件的节点总数。")
+            ])
+            DaemonPodChecks(pods: pods) { pod in
+                workspace.inspectRelation(pod.reference, from: row.reference, in: connection)
+            }.id(row.reference)
+        }
+    }
+}
+
+private struct DaemonPodChecks: View {
+    let pods: [DesktopResourceRow]
+    let open: (DesktopResourceRow) -> Void
+    @State private var filter = ""
+
+    var body: some View {
+        DisclosureGroup(studioText("按节点和修订核对异常实例")) {
+            TextField(studioText("节点或修订"), text: $filter).textFieldStyle(.roundedBorder)
+            ForEach(pods.filter { DesktopPodState($0) != .ready }) { pod in
+                let line = [pod.node ?? "—", pod.labels["controller-revision-hash"] ?? "—", pod.podStage].joined(separator: " · ")
+                if filter.isEmpty || line.localizedCaseInsensitiveContains(filter) {
+                    Button { open(pod) } label: {
+                        VStack(alignment: .leading) {
+                            Text(verbatim: pod.name)
+                            Text(verbatim: line).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.buttonStyle(.link)
+                }
+            }
+        }.font(.caption)
     }
 }

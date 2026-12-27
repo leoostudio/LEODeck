@@ -5,10 +5,18 @@ Bug reports, translations, documentation, and code changes are welcome. Please f
 ## Develop locally
 
 1. Fork and clone the repository, then create a branch from `main`.
-2. Use the Xcode build command in the [README](README.md#build-and-launch) and run `./scripts/test-maintenance.command`.
+2. [Build and launch](README.md#build-and-launch) with Xcode and run `./scripts/test-maintenance.command`. The [development guide](docs/development.md) covers desktop checks, Kubernetes end-to-end tests and packaging.
 3. Follow the conventions of the files you edit. For user-facing strings, use the existing localization helpers and update `Sources/Resources/StudioEnglish.json` as needed.
 4. For Kubernetes changes, keep the selected context and namespace explicit, preserve read-only mode, and test against synthetic fixtures or a disposable cluster. Use synthetic identifiers in any examples and test data.
 5. For changes to Finder, keyboard navigation, accessibility, or first-run setup, use the [offline desktop walkthrough](Tests/Manual/DesktopGUI.md).
+
+## Updating documentation and screenshots
+
+Keep the [English README](README.md) and [Simplified Chinese README](README.zh-CN.md) aligned. Put detailed workflows in the matching [guides](docs/). When updating the public preview, check the download links, release tag and checksum instructions in the [English](docs/setup.md) and [Chinese](docs/setup.zh-CN.md) installation guides. Label source-only features until a release includes them.
+
+Use offline fixtures for screenshots. Check the entire window for credentials, personal paths and real cluster data before adding images. For each scene and locale (`en` and `zh-CN`), keep the original PNG in [docs/images](docs/images/) and the desktop and narrow WebP versions in [docs/showcase](docs/showcase/). For example, `workbench.png` pairs with `workbench.webp` and `workbench-mobile.webp`.
+
+Link the image to the original PNG and describe the visible result in the alt text and caption. Check the rendered pages above and below 600 px, including the language switch and links to specific sections.
 
 ## Source map
 

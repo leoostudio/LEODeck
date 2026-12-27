@@ -89,7 +89,7 @@ struct DesktopHelmBrowser: View {
                 }
             }.frame(minWidth: 130, idealWidth: 200)
             if let release = matches.first(where: { $0.id == selection }) {
-                HelmReleaseDetail(reader: reader, release: release).id(release.id).frame(minWidth: 220)
+                HelmReleaseDetail(workspace: workspace, reader: reader, release: release).id(release.id).frame(minWidth: 220)
             } else {
                 let state: DesktopInspectorGuidanceState = matches.isEmpty ? .filtered : .ready
                 DesktopInspectorGuidanceView(guide: guide, state: state)
@@ -101,6 +101,7 @@ struct DesktopHelmBrowser: View {
 }
 
 private struct HelmReleaseDetail: View {
+    @ObservedObject var workspace: DesktopWorkspace
     let reader: DesktopHelmReader
     let release: DesktopHelmRelease
     @State private var tab = DesktopHelmTab.status
@@ -111,6 +112,11 @@ private struct HelmReleaseDetail: View {
     @State private var detail: (request: DetailRequest, result: Result<String, Error>)?
     @State private var revealed = false
     @State private var rawStatus = false
+    @AppStorage(DesktopBetaFeature.aiAssistant.defaultsKey) private var guides = false
+    @State private var baseline: (revision: Int, text: String)?
+    @State private var comparison: DesktopHelmComparison.Comparison?
+    @State private var staleMatch = false
+    @State private var compareRequest: DetailRequest?
     @Environment(\.colorScheme) private var scheme
 
     private var palette: WorkbenchPalette { WorkbenchPalette(scheme: scheme) }
@@ -132,7 +138,10 @@ private struct HelmReleaseDetail: View {
                 ForEach(DesktopHelmTab.allCases) { Text($0.title).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
             if !history.isEmpty && tab != .history {
-                Picker("Revision", selection: $selectedRevision) {
+                Picker("Revision", selection: Binding(get: { selectedRevision }, set: { revision in
+                    if tab.mayContainSecrets { revealed = false }
+                    selectedRevision = revision
+                })) {
                     Text(studioText("最新")).tag(nil as Int?)
                     ForEach(history) { item in Text(String(item.revision)).tag(Optional(item.revision)) }
                 }
@@ -158,10 +167,13 @@ private struct HelmReleaseDetail: View {
         }
         .padding(.leading, 12)
         .onChange(of: tab) {
+            baseline = nil
             revealed = false
             detail = nil
             rawStatus = false
         }
+        .onChange(of: guides) { if !guides { baseline = nil; compareRequest = nil; comparison = nil } }
+        .onChange(of: request) { comparison = nil; compareRequest = nil; staleMatch = false }
         .task {
             defer { historyLoading = false }
             do {
@@ -202,6 +214,14 @@ private struct HelmReleaseDetail: View {
                                 .font(.callout.weight(.semibold))
                             StudioStatusLabel(helmStatus(revision.status))
                             Text(revision.chart).font(.caption.monospaced()).foregroundStyle(palette.configuration)
+                            if let app = revision.app_version { Text("App · " + app).font(.caption) }
+                            if let other = history.first(where: { $0.revision == selectedRevision && $0.id != revision.id }) {
+                                DesktopLocalGuide(label: studioText("对比修订"), lines: [
+                                    other, revision
+                                ].map { "v\($0.revision) · \($0.chart) · \($0.app_version ?? "—") · \($0.updated ?? "—")" } + [
+                                    studioText("再核对同一命名空间的工作负载、镜像和发布时间。时间重叠不能单独定因。")
+                                ])
+                            }
                             if let updated = revision.updated, !updated.isEmpty {
                                 Text(updated).font(.caption).foregroundStyle(.secondary)
                             }
@@ -230,6 +250,18 @@ private struct HelmReleaseDetail: View {
             Text(studioText("暂无输出")).foregroundStyle(.secondary)
         } else {
             let status = tab == .status ? DesktopHelmStatusOutput(value, release: release) : nil
+            if tab.mayContainSecrets && guides {
+                comparisonControls(value)
+            } else if tab == .status {
+                let phase = status?.status ?? (selectedRevision == nil ? release.status : "—")
+                if phase.lowercased().hasPrefix("pending") || phase.lowercased() == "failed" {
+                    DesktopLocalGuide(label: studioText("核对发布状态"), lines: [
+                        release.namespace + "/" + release.name + " · " + phase,
+                        "Revision · " + (status?.revision ?? selectedRevision.map(String.init) ?? "—"),
+                        studioText("先查看最近一次成功修订与当前停留阶段，再核对工作负载事件。")
+                    ], actionTitle: studioText("查看发布历史"), action: { tab = .history })
+                }
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 6) { outputControls(value, canStructure: status != nil) }
                     .fixedSize()
@@ -244,6 +276,74 @@ private struct HelmReleaseDetail: View {
                 ConsoleTextView(text: value, search: "", wraps: true)
             }
         }
+    }
+
+    @ViewBuilder private func comparisonControls(_ value: String) -> some View {
+        if let revision = selectedRevision {
+            WorkloadFilterLayout {
+                if let baseline {
+                    if baseline.revision != revision {
+                        Button(studioText("比较 v\(baseline.revision) → v\(revision)")) {
+                            compareRequest = request
+                        }.disabled(compareRequest != nil)
+                    }
+                    Button(studioText("清除基准")) { self.baseline = nil; compareRequest = nil; comparison = nil }
+                } else {
+                    Button(studioText("设为本机比较基准")) { baseline = (revision, value) }
+                }
+            }.controlSize(.small)
+            if let comparison, compareRequest == request {
+                DisclosureGroup(studioText("字段差异")) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading) {
+                            if !comparison.workloads.isEmpty {
+                                Text(studioText("核对当前可见对象，历史修订不证明实例相同。")).foregroundStyle(.secondary)
+                                if staleMatch { Text(studioText("资源已变化，请重新选择")).foregroundStyle(.orange) }
+                                ForEach(comparison.workloads, id: \.self) { target in
+                                    if let current = match(target) {
+                                        Button {
+                                            guard match(target)?.reference == current.reference else { staleMatch = true; return }
+                                            workspace.navigate(to: current.reference, remember: true)
+                                        } label: {
+                                            Label(target.aiDisplayTarget + " · " + current.status, systemImage: "scope")
+                                        }.buttonStyle(.link)
+                                    } else {
+                                        Text(verbatim: target.aiDisplayTarget + " · " + studioText("未匹配到当前可见对象"))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Divider()
+                            }
+                            ForEach(comparison.paths.indices, id: \.self) { Text(verbatim: comparison.paths[$0]).textSelection(.enabled) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 112)
+                }.font(.caption)
+            } else if compareRequest != nil {
+                ProgressView().controlSize(.small)
+            }
+        } else {
+            Text(studioText("选择具体修订并读取后，可在本机对比字段路径。")).font(.caption).foregroundStyle(.secondary)
+        }
+        Color.clear.frame(height: 0).task(id: compareRequest) {
+            guard let baseline, let compareRequest, request == compareRequest else { return }
+            do {
+                let result = try await DesktopHelmComparison.compare(previous: baseline.text, current: value, tab: tab,
+                                                                     releaseNamespace: release.namespace)
+                guard !Task.isCancelled, self.compareRequest == compareRequest else { return }
+                comparison = result.paths.isEmpty ? .init(paths: [studioText("未发现字段变更")], workloads: []) : result
+            } catch {
+                guard !Task.isCancelled, self.compareRequest == compareRequest else { return }
+                comparison = .init(paths: [studioText("无法唯一识别资源或解析内容，请在本机查看原文。")], workloads: [])
+            }
+        }
+    }
+
+    private func match(_ target: DesktopResourceReference) -> DesktopResourceRow? {
+        guard guides, !workspace.changingContext, workspace.connection == reader.connection,
+              workspace.namespace == reader.namespace, workspace.canNavigate(toNamespace: target.namespace),
+              let rows = workspace.recentRows(target.kind, namespace: target.namespace) else { return nil }
+        let matches = rows.filter { $0.name == target.name && $0.reference.uid?.isEmpty == false }
+        return matches.count == 1 ? matches.first : nil
     }
 
     @ViewBuilder private func outputControls(_ value: String, canStructure: Bool) -> some View {

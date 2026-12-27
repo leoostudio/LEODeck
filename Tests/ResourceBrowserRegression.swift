@@ -261,7 +261,7 @@ extension MaintenanceSmoke {
         scope.set(.named("staging"), selected: false)
         check(scope.namespaces.isEmpty, "an empty draft scope does not become all namespaces")
 
-        check(DesktopResourceSearchInventory.supportedKinds == [.pods, .deployments, .services],
+        check(DesktopResourceSearchInventory.commonKinds == [.pods, .deployments, .services],
               "resource finder supports Pods, Deployments, and Services")
         func resourcePath(_ row: DesktopResourceSearchInventory.Hit) -> String {
             row.namespace + "/" + row.reference.name
@@ -270,7 +270,7 @@ extension MaintenanceSmoke {
         let tier = DesktopResourceSearchInventory.Label(key: "tier", value: "backend")
         let empty = DesktopResourceSearchInventory.Label(key: "empty", value: "")
         var allRows: [DesktopResourceRow] = []
-        for kind in DesktopResourceSearchInventory.supportedKinds {
+        for kind in DesktopResourceSearchInventory.commonKinds {
             func row(_ name: String, _ namespace: String, _ labels: [String: String]) -> DesktopResourceRow {
                 .init(reference: .init(kind: kind, name: name, namespace: namespace, uid: nil), name: name,
                       status: "", summary: "", created: "", warning: false, labels: labels, annotations: [:])

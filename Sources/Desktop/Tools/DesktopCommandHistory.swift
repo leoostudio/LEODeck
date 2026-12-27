@@ -24,6 +24,7 @@ struct DesktopCommandHistory: View {
     @State private var range = CommandHistory.Range.day
     @State private var category: CommandHistory.Category?
     @State private var status: Status?
+    @State private var tool: CommandHistory.Tool?
     @State private var context: String?
     @State private var includeBackground = true
     @State private var search = ""
@@ -46,6 +47,8 @@ struct DesktopCommandHistory: View {
         self.close = close
         let filter = filter ?? .init()
         _range = State(initialValue: filter.range)
+        _tool = State(initialValue: filter.tool)
+        _status = State(initialValue: filter.status)
         _context = State(initialValue: filter.context)
         _includeBackground = State(initialValue: filter.includeBackground)
     }
@@ -72,7 +75,7 @@ struct DesktopCommandHistory: View {
                     Label(studioText("部分命令记录无法读取或保存。"), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(palette.warning)
                 }
-                summary(filtered, compact: compactHeight)
+                summary(bucket == nil ? filtered : detail, compact: compactHeight)
                 GeometryReader { available in
                     VStack(alignment: .leading, spacing: sectionSpacing) {
                         charts(buckets, height: chartHeight(available.size.height, compact: compactHeight))
@@ -92,21 +95,22 @@ struct DesktopCommandHistory: View {
         .task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                now = .now
+                if selectedBucket == nil { now = .now }
             }
         }
         .onChange(of: range) { selectedBucket = nil }
+        .onChange(of: selectedBucket) { if selectedBucket == nil { now = .now } }
         .onChange(of: findRequest) { searchFocused = true }
         .onChange(of: selected != nil) { if selected == nil { selection = nil } }
     }
 
     private var filteredEntries: [Entry] {
-        let filter = CommandHistory.Filter(range: range, context: context, includeBackground: includeBackground)
+        let filter = CommandHistory.Filter(range: range, context: context, includeBackground: includeBackground,
+                                           tool: tool, status: status)
         let query = search.trimmed
         return entries.filter { entry in
             filter.contains(entry, ending: now) &&
                 (category == nil || entry.metadata.category == category) &&
-                (status == nil || entry.status == status) &&
                 (query.isEmpty || entry.metadata.summary.localizedStandardContains(query) ||
                  target(entry).localizedStandardContains(query))
         }
@@ -117,6 +121,11 @@ struct DesktopCommandHistory: View {
             Text(studioText("命令历史")).font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
+            Picker(studioText("工具"), selection: $tool) {
+                Text(studioText("全部工具")).tag(nil as CommandHistory.Tool?)
+                ForEach(CommandHistory.Tool.allCases) { Text($0.title).tag(Optional($0)) }
+            }
+            .labelsHidden().fixedSize().accessibilityIdentifier("commandHistoryTool")
             Picker(studioText("时间范围"), selection: $range) {
                 ForEach(CommandHistory.Range.allCases) { Text($0.title).tag($0) }
             }
@@ -205,6 +214,17 @@ struct DesktopCommandHistory: View {
                    tint: errors == 0 ? .primary : palette.critical, compact: compact)
             Divider().frame(height: compact ? 16 : 28)
             metric(studioText("P95 执行耗时"), value: CommandHistory.p95(successes).map(durationText) ?? "—", compact: compact)
+            if errors > 0 {
+                DesktopLocalGuide(label: studioText("定位失败记录"), lines: [
+                    context.map { "Context · " + $0 } ?? studioText("统计包含本机各环境的命令。"),
+                    studioText("共 \(entries.count) 条，失败或超时 \(errors) 条。本机命令耗时包含工具和连接开销。"),
+                    studioText("超时 \(entries.count { $0.status == .timeout }) · 启动失败 \(entries.count { $0.status == .launchFailed }) · 非零退出 \(entries.count { $0.status == .failed })"),
+                    tool?.title ?? studioText("全部工具"),
+                    studioText("按时间段、工具与前后台来源分别比较。P95 只统计成功记录。")
+                ], actionTitle: studioText("查看执行明细"), action: {
+                    selection = entries.filter { $0.status.isError }.max { $0.startedAt < $1.startedAt }?.id
+                }, compact: true).padding(.trailing, 8)
+            }
         }
         .padding(.vertical, compact ? 4 : 7)
         .background(palette.well.opacity(0.6), in: .rect(cornerRadius: 8))
@@ -646,6 +666,14 @@ struct DesktopCommandHistory: View {
                 field(studioText("退出码"), entry.exitCode.map { String($0) } ?? "—", numeric: true)
                 Divider()
                 Text(entry.diagnosis.title).font(Typography.content).textSelection(.enabled)
+                if entry.status.isError {
+                    DesktopLocalGuide(label: studioText("查看诊断信息"), lines: [
+                        entry.metadata.category.title + " · " + entry.source.title,
+                        studioText("退出码") + " · " + (entry.exitCode.map(String.init) ?? "—"),
+                        entry.diagnosis.title,
+                        studioText("先区分工具启动、认证连接和集群响应。完整命令与输出留在本机。")
+                    ])
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)

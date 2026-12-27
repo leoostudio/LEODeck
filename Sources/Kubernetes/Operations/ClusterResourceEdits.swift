@@ -180,7 +180,7 @@ struct ClusterResourceDraft: Equatable, Sendable {
         .init(studioText("每行填写一个有效且唯一的 key=value。系统保留标签不可编辑。"))
     }
 
-    private static func reserved(_ key: String) -> Bool {
+    static func reserved(_ key: String) -> Bool {
         guard let slash = key.firstIndex(of: "/") else { return false }
         let domain = key[..<slash]
         return domain == "kubernetes.io" || domain == "k8s.io"

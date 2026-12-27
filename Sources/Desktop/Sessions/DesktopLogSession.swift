@@ -273,13 +273,13 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         return valid() && !Task.isCancelled ? evidence : nil
     }
 
-    func change(container: String, previous: Bool, range: PodLogRange? = nil) {
+    func change(container: String, previous: Bool, range: PodLogRange? = nil, matching exit: PreviousExit? = nil) {
         guard !isGroup else { return }
-        guard self.container != container || self.previous != previous || (range != nil && self.range != range) else { return }
+        guard exit != nil || self.container != container || self.previous != previous || (range != nil && self.range != range) else { return }
         self.container = previous && container.isEmpty ? containers.first ?? "" : container
         self.previous = previous
         if let range { self.range = range }
-        start()
+        start(matching: exit)
     }
 
     func change(range: PodLogRange) {
@@ -288,7 +288,7 @@ final class DesktopLogSession: ObservableObject, Identifiable {
         start()
     }
 
-    func start(keepingOutput: Bool = false) {
+    func start(keepingOutput: Bool = false, matching expectedExit: PreviousExit? = nil) {
         guard isInScope else { return }
         cancel()
         let identifier = UUID()
@@ -341,6 +341,9 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                 if previous, let row = try? await DesktopResourceReader.row(capturedTarget, in: capturedConnection) {
                     before = PreviousExit(row, container: selectedContainer)
                 }
+                if let expectedExit, before != expectedExit {
+                    throw DesktopReadError(studioText("无法确认原退出实例，请刷新 Pod 后重试。"))
+                }
                 guard !Task.isCancelled, self?.generation == identifier else { return }
                 let stream = try CommandLogProcess(command, recordsHistory: previous, removingReplayOf: existing)
                 self?.process = stream
@@ -349,6 +352,12 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                 while !Task.isCancelled, self?.generation == identifier {
                     if let (next, snapshot) = stream.snapshot(after: revision) {
                         revision = next
+                        // A page action names a specific exit. Keep partial output private until
+                        // the read completes and the Pod still reports that exact exit.
+                        if expectedExit != nil, snapshot.status == nil {
+                            try await Task.sleep(for: .milliseconds(160))
+                            continue
+                        }
                         if snapshot.status == 0, let before,
                            let row = try? await DesktopResourceReader.row(capturedTarget, in: capturedConnection),
                            PreviousExit(row, container: selectedContainer) == before {
@@ -356,6 +365,9 @@ final class DesktopLogSession: ObservableObject, Identifiable {
                             self?.verifiedExit = before
                         }
                         guard !Task.isCancelled, self?.generation == identifier else { return }
+                        if let expectedExit, snapshot.status == 0, self?.verifiedExit != expectedExit {
+                            throw DesktopReadError(studioText("无法确认原退出实例，请刷新 Pod 后重试。"))
+                        }
                         self?.receive(snapshot, previousOutput: existing, startOffset: startOffset)
                         if snapshot.status != nil { return }
                     }

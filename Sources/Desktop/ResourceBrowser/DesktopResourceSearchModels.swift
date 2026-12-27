@@ -97,13 +97,22 @@ struct DesktopResourceSearchHistory: Codable, Equatable {
 
     struct Query: Codable, Equatable, Sendable {
         let kindValue: String?
+        let allBuiltIns: Bool?
+        let discoveredArgument: String?
         let scope: DesktopResourceSearchScope
         let name: String
         let labels: [DesktopResourceSearchInventory.Label]
 
         init(kind: DesktopResourceKind?, scope: DesktopResourceSearchScope, name: String,
-             labels: [DesktopResourceSearchInventory.Label]) {
-            kindValue = kind?.rawValue
+             labels: [DesktopResourceSearchInventory.Label], allBuiltIns: Bool = false) {
+            self.allBuiltIns = allBuiltIns ? true : nil
+            if case .discovered(let api) = kind {
+                discoveredArgument = api.argument
+                kindValue = nil
+            } else {
+                discoveredArgument = nil
+                kindValue = kind?.rawValue
+            }
             self.scope = scope
             self.name = name.trimmed
             self.labels = labels
@@ -117,7 +126,7 @@ struct DesktopResourceSearchHistory: Codable, Equatable {
         }
 
         fileprivate func matches(_ other: Query) -> Bool {
-            kindValue == other.kindValue && scope == other.scope && name.lowercased() == other.name.lowercased()
+            kindValue == other.kindValue && allBuiltIns == other.allBuiltIns && discoveredArgument == other.discoveredArgument && scope == other.scope && name.lowercased() == other.name.lowercased()
                 && Set(labels) == Set(other.labels)
         }
     }
@@ -219,7 +228,11 @@ struct DesktopFinderInventoryCoverage {
     }
 
     func confirmedCount(in scopes: Set<DesktopInventoryAccess.Scope>, access: DesktopInventoryAccess) -> Int {
-        scopes.count { confirmed.contains($0) && parts[$0]?.isVisible(in: $0, access: access) == true }
+        scopes.count { isConfirmed($0, access: access) }
+    }
+
+    func isConfirmed(_ scope: DesktopInventoryAccess.Scope, access: DesktopInventoryAccess) -> Bool {
+        confirmed.contains(scope) && parts[scope]?.isVisible(in: scope, access: access) == true
     }
 }
 
@@ -240,7 +253,19 @@ struct DesktopFinderResultPresentation: Equatable {
 }
 
 struct DesktopResourceSearchInventory: Sendable {
-    static let supportedKinds: [DesktopResourceKind] = [.pods, .deployments, .services]
+    static let commonKinds: [DesktopResourceKind] = [.pods, .deployments, .services]
+    static let supportedKinds = commonKinds + DesktopResourceKind.allCases.filter { !commonKinds.contains($0) }
+
+    static func queries(kinds: [DesktopResourceKind], namespaces: [DesktopNamespace]) -> [(kind: DesktopResourceKind, namespace: DesktopNamespace)] {
+        kinds.flatMap { kind -> [(DesktopResourceKind, DesktopNamespace)] in
+            if !kind.clusterScoped { return namespaces.map { (kind, $0) } }
+            if kind == .namespaces {
+                let names = namespaces.compactMap(\.name)
+                if !names.isEmpty { return [(kind, .configured(names))] }
+            }
+            return [(kind, .all)]
+        }
+    }
 
     struct Label: Codable, Hashable, Sendable {
         let key: String
@@ -254,12 +279,14 @@ struct DesktopResourceSearchInventory: Sendable {
     struct Hit: Sendable {
         let reference: DesktopResourceReference
         let labels: [String: String]
+        let document: DesktopSearchDocument
         let presentationStatus: StudioStatus
         var namespace: String { reference.namespace }
 
         init(_ row: DesktopResourceRow) {
             reference = row.reference
             labels = row.labels
+            document = .init(row)
             presentationStatus = row.presentationStatus
         }
     }
@@ -278,11 +305,11 @@ struct DesktopResourceSearchInventory: Sendable {
         let exactMatchCount: Int
 
         init(rows: [Hit], name: String, highlighted: DesktopResourceReference?) {
-            let name = name.trimmed.lowercased()
+            let name = DesktopSearchDocument.Filter(name).name
             var firstExact: Hit?
             var count = 0
             if !name.isEmpty {
-                for row in rows where row.reference.name == name {
+                for row in rows where row.reference.name.lowercased() == name {
                     if firstExact == nil { firstExact = row }
                     count += 1
                 }
@@ -311,15 +338,19 @@ struct DesktopResourceSearchInventory: Sendable {
     }
 
     func matches(name: String, labels: [Label]) -> [Hit] {
-        let name = name.trimmed.lowercased()
-        guard !name.isEmpty || !labels.isEmpty else { return [] }
+        guard !name.trimmed.isEmpty || !labels.isEmpty else { return [] }
+        let filter = DesktopSearchDocument.Filter(name)
+        let name = filter.name
+        let labels = labels + filter.labels
         var exact: [Hit] = []
         var partial: [Hit] = []
         for (index, row) in rows.enumerated() {
             if index.isMultiple(of: 256), Task.isCancelled { return [] }
-            guard name.isEmpty || row.reference.name.contains(name) else { continue }
+            guard name.isEmpty || row.reference.name.lowercased().contains(name),
+                  filter.namespace == nil || filter.namespace == row.namespace,
+                  (filter.kind == nil || filter.accepts(row.reference.kind)), row.document.matches(filter) else { continue }
             guard labels.allSatisfy({ row.labels[$0.key] == $0.value }) else { continue }
-            if row.reference.name == name { exact.append(row) }
+            if row.reference.name.lowercased() == name { exact.append(row) }
             else { partial.append(row) }
         }
         return exact.isEmpty ? partial : exact + partial
@@ -331,12 +362,13 @@ struct DesktopResourceSearchInventory: Sendable {
 
     static func groups(in inventories: [Self], name: String, labels: [Label]) -> [Group] {
         let matchesByKind = Dictionary(grouping: inventories.lazy.flatMap { $0.matches(name: name, labels: labels) }, by: \.reference.kind)
-        let term = name.trimmed.lowercased()
-        return supportedKinds.compactMap { kind in
+        let term = DesktopSearchDocument.Filter(name).name
+        let extra = matchesByKind.keys.filter { $0.group == .discovered }.sorted { $0.rawValue < $1.rawValue }
+        return (supportedKinds + extra).compactMap { kind in
             guard let matches = matchesByKind[kind], !Task.isCancelled else { return nil }
             let ordered = inventories.count == 1 ? matches : matches.sorted { lhs, rhs in
-                let leftExact = lhs.reference.name == term
-                let rightExact = rhs.reference.name == term
+                let leftExact = lhs.reference.name.lowercased() == term
+                let rightExact = rhs.reference.name.lowercased() == term
                 if leftExact != rightExact { return leftExact }
                 return precedes(lhs, rhs)
             }
@@ -348,12 +380,12 @@ struct DesktopResourceSearchInventory: Sendable {
     // kind has many prefix matches before the only exact match.
     static func rankedGroups(in inventories: [Self], name: String, labels: [Label]) -> [Group] {
         let grouped = groups(in: inventories, name: name, labels: labels)
-        let term = name.trimmed.lowercased()
+        let term = DesktopSearchDocument.Filter(name).name
         guard !term.isEmpty else { return grouped }
         var exact: [Group] = []
         var partial: [Group] = []
         for group in grouped {
-            let prefix = group.rows.prefix { $0.reference.name == term }
+            let prefix = group.rows.prefix { $0.reference.name.lowercased() == term }
             if !prefix.isEmpty { exact.append(Group(kind: group.kind, rows: Array(prefix), exact: true)) }
             if prefix.isEmpty { partial.append(group) }
             else if prefix.count < group.rows.count {

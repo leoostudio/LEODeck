@@ -13,9 +13,70 @@ struct DesktopHelmRevision: Decodable, Identifiable, Sendable {
     let revision: Int
     let status: String
     let chart: String
+    let app_version: String?
     let description: String?
     let updated: String?
     var id: Int { revision }
+}
+
+/// Only compare two documents the user explicitly revealed. Never fetch a revision here.
+enum DesktopHelmComparison {
+    struct Comparison: Sendable {
+        let paths: [String]
+        let workloads: [DesktopResourceReference]
+    }
+
+    static func paths(previous: String, current: String, tab: DesktopHelmTab) async throws -> [String] {
+        try await compare(previous: previous, current: current, tab: tab, releaseNamespace: "").paths
+    }
+
+    static func compare(previous: String, current: String, tab: DesktopHelmTab, releaseNamespace: String) async throws -> Comparison {
+        guard tab.mayContainSecrets else { throw ConfigurationFailure.invalidYAML }
+        async let previousJSON = document(previous, tab: tab)
+        async let currentJSON = document(current, tab: tab)
+        let changes = try await DesktopSnapshotChange.compare(previousJSON: previousJSON, currentJSON: currentJSON)
+        var targets: [DesktopResourceReference] = []
+        if tab == .manifest, !releaseNamespace.isEmpty {
+            var seen = Set<DesktopResourceReference>()
+            for change in changes {
+                // Only match identities produced by document(), never a nested field of Values.
+                guard let identity = change.path.first else { continue }
+                let fields = identity.components(separatedBy: " · ")
+                guard fields.count == 4, KubernetesResourceKind.validName(fields[2]) else { continue }
+                let namespace = fields[1].isEmpty ? releaseNamespace : fields[1]
+                guard KubernetesResourceKind.validNamespace(namespace) else { continue }
+                let kind: DesktopResourceKind
+                switch (fields[0], fields[3]) {
+                case ("Deployment", "apps/v1"): kind = .deployments
+                case ("DaemonSet", "apps/v1"): kind = .daemonsets
+                case ("StatefulSet", "apps/v1"): kind = .statefulsets
+                case ("ReplicaSet", "apps/v1"): kind = .replicasets
+                case ("CronJob", "batch/v1"): kind = .cronjobs
+                case ("Job", "batch/v1"): kind = .jobs
+                case ("Pod", "v1"): kind = .pods
+                default: continue
+                }
+                let target = DesktopResourceReference(kind: kind, name: fields[2], namespace: namespace, uid: nil)
+                if seen.insert(target).inserted { targets.append(target) }
+            }
+        }
+        return .init(paths: changes.map(\.pointer), workloads: targets)
+    }
+
+    private static func document(_ text: String, tab: DesktopHelmTab) async throws -> Data {
+        if tab == .values { return try await ConfigurationYAMLParser.parseEditing(text, resource: false).data }
+        var resources: [String: Any] = [:]
+        for document in try await ConfigurationYAMLParser.manifests(text) {
+            try Task.checkCancellation()
+            guard let item = try JSONSerialization.jsonObject(with: document.data) as? [String: Any],
+                  let kind = item["kind"] as? String, let api = item["apiVersion"] as? String,
+                  let metadata = item["metadata"] as? [String: Any], let name = metadata["name"] as? String
+            else { throw ConfigurationFailure.invalidYAML }
+            let key = [kind, metadata["namespace"] as? String ?? "", name, api].joined(separator: " · ")
+            guard resources.updateValue(item, forKey: key) == nil else { throw ConfigurationFailure.invalidYAML }
+        }
+        return try JSONSerialization.data(withJSONObject: resources)
+    }
 }
 
 struct DesktopHelmStatusOutput {

@@ -68,7 +68,7 @@ struct ResourceMutationRequest: Identifiable, Sendable {
     var customResourceEditMode: CustomResourceEditMode? = nil
     var clusterEditMode: ClusterResourceEditMode? = nil
 
-    var needsServerPreflight: Bool { action == .editYAML }
+    var needsServerPreflight: Bool { action.editsManifest }
     var title: String { clusterEditMode?.title ?? action.title }
 }
 
@@ -83,6 +83,7 @@ struct ResourceMutationPreview: Sendable {
     var cronTiming: DesktopCronJobTiming? = nil
     var podController: String? = nil
     var clusterQuotaUsage: [String: String] = [:]
+    var autoscaler: DesktopHPADetails?
 }
 
 struct ResourceMutationIdentity: Sendable, Equatable {
@@ -153,7 +154,7 @@ enum ResourceMutations {
         let target = request.target
         let resource = target.resource
         guard request.action.supports(resource.kind), resource.uid?.isEmpty == false,
-              KubernetesResourceKind.validName(resource.name),
+              KubernetesResourceName.valid(resource.name, kind: resource.kind),
               resource.kind.clusterScoped ? resource.namespace.isEmpty : KubernetesResourceKind.validNamespace(resource.namespace) else {
             throw ResourceMutationFailure.targetChanged
         }
@@ -178,7 +179,9 @@ enum ResourceMutations {
             let yaml = request.clusterEditMode == nil ? try await ConfigurationYAMLParser.renderResource(original) : nil
             let usage = request.clusterEditMode == .quota ? fields(object["status"])["used"] as? [String: String] : nil
             return .init(requestID: request.id, identity: identity, yaml: yaml, original: original, job: nil, jobName: nil,
-                         clusterQuotaUsage: usage ?? [:])
+                         clusterQuotaUsage: usage ?? [:],
+                         autoscaler: request.clusterEditMode == .autoscaler
+                            ? .init(spec: fields(object["spec"]), status: fields(object["status"])) : nil)
         case .delete:
             try await WorkloadMaintenance.requireAccess("delete", resource: resource.authorizedName, target: target)
             if resource.kind == .pods {
@@ -201,7 +204,9 @@ enum ResourceMutations {
             let jobName = String(resource.name.replacingOccurrences(of: ".", with: "-").prefix(42))
                 + "-manual-" + request.id.uuidString.prefix(8).lowercased()
             let job = try jobManifest(object, target: resource, identity: identity, name: jobName)
-            return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: job, jobName: jobName)
+            return .init(requestID: request.id, identity: identity, yaml: nil, original: nil, job: job, jobName: jobName,
+                         cronTiming: .init(spec: fields(object["spec"]), status: fields(object["status"]),
+                            created: fields(object["metadata"])["creationTimestamp"] as? String ?? ""))
         case .configureCronSchedule, .suspendCronJob, .resumeCronJob:
             guard try await WorkloadMaintenance.canAccess("patch", resource: resource.authorizedName, target: target) else {
                 throw ResourceMutationFailure.schedulePermissionDenied
@@ -344,6 +349,14 @@ enum ResourceMutations {
                 change(at: "/metadata/" + key + "/" + pointer(member), from: old[member], to: new[member])
             }
             guard !memberChanges.isEmpty else { continue }
+            if key == "labels", ["Node", "Namespace"].contains(preview.identity.kind) {
+                if preview.identity.kind == "Namespace", (metadata["name"] as? String)?.hasPrefix("kube-") == true {
+                    throw ResourceMutationFailure.protectedFields
+                }
+                for member in members where ClusterResourceDraft.reserved(member) {
+                    guard old[member] as? String == new[member] as? String else { throw ResourceMutationFailure.protectedFields }
+                }
+            }
             // A missing map must be created as a whole. Existing maps preserve hidden annotations.
             if previousMetadata[key] == nil {
                 changes.append(["op": "add", "path": "/metadata/" + key, "value": new])
@@ -403,7 +416,7 @@ enum ResourceMutations {
               review.requestID == request.id, preview.requestID == request.id,
               review.identity == preview.identity, request.target.resource.uid == review.identity.uid,
               request.clusterEditMode == review.clusterEditMode,
-              request.clusterEditMode != nil || review.editedJSON != nil,
+              request.clusterEditMode != nil || request.action == .editIngress || review.editedJSON != nil,
               request.clusterEditMode?.allows(request.target.resource) ?? true,
               request.customResourceEditMode == nil || supportsCustomResourceEditing(request.target.resource) else {
             throw ResourceMutationFailure.targetChanged
@@ -824,7 +837,7 @@ private extension DesktopResourceReference {
     func apiPath(apiVersion: String) -> String {
         let base = kind.apiGroup.isEmpty ? "/api/" : "/apis/"
         let scope = kind.clusterScoped ? "/" : "/namespaces/" + namespace + "/"
-        return base + apiVersion + scope + kind.apiResource + "/" + name
+        return base + apiVersion + scope + kind.apiResource + "/" + KubernetesResourceName.pathSegment(name)
     }
 }
 

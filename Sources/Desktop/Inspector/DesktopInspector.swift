@@ -1,6 +1,31 @@
 import AppKit
 import SwiftUI
 
+/// Use the inspector's color scheme for both the label and the surface.
+/// The AppKit bezel can otherwise follow the system appearance independently.
+struct InspectorActionStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func makeBody(configuration: Configuration) -> some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        let emphasized = enabled && configuration.isPressed
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return configuration.label
+            .font(.callout.weight(.medium))
+            .foregroundStyle(enabled ? palette.reference : palette.muted)
+            .padding(.horizontal, 9)
+            .frame(minHeight: 26)
+            .background(emphasized ? palette.reference.opacity(0.18) : palette.well, in: shape)
+            .overlay {
+                shape.strokeBorder(contrast == .increased ? palette.muted : palette.border)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+    }
+}
+
 struct DesktopInspector: View {
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
@@ -233,6 +258,12 @@ struct DesktopInspector: View {
         }
         #endif
         .onChange(of: row.reference) { batchArchiveRun = nil }
+        .onChange(of: workspace.aiFocus.eventJump) { _, jump in
+            if jump?.source == row.reference { outputMode = .structured }
+        }
+        .onChange(of: pageDetailFacts, initial: true) { _, facts in
+            if workspace.inspectedResource == row.reference { workspace.aiFocus.detail = facts }
+        }
         .task(id: request) { [request = request] in
             if !Task.isCancelled, self.request == request, activeContent == nil,
                let preview = cachedContent(for: request) { loaded = preview }
@@ -319,6 +350,7 @@ struct DesktopInspector: View {
                     configuration.document = nil
                     workspace.configurationDidSave(reference, in: connection, key: key)
                 })
+                .environment(\.desktopGuidanceEnabled, workspace.shows(.aiAssistant))
         }
     }
 
@@ -332,7 +364,7 @@ struct DesktopInspector: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 resourceTitle
-                Text(scope).font(.caption).foregroundStyle(.secondary)
+                Text(scope).font(.callout).foregroundStyle(palette.muted)
                     .lineLimit(1).truncationMode(.middle).help(scope)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -390,6 +422,7 @@ struct DesktopInspector: View {
                 else { Label(studioText("在资源列表中打开"), systemImage: "list.bullet.rectangle").labelStyle(.iconOnly) }
             }
             .controlSize(.small)
+            .buttonStyle(InspectorActionStyle())
             .help(studioText("在资源列表中打开"))
             .accessibilityLabel(studioText("在资源列表中打开"))
             .accessibilityIdentifier("desktopInspectorLocateFoundResource")
@@ -572,6 +605,7 @@ struct DesktopInspector: View {
     }
 
     private func selectSection(_ section: InspectorSection) {
+        workspace.aiFocus.log = nil
         if !section.tabs.contains(tab) { workspace.inspectorTab = section.id }
     }
 
@@ -873,7 +907,10 @@ struct DesktopInspector: View {
 
     @ViewBuilder private func inspectorText(_ text: String) -> some View {
         Group {
-            if tab == .yaml {
+            if workspace.shows(.aiAssistant), row.reference.kind.configurationKind == nil {
+                DesktopInspectorDocument(text: text, format: tab, wraps: wrapsText, source: row.reference)
+                    .id(row.reference)
+            } else if tab == .yaml {
                 YAMLDocumentView(text: text, wraps: wrapsText)
             } else {
                 ConsoleTextView(text: text, search: "", wraps: wrapsText)
@@ -905,7 +942,14 @@ struct DesktopInspector: View {
 
     func metadata(_ title: String, _ values: [String: String]) -> some View {
         DisclosureGroup {
-            metadataFields(nil, values).padding(.top, 6)
+            if workspace.shows(.aiAssistant), row.reference.kind.configurationKind == nil {
+                DesktopLocalGuide(label: studioText("定位字段来源"), lines: [
+                    row.reference.kind.title + " · " + row.name,
+                    title == "Labels" ? studioText("标签可能影响选择器、服务匹配或调度。先核对哪些对象引用了这个键。")
+                        : studioText("注解由具体控制器解释。核对写入方和相关事件，字段值留在本机。")
+                ])
+            }
+            metadataFields(nil, values, category: title).padding(.top, 6)
         } label: {
             Label(title + " (" + values.count.formatted() + ")", systemImage: title == "Labels" ? "tag" : "note.text")
                 .font(.subheadline.weight(.medium))
@@ -913,16 +957,36 @@ struct DesktopInspector: View {
         .disabled(values.isEmpty)
     }
 
-    @ViewBuilder func metadataFields(_ title: String?, _ values: [String: String]) -> some View {
+    @ViewBuilder func metadataFields(_ title: String?, _ values: [String: String], category: String? = nil) -> some View {
         if !values.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 if let title { sectionTitle(title) }
                 ForEach(values.keys.sorted(), id: \.self) { key in
                     let value = values[key] ?? ""
-                    field(key, value)
-                        .contextMenu {
-                            Button(studioText("复制")) { copy(key + "=" + value) }
+                    HStack(alignment: .top, spacing: 6) {
+                        field(key, value)
+                            .contextMenu { Button(studioText("复制")) { copy(key + "=" + value) } }
+                        if workspace.shows(.aiAssistant), row.reference.kind.configurationKind == nil,
+                           let source = category ?? title, source == "Labels" || source == "Annotations" {
+                            let item = DesktopAIFocus.Section.metadataField(key: key, label: source == "Labels")
+                            let current = workspace.aiFocus.section?.source == row.reference && workspace.aiFocus.section?.value == item
+                            Spacer(minLength: 0)
+                            Button {
+                                workspace.aiFocus.focus(item, in: row.reference, expanded: !current)
+                                if !current && !workspace.isAssistantVisible { workspace.openGlobalAI() }
+                            } label: {
+                                Image(systemName: current ? "xmark.circle.fill" : "scope").frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(current ? studioText("关闭") : studioText("定位字段来源"))
+                            .accessibilityLabel((current ? studioText("关闭") : studioText("定位字段来源")) + " · " + key)
+                            .onDisappear {
+                                if workspace.aiFocus.section?.source == row.reference && workspace.aiFocus.section?.value == item {
+                                    workspace.aiFocus.section = nil
+                                }
+                            }
                         }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

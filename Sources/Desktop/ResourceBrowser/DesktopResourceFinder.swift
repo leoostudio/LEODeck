@@ -14,13 +14,22 @@ struct DesktopResourceFinder: View {
     @ScaledMetric(relativeTo: .caption) private var groupHeadingHeight: CGFloat = 22
     @FocusState private var nameFocused: Bool
     @State private var name = ""
-    @State private var kind: DesktopResourceKind? = .pods
+    @State private var kind: DesktopResourceKind?
+    @State private var allBuiltIns = false
+    @State private var discovered: [DesktopAPIResource] = []
+    @State private var discovering = false
+    @State private var discoveryIssue: String?
+    @State private var pendingRestore: DesktopResourceSearchHistory.Query?
     @State private var searchScope: DesktopResourceSearchScope
     @State private var draftScope: DesktopResourceSearchScope?
     @State private var namespaceEntry = ""
     @State private var showingHistory = false
     @State private var loaded: Loaded?
+    @State private var retryAttempt = 0
+    @State private var retrySource: Request?
     @State private var matched: SearchMatches?
+    @State private var matching: Task<Void, Never>?
+    @State private var debounceUntil = ContinuousClock.now
     @State private var pendingSubmit: PendingSubmission?
     @State private var labels: [DesktopResourceSearchInventory.Label] = []
     @State private var editingLabel = false
@@ -42,8 +51,17 @@ struct DesktopResourceFinder: View {
         func hasSameScope(as other: Self) -> Bool { kinds == other.kinds && namespaces == other.namespaces }
 
         var inventoryScopes: Set<DesktopInventoryAccess.Scope> {
-            Set(kinds.flatMap { kind in namespaces.map { .list(kind, namespace: $0) } })
+            Set(queries.map { .list($0.kind, namespace: $0.namespace) })
         }
+
+        var queries: [(kind: DesktopResourceKind, namespace: DesktopNamespace)] {
+            DesktopResourceSearchInventory.queries(kinds: kinds, namespaces: namespaces)
+        }
+    }
+
+    private struct LoadKey: Equatable {
+        let request: Request
+        let retry: Int
     }
 
     private struct Loaded {
@@ -111,8 +129,16 @@ struct DesktopResourceFinder: View {
     }
     private var enteredNamespace: DesktopNamespace? { DesktopResourceSearchScope.namedNamespace(namespaceEntry) }
 
+    private var enabledKinds: [DesktopResourceKind] {
+        DesktopResourceSearchInventory.supportedKinds.filter { workspace.showsResource($0) }
+    }
+
     private var request: Request {
-        .init(kinds: kind.map { [$0] } ?? DesktopResourceSearchInventory.supportedKinds,
+        let filter = DesktopSearchDocument.Filter(name)
+        let extended = allBuiltIns || filter.kind != nil || !filter.fields.isEmpty
+        let selected = kind.map { [$0] } ?? (extended ? enabledKinds : DesktopResourceSearchInventory.commonKinds)
+        let kinds = selected.filter { workspace.showsResource($0) && filter.accepts($0) }
+        return .init(kinds: kinds,
               namespaces: availableSearchScope.inventoryNamespaces(configuredNamespaces: namespaces),
               revision: workspace.revision, repeats: workspace.autoRefresh)
     }
@@ -124,7 +150,7 @@ struct DesktopResourceFinder: View {
         return [.all] + named.sorted { $0.title < $1.title }
     }
     private var allKindsTitle: String {
-        studioText("全部 \(DesktopResourceSearchInventory.supportedKinds.count.formatted()) 种类型")
+        studioText("常用资源")
     }
 
     private func displayTitle(_ namespace: DesktopNamespace) -> String {
@@ -143,7 +169,7 @@ struct DesktopResourceFinder: View {
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
     private var searchContext: DesktopContextKey { connection.environmentScope }
     private var currentQuery: DesktopResourceSearchHistory.Query {
-        .init(kind: kind, scope: availableSearchScope, name: name, labels: labels)
+        .init(kind: kind, scope: availableSearchScope, name: name, labels: labels, allBuiltIns: allBuiltIns)
     }
     private var visibleIndexes: [DesktopInventoryAccess.Scope: InventoryIndex] {
         guard let currentLoad else { return [:] }
@@ -191,6 +217,8 @@ struct DesktopResourceFinder: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 header
+                if discovering { ProgressView().controlSize(.small) }
+                if let discoveryIssue { issueLabel(discoveryIssue, lineLimit: 2) }
                 searchField
                 controls
             }
@@ -223,14 +251,31 @@ struct DesktopResourceFinder: View {
             guard !Task.isCancelled, workspace.resourceFinder?.id == scope.id else { return }
             nameFocused = true
         }
-        .task(id: loadRequest) { await load(loadRequest) }
-        .task(id: search) {
-            if let search { await match(search, indexes: indexes) }
-            else if !Task.isCancelled, searchRequest(for: currentQuery, indexes: visibleIndexes) == nil {
-                matched = nil
-                pendingSubmit = nil
+        .task(id: discovering) {
+            guard discovering else { return }
+            defer { discovering = false; pendingRestore = nil }
+            do {
+                let catalog = try await DesktopAPIResource.discover(in: connection)
+                guard !Task.isCancelled, workspace.connection == connection else { return }
+                discovered = catalog.resources
+                discoveryIssue = catalog.warning
+                if let pendingRestore {
+                    if discovered.contains(where: { $0.argument == pendingRestore.discoveredArgument }) { restore(pendingRestore) }
+                    else { discoveryIssue = studioText("当前集群未提供此资源类型。") }
+                }
+            } catch {
+                if !Task.isCancelled { discoveryIssue = error.localizedDescription }
             }
         }
+        .onChange(of: workspace.betaFeatures) {
+            if let kind, !workspace.showsResource(kind) { selectKind(nil) }
+        }
+        .task(id: LoadKey(request: loadRequest, retry: retryAttempt)) { await load(loadRequest) }
+        .onChange(of: search, initial: true) { previous, current in
+            if previous?.query != current?.query { debounceUntil = .now + .milliseconds(150) }
+            scheduleMatch()
+        }
+        .onDisappear { matching?.cancel(); matching = nil }
         .task(id: target) { if let target { await loadDetails(target) } }
         .onChange(of: currentQuery, initial: true) {
             submittedIncompleteScope = false
@@ -339,23 +384,59 @@ struct DesktopResourceFinder: View {
         }
     }
 
+    private func selectKind(_ value: DesktopResourceKind?, all: Bool = false) {
+        kind = value
+        allBuiltIns = all
+        pendingRestore = nil
+        highlighted = nil
+        showingHistory = false
+        nameFocused = true
+    }
+
     private var kindPicker: some View {
-        Picker(studioText("资源类型"), selection: $kind) {
-            Text(allKindsTitle).tag(nil as DesktopResourceKind?)
-            ForEach(DesktopResourceSearchInventory.supportedKinds) { kind in
-                Text(kind.title).tag(Optional(kind))
+        Menu {
+            Button(allKindsTitle) { selectKind(nil) }
+            Button(studioText("全部内置资源")) { selectKind(nil, all: true) }
+            Divider()
+            ForEach(DesktopResourceGroup.allCases.filter { $0 != .discovered && workspace.showsResourceGroup($0) }, id: \.self) { group in
+                Menu(StudioTranslations.lookup(group.rawValue)) {
+                    ForEach(enabledKinds.filter { $0.group == group }) { type in
+                        Button(type.title) { selectKind(type) }
+                    }
+                }
             }
+            Divider()
+            Button(studioText("加载更多 API 类型…")) { discovering = true }.disabled(discovering)
+            ForEach(Array(Set(discovered.map(\.group))).sorted(), id: \.self) { group in
+                Menu(group.isEmpty ? "core" : group) {
+                    ForEach(discovered.filter { $0.group == group }, id: \.argument) { api in
+                        Button(api.kind + " · " + api.version) { selectKind(.discovered(api)) }
+                    }
+                }
+            }
+        } label: {
+            Text(kind?.title ?? (allBuiltIns ? studioText("全部内置资源") : allKindsTitle))
+                .lineLimit(1).truncationMode(.middle)
         }
-        .labelsHidden()
+        .frame(maxWidth: 145)
+        .help(studioText("常用资源包括 Pod、Deployment 和 Service。可按类型展开搜索。"))
         .accessibilityIdentifier("desktopResourceFinderKind")
     }
 
     private var controls: some View {
         HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                kindPicker.pickerStyle(.segmented).fixedSize()
-                kindPicker.pickerStyle(.menu).frame(maxWidth: 151)
-            }
+            kindPicker
+            Menu {
+                ForEach(["kind", "ns", "label"] + DesktopSearchDocument.Field.allCases.map(\.rawValue), id: \.self) { field in
+                    Button(field + ":") {
+                        name = (name.trimmed.isEmpty ? "" : name.trimmed + " ") + field + ":"
+                        nameFocused = true
+                    }
+                }
+            } label: { Image(systemName: "text.magnifyingglass") }
+            .fixedSize()
+            .help(studioText("按字段查找，如 image:nginx、host:api.example.com"))
+            .accessibilityLabel(studioText("搜索字段"))
             Button {
                 showingHistory = false
                 editingLabel = false
@@ -436,6 +517,7 @@ struct DesktopResourceFinder: View {
 
     private var recentSearches: some View {
         let entries = DesktopResourceSearchHistory(data: historyData).entries(in: searchContext)
+            .filter { $0.query.kind.map { workspace.showsResource($0) } ?? true }
         return VStack(alignment: .leading, spacing: 6) {
             sectionTitle(studioText("最近搜索")).padding(.horizontal, 14)
             if entries.isEmpty {
@@ -458,7 +540,7 @@ struct DesktopResourceFinder: View {
         let labelTitles = query.labels.map(\.title).joined(separator: ", ")
         let title = query.name.isEmpty ? labelTitles : query.name
         let namespaces = query.scope.available(configuredNamespaces: self.namespaces, fallback: workspaceNamespace).namespaces.map(displayTitle).joined(separator: ", ")
-        let metadata = [query.kind?.title ?? allKindsTitle, namespaces, query.name.isEmpty ? "" : labelTitles]
+        let metadata = [query.discoveredArgument ?? query.kind?.title ?? (query.allBuiltIns == true ? studioText("全部内置资源") : allKindsTitle), namespaces, query.name.isEmpty ? "" : labelTitles]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         return Button { restore(query) } label: {
             VStack(alignment: .leading, spacing: 2) {
@@ -617,6 +699,20 @@ struct DesktopResourceFinder: View {
                 sectionTitle(canReportCount
                              ? studioText("\(presentation.matchCount) 个匹配结果") : studioText("搜索结果"))
                 Spacer(minLength: 0)
+                if !filtering, hasQuery, (canReportCount && matches?.rows.isEmpty == true) || loaded?.issues.isEmpty == false {
+                    DesktopLocalGuide(label: studioText("定位限制条件"), lines: [
+                        studioText("已读取 \(confirmed.formatted()) / \(total.formatted()) 个资源范围"),
+                        studioText("先核对当前 Context、命名空间、类型和搜索字段。读取失败的范围无法排除匹配项。")
+                    ] + scopeNotes)
+                }
+                if workspace.shows(.aiAssistant), !filtering, canReportCount, let matches, let active {
+                    let hits = matches.rows.filter { $0.reference.name == active.reference.name }
+                    if hits.count > 1 {
+                        DesktopLocalGuide(label: studioText("区分同名结果"), lines: [
+                            studioText("核对类型和命名空间，按回车打开当前高亮项。")
+                        ] + hits.map { $0.reference.kind.title + " · " + $0.namespace + "/" + $0.reference.name })
+                    }
+                }
                 if total > 1, confirmed < total, loaded == nil || loaded?.refreshing == true,
                    workspace.inventoryAccess.authenticationIssue == nil {
                     Text(studioText("已读取 \(confirmed.formatted()) / \(total.formatted()) 个资源范围"))
@@ -632,11 +728,20 @@ struct DesktopResourceFinder: View {
                         } else if let currentLoad, !currentLoad.issues.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
                                 issueLabel(currentLoad.issues.joined(separator: "\n"))
-                                Button(studioText("重试"), action: workspace.refresh).controlSize(.small)
+                                Button(studioText("仅重试未确认的范围")) {
+                                    guard currentLoad.request == request, !currentLoad.refreshing else { return }
+                                    retrySource = request
+                                    retryAttempt &+= 1
+                                }
+                                .controlSize(.small)
+                                .disabled(currentLoad.refreshing || currentLoad.request != request)
+                                .accessibilityIdentifier("desktopFinderRetryFailed")
                             }
                             .padding(.horizontal, 6)
                         }
-                        if workspace.inventoryAccess.authenticationIssue != nil {
+                        if request.kinds.isEmpty {
+                            Text(studioText("没有匹配此搜索条件的已启用类型。")).foregroundStyle(.secondary)
+                        } else if workspace.inventoryAccess.authenticationIssue != nil {
                             EmptyView()
                         } else if filtering && groups.isEmpty && !canReportCount {
                             ProgressView(studioText("正在筛选资源…")).controlSize(.small).padding(.horizontal, 6)
@@ -699,6 +804,8 @@ struct DesktopResourceFinder: View {
         .padding(.top, 8)
         #if DESKTOP_GUI_REGRESSION
         .background {
+            DesktopGUIRegression.probe(.finderState,
+                message: "\(confirmed)/\(total) scopes, query=\(name.count), focused=\(nameFocused), filtering=\(filtering), refreshing=\(loaded?.refreshing == true), matches=\(matches?.selection.exactMatchCount ?? -1), issues=\(loaded?.issues.count ?? 0)")
             if confirmed == total, !filtering, loaded?.refreshing == false, nameFocused,
                let count = matches?.selection.exactMatchCount, count > 1 {
                 DesktopGUIRegression.probe(.finderDuplicates, message: openIssue == nil ? String(count) : "confirm")
@@ -709,8 +816,9 @@ struct DesktopResourceFinder: View {
 
     private func resultRow(_ row: Hit, highlighted: Bool, query: DesktopResourceSearchHistory.Query) -> some View {
         let labelText = labels.isEmpty ? row.labels["app"].map { "app=" + $0 } : nil
-        let resourceScope = [row.reference.kind.title, row.namespace].joined(separator: " · ")
-        let description = [kind == nil ? resourceScope : row.namespace, labelText].compactMap { $0 }.joined(separator: " · ")
+        let location = row.namespace.isEmpty ? studioText("集群级") : row.namespace
+        let resourceScope = [row.reference.kind.title, location].joined(separator: " · ")
+        let description = [kind == nil ? resourceScope : location, labelText].compactMap { $0 }.joined(separator: " · ")
         return Button {
             if query == currentQuery { open(row) }
         } label: {
@@ -825,7 +933,15 @@ struct DesktopResourceFinder: View {
     }
 
     private func restore(_ query: DesktopResourceSearchHistory.Query) {
-        kind = query.kind
+        if let argument = query.discoveredArgument {
+            guard let api = discovered.first(where: { $0.argument == argument }) else {
+                pendingRestore = query
+                discovering = true
+                return
+            }
+            kind = .discovered(api)
+        } else { kind = query.kind }
+        allBuiltIns = query.allBuiltIns == true
         searchScope = query.scope.available(configuredNamespaces: namespaces, fallback: workspaceNamespace)
         name = query.name
         labels = query.labels
@@ -855,8 +971,9 @@ struct DesktopResourceFinder: View {
 
     private func open(_ row: Hit) {
         guard openingResource?.resource != row.reference, request.kinds.contains(row.reference.kind) else { return }
-        let namespace = DesktopNamespace.named(row.namespace)
-        guard request.namespaces.contains(namespace) else { return }
+        guard let namespace = request.queries.first(where: {
+            $0.kind == row.reference.kind && ($0.kind.clusterScoped || $0.namespace.contains(row.namespace))
+        })?.namespace else { return }
         let scope = DesktopInventoryAccess.Scope.list(row.reference.kind, namespace: namespace)
         guard let part = currentLoad?.coverage.parts[scope], part.isVisible(in: scope, access: workspace.inventoryAccess) else { return }
         pendingSubmit = nil
@@ -866,13 +983,29 @@ struct DesktopResourceFinder: View {
                                 access: .init(scope: scope, ticket: part.ticket))
     }
 
+    private var scopeNotes: [String] {
+        guard let currentLoad, currentLoad.request == request else { return [] }
+        let access = workspace.inventoryAccess
+        let successes = request.queries.compactMap { item -> String? in
+            let key = DesktopInventoryAccess.Scope.list(item.kind, namespace: item.namespace)
+            guard currentLoad.coverage.isConfirmed(key, access: access) else { return nil }
+            return "✓ " + item.kind.title + " · " + item.namespace.title
+        }
+        return currentLoad.issues + successes
+    }
+
     private func load(_ request: Request) async {
         let connection = self.connection
         let workspace = self.workspace
-        let queries = request.kinds.flatMap { kind in request.namespaces.map { (kind: kind, namespace: $0) } }
+        var retryOnly = retrySource == request && currentLoad?.request == request
+        retrySource = nil
+        if loaded?.request.kinds != request.kinds, !name.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+        }
+        let allQueries = request.queries
         var coverage = loaded?.coverage ?? .init()
         coverage.retainAuthorized(in: request.inventoryScopes, access: workspace.inventoryAccess)
-        for query in queries {
+        for query in allQueries {
             let scope = DesktopInventoryAccess.Scope.list(query.kind, namespace: query.namespace)
             if let cached = workspace.cachedResources(query.kind, in: connection, namespace: query.namespace) {
                 coverage.seed(.init(rows: cached.value, ticket: workspace.inventoryAccess.ticket(for: scope),
@@ -884,6 +1017,12 @@ struct DesktopResourceFinder: View {
         }
         repeat {
             guard self.request == request, workspace.connection == connection, !Task.isCancelled else { return }
+            // Skip only authorized successes of this exact request. Automatic refresh
+            // always revalidates every source on its next cycle.
+            let queries = retryOnly ? allQueries.filter {
+                !coverage.isConfirmed(.list($0.kind, namespace: $0.namespace), access: workspace.inventoryAccess)
+            } : allQueries
+            retryOnly = false
             if currentLoad != nil { loaded?.refreshing = true }
             var issues = [String?](repeating: nil, count: queries.count)
             await withTaskGroup(of: (Int, Result<DesktopFinderInventoryPart, Error>).self) { group in
@@ -895,8 +1034,8 @@ struct DesktopResourceFinder: View {
                     group.addTask { @MainActor in
                         let ticket = workspace.inventoryAccess.ticket(for: scope)
                         do {
-                            let snapshot = try await workspace.sharedResources(query.kind, in: connection,
-                                namespace: query.namespace, revision: request.revision, freshFor: .seconds(12))
+                            let snapshot = try await workspace.finderResources(query.kind, in: connection,
+                                namespace: query.namespace, revision: request.revision)
                             return (index, .success(.init(rows: snapshot.value, ticket: ticket, receivedAt: snapshot.receivedAt)))
                         } catch { return (index, .failure(error)) }
                     }
@@ -956,6 +1095,29 @@ struct DesktopResourceFinder: View {
         }
         guard self.request == request, workspace.connection == connection, !Task.isCancelled else { return }
         loaded = .init(request: request, coverage: coverage, indexes: indexes, issues: issues, refreshing: refreshing)
+        if !refreshing, currentQuery.isSearch { scheduleMatch() }
+    }
+
+    // SwiftUI can coalesce several inventory updates into one frame. Read
+    // the latest authorized indexes after debouncing, then catch up if an
+    // additional scope arrived while the detached matcher was running.
+    private func scheduleMatch() {
+        matching?.cancel()
+        guard currentQuery.isSearch else {
+            matched = nil
+            pendingSubmit = nil
+            return
+        }
+        matching = Task { @MainActor in
+            do { try await Task.sleep(until: debounceUntil, clock: .continuous) } catch { return }
+            while !Task.isCancelled, workspace.resourceFinder?.id == scope.id {
+                let latest = visibleIndexes
+                guard let pending = searchRequest(for: currentQuery, indexes: latest),
+                      pending != matched?.request else { return }
+                await match(pending, indexes: latest)
+                if currentQuery != pending.query { return }
+            }
+        }
     }
 
     private func match(_ request: SearchRequest, indexes: [DesktopInventoryAccess.Scope: InventoryIndex]) async {

@@ -737,7 +737,12 @@ final class WorkbenchModel: ObservableObject {
         preferences.contextAlias(for: contextScope(for: context))
     }
 
+    func operationPolicy(for connection: KubernetesConnection) -> ResourceOperationPolicy {
+        preferences.contextSettings?[connection.environmentScope]?.operationPolicy ?? .init()
+    }
+
     func saveContextSettings(displayName: String?, readOnly: Bool?, appearance: DesktopScopeAppearance? = nil,
+                             operationPolicy: ResourceOperationPolicy? = nil,
                              defaultNamespace: DesktopDefaultNamespaceUpdate = .unchanged,
                              namespaceChanges: [String: DesktopNamespaceSettingsChange] = [:],
                              for scope: DesktopContextKey) -> Bool {
@@ -747,6 +752,7 @@ final class WorkbenchModel: ObservableObject {
         var settings = next.contextSettings ?? [:]
         var scoped = settings[scope] ?? DesktopContextSettings()
         if let displayName { scoped.displayName = displayName.trimmed }
+        if let operationPolicy { scoped.operationPolicy = operationPolicy }
         if let appearance { scoped.appearance = appearance.isEmpty ? nil : appearance }
         if let readOnly {
             scoped.readOnly = readOnly

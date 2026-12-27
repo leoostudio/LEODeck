@@ -27,7 +27,18 @@ struct DesktopBatchSheet: View {
     @State private var finished = false
     @State private var verifying = Set<DesktopResourceReference>()
 
+    @State private var riskInput = ""
+    @State private var reviewedPolicy: ResourceOperationPolicy?
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: request.connection) }
+    private var needsConfirmation: Bool {
+        !request.hiddenResources.isEmpty || request.resources.contains {
+            policy.requiresConfirmation(for: $0, deleting: request.action == .delete, batch: true)
+        }
+    }
+    private var approved: Bool { !needsConfirmation || riskInput == request.connection.context.name }
+
     private struct Entry: Identifiable {
+        var impact: ResourceOperationImpact?
         let reference: DesktopResourceReference
         var status: Status = .checking
         var jobName: String?
@@ -89,6 +100,12 @@ struct DesktopBatchSheet: View {
             HStack {
                 Text(request.action.title).font(.headline)
                 Spacer()
+                if workspace.shows(.aiAssistant) {
+                    DesktopLocalGuide(label: studioText("逐项核对目标"), lines: [
+                        studioText("含 \(request.hiddenResources.count.formatted()) 项隐藏资源"),
+                        studioText("先核对隐藏项和每项预检结果。操作结束后只核实失败或状态未明的目标。")
+                    ] + request.resources.map { $0.namespace + "/" + $0.name }.sorted())
+                }
                 Text(studioText("候选目标") + " " + request.resources.count.formatted())
                     .monospacedDigit()
                     .accessibilityIdentifier(request.action == .delete ? "desktopBatchDeleteTargetCount" : "desktopBatchTargetCount")
@@ -127,6 +144,10 @@ struct DesktopBatchSheet: View {
                 ForEach(entries) { entry in entryView(entry) }
             }
             .frame(minHeight: 135)
+            if needsConfirmation, !finished {
+                DesktopRiskConfirmation(expected: request.connection.context.name, input: $riskInput)
+                    .disabled(preparing || running || resultIssue != nil)
+            }
             HStack {
                 Spacer()
                 if preparing || running { ProgressView().controlSize(.small) }
@@ -138,7 +159,7 @@ struct DesktopBatchSheet: View {
                         : request.action.confirmationTitle(for: ready)
                     Button(title, role: request.action == .delete ? .destructive : nil) { submit() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(preparing || running || ready.isEmpty || resultIssue != nil)
+                        .disabled(!approved || preparing || running || ready.isEmpty || resultIssue != nil)
                         .accessibilityIdentifier("desktopBatchConfirm")
                 }
             }
@@ -168,6 +189,7 @@ struct DesktopBatchSheet: View {
                 Label(studioText("筛选或折叠隐藏的标记"), systemImage: "eye.slash")
                     .font(.caption).foregroundStyle(.orange)
             }
+            if let impact = entry.impact { DesktopImpactPreview(impact: impact) }
             Label(entry.status.label, systemImage: entry.status.icon)
                 .font(.caption).foregroundStyle(entry.status.color).textSelection(.enabled)
             if finished, entry.status.unverified, let name = entry.jobName {
@@ -187,10 +209,10 @@ struct DesktopBatchSheet: View {
         Task {
             defer { verifying.remove(source) }
             do {
-                guard sameScope else { throw ResourceMutationFailure.changedScope }
+                guard sameScope, reviewedPolicy == policy else { throw ResourceMutationFailure.changedScope }
                 let reference = DesktopResourceReference(kind: .jobs, name: name, namespace: source.namespace, uid: nil)
                 let job = try await DesktopResourceReader.row(reference, in: request.connection)
-                guard sameScope else { throw ResourceMutationFailure.changedScope }
+                guard sameScope, reviewedPolicy == policy else { throw ResourceMutationFailure.changedScope }
                 guard ResourceMutations.matchesManualJob(job, name: name, owner: source)
                 else { throw ResourceMutationFailure.targetChanged }
                 workbench.batchLogArchive.registerManualJob(job, cron: source, connection: request.connection)
@@ -215,10 +237,11 @@ struct DesktopBatchSheet: View {
 
     private func validate() throws {
         guard !workbench.isReadOnly(request.connection) else { throw ConfigurationFailure.readOnly }
-        guard sameScope else { throw ResourceMutationFailure.changedScope }
+        guard sameScope, reviewedPolicy == policy else { throw ResourceMutationFailure.changedScope }
     }
 
     private func prepare() async {
+        reviewedPolicy = policy
         entries = request.resources.map { Entry(reference: $0) }
         defer { preparing = false }
         for index in entries.indices {
@@ -226,6 +249,18 @@ struct DesktopBatchSheet: View {
                 try validate()
                 let item = try await BatchResourceOperations.prepare(entries[index].reference, request: request)
                 try Task.checkCancellation()
+                try validate()
+                if request.action == .delete {
+                    let ref = entries[index].reference
+                    let target = MaintenanceTarget(connection: request.connection, resource: ref)
+                    let impact = try await ResourceOperationImpact.analyze(target, scope: workspace.crossNamespaceScope)
+                    try validate()
+                    entries[index].impact = impact
+                    if let block = policy.deletionBlock(for: ref, impact: impact, batch: true) {
+                        entries[index].status = .blocked(block)
+                        continue
+                    }
+                }
                 if case .resource(_, let preview) = item { entries[index].jobName = preview.jobName }
                 entries[index].status = .ready(item)
             } catch is CancellationError { return }
@@ -236,7 +271,7 @@ struct DesktopBatchSheet: View {
     }
 
     private func submit() {
-        guard !preparing, !running, !finished, resultIssue == nil else { return }
+        guard approved, !preparing, !running, !finished, resultIssue == nil else { return }
         running = true
         Task {
             for index in entries.indices {
@@ -286,6 +321,9 @@ struct DesktopNodeMaintenanceSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var preview: NodeMaintenancePreview?
+    @State private var riskInput = ""
+    private var policy: ResourceOperationPolicy { workbench.operationPolicy(for: target.connection) }
+    private var needsConfirmation: Bool { policy.requiresConfirmation(for: target.resource) }
     @State private var problem: String?
     @State private var submitting = false
     @State private var attempt = 0
@@ -295,7 +333,8 @@ struct DesktopNodeMaintenanceSheet: View {
     private var action: NodeMaintenanceAction { request.action }
 
     private var canConfirm: Bool {
-        guard let preview, !submitting, !stale, (try? validate()) != nil else { return false }
+        guard !needsConfirmation || riskInput == target.resource.name,
+              let preview, !submitting, !stale, (try? validate()) != nil else { return false }
         switch action {
         case .cordon: return !preview.isCordoned
         case .uncordon: return preview.isCordoned
@@ -316,6 +355,15 @@ struct DesktopNodeMaintenanceSheet: View {
                 LabeledContent(studioText("资源版本"), value: preview.version)
                 LabeledContent(studioText("节点调度"), value: preview.isCordoned ? studioText("已禁止节点调度") : studioText("允许调度"))
                 if action == .drain { drainPreview(preview.pods) }
+                else {
+                    DesktopLocalGuide(label: studioText("核对调度影响"), lines: [
+                        action == .cordon ? studioText("禁止调度通常只影响新增调度，已有实例不会因此迁移。")
+                            : studioText("恢复调度前核对 Ready、资源压力和污点。恢复后不保证立即分配实例。")
+                    ])
+                }
+                if needsConfirmation {
+                    DesktopRiskConfirmation(expected: target.resource.name, input: $riskInput).disabled(submitting)
+                }
             } else if problem == nil { ProgressView(studioText("正在核对资源与权限…")).controlSize(.small) }
             HStack {
                 if stale {
@@ -333,7 +381,8 @@ struct DesktopNodeMaintenanceSheet: View {
         }
         .padding(20).frame(minWidth: 510)
         .interactiveDismissDisabled(submitting)
-        .task(id: attempt) { await load() }
+        .onChange(of: policy) { riskInput = "" }
+        .task(id: attempt) { riskInput = ""; await load() }
     }
 
     private func drainPreview(_ pods: [DrainPod]) -> some View {
@@ -347,6 +396,10 @@ struct DesktopNodeMaintenanceSheet: View {
                 let planned = pods.count { $0.disposition == .evict }
                 let terminating = pods.count { $0.disposition == .terminating }
                 let retained = pods.count - blocked - planned - terminating
+                DesktopLocalGuide(label: studioText("查看阻塞项"), lines: [
+                    studioText("请求驱逐 \(planned) · 保留 \(retained) · 终止中 \(terminating) · 阻塞 \(blocked)"),
+                    studioText("核对中断预算和其他节点容量。预检通过也不能保证重新调度成功。")
+                ] + pods.filter { $0.disposition.isBlocked }.map { $0.title + " · " + $0.disposition.title })
                 HStack(spacing: 8) {
                     drainCount(studioText("将请求驱逐"), planned, color: palette.warning)
                     drainCount(studioText("保留"), retained, color: palette.reference)
@@ -374,7 +427,8 @@ struct DesktopNodeMaintenanceSheet: View {
 
     private func validate() throws {
         guard !workbench.isReadOnly(target.connection) else { throw ConfigurationFailure.readOnly }
-        guard workspace.dialogs.nodeMaintenance?.id == request.id, workspace.matches(target.connection, workbench: workbench) else {
+        guard !submitting || !needsConfirmation || riskInput == target.resource.name,
+              workspace.dialogs.nodeMaintenance?.id == request.id, workspace.matches(target.connection, workbench: workbench) else {
             throw ResourceMutationFailure.changedScope
         }
     }

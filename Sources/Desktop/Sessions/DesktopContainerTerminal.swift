@@ -31,8 +31,19 @@ struct DesktopContainerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(request.choosesRunningContainers ? studioText("进入容器") : DesktopSessionLaunch.container(request.action).title)
-                .font(.headline)
+            HStack {
+                Text(request.choosesRunningContainers ? studioText("进入容器") : DesktopSessionLaunch.container(request.action).title)
+                    .font(.headline)
+                Spacer()
+                if workspace.shows(.aiAssistant) {
+                    DesktopLocalGuide(label: studioText("核对容器"), lines: [
+                        scopeIssue != nil ? studioText("先核对环境和只读保护，再确认 Pod 身份。")
+                            : containerIssue != nil ? studioText("容器可能已替换或未运行，请重新读取并核对。")
+                            : studioText("核对容器是否运行。新建 Shell 需要镜像支持，附着会连接现有进程。"),
+                        studioText("只需观察时优先查看日志或仅输出模式。终端内容不参与诊断。")
+                    ])
+                }
+            }
             Text(request.action.sessionDescription).font(.callout).foregroundStyle(.secondary)
             LabeledContent("Context", value: target.connection.context.name)
             LabeledContent("Namespace", value: target.resource.namespace)
@@ -284,6 +295,7 @@ struct DesktopContainerPane: View {
 }
 
 private struct DesktopContainerConsole: View {
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     @ObservedObject var session: DesktopContainerSession
     let isVisible: Bool
     let retryIssue: String?
@@ -314,6 +326,13 @@ private struct DesktopContainerConsole: View {
                             .accessibilityIdentifier("desktopTerminalStatus")
                     }
                     Spacer(minLength: 0)
+                    if guidance {
+                        DesktopLocalGuide(label: studioText("核对容器"), lines: [
+                            retryIssue != nil ? studioText("先核对环境和只读保护，再确认 Pod 身份。")
+                                : studioText("先确认容器仍在运行，再核对连接方式、Shell 可用性与权限。"),
+                            studioText("只需观察时优先查看日志或仅输出模式。终端内容不参与诊断。")
+                        ])
+                    }
                     Button(studioText("重试"), action: retry)
                         .fixedSize()
                         .disabled(retryIssue != nil)
@@ -364,6 +383,7 @@ private struct DesktopLocalTerminalConsole: View {
     }
 
     @ObservedObject var session: DesktopLocalTerminalSession
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     let isVisible: Bool
     let revealedIssue: DesktopSessionIssueTarget?
     let dismissIssue: () -> Void
@@ -426,6 +446,12 @@ private struct DesktopLocalTerminalConsole: View {
                 .accessibilityIdentifier("desktopLocalTerminalStatus")
             Text(title).foregroundStyle(.secondary).lineLimit(1).help(status.title)
             if let warning = session.scopeWarning {
+                if guidance {
+                    DesktopLocalGuide(label: studioText("核对环境范围"), lines: [
+                        studioText("在环境设置中核对连接、只读状态和命名空间。同步未确认时，请先暂停依赖当前范围的操作。"),
+                        studioText("仅检查同步状态，不读取 Shell 内容、历史记录或环境变量。")
+                    ])
+                }
                 DesktopTerminalStatusMark(status: warning, detail: session.scopeIssue)
                     .accessibilityIdentifier("desktopLocalTerminalScopeIssue")
             } else if let scope = session.scopeTitle {

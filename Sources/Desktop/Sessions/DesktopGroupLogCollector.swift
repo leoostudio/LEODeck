@@ -120,6 +120,63 @@ final class DesktopGroupLogCollector {
         var truncated = false
         fileprivate var records: [GroupLogRecord] = []
         fileprivate var merged = ""
+        private struct ErrorSource: Sendable {
+            let uid, name: String
+            let revision: String?
+            var lines = 0
+            var patterns = [String: Int]()
+            var first, last: Date?
+        }
+        private var errorSources = [ErrorSource]()
+
+        // Reindex only when the retained buffer changes, off the UI thread.
+        // Preserve the first occurrence for navigation and never copy the text.
+        fileprivate mutating func merge() {
+            var indexes: [String: Int] = [:]
+            errorSources.removeAll(keepingCapacity: true)
+            merged = ""
+            for record in records {
+                merged += record.text
+                guard record.isError, !record.podUID.isEmpty else { continue }
+                let index = indexes[record.podUID] ?? errorSources.count
+                if index == errorSources.count {
+                    indexes[record.podUID] = index
+                    errorSources.append(.init(uid: record.podUID, name: record.pod, revision: record.revision))
+                }
+                errorSources[index].lines += 1
+                errorSources[index].patterns[record.pattern, default: 0] += 1
+                if let time = record.time {
+                    errorSources[index].first = min(errorSources[index].first ?? time, time)
+                    errorSources[index].last = max(errorSources[index].last ?? time, time)
+                }
+            }
+        }
+
+        func guidance(id: UUID, output: UUID, pod: String?, revision: String?) -> DesktopGroupLogFocus {
+            let visible = pods.filter { (pod == nil || pod == $0.name) && (revision == nil || revisions[$0.name] == revision) }
+            var byID: [String: DesktopResourceReference] = [:]
+            for item in visible {
+                if let uid = item.uid, !uid.isEmpty { byID[uid] = item }
+            }
+            var errors: [DesktopResourceReference] = []
+            var counts: [String: Int] = [:]
+            var lines = 0
+            var patterns = [String: Int]()
+            var first, last: Date?
+            for source in errorSources {
+                guard let target = byID[source.uid], target.name == source.name,
+                      revision == nil || source.revision == revision else { continue }
+                errors.append(target)
+                if let revision = source.revision { counts[revision, default: 0] += source.lines }
+                lines += source.lines
+                patterns.merge(source.patterns, uniquingKeysWith: +)
+                if let time = source.first { first = min(first ?? time, time) }
+                if let time = source.last { last = max(last ?? time, time) }
+            }
+            return .init(id: id, output: output, pod: pod, revision: revision, visible: visible.count,
+                         failed: failures.count + (issue == nil ? 0 : 1), total: pods.count, truncated: truncated,
+                         errors: errors, revisions: counts, lines: lines, patterns: patterns, firstError: first, lastError: last)
+        }
 
         func output(pod: String? = nil, revision: String? = nil) -> String {
             guard pod != nil || revision != nil else { return merged }
@@ -224,6 +281,9 @@ private struct GroupLogRecord: Sendable {
     let revision: String?
     let sortKey: String
     let text: String
+    let isError: Bool
+    let pattern: String
+    let time: Date?
 }
 
 private actor GroupLogRun {
@@ -566,8 +626,11 @@ private actor GroupLogRun {
             let token = raw.prefix { $0 != " " }
             let key = token.last == "Z" ? String(token.dropLast()) : ""
             let text = prefix + raw + "\n"
+            let error = PodLogStyle.parse(raw as NSString, needsMarker: false)?.level == .error
             snapshot.records.append(.init(sourceTag: tag, podUID: source.pod.uid ?? "", pod: source.pod.name,
-                                          revision: version, sortKey: key, text: text))
+                                          revision: version, sortKey: key, text: text,
+                                          isError: error, pattern: error ? DesktopLogSummary.pattern(raw) : "",
+                                          time: error ? DesktopLogSummary.date(raw) : nil))
             bufferedBytes += text.utf8.count
         }
         needsMerge = true
@@ -597,7 +660,7 @@ private actor GroupLogRun {
             flush = nil
             if needsMerge {
                 sortAndTrim()
-                snapshot.merged = snapshot.records.reduce(into: "") { $0 += $1.text }
+                snapshot.merge()
                 needsMerge = false
             }
             snapshot.succeeded = ready.count

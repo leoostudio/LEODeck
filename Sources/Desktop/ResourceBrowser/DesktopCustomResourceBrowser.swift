@@ -733,6 +733,13 @@ struct DesktopCustomResourceBrowser: View {
     }
 
     @ViewBuilder private var catalogContent: some View {
+        if catalogListProblem != nil || (catalog != nil && catalogEntries.isEmpty) {
+            DesktopLocalGuide(label: studioText("核对资源目录"), lines: [
+                effectiveScope == .custom
+                    ? studioText("当前只查 CRD。先核对定义读取权限、API 组和可服务版本。")
+                    : studioText("当前查全部 API。先核对发现结果是否完整，再检查 API 组和过滤条件。")
+            ]).padding(.horizontal, 9)
+        }
         if let problem = catalogListProblem {
             if problem.offersAllAPIs {
                 emptyState(problem.title, icon: "exclamationmark.triangle", description: problem.detail, warning: true) {
@@ -789,7 +796,24 @@ struct DesktopCustomResourceBrowser: View {
         }
     }
 
+    private var instanceAccess: String {
+        switch instanceListState {
+        case .loading: studioText("正在读取…")
+        case .permissionDenied: studioText("权限不足")
+        case .unavailable: studioText("读取失败")
+        case .empty, .filtered, .ready: studioText("读取正常")
+        }
+    }
+
     @ViewBuilder private func instanceContent(_ entry: Catalog.Entry) -> some View {
+        if let version = selectedVersion {
+            DesktopLocalGuide(label: studioText("核对资源目录"), lines: [
+                version.api.groupVersion + " · " + entry.kind,
+                entry.namespaced ? workspace.namespace.title : studioText("集群级"),
+                "list · " + instanceAccess,
+                studioText("发现资源类型和列出实例不能证明有权读取单个对象。请在详情页核对读取结果。")
+            ]).padding(.horizontal, 9)
+        }
         if selectedVersion == nil {
             emptyState(studioText("没有可用的 API 版本"), icon: "exclamationmark.circle",
                        description: studioText("此资源类型没有提供查询服务的 API 版本。请查看定义中的版本配置。"), warning: true) {

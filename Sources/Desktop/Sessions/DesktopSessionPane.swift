@@ -229,6 +229,7 @@ struct DesktopSessionPane: View {
         VStack(spacing: 0) {
             sessionBar
             sessionContent.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .environment(\.desktopGuidanceEnabled, workspace.shows(.aiAssistant))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .windowBackgroundColor))

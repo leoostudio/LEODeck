@@ -1,5 +1,12 @@
 import Foundation
 
+extension DesktopResourceReference {
+    var aiDisplayTarget: String {
+        [kind.aiResourceTitle ?? kind.configurationKind?.title ?? kind.title, namespace, name]
+            .filter { !$0.isEmpty }.joined(separator: " / ")
+    }
+}
+
 extension DesktopWorkspace {
     // With no cluster selected, keep a local policy namespace and use only the global provider.
     // No Kubernetes target, credentials, executable or namespace is available in this scope.
@@ -28,6 +35,9 @@ extension DesktopWorkspace {
         guard let scope = item.scope, matchesAIEnvironment(scope), !item.archived, !item.expired,
               aiAssistant.sessions.contains(where: { $0 === item }) else { return }
         aiAssistant.select(item)
+        if !showsAIWorkbench && scope.mode == .resource && scope.pod != aiPageTarget {
+            aiFocus.readingSession = item.id
+        }
         aiAssistant.page = .conversation
         showAssistant()
     }
@@ -78,7 +88,13 @@ extension DesktopWorkspace {
         if let scope = aiAssistant.scope, matchesAIEnvironment(scope), !aiAssistant.expired {
             aiAssistant.page = .conversation
             showAssistant()
-        } else if let unread = aiAssistant.sessions.first(where: { !$0.archived && $0.unread }) {
+        } else if !showsAIWorkbench, !isShowingPulse, aiAssistant.scope == nil,
+                    pageSuggestion != nil || (hasResourceBrowser && connection != nil &&
+                    (kind.supportsPageSummary || kind == .secrets)) {
+            panes.assistantPresentation = .quick
+        } else if let unread = aiAssistant.sessions.first(where: {
+            !$0.archived && !$0.expired && $0.unread && $0.scope.map(matchesAIEnvironment) == true
+        }) {
             resumeAIConversation(unread)
         } else if !isShowingPulse, inspectedResource != nil, aiAssistant.scope == nil {
             showAssistant()
@@ -138,11 +154,40 @@ extension DesktopWorkspace {
         return true
     }
 
-    func aiAlternative(for scope: AIPodScope) -> DesktopResourceReference? {
-        guard scope.mode == .resource, matchesAIEnvironment(scope), aiAssistant.scope == scope,
-              !aiAssistant.expired, let selected = inspectedResource, selected != scope.pod,
-              aiScope(for: selected, connection: scope.connection) != nil else { return nil }
-        return selected
+    struct AIHandoff {
+        let viewed: DesktopResourceReference?
+        let destination: DesktopResourceReference?
+        let previewsPage: Bool
+    }
+
+    // Viewing B, offering to diagnose B and sending from A are independent decisions.
+    // A local-only object must never inherit the previous object's diagnosis capability.
+    func aiHandoff(for scope: AIPodScope) -> AIHandoff? {
+        guard !showsAIWorkbench, scope.mode == .resource, matchesAIEnvironment(scope),
+              aiAssistant.scope == scope, !aiAssistant.expired, aiAssistant.failedTarget == nil,
+              aiAssistant.page == .conversation else { return nil }
+        let viewed = aiPageTarget
+        guard viewed != scope.pod else { return nil }
+        // An Event can explicitly open its verified target. Keep that conversation
+        // usable only while this page still points to the same resource and UID.
+        if viewed?.kind == .events, pageSuggestion?.item.action == .diagnose(scope.pod) { return nil }
+        if viewed == nil {
+            guard let item = pageSuggestion?.item, item.source != scope.pod,
+                  item.action != .diagnose(scope.pod), isInspectorVisible || selection == nil ||
+                    activeGroupPage != nil || batchMode else { return nil }
+        }
+        let destination = viewed.flatMap { aiScope(for: $0, connection: scope.connection)?.pod }
+        let follow = !aiAssistant.keepsResourceTarget && aiFocus.readingSession != aiAssistant.current.id
+        return AIHandoff(viewed: viewed, destination: destination, previewsPage: follow)
+    }
+
+    var currentAIHandoff: AIHandoff? {
+        aiAssistant.scope.flatMap { aiHandoff(for: $0) }
+    }
+
+    func toggleAIPin() {
+        aiFocus.readingSession = nil
+        aiAssistant.current.targetPinned.toggle()
     }
 
     var aiResourceChoices: [DesktopResourceReference] {

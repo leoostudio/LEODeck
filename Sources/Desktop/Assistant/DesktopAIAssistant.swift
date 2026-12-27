@@ -309,8 +309,21 @@ final class DesktopAIAssistant: ObservableObject {
         return .created
     }
 
-    private func defaultQuestion(for log: AILogEvidence?) -> String {
-        if let scope, !scope.isPod {
+    var hasResourceDraft: Bool {
+        !question.trimmed.isEmpty && question != defaultQuestion(for: log)
+    }
+
+    var keepsResourceTarget: Bool {
+        // History and snapshot locking belong to the old session. Only active work,
+        // an explicit pin or unsent material keeps its composer alongside another page.
+        current.targetPinned || hasResourceDraft || phase != .idle || log != nil || !related.isEmpty ||
+            current.hasTask || current.approval != nil || !current.queue.isEmpty ||
+            current.investigation?.active == true || needsReview || retry != nil ||
+            revisionEvidence != nil || current.preflightDraft != nil
+    }
+
+    private func defaultQuestion(for log: AILogEvidence?, in target: AIPodScope? = nil) -> String {
+        if let scope = target ?? scope, !scope.isPod {
             return studioText("这个 \(scope.resourceTitle) 存在哪些异常？请根据证据给出优先检查项。")
         }
         if log?.previous == true {
@@ -1125,8 +1138,18 @@ final class DesktopAIAssistant: ObservableObject {
         }
     }
 
+    private(set) var expiredPendingCount = 0
+
     func expire() {
         guard scope != nil || !sessions.isEmpty else { return }
+        guard !sessions.isEmpty || !current.expired else { return }
+        expiredPendingCount = sessions.count { state in
+            !state.archived && !state.expired && (
+                state.phase != .idle || state.hasTask || state.approval != nil || state.investigation?.active == true ||
+                state.needsReview || !state.queue.isEmpty || state.retry != nil ||
+                (!state.question.trimmed.isEmpty && state.question != defaultQuestion(for: state.log, in: state.scope))
+            )
+        }
         // Preserve only the visible diagnosis for read-only review, as in the original inspector.
         for state in sessions {
             state.cancel()
@@ -1140,6 +1163,7 @@ final class DesktopAIAssistant: ObservableObject {
             state.releaseSubmission(restore: false)
             state.queue = []
             state.expired = true
+            state.targetPinned = false
             state.notify = nil
         }
         sessions = []

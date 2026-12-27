@@ -96,6 +96,16 @@ extension DesktopInspector {
         .accessibilityElement(children: .combine)
     }
 
+    var currentReplica: DesktopAIFocus.Replica? {
+        guard matchesLoadedRequest, let content = activeContent, !content.isPreview, content.error == nil,
+              content.relations.issue == nil, let access = content.relationsAccess, let revision = row.workloadRevision,
+              let replica = content.relations.workloadChildren.first(where: {
+                  $0.workloadRevision == revision && $0.deploymentController == row.reference && $0.reference.uid?.isEmpty == false
+              }) else { return nil }
+        return .init(deployment: row.reference, version: row.resourceVersion, revision: workspace.revision,
+                     access: access, current: replica.reference)
+    }
+
     var deploymentOverview: some View {
         let contentReady = activeContent.map { !$0.isPreview || $0.error != nil } ?? false
         let state = workloadState
@@ -107,7 +117,8 @@ extension DesktopInspector {
                     deploymentReplicas
                     deploymentBasics
                     deploymentEvents.id(DeploymentAnchor.events)
-                    deploymentRevisions
+                    deploymentRevisions.id(DeploymentAnchor.revisions)
+                        .simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.revisions, in: row.reference) })
                     workloadPodsSection(preview: false)
                     deploymentRelations.id(DeploymentAnchor.relations)
                     if !row.labels.isEmpty || !row.annotations.isEmpty {
@@ -122,20 +133,37 @@ extension DesktopInspector {
                 .background { workloadScrollTracker(contentReady: contentReady) }
             }
             .accessibilityIdentifier("desktopDeploymentInspectorDetails")
+            .onChange(of: currentReplica, initial: true) { _, value in workspace.aiFocus.replica = value }
+            .onChange(of: workspace.aiFocus.jump, initial: true) { _, jump in
+                guard let jump, jump.source == row.reference else { return }
+                if jump.section == .summary {
+                    workspace.aiFocus.jump = nil
+                    state.openSections.remove(.raw)
+                    proxy.scrollTo(DeploymentAnchor.events, anchor: .top)
+                    return
+                }
+                guard jump.section == .revisions else { return }
+                workspace.aiFocus.jump = nil
+                scrollToDeployment(.revisions, using: proxy, contentReady: contentReady)
+            }
             .onChange(of: contentReady) { _, ready in
                 guard ready, let anchor = pendingDeploymentAnchor else { return }
                 scrollToDeployment(anchor, using: proxy, contentReady: true)
             }
             .onChange(of: output) { _, format in
+                workspace.aiFocus.focusOutput(format, in: row.reference)
                 if format != nil { scrollToDeployment(.raw, using: proxy, contentReady: contentReady) }
             }
             .onChange(of: workspace.inspectorTab, initial: true) { _, selected in
                 switch selected {
                 case .events:
+                    workspace.aiFocus.focus(.events, in: row.reference)
                     scrollToDeployment(.events, using: proxy, contentReady: contentReady)
                 case .relations:
+                    workspace.aiFocus.focus(.references, in: row.reference)
                     scrollToDeployment(.relations, using: proxy, contentReady: contentReady)
                 case .yaml, .describe, .rollout:
+                    workspace.aiFocus.focusOutput(selected, in: row.reference)
                     state.output = selected
                     state.openSections.insert(.raw)
                     scrollToDeployment(.raw, using: proxy, contentReady: contentReady)
@@ -146,7 +174,7 @@ extension DesktopInspector {
         }
     }
 
-    enum DeploymentAnchor: Hashable { case events, relations, raw }
+    enum DeploymentAnchor: Hashable { case events, revisions, relations, raw }
 
     @ViewBuilder private func deploymentAttention(showEvents: @escaping () -> Void) -> some View {
         if let health = row.workloadHealth, health.status == .failed || health.status == .attention {
@@ -192,6 +220,12 @@ extension DesktopInspector {
             detailSection(studioText("发布配置"), symbol: "slider.horizontal.3") {
                 detailCaption(studioText("更新策略"), rollout.strategy ?? "—")
                 if let surge = rollout.maxSurge { detailCaption(studioText("最大额外副本"), surge) }
+                if workspace.shows(.aiAssistant), let capacity = row.rolloutCapacity {
+                    DesktopLocalGuide(label: studioText("预览发布容量"), lines: [
+                        studioText("允许不可用 \(capacity.unavailable) 个，额外 \(capacity.extra) 个。策略下限 \(capacity.minimum)，上限 \(capacity.peak)。"),
+                        studioText("按期望副本预演，不含正在终止的实例。另行核对配额和节点容量。")
+                    ])
+                }
                 if let unavailable = rollout.maxUnavailable { detailCaption(studioText("最大不可用副本"), unavailable) }
                 field(studioText("模板镜像"), nonemptyList(rollout.images) ?? "—")
                 if !row.created.isEmpty { detailCaption(studioText("创建时间"), row.created) }
@@ -212,6 +246,18 @@ extension DesktopInspector {
     private func workloadDisclosure(_ section: DesktopWorkloadInspectorState.Section) -> Binding<Bool> {
         let state = workloadState
         return Binding(get: { state.openSections.contains(section) }, set: { expanded in
+            if row.reference.kind == .cronjobs || row.reference.kind == .jobs {
+                switch section {
+                case .events: workspace.aiFocus.focus(.events, in: row.reference, expanded: expanded)
+                case .history, .relations: workspace.aiFocus.focus(.references, in: row.reference, expanded: expanded)
+                case .parameters where row.reference.kind == .cronjobs:
+                    workspace.aiFocus.focus(.schedule, in: row.reference, expanded: expanded)
+                case .parameters where row.reference.kind == .jobs:
+                    workspace.aiFocus.focus(.jobSource, in: row.reference, expanded: expanded)
+                case .raw: workspace.aiFocus.focusOutput(expanded ? state.output : nil, in: row.reference)
+                default: break
+                }
+            }
             if expanded { state.openSections.insert(section) } else { state.openSections.remove(section) }
         })
     }
@@ -470,6 +516,11 @@ extension DesktopInspector {
                 let revisions = Dictionary(replicas.compactMap { replica in
                     replica.workloadRevision.map { (replica.reference, $0) }
                 }, uniquingKeysWith: { first, _ in first })
+                if workspace.shows(.aiAssistant), isDeployment, content?.isPreview == false, issue == nil,
+                   !pods.isEmpty {
+                    DesktopLocalGuide(label: studioText("对照可见修订"),
+                                      lines: revisionSummary(pods, revisions: revisions, events: content?.events ?? []))
+                }
                 LazyVStack(alignment: .leading, spacing: 7) {
                     ForEach(preview ? Array(sorted.prefix(5)) : sorted) { pod in
                         workloadPodRow(pod, revision: pod.controllerOwner.flatMap { revisions[$0] })
@@ -485,6 +536,23 @@ extension DesktopInspector {
             if !isDeployment { RoundedRectangle(cornerRadius: 8).fill(.quaternary.opacity(0.36)) }
         }
         .accessibilityIdentifier(isDeployment ? "desktopDeploymentPods" : "desktopReplicaSetPods")
+    }
+
+    private func revisionSummary(_ pods: [DesktopResourceRow], revisions: [DesktopResourceReference: Int],
+                                 events: [DesktopResourceRow]) -> [String] {
+        let counts = Dictionary(grouping: pods) { pod in
+            pod.controllerOwner.flatMap { revisions[$0] }.map { "#" + String($0) } ?? "—"
+        }
+        var lines = counts.keys.sorted { $0.localizedStandardCompare($1) == .orderedDescending }.map { key in
+            key + " · " + DesktopResourceRow.stageCounts(counts[key] ?? []).joined(separator: " / ")
+        }
+        if let first = events.filter({ $0.warning && $0.eventDetail?.involvedUID == row.reference.uid })
+            .compactMap({ $0.eventDetail?.firstObserved }).min() {
+            lines.append(studioText("首次可见告警 \(first.formatted())"))
+        }
+        if let reason = row.workloadHealth?.reason { lines.append(reason) }
+        lines.append(studioText("按当前可见 Pod 分组。修订差异不能单独证明发布导致故障。"))
+        return lines
     }
 
     private func workloadPodRow(_ pod: DesktopResourceRow, revision: Int?) -> some View {

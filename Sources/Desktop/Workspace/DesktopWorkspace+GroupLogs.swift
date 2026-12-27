@@ -95,6 +95,7 @@ extension DesktopWorkspace {
             activeLog = session.id
             session.start()
         }
+        aiFocus.log = activeLog
         showSessions(.logs)
     }
 

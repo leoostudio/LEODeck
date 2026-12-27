@@ -41,6 +41,7 @@ extension AWSContextAuthentication {
 }
 
 struct StudioConnectionSettings: View {
+    @Environment(\.desktopGuidanceEnabled) private var guidance
     @ObservedObject var model: WorkbenchModel
     @ObservedObject var navigation: StudioSettingsNavigation
     let chooseFile: (@escaping (URL) -> Void) -> Void
@@ -170,6 +171,15 @@ struct StudioConnectionSettings: View {
                 .padding(11)
             }
             HStack(spacing: 8) {
+                if guidance {
+                    DesktopLocalGuide(label: studioText("核对连接"), lines: [
+                        model.tools.kubectl == nil ? studioText("未检测到 kubectl，请在集群连接设置中核对路径并重新检测。")
+                            : studioText("核对 kubeconfig 来源和所选 Context，仅信任已确认的配置。"),
+                        toolPathsChanged ? studioText("路径有未保存的变更，保存后再检测。")
+                            : studioText("重新检测只验证当前配置。另行核对目标命名空间的读取权限。")
+                    ], actionTitle: toolPathsChanged || model.refreshing ? nil : studioText("重新检测"),
+                       action: { pathsSaved = false; Task { await model.refresh() } })
+                }
                 if model.refreshing {
                     ProgressView().controlSize(.small)
                         .accessibilityLabel(studioText("正在重新检测"))
@@ -231,6 +241,13 @@ struct StudioConnectionSettings: View {
                 .accessibilityIdentifier("settingsAWSAuthenticationEnabled")
             }
             if model.preferences.awsSettings.isEnabled {
+                if guidance {
+                    DesktopLocalGuide(label: studioText("核对 AWS 认证"), lines: [
+                        awsScopeCheck,
+                        studioText("核对当前 Context 对应的 Profile 和账号，再检查登录是否过期。"),
+                        studioText("请通过现有认证入口登录，勿粘贴凭据、令牌或登录链接。")
+                    ])
+                }
                 awsContextCard
                 awsToolsCard
                 HStack(spacing: 8) {
@@ -258,6 +275,16 @@ struct StudioConnectionSettings: View {
         } message: { _ in
             Text(studioText("有未保存的修改。"))
         }
+    }
+
+    private var awsScopeCheck: String {
+        guard let context = selectedAWSContext else { return studioText("未选择 Context") }
+        guard let current = model.awsAuthentication(for: context) else { return context.name + " · " + studioText("未启用") }
+        let prefix = context.name + " · " + current.label + " · "
+        if let profile = current.profile, !model.profiles.isEmpty, !model.profiles.contains(profile) {
+            return prefix + studioText("本机清单未列出此 Profile，请核对来源。")
+        }
+        return prefix + studioText("账号与登录状态未验证。")
     }
 
     private var awsDeparture: AWSDeparture? {

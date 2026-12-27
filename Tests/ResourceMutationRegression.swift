@@ -130,7 +130,9 @@ extension MaintenanceSmoke {
         try draft.setRule(nil, host: "shop.example.com", path: "/", type: .prefix, backend: newService)
         try draft.setTLS(initial.tls[0], hosts: ["api.example.com"], secret: "rotated-tls")
         try draft.setController(className: "internal", defaultBackend: newService)
-        let reviewedIngress = try await ResourceMutations.review(draft, preview: loadedIngress)
+        let localIngress = try await ResourceMutations.review(draft, preview: loadedIngress)
+        let reviewedIngress = try await ResourceMutations.validateOnServer(localIngress, request: ingress,
+                                                                           preview: loadedIngress, validate: {})
         let routeChanges = reviewedIngress.ingressChanges.first { $0.id == "rules" }
         check(reviewedIngress.fields == ["spec.ingressClassName", "spec.rules", "spec.tls", "spec.defaultBackend"] &&
               reviewedIngress.before.contains("/api") && reviewedIngress.after.contains("/v2") &&

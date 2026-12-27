@@ -15,7 +15,7 @@ sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
 run_directory="$(mktemp -d "${TMPDIR:-/tmp}/leostudio-maintenance.XXXXXX")"
 trap 'rm -rf -- "$run_directory"' EXIT
 if [[ "${1:-}" != --kind-e2e ]]; then
-    cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-batch-archive,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4,desktop-gui}.py "$run_directory/"
+    cp "$project_root/Tests/Fixtures/"{kubectl-maintenance,kubectl-apply,kubectl-batch-archive,kubectl-resource-mutations,kubectl-p2,kubectl-p3,kubectl-p4,helm-p4,desktop-gui}.py "$run_directory/"
     xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-local-cli.c" -o "$run_directory/ai-local-cli"
     xcrun clang -mmacosx-version-min=26.0 "$project_root/Tests/Fixtures/ai-agent-cli.c" -lcurl -o "$run_directory/ai-agent-cli"
 fi
@@ -41,10 +41,10 @@ xcrun swiftc -j 5 -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery}.swift \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
-    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \
+    "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,ResourceOperationPolicy,ResourceApply,KubernetesResourceTemplate,KubernetesResourceName,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \
     "$project_root/Sources/Kubernetes/KubernetesConnection.swift" \
     "$project_root/Sources/Kubernetes/Configuration/"{KubernetesConfiguration,KubernetesConfigurationYAML}.swift \
-    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopWorkloadModels,DesktopResourceRow,DesktopPodGroup,DesktopResourceReader,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
+    "$project_root/Sources/Desktop/ResourceBrowser/"{DesktopResources,DesktopWorkloadModels,DesktopResourceRow,DesktopPodGroup,DesktopResourceReader,DesktopClusterInventory,DesktopResourceDiscovery,DesktopResourceWatch,DesktopResourceSearchModels,DesktopSearchDocument,DesktopResourceTableColumns,DesktopPVCs,DesktopCustomResourceCatalog}.swift \
     "$project_root/Sources/Desktop/Inspector/"{DesktopResourceRelations,DesktopCronSchedule,DesktopRBAC,DesktopPodMetrics,DesktopPodTroubleshooting}.swift \
     "$project_root/Sources/Desktop/Sessions/"{DesktopPTY,DesktopLocalTerminal,DesktopContainerSession,DesktopLogSession,DesktopGroupLogCollector}.swift \
     "$project_root/Sources/Desktop/Operations/DesktopForwardPreset.swift" \

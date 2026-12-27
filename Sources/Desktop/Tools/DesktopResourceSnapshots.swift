@@ -34,6 +34,10 @@ struct DesktopSnapshotChange: Identifiable, Sendable {
         async let before = ConfigurationYAMLParser.parseEditing(previous, resource: true).data
         async let after = ConfigurationYAMLParser.parseEditing(current, resource: true).data
         let (previousJSON, currentJSON) = try await (before, after)
+        return try await compare(previousJSON: previousJSON, currentJSON: currentJSON)
+    }
+
+    static func compare(previousJSON: Data, currentJSON: Data) async throws -> [Self] {
         let worker = Task.detached {
             let previous = try JSONSerialization.jsonObject(with: previousJSON)
             let current = try JSONSerialization.jsonObject(with: currentJSON)

@@ -145,7 +145,8 @@ struct WorkbenchView: View {
 
     @ViewBuilder private var content: some View {
         if model.page != .environment, let output = model.output, !configurationActivity.protected {
-            CommandResultsView(output: output, model: model, back: closeEditor)
+            CommandResultsView(output: output, model: model, back: closeEditor, openDesktopLog: openDesktopLog,
+                               openResource: openResource)
         } else if let editor, model.page != .environment || configurationActivity.protected {
             editorView(editor)
         } else {
@@ -322,6 +323,13 @@ struct WorkbenchView: View {
             }
             .lineLimit(1)
             .help(needsCredentials ? model.namespaceIssue ?? name : name)
+            if !scopeReady || trustRequired || needsCredentials || readOnly {
+                DesktopLocalGuide(label: studioText("核对环境状态"), lines: [
+                    current?.name ?? "—", name,
+                    readOnly ? studioText("此 Context 已启用只读模式。") :
+                        studioText("依次核对环境选择、配置可信状态与认证。检查不会切换工作台。")
+                ], actionTitle: studioText("环境设置…"), action: openEnvironmentSettings, compact: true)
+            }
             if let auth = model.activeAWSAuthentication {
                 Divider().frame(height: 10)
                 Text("AWS · " + auth.label).foregroundStyle(muted).lineLimit(1).truncationMode(.middle).help(auth.label)

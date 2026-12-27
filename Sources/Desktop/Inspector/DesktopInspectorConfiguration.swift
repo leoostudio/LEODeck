@@ -2,6 +2,80 @@ import AppKit
 import SwiftUI
 
 extension DesktopInspector {
+    var pageDetailFacts: DesktopPageDetail? {
+        guard workspace.shows(.aiAssistant), matchesLoadedRequest, let content = activeContent,
+              !content.isPreview, content.error == nil else { return nil }
+        let ref = row.reference
+        var facts = DesktopPageDetail(source: ref, version: row.resourceVersion, revision: workspace.revision)
+        facts.reclaim = content.pvcReclaimPolicy
+        if let access = content.eventsAccess, content.inlineEventsError == nil, ref.uid?.isEmpty == false {
+            facts.eventsAccess = access
+            var counts: [String: Int] = [:]
+            if let latest = content.events.filter({ $0.warning && $0.eventDetail?.target == ref })
+                .compactMap(\.eventDetail).max(by: { ($0.lastObserved ?? .distantPast) < ($1.lastObserved ?? .distantPast) }) {
+                facts.latestWarning = [latest.reason, latest.lastObserved?.formatted()].compactMap { $0 }.joined(separator: " · ")
+            }
+            for event in content.events where event.warning {
+                guard let info = event.eventDetail, info.target == ref else { continue }
+                if workspace.aiFocus.section?.source == ref, workspace.aiFocus.section?.value == .warning(event.id) {
+                    facts.selectedWarning = .init(id: event.id, reason: info.reason, time: info.lastObserved?.formatted())
+                }
+                if let path = info.containerField, path.contains("containers{") || path.contains("Containers{") {
+                    counts[path, default: 0] += 1
+                }
+                if info.reason == "FailedCreate", let date = info.firstObserved ?? info.lastObserved {
+                    if date < (facts.firstFailure ?? .distantFuture) {
+                        facts.firstFailure = date
+                        facts.failureEvent = event.id
+                    }
+                }
+                if info.reason == "FailedMount" || info.reason == "FailedAttachVolume" { facts.mountFailed = true }
+            }
+            facts.repeatedWarnings = counts.values.max() ?? 0
+        }
+        if let access = content.relationsAccess, content.relations.issue == nil {
+            facts.relationsAccess = access
+            facts.consumers = content.relations.links.filter { $0.target.kind == .pods }.count
+            facts.usage = content.relations.usage
+            if [.jobs, .daemonsets, .statefulsets].contains(ref.kind), ref.uid?.isEmpty == false {
+                let children = ref.kind == .jobs ? content.jobPods : content.relations.workloadChildren
+                let affected = children.filter {
+                    $0.controllerOwner == ref && $0.reference.uid?.isEmpty == false &&
+                        (ref.kind == .jobs ? $0.podPhase == "Failed" : [.failure, .unready, .waiting].contains(DesktopPodState($0)))
+                }
+                if let first = affected.min(by: { $0.created < $1.created }) {
+                    facts.pod = first.reference
+                    let claims = Set(first.pvcVolumes.map(\.claim))
+                    if ref.kind == .statefulsets, claims.count == 1, let name = claims.first, !name.isEmpty,
+                       workspace.showsResource(.persistentvolumeclaims) {
+                        facts.dependency = .init(kind: .persistentvolumeclaims, name: name, namespace: ref.namespace, uid: nil)
+                    }
+                }
+            }
+            if isDeployment, let replica = currentReplica?.current, let pods = content.deploymentPods,
+               let stamp = content.deploymentPodsAccess, content.deploymentPodsError == nil {
+                facts.podsAccess = stamp
+                facts.pod = pods.first {
+                    $0.controllerOwner == replica && $0.reference.uid?.isEmpty == false &&
+                        [.failure, .unready, .waiting].contains(DesktopPodState($0))
+                }?.reference
+            }
+        }
+        if [.configmaps, .secrets].contains(ref.kind), tab == .data {
+            if configuration.draft?.changed == true { facts.key = .changed }
+            else if let key = configuration.key {
+                switch content.configurationRows.first(where: { $0.id == key })?.summary {
+                case .empty: facts.key = .empty
+                case .binary: facts.key = .binary
+                case .hidden: facts.key = .hidden
+                case nil: facts.key = .missing
+                default: facts.key = .present
+                }
+            }
+        }
+        return facts
+    }
+
     struct ConfigurationPresentation {
         fileprivate var mode = ConfigurationDataMode.table
         var query = ""

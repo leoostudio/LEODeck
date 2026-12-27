@@ -57,6 +57,7 @@ struct MaintenanceRequest: Identifiable, Sendable {
     var input: MaintenanceInput = .value("")
     var workspaceNamespace: DesktopNamespace? = nil
     var replacingFailedForward: ForwardSession.ID? = nil
+    var sourcePort: PodResult.DeclaredPort? = nil
 }
 
 struct WorkloadRevision: Identifiable, Sendable {

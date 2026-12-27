@@ -280,6 +280,33 @@ final class BatchLogArchive: ObservableObject {
         cleanupCandidates(days: days, limit: UInt64(capacityMiB) * 1024 * 1024).count
     }
 
+    struct PolicyPreview {
+        var recording = 0
+        var pinned = 0
+        var kept = 0
+        var removable = 0
+        var interrupted = 0
+        var reclaimed: UInt64 = 0
+        var remaining: UInt64 = 0
+    }
+
+    /// Plan with the same candidates as setPolicy, without touching files or the index.
+    func policyPreview(days: Int, capacityMiB: Int) -> PolicyPreview {
+        let candidates = Set(cleanupCandidates(days: days, limit: UInt64(capacityMiB) * 1024 * 1024))
+        var preview = PolicyPreview()
+        for run in index.runs {
+            if run.issue != nil || run.streams.contains(where: { $0.state == .interrupted }) { preview.interrupted += 1 }
+            if run.ended == nil { preview.recording += 1 }
+            else if run.pinned { preview.pinned += 1 }
+            else if candidates.contains(run.id) {
+                preview.removable += 1
+                preview.reclaimed += run.streams.reduce(0) { $0 + $1.bytes }
+            } else { preview.kept += 1 }
+        }
+        preview.remaining = bytes - preview.reclaimed
+        return preview
+    }
+
     func pin(_ id: UUID) {
         guard let i = index.runs.firstIndex(where: { $0.id == id }) else { return }
         index.runs[i].pinned.toggle()

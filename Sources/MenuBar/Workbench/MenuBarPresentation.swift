@@ -43,10 +43,19 @@ struct MenuBarResourceRoute: Equatable {
 
     var selecting: DesktopResourceReference?
     var showEvents = false
+    var showYAML = false
+
+    func isValid(in namespace: String) -> Bool {
+        if showYAML && (kind != .pods || showEvents) { return false }
+        guard let selecting else { return !showEvents && !showYAML }
+        return selecting.kind == kind && selecting.uid?.isEmpty == false &&
+            selecting.namespace == (kind.clusterScoped ? "" : namespace)
+    }
 
     init(kind: DesktopResourceKind, warningsOnly: Bool = false, selecting: DesktopResourceReference? = nil,
-         showEvents: Bool = false) {
+         showEvents: Bool = false, showYAML: Bool = false) {
         self.showEvents = showEvents
+        self.showYAML = showYAML
         self.selecting = selecting
         self.kind = kind
         self.warningsOnly = warningsOnly
@@ -64,6 +73,23 @@ struct MenuBarResourceRoute: Equatable {
         case .events: self.init(kind: .events)
         case .warnings: self.init(kind: .events, warningsOnly: true)
         case .identity, .podMetrics, .nodeMetrics, .containers, .ports: return nil
+        }
+    }
+}
+
+enum MenuBarObservations {
+    static func overlap(_ pod: HealthAlert, node: HealthAlert, end: Date) -> ClosedRange<Date>? {
+        guard node.resource.kind == .nodes, node.recoveredAt == nil, pod.resource.kind == .pods,
+              pod.recoveredAt == nil, pod.members.contains(where: { node.relatedPods.contains($0) }) else { return nil }
+        let start = max(pod.since, node.since)
+        return start <= end ? start...end : nil
+    }
+
+    static func gaps(_ samples: [HealthSample], from cutoff: Date, to now: Date, fallback: TimeInterval) -> [Int] {
+        samples.indices.dropFirst().reversed().filter { index in
+            let newer = samples[index], older = samples[index - 1]
+            return newer.date > cutoff && newer.date <= now && newer.date > older.date &&
+                !newer.joins(older, fallbackGap: fallback)
         }
     }
 }

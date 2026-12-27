@@ -198,7 +198,15 @@ extension DesktopInspector {
         ["Pod", row.namespace, connection.context.name].filter { !$0.isEmpty }.joined(separator: " / ")
     }
 
-    private enum PodSection: Hashable { case resources, events, raw }
+    private enum PodSection: Hashable { case resources, conditions, events, references, raw }
+
+    private func podFacts(_ pod: PodResult) -> DesktopAIFocus.PodFacts {
+        let content = matchesLoadedRequest ? activeContent : nil
+        let warning = content.flatMap { $0.isPreview ? nil : $0.events.first(where: \.warning) }
+        let issue = DesktopPodTroubleshooting(pod: pod, nodeAssigned: row.node?.isEmpty == false, recentWarning: warning)?.issue
+        return .init(resource: row.reference, version: row.resourceVersion, revision: workspace.revision,
+                     access: content?.eventsAccess, issue: issue, hasSample: content?.podMetric?.applies(to: row) == true)
+    }
 
     func podOverview(_ pod: PodResult) -> some View {
         ScrollViewReader { proxy in
@@ -209,9 +217,10 @@ extension DesktopInspector {
                     podLocation(pod)
                     podPorts(pod)
                     podResources(pod).id(PodSection.resources)
-                    podConditions(pod)
+                    podConditions(pod).id(PodSection.conditions)
+                        .simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.conditions, in: row.reference) })
                     podEventsSection.id(PodSection.events)
-                    podRelationsSection
+                    podRelationsSection.id(PodSection.references)
                     metadata("Labels", row.labels)
                     metadata("Annotations", row.annotations)
                     podRawSection.id(PodSection.raw)
@@ -219,6 +228,41 @@ extension DesktopInspector {
                 .padding(14).frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityIdentifier("desktopPodInspectorDetails")
+            .onChange(of: podDetail.showsEvents) { _, expanded in
+                workspace.aiFocus.focus(.events, in: row.reference, expanded: expanded)
+            }
+            .onChange(of: podDetail.showsRelations) { _, expanded in
+                workspace.aiFocus.focus(.references, in: row.reference, expanded: expanded)
+            }
+            .onChange(of: podFacts(pod), initial: true) { _, facts in
+                workspace.aiFocus.podFacts = facts
+            }
+            .onChange(of: podDetail.output) { _, format in
+                workspace.aiFocus.focusOutput(format, in: row.reference)
+            }
+            .onChange(of: workspace.aiFocus.jump, initial: true) { _, jump in
+                guard let jump, jump.source == row.reference else { return }
+                workspace.aiFocus.jump = nil
+                switch jump.section {
+                case .summary:
+                    podDetail.output = nil
+                    proxy.scrollTo(PodSection.conditions, anchor: .top)
+                case .conditions:
+                    if let key = row.blockingCondition, pod.conditions.contains(where: { $0.type == key }) {
+                        proxy.scrollTo("condition-" + key, anchor: .top)
+                    } else { proxy.scrollTo(PodSection.conditions, anchor: .top) }
+                case .resources:
+                    if let name = row.pendingInitContainer?.name ?? CrashExit(row)?.container ?? pod.health?.blockingContainer,
+                       pod.containers.contains(where: { $0.name == name }) {
+                        podDetail.containers[name] = true
+                        proxy.scrollTo("container-" + name, anchor: .top)
+                    } else { proxy.scrollTo(PodSection.resources, anchor: .top) }
+                case .references:
+                    podDetail.showsRelations = true
+                    proxy.scrollTo(PodSection.references, anchor: .top)
+                default: break
+                }
+            }
             .onChange(of: workspace.foundInspection?.focusPodResources, initial: true) { _, requested in
                 guard requested == true, let target = workspace.foundInspection,
                       target.connection == connection, target.target == row.reference else { return }
@@ -235,6 +279,7 @@ extension DesktopInspector {
                 switch target {
                 case .events: revealPodEvents(proxy)
                 case .yaml, .describe:
+                    workspace.aiFocus.focusOutput(target, in: row.reference)
                     podDetail.output = target
                     proxy.scrollTo(PodSection.raw, anchor: .top)
                 default: return
@@ -249,6 +294,9 @@ extension DesktopInspector {
         let image = primary?.declaredImage
         let created = DesktopCronJobTiming.timestamp(row.created)
         return detailSection(studioText("基本信息"), symbol: "info.circle") {
+            if workspace.shows(.aiAssistant), let comparison = workspace.imageComparison(for: row) {
+                DesktopLocalGuide(label: studioText("比较镜像标识"), lines: comparison)
+            }
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
                 if pod.applicationContainers.count > 1, let primary {
                     podFact(studioText("主应用容器")) { Text(primary.name).textSelection(.enabled) }
@@ -320,7 +368,7 @@ extension DesktopInspector {
             }
             if pod.containers.isEmpty { Text(studioText("暂无容器")).font(.caption).foregroundStyle(.secondary) }
             ForEach(pod.containers) { container in
-                podContainerCard(container)
+                podContainerCard(container).id("container-" + container.name)
             }
         }
         .accessibilityIdentifier("desktopPodContainers")
@@ -329,6 +377,11 @@ extension DesktopInspector {
     private func podPorts(_ pod: PodResult) -> some View {
         let issue = workspace.podOperationIssue(for: row, in: connection)
         return detailSection(studioText("声明端口"), symbol: "network") {
+            if workspace.shows(.aiAssistant), !pod.declaredPorts.isEmpty {
+                DesktopLocalGuide(label: studioText("检查转发目标"), lines: [
+                    studioText("先确认容器、协议与目标端口。声明不保证正在监听，未声明也不表示没有监听。")
+                ] + pod.declaredPorts.map { "\($0.container) · \($0.number)/\($0.transport)" })
+            }
             if pod.declaredPorts.isEmpty {
                 Text(studioText("Pod 未声明端口。"))
                     .font(.caption).foregroundStyle(.secondary)
@@ -366,6 +419,9 @@ extension DesktopInspector {
 
     private func podConditions(_ pod: PodResult) -> some View {
         detailSection(studioText("Pod 条件"), symbol: "checklist") {
+            if workspace.shows(.aiAssistant), let key = row.blockingCondition, row.readinessGates.contains(key) {
+                DesktopLocalGuide(label: key, lines: [studioText("就绪门控未满足或尚未上报。先核对设置该条件的控制器。")])
+            }
             if pod.conditions.isEmpty {
                 Text(studioText("暂无 Pod 条件")).font(.caption).foregroundStyle(.secondary)
             }
@@ -386,6 +442,7 @@ extension DesktopInspector {
                         Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
+                .id("condition-" + condition.type)
                 .accessibilityElement(children: .contain)
             }
         }
@@ -402,6 +459,13 @@ extension DesktopInspector {
     private var podEventsSection: some View {
         DisclosureGroup(isExpanded: $podDetail.showsEvents) {
             inlineEventTimeline(warningsOnly: $warningsOnly, expandedEvents: $expandedEvents).padding(.top, 7)
+                .simultaneousGesture(TapGesture().onEnded {
+                    if case .warning(let id) = workspace.aiFocus.section?.value, expandedEvents.contains(id) {
+                        workspace.aiFocus.log = nil
+                    } else {
+                        workspace.aiFocus.focus(.events, in: row.reference)
+                    }
+                })
         } label: {
             sectionTitle(studioText("事件"), symbol: "clock.arrow.circlepath")
         }
@@ -461,6 +525,7 @@ extension DesktopInspector {
     }
 
     private func revealPodEvents(_ proxy: ScrollViewProxy) {
+        workspace.aiFocus.focus(.events, in: row.reference)
         podDetail.showsEvents = true
         proxy.scrollTo(PodSection.events, anchor: .top)
     }
@@ -572,7 +637,10 @@ extension DesktopInspector {
         return VStack(alignment: .leading, spacing: 7) {
             DisclosureGroup(isExpanded: Binding(get: {
                 podDetail.containers[container.id] ?? (container.presentationStatus.severity == .failure)
-            }, set: { podDetail.containers[container.id] = $0 })) {
+            }, set: { expanded in
+                podDetail.containers[container.id] = expanded
+                workspace.aiFocus.focus(.resources, in: row.reference, expanded: expanded)
+            })) {
                 containerOverview(container).padding(.top, 6)
             } label: {
                 ViewThatFits(in: .horizontal) {
@@ -590,6 +658,14 @@ extension DesktopInspector {
             }
             let usage = podMetric?.containers.first { $0.name == container.name }?.usage
             resourceBudget(resources?.requests ?? .init(), limits: resources?.limits ?? .init(), usage: usage)
+            if workspace.shows(.aiAssistant), let scope = DesktopUsageHistory.Scope(
+                row: row, context: connection.context.name, container: container.name
+            ) {
+                DesktopUsageHistoryView(scope: scope, source: row.reference, focus: workspace.aiFocus,
+                                        created: DesktopCronJobTiming.timestamp(row.created),
+                                        requests: resources?.requests, limits: resources?.limits)
+                    .id(scope).id(workspace.inventoryAccess.identity)
+            }
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)

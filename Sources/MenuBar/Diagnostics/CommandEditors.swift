@@ -185,6 +185,13 @@ struct PresetEditor: View {
             if action == .k9s && model.tools.k9s == nil {
                 Text(studioText("需要在终端中安装 K9s。")).font(.system(size: 11)).foregroundStyle(palette.muted)
             }
+            if let scope = formScope, action.changesResource || !action.runsInApp {
+                DesktopLocalGuide(label: studioText("预览执行目标"), lines: [
+                    "Context · " + scope.context.name, "Namespace · " + scope.namespace,
+                    action.changesResource ? studioText("此命令会修改上方所示环境中的资源。")
+                        : studioText("切换环境或写入可能改变后续操作的范围。预览不会执行命令。")
+                ])
+            }
             if model.isReadOnly(formScope?.context.name) && !action.runsInApp && action != .k9s && action != .login {
                 Label(studioText("此 Context 已启用只读模式。"), systemImage: "lock").foregroundStyle(.secondary)
             }

@@ -1,5 +1,48 @@
 import SwiftUI
 
+struct DesktopRolePaths: View {
+    let workspace: DesktopWorkspace
+    let rules: [String]
+    let grants: [DesktopRBACDetails.Grant]
+    @State private var selectedRule: String?
+
+    var body: some View {
+        DisclosureGroup(studioText("核对规则与可见主体")) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !rules.isEmpty {
+                    Picker(studioText("授权规则"), selection: $selectedRule) {
+                        Text(studioText("全部")).tag(String?.none)
+                        ForEach(Set(rules).sorted(), id: \.self) { value in Text(value).tag(Optional(value)) }
+                    }
+                    if let selectedRule, rules.contains(selectedRule) {
+                        Text(selectedRule).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                Text(studioText("绑定引用整个角色。请按规则范围核对主体，不凭绑定推断实际权限。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach([DesktopResourceKind.rolebindings, .clusterrolebindings], id: \.self) { kind in
+                    let paths = grants.filter { $0.binding.kind == kind }
+                    if !paths.isEmpty {
+                        Text(kind.title).font(.caption.bold())
+                        ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
+                            Button {
+                                workspace.openRBACSubjects(path.subject)
+                            } label: {
+                                let scope = path.binding.namespace.isEmpty ? studioText("集群级") : path.binding.namespace
+                                Text(scope + " / " + path.binding.name + " → " + path.subject.title)
+                                    .font(.callout).multilineTextAlignment(.leading)
+                            }.buttonStyle(.link)
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: rules) { _, values in
+            if let selectedRule, !values.contains(selectedRule) { self.selectedRule = nil }
+        }
+    }
+}
+
 struct DesktopRBACSubjects: View {
     @ObservedObject var workspace: DesktopWorkspace
     let request: DesktopRBACSubjectRequest
@@ -113,6 +156,13 @@ struct DesktopRBACSubjects: View {
                     Label(subject.title, systemImage: "person.crop.circle")
                         .font(.headline).foregroundStyle(palette.reference)
                     Text(studioText("可见的授权来源")).font(.caption).foregroundStyle(.secondary)
+                    if workspace.shows(.aiAssistant) {
+                        let cluster = subjectGrants.count { $0.binding.kind == .clusterrolebindings }
+                        DesktopLocalGuide(label: studioText("核对授权范围"), lines: [
+                            studioText("命名空间绑定 \(subjectGrants.count - cluster) · 集群级绑定 \(cluster)"),
+                            studioText("同名主体按类型和命名空间区分。未看到绑定不等于拒绝，组成员还需核实。")
+                        ])
+                    }
                     if subjectGrants.isEmpty { Text(studioText("没有可见的授权绑定")).foregroundStyle(.secondary) }
                     ForEach(subjectGrants) { grant in
                         VStack(alignment: .leading, spacing: 4) {
@@ -168,7 +218,17 @@ private struct DesktopRBACCheck: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(studioText("检查权限")).font(.headline)
+            HStack {
+                Text(studioText("检查权限")).font(.headline)
+                Spacer()
+                if workspace.shows(.aiAssistant) {
+                    DesktopLocalGuide(label: studioText("核对查询条件"), lines: [
+                        selfCheck || subject == nil ? studioText("检查当前凭据") : subject?.title ?? "—",
+                        [namespace, verb, group, resource].filter { !$0.isEmpty }.joined(separator: " · "),
+                        studioText("结论只适用于本次身份和动作。无法核实不表示权限被拒绝。")
+                    ])
+                }
+            }
             LabeledContent("Context", value: request.connection.context.name)
             if let subject {
                 Toggle(studioText("检查当前凭据"), isOn: $selfCheck)
@@ -214,6 +274,10 @@ private struct DesktopRBACCheck: View {
             } else if case .named(let value) = request.namespace {
                 namespace = value
             }
+        }
+        .onChange(of: [namespace, verb, group, resource, subresource, name, groups, String(selfCheck)]) { _, _ in
+            task?.cancel()
+            outcome = nil
         }
         .onDisappear { task?.cancel() }
     }

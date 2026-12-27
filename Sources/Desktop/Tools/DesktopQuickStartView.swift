@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DesktopQuickStartView: View {
     @ObservedObject var workbench: WorkbenchModel
+    @ObservedObject var workspace: DesktopWorkspace
     let openToolsSettings: (ConnectionFocus) -> Void
     let openAWSSettings: (String) -> Void
     let openAISettings: () -> Void
@@ -17,7 +18,7 @@ struct DesktopQuickStartView: View {
     var body: some View {
         VStack(spacing: 0) {
             if connecting {
-                QuickStartConnection(workbench: workbench, openToolsSettings: openToolsSettings,
+                QuickStartConnection(workbench: workbench, guidance: workspace.shows(.aiAssistant), openToolsSettings: openToolsSettings,
                                      openAWSSettings: openAWSSettings, openPods: openPods)
             } else {
                 welcome
@@ -25,6 +26,13 @@ struct DesktopQuickStartView: View {
             Divider()
             HStack(spacing: 12) {
                 if connecting { Button(studioText("返回")) { connecting = false } }
+                if connecting && workspace.shows(.aiAssistant) && (workbench.tools.kubectl == nil || workbench.contexts.isEmpty) {
+                    DesktopLocalGuide(label: studioText("核对连接"), lines: [
+                        workbench.tools.kubectl == nil ? studioText("未检测到 kubectl，请在集群连接设置中核对路径并重新检测。")
+                            : studioText("核对 kubeconfig 来源和所选 Context，仅信任已确认的配置。")
+                    ], actionTitle: studioText("集群连接"),
+                       action: { openToolsSettings(workbench.tools.kubectl == nil ? .kubectl : .addFile) })
+                }
                 Spacer()
                 Button(studioText("暂时跳过"), action: dismiss)
                     .keyboardShortcut(.cancelAction)
@@ -112,6 +120,7 @@ struct DesktopQuickStartView: View {
 
 private struct QuickStartConnection: View {
     @ObservedObject var workbench: WorkbenchModel
+    let guidance: Bool
     let openToolsSettings: (ConnectionFocus) -> Void
     let openAWSSettings: (String) -> Void
     let openPods: (DesktopConnection, String) -> Bool
@@ -124,6 +133,8 @@ private struct QuickStartConnection: View {
     @State private var testing: Target?
     @State private var verified: Target?
     @State private var testIssue: String?
+    @State private var podCount: Int?
+    @State private var needsAuthentication = false
 
     private struct Target: Equatable {
         let connection: DesktopConnection
@@ -165,6 +176,8 @@ private struct QuickStartConnection: View {
             testing = nil
             verified = nil
             testIssue = nil
+            podCount = nil
+            needsAuthentication = false
         }
         .task(id: namespaceRequest) { await loadNamespaces() }
         .task(id: testing) { await testConnection() }
@@ -173,6 +186,9 @@ private struct QuickStartConnection: View {
     private func contextActions(_ contexts: [KubernetesContext]) -> some View {
         VStack(spacing: 12) {
             DesktopSetupContextMenu(workbench: workbench, contexts: contexts, selectedContext: context?.name, select: chooseContext)
+            if guidance, context == nil, !contexts.isEmpty {
+                Text(studioText("未选择 Context")).font(.caption).foregroundStyle(.secondary)
+            }
             Button(studioText("配置 kubeconfig…")) { openToolsSettings(.addFile) }
                 .buttonStyle(.link)
             if let context, let selection {
@@ -237,6 +253,14 @@ private struct QuickStartConnection: View {
                 Text(configuredNamespaces.isEmpty ? studioText("请输入有效的 Namespace。")
                      : studioText("请选择此 Context 已配置的 Namespace。"))
                     .font(.caption).foregroundStyle(.secondary)
+            } else if guidance, testing == nil {
+                let scope = connection.context.name + " / " + namespace.trimmed
+                let note = verified == target
+                    ? podCount.map { studioText("本次读取到 \($0) 个 Pod。") } ?? studioText("已验证 Pods 读取权限")
+                    : testIssue ?? studioText("选择命名空间后测试 Pods 读取权限。未通过验证时无法判断是否有资源。")
+                DesktopLocalGuide(label: studioText("核对连接"), lines: [scope, note],
+                    actionTitle: needsAuthentication ? studioText("集群连接") : nil,
+                    action: { openToolsSettings(.addFile) })
             }
         }
     }
@@ -293,19 +317,22 @@ private struct QuickStartConnection: View {
     private func testConnection() async {
         guard let request = testing else { return }
         testIssue = nil
-        let result: CommandHistory.Diagnosis
+        needsAuthentication = false
+        let result: (diagnosis: CommandHistory.Diagnosis, count: Int?)
         do {
-            result = try await DesktopResourceReader.checkPodAccess(in: request.connection, namespace: request.namespace)
+            result = try await DesktopResourceReader.podAccessResult(in: request.connection, namespace: request.namespace)
         } catch {
             guard !Task.isCancelled else { return }
-            result = .launchFailed
+            result = (.launchFailed, nil)
         }
         guard !Task.isCancelled, request == target else { return }
         testing = nil
-        switch result {
+        podCount = result.count
+        needsAuthentication = [.authentication, .credentialPlugin].contains(result.diagnosis)
+        switch result.diagnosis {
         case .success, .truncated: verified = request
         case .permission: testIssue = studioText("当前身份无法读取此 Namespace 的 Pods。请选择其他 Namespace，或检查集群权限。")
-        default: testIssue = result.title
+        default: testIssue = result.diagnosis.title
         }
     }
 }

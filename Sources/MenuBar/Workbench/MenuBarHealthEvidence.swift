@@ -18,6 +18,8 @@ struct HealthCoverageLine: View {
     let samples: [HealthSample]
     let hours: Int
     let gap: TimeInterval
+    var isPod = false
+    @State private var inspectGaps = false
     @Environment(\.locale) private var locale
 
     private func duration(_ seconds: TimeInterval) -> String {
@@ -39,16 +41,44 @@ struct HealthCoverageLine: View {
             Spacer(minLength: 0)
             Text(studioText("\(coverage.count) 个样本"))
             Text("·")
-            Text(studioText("\(coverage.gaps) 处间断"))
-                .foregroundStyle(coverage.gaps > 0 ? Color.orange : Color.secondary)
+            if coverage.gaps > 0 {
+                Button(studioText("\(coverage.gaps) 处间断")) { inspectGaps.toggle() }
+                    .buttonStyle(.link).foregroundStyle(.orange)
+                    .accessibilityIdentifier("menuHealthGaps")
+                    .popover(isPresented: $inspectGaps) { gapDetails }
+            } else {
+                Text(studioText("\(coverage.gaps) 处间断"))
+            }
         }
         .font(.caption).monospacedDigit().lineLimit(1).minimumScaleFactor(0.84)
         .foregroundStyle(.secondary)
         .help(studioText("按所选时段内连续的分钟样本估算。首尾未采样的时间不计入覆盖，仅统计两次采样之间可确认的间断。"))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         #if DESKTOP_GUI_REGRESSION
         .background { DesktopGUIRegression.probe(.healthCoverage, message: "\(coverage.count)") }
         #endif
+    }
+    private var gapDetails: some View {
+        let now = Date.now
+        let cutoff = now.addingTimeInterval(-Double(hours) * 3600)
+        let boundaries = MenuBarObservations.gaps(samples, from: cutoff, to: now, fallback: gap)
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                Text(studioText("中断期间没有连续采样，具体原因未记录。")).foregroundStyle(.secondary)
+                ForEach(boundaries, id: \.self) { index in
+                    let newer = samples[index], older = samples[index - 1]
+                    Text(older.date.formatted() + " → " + newer.date.formatted()).fontWeight(.medium)
+                    Text(newer.startsSegment == true ? studioText("新采样段") : studioText("历史样本间隔超过阈值"))
+                    Text(studioText("就绪") + " · \(older.ready)/\(older.total) → \(newer.ready)/\(newer.total)")
+                    if isPod {
+                        Text(studioText("两端样本记录的重启增量") + " · \(older.restarts) / \(newer.restarts)")
+                    }
+                    Divider()
+                }
+            }
+            .lineLimit(nil).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12).frame(width: 310, height: 220)
     }
 }
 
@@ -74,6 +104,12 @@ struct HealthAlertTimeline: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Text(studioText("异常时间线")).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                DesktopLocalGuide(label: studioText("核对触发条件"), lines: [
+                    alert.reason,
+                    studioText("首次发现") + " · " + alert.since.formatted(),
+                    studioText("达到告警条件") + " · " + (alert.triggeredAt?.formatted() ?? "—"),
+                    studioText("静音只影响提醒。观察中尚未达到阈值，采样中断不能确认恢复。")
+                ], compact: true)
                 Spacer()
                 if let end = alert.recoveredAt {
                     let duration = Duration.seconds(max(0, end.timeIntervalSince(alert.since)))
@@ -177,6 +213,8 @@ struct HealthNodeRelations: View {
 struct HealthNodePods: View {
     let alert: HealthAlert
     let canOpen: Bool
+    let issues: [HealthAlert]
+    let observedUntil: Date
     let open: (DesktopResourceReference) -> Void
     @State private var showAll = false
 
@@ -201,7 +239,16 @@ struct HealthNodePods: View {
                     Button { open(pod) } label: {
                         HStack {
                             Image(systemName: "cube")
-                            Text(pod.name).lineLimit(1).truncationMode(.middle)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pod.name).lineLimit(1).truncationMode(.middle)
+                                if let issue = issues.first(where: { $0.members.contains(pod) && $0.recoveredAt == nil }),
+                                   let window = MenuBarObservations.overlap(issue, node: alert, end: observedUntil) {
+                                    Text(issue.reason).lineLimit(2)
+                                    Text(studioText("共同观察时段") + " · " + window.lowerBound.formatted() +
+                                         " – " + window.upperBound.formatted())
+                                        .foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }.font(.callout)
                             Spacer()
                             Image(systemName: "chevron.right")
                         }

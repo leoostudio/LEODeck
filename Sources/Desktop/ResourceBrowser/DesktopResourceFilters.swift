@@ -56,6 +56,9 @@ extension DesktopWorkspaceView {
                 if width >= 420, let title = configurationCreateTitle {
                     configurationCreateButton(title)
                 }
+                if workspace.kind.configurationKind == nil && workspace.connection != nil && !workspace.batchMode {
+                    DesktopResourceCreationMenu(workspace: workspace, compact: width < 460)
+                }
                 DesktopInspectorToggle(workspace: workspace)
             }
             if width < 420, let title = configurationCreateTitle {

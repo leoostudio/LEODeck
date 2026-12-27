@@ -99,12 +99,37 @@ extension DesktopInspector {
     }
 
     var serviceOverview: some View {
+        ScrollViewReader { proxy in
+            serviceDetails
+                .onChange(of: endpointFacts, initial: true) { _, facts in
+                    workspace.aiFocus.endpoints = facts
+                }
+                .onChange(of: workspace.aiFocus.jump, initial: true) { _, jump in
+                    guard let jump, jump.source == row.reference else { return }
+                    workspace.aiFocus.jump = nil
+                    proxy.scrollTo(jump.section, anchor: .top)
+                }
+        }
+    }
+
+    private var endpointFacts: DesktopAIFocus.Endpoints {
+        let content = matchesLoadedRequest ? activeContent : nil
+        let endpoints = content.flatMap { $0.isPreview ? nil : $0.serviceEndpoints }
+        return .init(resource: row.reference, revision: workspace.revision, version: row.resourceVersion, access: content?.relationsAccess,
+                     failed: content?.serviceEndpointsError != nil || content?.error != nil,
+                     counts: endpoints.map(DesktopResourceRelations.EndpointReadiness.init),
+                     backend: endpoints?.first(where: { !$0.ready && $0.pod?.uid != nil })?.pod)
+    }
+
+    private var serviceDetails: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 if let details = row.service {
-                    serviceAddresses(details)
-                    servicePorts(details)
-                    serviceBackends(details)
+                    serviceAddresses(details).id(DesktopAIFocus.Section.addresses)
+                        .simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.addresses, in: row.reference) })
+                    servicePorts(details).id(DesktopAIFocus.Section.ports)
+                        .simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.ports, in: row.reference) })
+                    serviceBackends(details).id(DesktopAIFocus.Section.endpoints)
                 }
                 metadata("Labels", row.labels)
                 metadata("Annotations", row.annotations)
@@ -123,7 +148,9 @@ extension DesktopInspector {
             HStack(spacing: 6) {
                 sectionTitle(title, symbol: symbol)
                 Spacer(minLength: 0)
-                if let status { status }
+                if let status {
+                    status.simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.endpoints, in: row.reference) })
+                }
             }
             content()
         }
@@ -244,11 +271,16 @@ extension DesktopInspector {
                     LazyVStack(alignment: .leading, spacing: 6) {
                         ForEach(endpoints) { endpoint in serviceEndpointRow(endpoint) }
                     }
+                    .simultaneousGesture(TapGesture().onEnded {
+                        guard workspace.inspectedResource == row.reference else { return }
+                        workspace.aiFocus.focus(.endpoints, in: row.reference)
+                    })
                 } else if content?.serviceEndpointsError == nil {
                     ProgressView(studioText("正在读取端点…")).controlSize(.small)
                 }
                 Divider()
-                serviceSelectors
+                serviceSelectors.id(DesktopAIFocus.Section.selectors)
+                    .simultaneousGesture(TapGesture().onEnded { workspace.aiFocus.focus(.selectors, in: row.reference) })
             }
         }
     }
@@ -256,7 +288,14 @@ extension DesktopInspector {
     private func serviceEndpointRow(_ endpoint: DesktopResourceRelations.ServiceEndpoint) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                if let pod = endpoint.pod { resourceLinkValue(pod) }
+                if let pod = endpoint.pod {
+                    resourceLinkValue(pod)
+                    if workspace.shows(.aiAssistant), pod.uid?.isEmpty == false,
+                       let owner = workspace.recentRows(.pods, namespace: pod.namespace)?.first(where: { $0.reference == pod })?.controllerOwner,
+                       owner.uid?.isEmpty == false, workspace.showsResource(owner.kind) {
+                        resourceLinkValue(owner)
+                    }
+                }
                 Text(endpoint.address).font(.callout.monospaced())
                     .foregroundStyle(endpoint.pod == nil ? palette.ink : palette.muted)
                     .textSelection(.enabled)
@@ -326,6 +365,9 @@ extension DesktopInspector {
                 Text("\(filtered.count)/\(ingress.rules.count)")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer(minLength: 4)
+                if workspace.shows(.aiAssistant) {
+                    DesktopIngressCheck(ingress: ingress, draft: false).id(row.reference)
+                }
                 if canEditIngress {
                     Button { editIngress(.newRule) } label: {
                         Label(studioText("新增规则"), systemImage: "plus")
@@ -411,6 +453,11 @@ extension DesktopInspector {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                guard workspace.inspectedResource == row.reference else { return }
+                workspace.aiFocus.focusRoute(rule, in: row.reference)
+            })
             Button { copy(rule.address) } label: { Image(systemName: "doc.on.doc") }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .help(studioText("复制路由"))
@@ -486,7 +533,14 @@ extension DesktopInspector {
                         ForEach(ingress.tls) { binding in
                             HStack(alignment: .top, spacing: 8) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    ingressBadge(binding.secretTitle, symbol: "lock.fill", color: palette.positive)
+                                    ingressBadge(binding.secretTitle, symbol: "lock.fill", color: palette.configuration)
+                                    if workspace.shows(.aiAssistant), let name = binding.secretName {
+                                        let secrets = workspace.recentRows(.secrets, namespace: row.namespace)
+                                        let status = secrets.map { rows in
+                                            rows.contains { $0.name == name } ? studioText("已见同名 Secret，证书未验证") : studioText("当前清单未找到此 Secret")
+                                        } ?? studioText("未读取 Secret 清单")
+                                        Text(status).font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Text(binding.hostTitle).font(.caption.monospaced()).textSelection(.enabled)
                                 }
                                 Spacer(minLength: 0)
@@ -559,5 +613,77 @@ struct DesktopServiceEndpointStatus: View {
         }
         .font(.caption)
         .foregroundStyle(tint)
+    }
+}
+
+struct DesktopIngressCheck: View {
+    let ingress: IngressConfiguration
+    let draft: Bool
+    @State private var open = false
+    @State private var host = ""
+    @State private var path = "/"
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            Label(studioText("预览路由匹配"), systemImage: "point.3.connected.trianglepath.dotted")
+                .labelStyle(.iconOnly).frame(minWidth: 22, minHeight: 22)
+        }
+        .accessibilityIdentifier("desktopIngressMatch")
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.ingressCheck))
+        #endif
+        .help(studioText("预览路由匹配"))
+        .buttonStyle(.link)
+        .popover(isPresented: $open) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(studioText("预览路由匹配")).font(.headline)
+                if draft { Text(studioText("仅包含已加入草稿的规则。逐项核对后端端口和 TLS 主机，不能据此确认凭据有效。")) }
+                TextField("Host", text: $host, prompt: Text("api.example.org"))
+                TextField("Path", text: $path)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background(DesktopGUIRegression.probe(.ingressPath, message: path))
+                    #endif
+                let match = ingress.preview(host: host, path: path)
+                ViewThatFits(in: .vertical) {
+                    result(match).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { result(match) }
+                }.frame(minHeight: 36, maxHeight: 158, alignment: .topLeading)
+                if case .invalid = match { EmptyView() } else { tlsSummary }
+                Divider()
+                Label(studioText("仅在本机核对"), systemImage: "lock").foregroundStyle(.secondary)
+            }
+            .padding(14).frame(width: 330).font(.callout).lineLimit(nil)
+            .onAppear { if host.isEmpty { host = ingress.rules.first(where: { !$0.host.contains("*") })?.host ?? "" } }
+        }
+    }
+
+    private func result(_ match: IngressConfiguration.Match) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch match {
+            case .invalid: Text(studioText("输入具体 Host 和以 / 开头的路径，不含查询参数。"))
+            case .fallback:
+                Text("defaultBackend → " + (ingress.defaultBackend?.title ?? studioText("未配置")))
+            case .candidates(let rules, let uncertain):
+                if uncertain { Text(studioText("存在歧义或依赖控制器实现，请核对实际路由。")).foregroundStyle(.orange) }
+                ForEach(rules) { rule in
+                    Text(verbatim: rule.address + " · " + rule.pathType + " → " + (rule.backend?.title ?? "—"))
+                        #if DESKTOP_GUI_REGRESSION
+                        .background(DesktopGUIRegression.probe(.ingressCandidate, message: rule.backend?.serviceName))
+                        #endif
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var tlsSummary: some View {
+        let bindings = ingress.bindings(for: host.trimmed.lowercased())
+        let title = bindings.isEmpty ? studioText("此 Host 未显式绑定 TLS") :
+            "TLS · " + bindings.map(\.secretTitle).joined(separator: ", ")
+        return Text(verbatim: title)
+            .lineLimit(3).fixedSize(horizontal: false, vertical: true).help(title)
+            .foregroundStyle(.secondary)
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.ingressTLS, message: title))
+            #endif
     }
 }

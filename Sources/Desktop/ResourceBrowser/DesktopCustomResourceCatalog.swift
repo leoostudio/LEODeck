@@ -7,6 +7,7 @@ struct DesktopCustomResourceCondition: Identifiable, Equatable, Sendable {
     let reason: String
     let message: String
     let lastTransitionTime: String
+    let observedGeneration: Int?
     let parent: String?
     private let parentIndex: Int?
 
@@ -20,6 +21,7 @@ struct DesktopCustomResourceCondition: Identifiable, Equatable, Sendable {
             return .init(type: type, status: condition["status"] as? String ?? "",
                          reason: condition["reason"] as? String ?? "", message: condition["message"] as? String ?? "",
                          lastTransitionTime: condition["lastTransitionTime"] as? String ?? "",
+                         observedGeneration: condition["observedGeneration"] as? Int ?? state["observedGeneration"] as? Int,
                          parent: parent, parentIndex: parentIndex)
         }
     }
@@ -95,7 +97,7 @@ enum DesktopCustomResourceHealth: String, CaseIterable, Identifiable, Sendable {
                   let status = (condition["status"] as? String)?.lowercased() else { continue }
             let isReadiness = readiness.contains(type)
             let conditionGeneration = condition["observedGeneration"] as? Int ?? observed
-            if let generation, let conditionGeneration, conditionGeneration < generation {
+            if let generation, let conditionGeneration, conditionGeneration != generation {
                 if isReadiness { unverified = true }
                 continue
             }
@@ -132,6 +134,23 @@ struct DesktopCustomResourceDetail: Sendable {
     let owners: [Owner]
     let health: DesktopCustomResourceHealth
     let columnValues: [String: String]
+    var generation: Int?
+    var observedGeneration: Int?
+
+    var generationNotes: [String] {
+        guard let generation else { return [] }
+        var result = ["metadata.generation · " + String(generation)]
+        if let observedGeneration { result.append("status.observedGeneration · " + String(observedGeneration)) }
+        for item in conditions {
+            guard let observed = item.observedGeneration else { continue }
+            let identity = [item.parent, item.type].compactMap { $0 }.joined(separator: " / ")
+            result.append(identity + " · observedGeneration " + String(observed))
+        }
+        if ([observedGeneration] + conditions.map(\.observedGeneration)).compactMap({ $0 }).contains(where: { $0 != generation }) {
+            result.append(studioText("存在与当前代次不一致的观测。请对照各条件的转换时间，不能据此推断持续时长。"))
+        }
+        return result
+    }
 }
 
 struct DesktopCustomResourceCatalog: Sendable {
@@ -159,6 +178,22 @@ struct DesktopCustomResourceCatalog: Sendable {
         let defaultValue: String?
 
         var id: String { path }
+
+        // Schema arrays use [] regardless of the instance index. Never select a sibling.
+        static func lookup(_ query: String, in fields: [Self]) -> (field: Self, exact: Bool)? {
+            guard query.utf8.count <= 512 else { return nil }
+            var path = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if path.hasPrefix(".") { path.removeFirst() }
+            path = path.replacingOccurrences(of: #"\[[0-9]+\]"#, with: "[]", options: .regularExpression)
+            let original = path
+            while !path.isEmpty {
+                if let match = fields.first(where: { $0.path == path }) { return (match, path == original) }
+                if path.hasSuffix("[]") { path.removeLast(2) }
+                else if let end = path.lastIndex(of: ".") { path = String(path[..<end]) }
+                else { return nil }
+            }
+            return nil
+        }
     }
 
     struct Version: Identifiable, Hashable, Sendable {
@@ -295,7 +330,7 @@ struct DesktopCustomResourceCatalog: Sendable {
             for object in items {
                 guard matches(object, api: version.api, listItem: true),
                       let row = DesktopResourceRow(kind: kind, object: object),
-                      KubernetesResourceKind.validName(row.reference.name),
+                      KubernetesResourceName.valid(row.reference.name, kind: row.reference.kind),
                       kind.clusterScoped ? row.namespace.isEmpty :
                         KubernetesResourceKind.validNamespace(row.namespace) && scope.contains(row.namespace)
                 else { throw ResourceMutationFailure.changedScope }
@@ -317,14 +352,14 @@ struct DesktopCustomResourceCatalog: Sendable {
             let row = try await DesktopResourceReader.row(target, in: connection)
             return .init(row: row, yaml: row.redactedSecretYAML, conditions: [], owners: [], health: .unknown, columnValues: [:])
         }
-        guard KubernetesResourceKind.validName(target.name),
+        guard KubernetesResourceName.valid(target.name, kind: target.kind),
               target.kind.clusterScoped ? target.namespace.isEmpty : KubernetesResourceKind.validNamespace(target.namespace)
         else { throw ResourceMutationFailure.targetChanged }
         let scope = target.kind.clusterScoped ? DesktopNamespace.all : .named(target.namespace)
         let request = DesktopListRequest(connection: connection, namespace: scope, kind: target.kind, selector: "", owner: nil)
         guard let collection = DesktopWatchSource(request)?.path() else { throw ResourceMutationFailure.changedScope }
         let historyScope = target.kind.clusterScoped ? CommandHistory.Scope.cluster : .from(arguments: scope.listArguments)
-        let command = connection.command(["get", "--raw", collection + "/" + target.name],
+        let command = connection.command(["get", "--raw", collection + "/" + KubernetesResourceName.pathSegment(target.name)],
                                          historyScope: historyScope, historyResource: target.kind.resourcePlural)
         let data = try await DesktopResourceReader.read(command, outputLimit: ConfigurationYAMLFile.maximumBytes)
         let object = try dictionary(data)
@@ -346,7 +381,8 @@ struct DesktopCustomResourceCatalog: Sendable {
         let state = object["status"] as? [String: Any] ?? [:]
         let yaml = try await ConfigurationYAMLParser.renderResource(sanitizedManifest(object))
         return .init(row: row, yaml: yaml, conditions: DesktopCustomResourceCondition.instanceConditions(state, namespace: row.namespace), owners: owners,
-                     health: .read(object), columnValues: printerValues(printerPaths(columns), in: object))
+                     health: .read(object), columnValues: printerValues(printerPaths(columns), in: object),
+                     generation: metadata["generation"] as? Int, observedGeneration: state["observedGeneration"] as? Int)
     }
 
     private static func printerPaths(_ columns: [PrinterColumn]) -> [(PrinterColumn, DesktopCustomResourceJSONPath)] {

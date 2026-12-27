@@ -90,6 +90,11 @@ struct DesktopCrashLoopPane: View {
                     reader.scrollTo("start", anchor: .top)
                 }
                 .onChange(of: session.issue) { if session.issue != nil { reader.scrollTo("start", anchor: .top) } }
+                .onChange(of: workspace.aiFocus.reportPreview, initial: true) { _, requested in
+                    guard session.step == .report, requested == session.exit else { return }
+                    workspace.aiFocus.reportPreview = nil
+                    reader.scrollTo("reportPreview", anchor: .top)
+                }
             }
             Divider()
             HStack {
@@ -627,7 +632,7 @@ struct DesktopCrashLoopPane: View {
             Button(studioText("撤销确认")) { session.confirmCause(nil) }
                 .accessibilityIdentifier("crashWithdrawCause")
         }
-        Text(verbatim: session.report).textSelection(.enabled)
+        Text(verbatim: session.report).textSelection(.enabled).id("reportPreview")
 
         primary(studioText("导出复盘…"), "square.and.arrow.up", "crashExport") {
             exportFailed = false

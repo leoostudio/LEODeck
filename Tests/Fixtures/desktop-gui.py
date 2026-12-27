@@ -377,6 +377,8 @@ def rows(resource, namespace):
     if resource == "pods":
         items = [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
                  for name in (QA_PODS if scope == "qa" else ("api-02",))]
+        if (not namespace or namespace == "qa") and (root / "context-browsing").exists():
+            items.extend(pod(f"browse-{index:02}", "qa") for index in range(10))
         if failure:
             for item in items:
                 if item["metadata"]["name"] == "api-01":
@@ -499,7 +501,7 @@ def kubectl(args):
     custom = (root / "custom-resources").is_file()
     if context not in ((CONTEXT, RESTRICTED_CONTEXT) if custom else (CONTEXT,)) or namespace not in ("", *NAMESPACES):
         fail("fixture scope mismatch")
-    op = next((arg for arg in args if arg in {"get", "api-resources", "auth", "describe", "logs", "top", "patch"}), "")
+    op = next((arg for arg in args if arg in {"get", "create", "api-resources", "auth", "describe", "logs", "top", "patch"}), "")
     operand = args[args.index(op) + 1] if op and args.index(op) + 1 < len(args) else ""
     if (op == "get" and operand in ("pods/api-01", "pod/api-01") and namespace == "qa"
             and flag("-o") == "json" and (root / "trace-kubectl.json").is_file()):
@@ -510,7 +512,37 @@ def kubectl(args):
         print("no" if custom and context == RESTRICTED_CONTEXT and "patch" in args else "yes")
     elif op == "get" and operand == "namespaces" and flag("-o") != "json":
         print("\n".join(NAMESPACES))
+    elif op == "create":
+        item = json.load(sys.stdin)
+        name = item.get("metadata", {}).get("name")
+        allowed = ["ui-probe"] + [f"ui-batch-{i}" for i in range(1, 6)]
+        if namespace != "qa" or item.get("kind") != "ConfigMap" or name not in allowed:
+            fail("unexpected manifest")
+        dry = "--dry-run=server" in args
+        record(root, "manifest-dry-run" if dry else "manifest-write", namespace, resource=name)
+        if name == "ui-batch-5":
+            fail("Forbidden")
+        if not dry:
+            if name == "ui-batch-3":
+                marker = root / "manifest-first-conflict"
+                if not marker.exists():
+                    marker.touch()
+                    fail("Conflict")
+                time.sleep(1.5)
+            item["metadata"].update(uid="desktop-" + name, resourceVersion="1")
+            (root / (name + ".json")).write_text(json.dumps(item))
+        emit(item)
+    elif op == "get" and operand == "configmap/menu-probe" and flag("-o").startswith("jsonpath="):
+        print("menu-probe", namespace, "menu-uid", "1", sep="\n", end="")
+    elif op == "get" and operand == "configmaps" and namespace == "qa" and (root / "ui-batch-3.json").exists():
+        emit(inventory([json.loads((root / "ui-batch-3.json").read_text())]))
+    elif op == "get" and operand in [f"configmaps/ui-batch-{i}" for i in range(1, 6)]:
+        emit(json.loads((root / (operand.split("/")[1] + ".json")).read_text()))
     elif op == "get" and operand == "--raw":
+        if flag("--raw") == "/api/v1":
+            emit({"groupVersion": "v1", "resources": [{"name": "configmaps", "kind": "ConfigMap",
+                  "namespaced": True, "verbs": ["get", "create"]}]})
+            return
         path = urlsplit(flag("--raw"))
         parts = path.path.strip("/").split("/")
         scope = parts[parts.index("namespaces") + 1] if "namespaces" in parts[:-1] else ""
@@ -570,6 +602,19 @@ def kubectl(args):
                 ):
                     return
         resource = "pods" if resource == "pod" else resource.split(".")[0]
+        if namespace == "qa" and name in QA_PODS and (root / "context-same-name").exists():
+            if resource == "secrets" and flag("-o").startswith("go-template="):
+                if "{{$value}}" in flag("-o"):
+                    record(root, "context-secret-value", namespace)
+                    fail("Context preview cannot read Secret values")
+                record(root, "context-secret-keys", namespace)
+                print(name, namespace, "same-name-secrets", "fixture-key", sep="\n")
+                return
+            if resource == "configmaps":
+                emit({"apiVersion": "v1", "kind": "ConfigMap",
+                      "metadata": {**metadata("ConfigMap", name, namespace), "uid": "same-name-configmaps"},
+                      "data": {"fixture-key": "local-only"}})
+                return
         matches = rows(resource, namespace) + cluster_edit_rows(root, resource, namespace)
         if not name:
             record(root, "list", namespace, resource=resource)

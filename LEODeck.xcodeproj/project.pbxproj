@@ -41,6 +41,7 @@
         A6B5BEB25375419E99AF1AAC /* AIAutoInspection.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEB32B83DE14457E96988978; };
         BC3B698A31B84C268D0C6013 /* AIClusterSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D47107C32A40908C486478; };
         00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022B; };
+        0625E61A7D5C494B955F5DBF /* DesktopLocalGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE171C856783452294A19AFA; };
         00000000000000000000022E /* AILocalCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000022D; };
         0000000000000000000002B6 /* AIProviderMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B5; };
         0000000000000000000002B4 /* AIAgentCLIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000002B3; };
@@ -106,6 +107,10 @@
         000000000000000000000177 /* DesktopResourceFinder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000176; };
         00000000000000000000009A /* DesktopWindowController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000AA; };
         0000000000000000000000C1 /* WorkloadMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D1; };
+        24AB1EC9237A4D6E8A59D88D /* ResourceOperationPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8308D6265F074054ADF85F09; };
+        1118439360DB411DB030C3D9 /* ResourceApply.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0CC72103F7F645A58B18C4BC; };
+        F6CA7A2E2B2049A78FF58E8E /* KubernetesResourceTemplate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD12F7FDD13D4DCF96038C29; };
+        E6DCECA9172A422F836BA70F /* KubernetesResourceName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89DFD034371B43AFB50D717F; };
         0000000000000000000000C2 /* MaintenanceSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D2; };
         0000000000000000000000C3 /* DesktopMaintenanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D3; };
         0000000000000000000000C4 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 0000000000000000000000D4; };
@@ -156,7 +161,11 @@
         000000000000000000000104 /* NodeMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000114; };
         758F37F9DAA5449BAABA7B62 /* PodMaintenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A50A8A92F346D8B5B01198; };
         000000000000000000000201 /* DesktopForwardPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000200; };
+        908866E9A1484DF09DF1150C /* DesktopResourceCreationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1548BE1257042018AF43646; };
+        6E845888EC8F43BBB5299A6C /* DesktopResourceTemplateForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68EDD86FBA554743911C1D36; };
+        20726B8C64534BE298BFF603 /* DesktopRiskConfirmation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 662FC9D7ED5E4E7BA4009BAE; };
         000000000000000000000203 /* DesktopResourceSearchModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000202; };
+        CDC057331DDB43EF8A48CAA5 /* DesktopSearchDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E8BD442254440E3BB10D098; };
         000000000000000000000205 /* DesktopResourceTableColumns.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000204; };
         F8CF9CB02F013DB800773121 /* CommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773120; };
         F8CF9CB02F013DB800773123 /* DesktopCommandHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8CF9CB02F013DB800773122; };
@@ -167,6 +176,7 @@
         CD114D93236E44DA81420001 /* DesktopPVCs.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420002; };
         CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420004; };
         5D535F152D03F199080AF874 /* DesktopInspectorBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DA0A49052E5A23F50403C95; };
+        C30C46C540B9E8A9CCD42761 /* DesktopHistoryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 935BC57B8AC9078F805CF024; };
         EE4F1525C79E1C71EA758270 /* DesktopInspectorConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EBA63212247690385ADC51A; };
         771DF71B8F13D51E94472A03 /* DesktopInspectorNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0817BC40D5B220B3614CB9D2; };
         67901740B8047ED4C03213E4 /* DesktopInspectorPod.swift in Sources */ = {isa = PBXBuildFile; fileRef = 599CA09C538C21E309992920; };
@@ -193,6 +203,7 @@
         DA493B887E38E87C013C19A1 /* DesktopSplitLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8AF92AFD767DD5CC9F2B310; };
         4F7DE3D0715238470EE77768 /* DesktopWindowStatusBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47D1BE0A8CAF8E857916A593; };
         98B3861235D8A8E2AE499A19 /* DesktopWorkspace+Actions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D76C8AF1795AAC7FF3E74FA9; };
+        9250F5DF3D184A81BB67E8F9 /* DesktopWorkspace+Creation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 825A7847B24C41CE8CDC77FB; };
         92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = D527C11EF6137D45101654DF; };
         C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B4FB1228F944CE5B66C319; };
         292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74AF171E4B3AF9D188B09401; };
@@ -200,6 +211,11 @@
         EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 048FC411916FF40C0D84084B; };
         857B33022148475A91AA5907 /* DesktopAIConversationCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C78D45B8246E45068E947918; };
         647B37CA90A3456EBB00EBBD /* DesktopWorkspace+AI.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4DA9CDFA97E4C9BA1531F11; };
+        A5B6FF7307214B31B9B7F199 /* DesktopWorkspace+PageGuidance.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1F806D2639A432095CD64B1; };
+        F75CE08576E7464D90C98E81 /* DesktopWorkspace+LocalChecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 461FEFCC45474B85AF79D0AE; };
+        98CF99CFDCBB2E7BF3A22374 /* DesktopWorkspace+ExtendedGuidance.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE1BDB46C95C998F734079AB; };
+        E238D6E08A689134B5B21767 /* DesktopWorkspace+HistoryGuidance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84C5A8B12723BA97D237D28D; };
+        1E8DF3E304034CE8A02A0F17 /* DesktopWorkspace+Suggestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4F8FABB26294E57B27257E1; };
         75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */ = {isa = PBXBuildFile; fileRef = C86EBB2262E733DC8803DBA3; };
         419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B134E58202A2C1C1E0AE5BD1; };
         2C7FF1AF553D7BE2DCF3A17B /* DesktopWorkspaceRightPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A9385AEB10B20006ACF5362; };
@@ -252,6 +268,7 @@
         FEB32B83DE14457E96988978 /* AIAutoInspection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAutoInspection.swift; sourceTree = "<group>"; };
         D1D47107C32A40908C486478 /* AIClusterSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIClusterSummary.swift; sourceTree = "<group>"; };
         00000000000000000000022B /* DesktopAIAssistantView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAIAssistantView.swift; sourceTree = "<group>"; };
+        CE171C856783452294A19AFA /* DesktopLocalGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLocalGuide.swift; sourceTree = "<group>"; };
         00000000000000000000022D /* AILocalCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AILocalCLIClient.swift; sourceTree = "<group>"; };
         0000000000000000000002B5 /* AIProviderMark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderMark.swift; sourceTree = "<group>"; };
         0000000000000000000002B3 /* AIAgentCLIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAgentCLIClient.swift; sourceTree = "<group>"; };
@@ -318,6 +335,10 @@
         000000000000000000000176 /* DesktopResourceFinder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceFinder.swift; sourceTree = "<group>"; };
         0000000000000000000000AA /* DesktopWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWindowController.swift; sourceTree = "<group>"; };
         0000000000000000000000D1 /* WorkloadMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkloadMaintenance.swift; sourceTree = "<group>"; };
+        8308D6265F074054ADF85F09 /* ResourceOperationPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceOperationPolicy.swift; sourceTree = "<group>"; };
+        0CC72103F7F645A58B18C4BC /* ResourceApply.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceApply.swift; sourceTree = "<group>"; };
+        AD12F7FDD13D4DCF96038C29 /* KubernetesResourceTemplate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubernetesResourceTemplate.swift; sourceTree = "<group>"; };
+        89DFD034371B43AFB50D717F /* KubernetesResourceName.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KubernetesResourceName.swift; sourceTree = "<group>"; };
         0000000000000000000000D2 /* MaintenanceSessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaintenanceSessions.swift; sourceTree = "<group>"; };
         0000000000000000000000D3 /* DesktopMaintenanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopMaintenanceView.swift; sourceTree = "<group>"; };
         0000000000000000000000D4 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = AppIcon.icns; sourceTree = "<group>"; };
@@ -369,7 +390,11 @@
         000000000000000000000114 /* NodeMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NodeMaintenance.swift; sourceTree = "<group>"; };
         90A50A8A92F346D8B5B01198 /* PodMaintenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodMaintenance.swift; sourceTree = "<group>"; };
         000000000000000000000200 /* DesktopForwardPreset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopForwardPreset.swift; sourceTree = "<group>"; };
+        A1548BE1257042018AF43646 /* DesktopResourceCreationSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceCreationSheet.swift; sourceTree = "<group>"; };
+        68EDD86FBA554743911C1D36 /* DesktopResourceTemplateForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceTemplateForm.swift; sourceTree = "<group>"; };
+        662FC9D7ED5E4E7BA4009BAE /* DesktopRiskConfirmation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopRiskConfirmation.swift; sourceTree = "<group>"; };
         000000000000000000000202 /* DesktopResourceSearchModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceSearchModels.swift; sourceTree = "<group>"; };
+        1E8BD442254440E3BB10D098 /* DesktopSearchDocument.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopSearchDocument.swift; sourceTree = "<group>"; };
         000000000000000000000204 /* DesktopResourceTableColumns.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopResourceTableColumns.swift; sourceTree = "<group>"; };
         F8CF9CB02F013DB800773120 /* CommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandHistory.swift; sourceTree = "<group>"; };
         F8CF9CB02F013DB800773122 /* DesktopCommandHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopCommandHistory.swift; sourceTree = "<group>"; };
@@ -380,6 +405,7 @@
         CD114D93236E44DA81420002 /* DesktopPVCs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCs.swift; sourceTree = "<group>"; };
         CD114D93236E44DA81420004 /* DesktopPVCViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCViews.swift; sourceTree = "<group>"; };
         1DA0A49052E5A23F50403C95 /* DesktopInspectorBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorBatch.swift"; sourceTree = "<group>"; };
+        935BC57B8AC9078F805CF024 /* DesktopHistoryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopHistoryViews.swift"; sourceTree = "<group>"; };
         0EBA63212247690385ADC51A /* DesktopInspectorConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorConfiguration.swift"; sourceTree = "<group>"; };
         0817BC40D5B220B3614CB9D2 /* DesktopInspectorNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorNetwork.swift"; sourceTree = "<group>"; };
         599CA09C538C21E309992920 /* DesktopInspectorPod.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorPod.swift"; sourceTree = "<group>"; };
@@ -406,6 +432,7 @@
         B8AF92AFD767DD5CC9F2B310 /* DesktopSplitLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopSplitLayout.swift"; sourceTree = "<group>"; };
         47D1BE0A8CAF8E857916A593 /* DesktopWindowStatusBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWindowStatusBar.swift"; sourceTree = "<group>"; };
         D76C8AF1795AAC7FF3E74FA9 /* DesktopWorkspace+Actions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Actions.swift"; sourceTree = "<group>"; };
+        825A7847B24C41CE8CDC77FB /* DesktopWorkspace+Creation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Creation.swift"; sourceTree = "<group>"; };
         D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Inventory.swift"; sourceTree = "<group>"; };
         A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Lists.swift"; sourceTree = "<group>"; };
         74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Navigation.swift"; sourceTree = "<group>"; };
@@ -413,6 +440,11 @@
         048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Sessions.swift"; sourceTree = "<group>"; };
         C78D45B8246E45068E947918 /* DesktopAIConversationCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopAIConversationCenter.swift"; sourceTree = "<group>"; };
         D4DA9CDFA97E4C9BA1531F11 /* DesktopWorkspace+AI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+AI.swift"; sourceTree = "<group>"; };
+        D1F806D2639A432095CD64B1 /* DesktopWorkspace+PageGuidance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+PageGuidance.swift"; sourceTree = "<group>"; };
+        461FEFCC45474B85AF79D0AE /* DesktopWorkspace+LocalChecks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+LocalChecks.swift"; sourceTree = "<group>"; };
+        FE1BDB46C95C998F734079AB /* DesktopWorkspace+ExtendedGuidance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+ExtendedGuidance.swift"; sourceTree = "<group>"; };
+        84C5A8B12723BA97D237D28D /* DesktopWorkspace+HistoryGuidance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+HistoryGuidance.swift"; sourceTree = "<group>"; };
+        E4F8FABB26294E57B27257E1 /* DesktopWorkspace+Suggestions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Suggestions.swift"; sourceTree = "<group>"; };
         C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspace+Watch.swift"; sourceTree = "<group>"; };
         B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspaceModels.swift"; sourceTree = "<group>"; };
         5A9385AEB10B20006ACF5362 /* DesktopWorkspaceRightPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopWorkspaceRightPane.swift"; sourceTree = "<group>"; };
@@ -493,6 +525,7 @@
                 B8AF92AFD767DD5CC9F2B310 /* DesktopSplitLayout.swift */,
                 47D1BE0A8CAF8E857916A593 /* DesktopWindowStatusBar.swift */,
                 D76C8AF1795AAC7FF3E74FA9 /* DesktopWorkspace+Actions.swift */,
+                825A7847B24C41CE8CDC77FB /* DesktopWorkspace+Creation.swift */,
                 D527C11EF6137D45101654DF /* DesktopWorkspace+Inventory.swift */,
                 A3B4FB1228F944CE5B66C319 /* DesktopWorkspace+Lists.swift */,
                 74AF171E4B3AF9D188B09401 /* DesktopWorkspace+Navigation.swift */,
@@ -500,6 +533,11 @@
                 048FC411916FF40C0D84084B /* DesktopWorkspace+Sessions.swift */,
                 C78D45B8246E45068E947918 /* DesktopAIConversationCenter.swift */,
                 D4DA9CDFA97E4C9BA1531F11 /* DesktopWorkspace+AI.swift */,
+                D1F806D2639A432095CD64B1 /* DesktopWorkspace+PageGuidance.swift */,
+                461FEFCC45474B85AF79D0AE /* DesktopWorkspace+LocalChecks.swift */,
+                FE1BDB46C95C998F734079AB /* DesktopWorkspace+ExtendedGuidance.swift */,
+                84C5A8B12723BA97D237D28D /* DesktopWorkspace+HistoryGuidance.swift */,
+                E4F8FABB26294E57B27257E1 /* DesktopWorkspace+Suggestions.swift */,
                 C86EBB2262E733DC8803DBA3 /* DesktopWorkspace+Watch.swift */,
                 B134E58202A2C1C1E0AE5BD1 /* DesktopWorkspaceModels.swift */,
                 5A9385AEB10B20006ACF5362 /* DesktopWorkspaceRightPane.swift */,
@@ -537,6 +575,7 @@
                 FEB32B83DE14457E96988978 /* AIAutoInspection.swift */,
                 D1D47107C32A40908C486478 /* AIClusterSummary.swift */,
                 00000000000000000000022B /* DesktopAIAssistantView.swift */,
+                CE171C856783452294A19AFA /* DesktopLocalGuide.swift */,
                 00000000000000000000022D /* AILocalCLIClient.swift */,
                 0000000000000000000002B5 /* AIProviderMark.swift */,
                 0000000000000000000002B3 /* AIAgentCLIClient.swift */,
@@ -594,6 +633,7 @@
                 6B28AC007AF44E10BC490002 /* DesktopClusterInventory.swift */,
                 6B28AC007AF44E10BC490004 /* DesktopClusterWorkbench.swift */,
                 000000000000000000000202 /* DesktopResourceSearchModels.swift */,
+                1E8BD442254440E3BB10D098 /* DesktopSearchDocument.swift */,
                 000000000000000000000204 /* DesktopResourceTableColumns.swift */,
                 000000000000000000000131 /* DesktopResourceWatch.swift */,
             );
@@ -604,6 +644,7 @@
             isa = PBXGroup;
             children = (
                 1DA0A49052E5A23F50403C95 /* DesktopInspectorBatch.swift */,
+                935BC57B8AC9078F805CF024 /* DesktopHistoryViews.swift */,
                 0EBA63212247690385ADC51A /* DesktopInspectorConfiguration.swift */,
                 0817BC40D5B220B3614CB9D2 /* DesktopInspectorNetwork.swift */,
                 599CA09C538C21E309992920 /* DesktopInspectorPod.swift */,
@@ -630,6 +671,9 @@
             children = (
                 000000000000000000000112 /* DesktopBatchAndNodeMaintenance.swift */,
                 000000000000000000000200 /* DesktopForwardPreset.swift */,
+                A1548BE1257042018AF43646 /* DesktopResourceCreationSheet.swift */,
+                68EDD86FBA554743911C1D36 /* DesktopResourceTemplateForm.swift */,
+                662FC9D7ED5E4E7BA4009BAE /* DesktopRiskConfirmation.swift */,
                 000000000000000000000151 /* DesktopForwardPresets.swift */,
                 0000000000000000000000D3 /* DesktopMaintenanceView.swift */,
                 0000000000000000000000F9 /* DesktopResourceMutationSheet.swift */,
@@ -763,6 +807,10 @@
                 6B28AC007AF44E10BC490006 /* ClusterResourceEdits.swift */,
                 2D79526263FB49FCB2762CB5 /* IngressConfiguration.swift */,
                 0000000000000000000000D1 /* WorkloadMaintenance.swift */,
+                8308D6265F074054ADF85F09 /* ResourceOperationPolicy.swift */,
+                0CC72103F7F645A58B18C4BC /* ResourceApply.swift */,
+                AD12F7FDD13D4DCF96038C29 /* KubernetesResourceTemplate.swift */,
+                89DFD034371B43AFB50D717F /* KubernetesResourceName.swift */,
             );
             path = Operations;
             sourceTree = "<group>";
@@ -974,6 +1022,7 @@
                 A6B5BEB25375419E99AF1AAC /* AIAutoInspection.swift in Sources */,
                 BC3B698A31B84C268D0C6013 /* AIClusterSummary.swift in Sources */,
                 00000000000000000000022C /* DesktopAIAssistantView.swift in Sources */,
+                0625E61A7D5C494B955F5DBF /* DesktopLocalGuide.swift in Sources */,
                 00000000000000000000022E /* AILocalCLIClient.swift in Sources */,
                 0000000000000000000002B6 /* AIProviderMark.swift in Sources */,
                 0000000000000000000002B4 /* AIAgentCLIClient.swift in Sources */,
@@ -1032,6 +1081,10 @@
                 000000000000000000000177 /* DesktopResourceFinder.swift in Sources */,
                 00000000000000000000009A,
                 0000000000000000000000C1 /* WorkloadMaintenance.swift in Sources */,
+                24AB1EC9237A4D6E8A59D88D /* ResourceOperationPolicy.swift in Sources */,
+                1118439360DB411DB030C3D9 /* ResourceApply.swift in Sources */,
+                F6CA7A2E2B2049A78FF58E8E /* KubernetesResourceTemplate.swift in Sources */,
+                E6DCECA9172A422F836BA70F /* KubernetesResourceName.swift in Sources */,
                 0000000000000000000000C2 /* MaintenanceSessions.swift in Sources */,
                 0000000000000000000000C3 /* DesktopMaintenanceView.swift in Sources */,
                 0000000000000000000000C6 /* DeckBrand.swift in Sources */,
@@ -1060,7 +1113,11 @@
                 000000000000000000000100 /* DesktopRBAC.swift in Sources */,
                 000000000000000000000120 /* DesktopXRay.swift in Sources */,
                 000000000000000000000201 /* DesktopForwardPreset.swift in Sources */,
+                908866E9A1484DF09DF1150C /* DesktopResourceCreationSheet.swift in Sources */,
+                6E845888EC8F43BBB5299A6C /* DesktopResourceTemplateForm.swift in Sources */,
+                20726B8C64534BE298BFF603 /* DesktopRiskConfirmation.swift in Sources */,
                 000000000000000000000203 /* DesktopResourceSearchModels.swift in Sources */,
+                CDC057331DDB43EF8A48CAA5 /* DesktopSearchDocument.swift in Sources */,
                 000000000000000000000205 /* DesktopResourceTableColumns.swift in Sources */,
                 000000000000000000000140 /* DesktopContextPreferences.swift in Sources */,
                 000000000000000000000145 /* DesktopHelm.swift in Sources */,
@@ -1085,6 +1142,7 @@
                 000000000000000000000103 /* BatchResourceOperations.swift in Sources */,
                 000000000000000000000104 /* NodeMaintenance.swift in Sources */,
                 5D535F152D03F199080AF874 /* DesktopInspectorBatch.swift in Sources */,
+                C30C46C540B9E8A9CCD42761 /* DesktopHistoryViews.swift in Sources */,
                 EE4F1525C79E1C71EA758270 /* DesktopInspectorConfiguration.swift in Sources */,
                 771DF71B8F13D51E94472A03 /* DesktopInspectorNetwork.swift in Sources */,
                 67901740B8047ED4C03213E4 /* DesktopInspectorPod.swift in Sources */,
@@ -1111,6 +1169,7 @@
                 DA493B887E38E87C013C19A1 /* DesktopSplitLayout.swift in Sources */,
                 4F7DE3D0715238470EE77768 /* DesktopWindowStatusBar.swift in Sources */,
                 98B3861235D8A8E2AE499A19 /* DesktopWorkspace+Actions.swift in Sources */,
+                9250F5DF3D184A81BB67E8F9 /* DesktopWorkspace+Creation.swift in Sources */,
                 92ECFDF37CD7419BB7BF362F /* DesktopWorkspace+Inventory.swift in Sources */,
                 C341084D6F749C1DCD91E853 /* DesktopWorkspace+Lists.swift in Sources */,
                 292C612C6236E1A876BCC78F /* DesktopWorkspace+Navigation.swift in Sources */,
@@ -1118,6 +1177,11 @@
                 EE4AEED10784B19E193091C1 /* DesktopWorkspace+Sessions.swift in Sources */,
                 857B33022148475A91AA5907 /* DesktopAIConversationCenter.swift in Sources */,
                 647B37CA90A3456EBB00EBBD /* DesktopWorkspace+AI.swift in Sources */,
+                A5B6FF7307214B31B9B7F199 /* DesktopWorkspace+PageGuidance.swift in Sources */,
+                F75CE08576E7464D90C98E81 /* DesktopWorkspace+LocalChecks.swift in Sources */,
+                98CF99CFDCBB2E7BF3A22374 /* DesktopWorkspace+ExtendedGuidance.swift in Sources */,
+                E238D6E08A689134B5B21767 /* DesktopWorkspace+HistoryGuidance.swift in Sources */,
+                1E8DF3E304034CE8A02A0F17 /* DesktopWorkspace+Suggestions.swift in Sources */,
                 75121F8A8832D030633AC4AD /* DesktopWorkspace+Watch.swift in Sources */,
                 419B3781A0B9BEEFEAC3DF66 /* DesktopWorkspaceModels.swift in Sources */,
                 2C7FF1AF553D7BE2DCF3A17B /* DesktopWorkspaceRightPane.swift in Sources */,
@@ -1161,12 +1225,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 27;
+                CURRENT_PROJECT_VERSION = 28;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.25;
+                MARKETING_VERSION = 0.2.26;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -1178,12 +1242,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 27;
+                CURRENT_PROJECT_VERSION = 28;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.25;
+                MARKETING_VERSION = 0.2.26;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

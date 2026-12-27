@@ -13,6 +13,8 @@ struct PodInspectionView: View {
     @ObservedObject var model: WorkbenchModel
     let pod: PodResult
     let scope: KubernetesLookupScope
+    let openDesktopLog: ((MenuDesktopLogSelection) -> Void)?
+    let openResource: ((MenuBarResourceRoute, KubernetesLookupScope) -> Void)?
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -30,7 +32,11 @@ struct PodInspectionView: View {
         let generation: Int
     }
 
-    init(model: WorkbenchModel, pod: PodResult, scope: KubernetesLookupScope, initialTab: Tab) {
+    init(model: WorkbenchModel, pod: PodResult, scope: KubernetesLookupScope, initialTab: Tab,
+         openDesktopLog: ((MenuDesktopLogSelection) -> Void)? = nil,
+         openResource: ((MenuBarResourceRoute, KubernetesLookupScope) -> Void)? = nil) {
+        self.openDesktopLog = openDesktopLog
+        self.openResource = openResource
         self.model = model
         self.pod = pod
         self.scope = scope
@@ -59,7 +65,8 @@ struct PodInspectionView: View {
                 case .events, .yaml: fetchedContent
                 case .logs:
                     LiveLogView(model: model, scope: scope, target: KubernetesResource(kind: .pod, name: pod.name),
-                                containers: pod.containers.map(\.name), initialContainer: container)
+                                containers: pod.containers.map(\.name), initialContainer: container, uid: pod.uid,
+                                openDesktopLog: openDesktopLog)
                 }
             }
             .transition(PanelMotion.transition(reduceMotion))
@@ -108,6 +115,21 @@ struct PodInspectionView: View {
             Spacer()
             if tab == .events, events != nil {
                 Toggle(studioText("仅 Warning"), isOn: $warningsOnly).toggleStyle(.button)
+            }
+            if let openResource, let uid = pod.uid, !uid.isEmpty, scope == model.kubernetesLookupScope,
+               loaded == tab, error == nil, result?.succeeded == true {
+                let target = DesktopResourceReference(kind: .pods, name: pod.name, namespace: scope.namespace, uid: uid)
+                let selectedTab = tab
+                Button {
+                    guard tab == selectedTab, scope == model.kubernetesLookupScope else { return }
+                    openResource(.init(kind: .pods, selecting: target, showEvents: selectedTab == .events,
+                                       showYAML: selectedTab == .yaml), scope)
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                }
+                .help(studioText("在工作台查看") + " · " + tab.title)
+                .accessibilityLabel(studioText("在工作台查看") + " · " + tab.title)
+                .accessibilityIdentifier("menuPodInspectorHandoff")
             }
             Button { generation += 1 } label: { Image(systemName: "arrow.clockwise") }
                 .disabled(loaded != tab)
@@ -164,6 +186,16 @@ struct PodInspectionView: View {
         }
         do {
             let response = try await CommandRunner.runInMemory(command)
+            if request.tab == .yaml, response.succeeded, let uid = pod.uid, !uid.isEmpty {
+                // Match the exact response being shown, not a later read of a same-name Pod.
+                let yaml = try await ConfigurationYAMLParser.parseEditing(String(decoding: response.stdout, as: UTF8.self), resource: true)
+                guard let object = try JSONSerialization.jsonObject(with: yaml.data) as? [String: Any],
+                      object["kind"] as? String == "Pod", let metadata = object["metadata"] as? [String: Any],
+                      metadata["uid"] as? String == uid, metadata["name"] as? String == pod.name,
+                      metadata["namespace"] as? String == scope.namespace else {
+                    throw ResourceMutationFailure.targetChanged
+                }
+            }
             let rendered = request.tab == .events
                 ? await Task.detached { RenderedCommandResult(.events, result: response) }.value
                 : .text

@@ -37,7 +37,7 @@ struct DesktopLogPane: View {
                                        assistant.question += "\n" + prompt
                                    }
                                } : nil,
-                               canAppend: workspace.canAttachLogToAssistant(session),
+                               aiFocus: workspace.aiFocus, canAppend: workspace.canAttachLogToAssistant(session),
                                strictPrivacy: assistant.strictPrivacy(for: session.connection),
                                issueToReveal: revealedIssue(for: session), dismissIssue: workspace.dismissSessionIssue,
                                manageGroupUsage: { presentingUsage = true },
@@ -97,7 +97,10 @@ struct DesktopLogPane: View {
         HStack(spacing: 4) {
             ForEach(workspace.logs) { session in
                 DesktopLogSessionTab(session: session, selected: workspace.activeLog == session.id,
-                                     select: { workspace.activeLog = session.id }, close: {
+                                     select: {
+                    workspace.activeLog = session.id
+                    workspace.aiFocus.log = session.id
+                }, close: {
                     workspace.closeLog(session)
                     if workspace.logs.isEmpty { workspace.panes.sessionPaneExpanded = false }
                 })
