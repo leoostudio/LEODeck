@@ -3513,7 +3513,9 @@ enum DesktopGUIRegression {
             try require(!marker.shortcut.isHidden && marker.shortcut.image != nil && !icon.isEmpty &&
                         bounds.contains(icon) && cell(id, in: content) == bounds,
                         "Hover moved the group label or clipped its shortcut.")
-            try click(NSPoint(x: icon.midX, y: window.frame.height - icon.midY), in: window)
+            // The window monitor consumes this shortcut on mouse-down. Keep it
+            // adjacent to the hover so unrelated pointer moves cannot hide it.
+            try click(NSPoint(x: icon.midX, y: window.frame.height - icon.midY), in: window, synchronous: true)
             try await wait("single-click group shortcut " + id) {
                 active(id) && workspace.logs.contains { $0.target.uid == id && $0.output.contains("desktop fixture ready") }
             }
@@ -4736,7 +4738,7 @@ enum DesktopGUIRegression {
         try click(NSPoint(x: frame.minX + 6, y: frame.midY), in: window)
     }
 
-    private static func click(_ point: NSPoint, in window: NSWindow, count: Int = 1) throws {
+    private static func click(_ point: NSPoint, in window: NSWindow, count: Int = 1, synchronous: Bool = false) throws {
         // SwiftUI supplies a top-origin window position. AppKit mouse events use a bottom origin.
         let location = NSPoint(x: point.x, y: window.frame.height - point.y)
         for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
@@ -4747,6 +4749,8 @@ enum DesktopGUIRegression {
             }
             if window.sheetParent != nil {
                 window.sendEvent(event)
+            } else if synchronous {
+                NSApp.sendEvent(event)
             } else {
                 NSApp.postEvent(event, atStart: false)
             }

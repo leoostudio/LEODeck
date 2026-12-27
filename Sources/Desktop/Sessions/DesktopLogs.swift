@@ -292,6 +292,40 @@ struct DesktopLogView<SessionTabs: View>: View {
     }
 
     private var logContent: some View {
+        logSelection
+            .onChange(of: findRequest) { searchFocused = true }
+            .onChange(of: searchFocused) { searchFocusChanged(searchFocused) }
+            .onChange(of: session.outputID) { cancelAttachment(); selection = nil }
+            .onChange(of: attachLog == nil) { cancelAttachment() }
+            .onChange(of: strictPrivacy) { cancelAttachment() }
+            .onChange(of: logPrivacyKeys) { cancelAttachment() }
+            .onDisappear(perform: leaveLog)
+            .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
+                          defaultFilename: session.exportName) { result in
+                exportFile = nil
+                if case .failure(let error) = result { session.exportError = error.localizedDescription }
+                else { session.exportError = nil }
+            }
+    }
+
+    private func leaveLog() {
+        if aiFocus.visibleLog?.id == session.id { aiFocus.visibleLog = nil }
+        searchFocusChanged(false)
+        cancelAttachment()
+    }
+
+    private var logSelection: some View {
+        logDisplay
+            .onChange(of: session.container) { selection = nil }
+            .onChange(of: session.previous) { selection = nil }
+            .onChange(of: session.range) { selection = nil }
+            .onChange(of: session.timestampMode) { cancelAttachment(); session.clearCitation(); selection = nil }
+            .onChange(of: session.regularExpression) { cancelAttachment(); session.clearCitation(); selection = nil }
+            .onChange(of: session.matchingLinesOnly) { cancelAttachment(); session.clearCitation(); selection = nil }
+            .onChange(of: session.invertMatches) { cancelAttachment(); session.clearCitation(); selection = nil }
+    }
+
+    private var logDisplay: some View {
         let source = session.aiSource
         let presentation = session.presentation
         let term = session.search.trimmed
@@ -419,30 +453,6 @@ struct DesktopLogView<SessionTabs: View>: View {
                 guard aiFocus.log == request.id, aiFocus.visibleLog == request else { return }
                 logAction(log, .explain)
             }
-        }
-        .onChange(of: session.container) { selection = nil }
-        .onChange(of: session.previous) { selection = nil }
-        .onChange(of: session.range) { selection = nil }
-        .onChange(of: session.timestampMode) { cancelAttachment(); session.clearCitation(); selection = nil }
-        .onChange(of: session.regularExpression) { cancelAttachment(); session.clearCitation(); selection = nil }
-        .onChange(of: session.matchingLinesOnly) { cancelAttachment(); session.clearCitation(); selection = nil }
-        .onChange(of: session.invertMatches) { cancelAttachment(); session.clearCitation(); selection = nil }
-        .onChange(of: findRequest) { searchFocused = true }
-        .onChange(of: searchFocused) { searchFocusChanged(searchFocused) }
-        .onChange(of: session.outputID) { cancelAttachment(); selection = nil }
-        .onChange(of: attachLog == nil) { cancelAttachment() }
-        .onChange(of: strictPrivacy) { cancelAttachment() }
-        .onChange(of: logPrivacyKeys) { cancelAttachment() }
-        .onDisappear {
-            if aiFocus.visibleLog?.id == session.id { aiFocus.visibleLog = nil }
-            searchFocusChanged(false)
-            cancelAttachment()
-        }
-        .fileExporter(isPresented: $exporting, document: exportFile, contentType: .plainText,
-                      defaultFilename: session.exportName) { result in
-            exportFile = nil
-            if case .failure(let error) = result { session.exportError = error.localizedDescription }
-            else { session.exportError = nil }
         }
     }
 
