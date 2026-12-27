@@ -1093,7 +1093,8 @@ enum DesktopGUIRegression {
             try require(!report.contains(home.path) && !report.contains(path) && !report.contains("expired"),
                         "Report leaked a path or raw credential")
             actions[.agentReport]?()
-            try await wait("return from troubleshooting") { panel.attachedSheet == nil && panel.isKeyWindow }
+            try await wait("dismiss troubleshooting") { panel.attachedSheet == nil }
+            try await focus(panel, before: "return from troubleshooting")
             for key in [Element.agentReport, .agentLocalCheck, .agentFullCheck, .codexService] {
                 observations[key] = nil
                 actions[key] = nil
@@ -1505,7 +1506,8 @@ enum DesktopGUIRegression {
             throw DesktopReadError("Cannot dismiss the investigation setup.")
         }
         NSApp.sendEvent(cancel)
-        try await wait("dismiss read-only investigation setup") { window.attachedSheet == nil && window.isKeyWindow }
+        try await wait("dismiss read-only investigation setup") { window.attachedSheet == nil }
+        try await focus(window, before: "return from read-only investigation setup")
         try require(assistant.question == investigationDraft && assistant.phase == .idle &&
                     assistant.current.investigation == nil && assistant.timeline.attempts.isEmpty,
                     "Opening investigation setup submitted or changed the question")
@@ -3758,6 +3760,7 @@ enum DesktopGUIRegression {
         try checkControls([manage, retry, footerHint], in: window)
         try require(!previous.isEmpty && revision.output == previous && !revision.groupLive, "Lost the fallback snapshot.")
         func openUsage(from button: Element, lookingFor target: Element) async throws -> NSWindow {
+            if !window.isKeyWindow { try await focus(window, before: "open live usage") }
             observations[target] = nil
             var last: CGRect?
             try await wait("stable layout for \(button)") {

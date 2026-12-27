@@ -24,8 +24,20 @@ jobs:
           python3 --version
       - name: Build the shared scheme
         run: |
-          xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
+          set -eo pipefail
+          log="$RUNNER_TEMP/leodeck-build.log"
+          if xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
             -configuration Debug -destination 'platform=macOS' \
-            -derivedDataPath .build/Debug build
+            -derivedDataPath .build/Debug build 2>&1 | tee "$log"; then
+            exit 0
+          else
+            status=$?
+            # Surface distinct compiler errors in the check summary as well as the build log.
+            awk '/error:|^Command .* failed/ && !seen[$0]++ && ++n <= 10' "$log" |
+              while IFS= read -r line; do
+                printf '::error::%s\n' "${line//%/%25}"
+              done
+            exit "$status"
+          fi
       - name: Run smoke tests
         run: ./scripts/test-maintenance.command

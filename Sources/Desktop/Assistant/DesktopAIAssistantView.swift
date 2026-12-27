@@ -259,39 +259,84 @@ struct DesktopAIAssistantPane: View {
 
     var body: some View {
         if let scope = assistant.scope {
-            HStack(spacing: 0) {
-                if sessionsVisible {
-                    AIConversationManager(assistant: assistant, searchRequest: searchRequest,
-                        rail: .init(close: { leftPanel = false }, manage: { showingSessions = true },
-                                    center: workspace.showAIConversationCenter, activityVisible: activityVisible))
-                        .frame(width: 240)
-                    Divider()
+            conversation(scope)
+                .onChange(of: assistant.current.id) {
+                    showingInvestigation = false
+                    agentConnection = nil
+                    copiedTurn = nil
+                    quoting = nil
+                    expandedEditor = false
+                    showingSessions = false
+                    showChanges = false
+                    showingMemory = false
+                    timelineFocus = nil
+                    removingTurn = nil
+                    followSubmission = false
+                    nearBottom = assistant.current.reading == nil
+                    unreadBelow = false
+                    sourceIssue = false
+                    cancelSourceNavigation()
+                    citation = nil
+                    showingAttachments = false
+                    request = nil
+                    suggestedDraft = nil
+                    report = nil
+                    exporting = false
                 }
-                ScrollViewReader { scroll in mainColumn(scope, scroll: scroll) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if columns > 1 && rightPanel && !assistant.expired {
-                    Divider()
-                    AIConversationMemoryPanel(assistant: assistant, configuration: configuration,
-                                              closePanel: { rightPanel = false }).frame(width: 300)
-                }
+                .onChange(of: workspace.isAssistantVisible, initial: true) { markConversationRead() }
+                .onChange(of: workspace.windowMinimized) { markConversationRead() }
+                .onAppear { appActive = NSApplication.shared.isActive }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
+                .onDisappear(perform: cancelSourceNavigation)
+        } else {
+            VStack(spacing: 0) {
+                presentationToolbar
+                Divider()
+                localPage
             }
-            .onGeometryChange(for: Int.self) { proxy in
-                proxy.size.height < 370 ? 1 : Self.columnCount(width: proxy.size.width)
-            } action: { value in columns = value }
-            .task(id: workspace.isAssistantVisible ? assistant.snapshot?.capturedAt : nil) {
-                guard assistant.current.mode != .general, workspace.isAssistantVisible, let capture = assistant.snapshot?.capturedAt else { return }
-                let delay = capture.addingTimeInterval(30).timeIntervalSinceNow
-                if delay > 0 {
-                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-                }
-                if !Task.isCancelled { staleCapture = capture }
-            }
-            .controlSize(.small)
             .accessibilityIdentifier("desktopAIAssistant")
-            .popover(item: $citation, arrowEdge: .trailing) { citation in
-                citationView(citation, scope: scope).onDisappear(perform: cancelSourceNavigation)
+        }
+    }
+
+    private func conversationColumns(_ scope: AIPodScope) -> some View {
+        HStack(spacing: 0) {
+            if sessionsVisible {
+                AIConversationManager(assistant: assistant, searchRequest: searchRequest,
+                    rail: .init(close: { leftPanel = false }, manage: { showingSessions = true },
+                                center: workspace.showAIConversationCenter, activityVisible: activityVisible))
+                    .frame(width: 240)
+                Divider()
             }
-            .onReceive(workspace.assistantKeys, perform: assistantKey)
+            ScrollViewReader { scroll in mainColumn(scope, scroll: scroll) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if columns > 1 && rightPanel && !assistant.expired {
+                Divider()
+                AIConversationMemoryPanel(assistant: assistant, configuration: configuration,
+                                          closePanel: { rightPanel = false }).frame(width: 300)
+            }
+        }
+        .onGeometryChange(for: Int.self) { proxy in
+            proxy.size.height < 370 ? 1 : Self.columnCount(width: proxy.size.width)
+        } action: { value in columns = value }
+        .task(id: workspace.isAssistantVisible ? assistant.snapshot?.capturedAt : nil) {
+            guard assistant.current.mode != .general, workspace.isAssistantVisible, let capture = assistant.snapshot?.capturedAt else { return }
+            let delay = capture.addingTimeInterval(30).timeIntervalSinceNow
+            if delay > 0 {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+            if !Task.isCancelled { staleCapture = capture }
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier("desktopAIAssistant")
+        .popover(item: $citation, arrowEdge: .trailing) { citation in
+            citationView(citation, scope: scope).onDisappear(perform: cancelSourceNavigation)
+        }
+        .onReceive(workspace.assistantKeys, perform: assistantKey)
+    }
+
+    private func conversationDialogs(_ scope: AIPodScope) -> some View {
+        conversationColumns(scope)
             .sheet(isPresented: $showingSessions) {
                 AIConversationManager(assistant: assistant, searchRequest: searchRequest,
                                       openSession: workspace.resumeAIConversation)
@@ -334,6 +379,10 @@ struct DesktopAIAssistantPane: View {
                     cancelSourceNavigation()
                 }
             }
+    }
+
+    private func conversation(_ scope: AIPodScope) -> some View {
+        conversationDialogs(scope)
             .fileExporter(isPresented: $exporting, document: report, contentType: AIDiagnosisReport.contentType,
                           defaultFilename: "LEO-Deck-Diagnosis") { result in
                 if case .failure = result { exportFailed = true }
@@ -347,43 +396,6 @@ struct DesktopAIAssistantPane: View {
                 Button(studioText("追加到草稿")) { useSuggestion(assistant.question + "\n" + value) }
                 Button(studioText("替换草稿")) { useSuggestion(value) }
             } message: { value in Text(verbatim: value) }
-            .onChange(of: assistant.current.id) {
-                showingInvestigation = false
-                agentConnection = nil
-                copiedTurn = nil
-                quoting = nil
-                expandedEditor = false
-                showingSessions = false
-                showChanges = false
-                showingMemory = false
-                timelineFocus = nil
-                removingTurn = nil
-                followSubmission = false
-                nearBottom = assistant.current.reading == nil
-                unreadBelow = false
-                sourceIssue = false
-                cancelSourceNavigation()
-                citation = nil
-                showingAttachments = false
-                request = nil
-                suggestedDraft = nil
-                report = nil
-                exporting = false
-            }
-            .onChange(of: workspace.isAssistantVisible, initial: true) { markConversationRead() }
-            .onChange(of: workspace.windowMinimized) { markConversationRead() }
-            .onAppear { appActive = NSApplication.shared.isActive }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in appActive = true }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in appActive = false }
-            .onDisappear(perform: cancelSourceNavigation)
-        } else {
-            VStack(spacing: 0) {
-                presentationToolbar
-                Divider()
-                localPage
-            }
-            .accessibilityIdentifier("desktopAIAssistant")
-        }
     }
 
     private var localPage: some View {
