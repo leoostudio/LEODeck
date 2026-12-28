@@ -2408,13 +2408,18 @@ enum DesktopGUIRegression {
         }
         print("PASS Rack pagination, long name selection, return and inventory shrink")
         // Exercise the tightest side-by-side layout before the two panels stack.
-        // Measure after the sidebar collapses, since its width changes at this breakpoint.
+        // The stacked panel fills the grid. Its width excludes both the collapsed sidebar
+        // and the space reserved by non-overlay scroll bars on some Macs.
         window.setContentSize(NSSize(width: 690, height: 780))
         try await wait("stacked overview") { (observations[.pulseViewport]?.frame.width ?? 1000) < 694 }
         try await waitForStableFrame(.pulseViewport, in: window)
-        let chrome = window.contentLayoutRect.width - (try bounds(of: .pulseViewport)).width
+        try await waitForStableFrame(.pulseCapacity, in: window)
+        let chrome = window.contentLayoutRect.width - (try bounds(of: .pulseCapacity)).width
         window.setContentSize(NSSize(width: chrome + 698, height: 780))
-        try await wait("two overview panels") { (observations[.pulseViewport]?.frame.width ?? 0) >= 694 }
+        try await wait("two overview panels") {
+            guard let width = observations[.pulseCapacity]?.frame.width else { return false }
+            return (341..<370).contains(width)
+        }
         try await waitForStableFrame(.pulseCapacity, in: window)
         let capacity = try bounds(of: .pulseCapacity)
         let rack = try bounds(of: .pulseRackSlot("control-01"))
