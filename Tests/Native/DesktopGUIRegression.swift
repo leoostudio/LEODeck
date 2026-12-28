@@ -2198,8 +2198,11 @@ enum DesktopGUIRegression {
         try captureFixture(window, "cron-guidance")
         actions[.aiPageAction]?()
         try await wait("follow schedule to run history") {
-            state.openSections.contains(.history) && observations[.aiPageAction]?.message == studioText("查看调度事件")
+            state.openSections.contains(.history) && workspace.inspectorTab == .overview &&
+                workspace.aiFocus.section?.source == row.reference && workspace.aiFocus.section?.value == .references &&
+                observations[.aiPageAction]?.message == studioText("查看调度事件")
         }
+        try await waitForStableFrame(.aiPageAction, in: window)
         actions[.aiPageAction]?()
         try await wait("follow run history to events") {
             state.openSections.contains(.events) && workspace.inspectedResource == row.reference &&
@@ -2427,13 +2430,18 @@ enum DesktopGUIRegression {
         try captureFixture(window, "context-log-selection")
         let stale = workspace.pageSuggestion
         workspace.inspectorTab = .events
+        // Assigning the tab clears log focus synchronously. Wait until the
+        // inspector has actually consumed the request before clicking the log.
         try await wait("C04 the active inspector wins over the visible console") {
-            workspace.aiPageTarget == other.reference && workspace.aiFocus.log == nil
+            workspace.aiPageTarget == other.reference && workspace.aiFocus.log == nil &&
+                workspace.inspectorTab == .overview && workspace.aiFocus.section?.source == other.reference &&
+                workspace.aiFocus.section?.value == .events
         }
         if let stale { workspace.performSuggestion(stale) }
         try require(workspace.aiAssistant.sessions.isEmpty && view.selectedRange() == range,
                     "C04 stale log action attached evidence or lost the selection")
         // Clicking inside an already active console must not require switching tabs.
+        try await focus(window, before: "C04 refocus previous log")
         let point = view.convert(NSPoint(x: view.visibleRect.midX, y: view.visibleRect.midY), to: nil)
         try click(NSPoint(x: point.x, y: window.frame.height - point.y), in: window)
         try await wait("C04 refocus unchanged console") {
