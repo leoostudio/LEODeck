@@ -3,13 +3,18 @@ set -euo pipefail
 
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 derived_data="$project_root/.build/DesktopGUIRegression"
+test_bundle_id=com.github.leoostudio.leodeck.desktop-gui-tests
+if [[ "${LEODECK_TEST_NAMESPACE_GROUPS_ONLY:-0}" == 1 ]]; then
+    derived_data="$project_root/.build/NamespaceGroupsGUIRegression"
+    test_bundle_id="$test_bundle_id.namespace-groups"
+fi
 fixture_root="$(mktemp -d "${TMPDIR:-/tmp}/leodeck-desktop-ui.XXXXXX")"
 trap 'rm -rf -- "$fixture_root"' EXIT
 
 xcodebuild -project "$project_root/LEODeck.xcodeproj" -scheme LEODeck -configuration Debug \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath "$derived_data" \
     'OTHER_SWIFT_FLAGS=$(inherited) -D DESKTOP_GUI_REGRESSION' \
-    PRODUCT_BUNDLE_IDENTIFIER=com.github.leoostudio.leodeck.desktop-gui-tests \
+    PRODUCT_BUNDLE_IDENTIFIER="$test_bundle_id" \
     'PRODUCT_NAME=LEO Deck Desktop UI Tests' CODE_SIGNING_ALLOWED=NO -quiet build
 
 test_app="$derived_data/Build/Products/Debug/LEO Deck Desktop UI Tests.app"
@@ -43,6 +48,9 @@ for language in "${languages[@]}"; do
         output="$fixture_root/$language.$phase.stdout"
         errors="$fixture_root/$language.$phase.stderr"
         /usr/bin/open -W -n --stdout "$output" --stderr "$errors" \
+            --env "LEODECK_TEST_PULSE_ONLY=${LEODECK_TEST_PULSE_ONLY:-0}" \
+            --env "LEODECK_TEST_PULSE_STRESS=${LEODECK_TEST_PULSE_STRESS:-0}" \
+            --env "LEODECK_TEST_NAMESPACE_GROUPS_ONLY=${LEODECK_TEST_NAMESPACE_GROUPS_ONLY:-0}" \
             --env "PATH=$fixture:$PATH" --env "LEODECK_DESKTOP_GUI_FIXTURE=$fixture" \
             --env "LEODECK_TEST_ARCHIVE_PHASE=$phase" --env "LEODECK_TEST_ARCHIVE_KEY=$archive_key" \
             --env "LEODECK_TEST_GROUP_LOGS_ONLY=${LEODECK_TEST_GROUP_LOGS_ONLY:-0}" \

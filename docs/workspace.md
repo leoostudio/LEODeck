@@ -2,7 +2,20 @@
 
 [LEO Deck](../README.md) · [简体中文](workspace.zh-CN.md)
 
-[Find resources](#find-resources-across-namespaces) · [Dependencies](#inspect-the-dependency-tree) · [Replica logs](#compare-replica-logs) · [YAML](#preview-yaml-and-resolve-conflicts) · [Terminal](#terminal-integration) · [Extended search](#extended-search) · [Create or apply](#create-or-apply-resources) · [Operation protection](#operation-protection)
+[Overview](#inspect-nodes-in-overview) · [Namespace groups](setup.md#namespace-groups) · [Find resources](#find-resources-across-namespaces) · [Dependencies](#inspect-the-dependency-tree) · [Replica logs](#compare-replica-logs) · [YAML](#preview-yaml-and-resolve-conflicts) · [Terminal](#terminal-integration) · [Extended search](#extended-search) · [Create or apply](#create-or-apply-resources) · [Operation protection](#operation-protection)
+
+## Inspect nodes in Overview
+
+Nodes and resource usage cover the entire context. With a single namespace selected, Pods on each card shows the ready and total counts for that namespace on the node. Unscheduled Pods count toward the namespace total. Workloads includes batch jobs and Pod usage, Warnings lists visible warning events from the last 30 minutes, and Local activity shows command statistics.
+
+The rack in the cluster resources panel shows up to six nodes per page in name order. The numbers identify slots in the drawing only. Two ports next to the grille identify control plane nodes. Workers have a full grille. Hover for the full node name, role and status. Returning from a comparison preserves the rack page. Cards fit one to three columns depending on the available width. The node role and IP appear below the name. Hover over the OS image or host boot time below the usage charts for the full value. Click a server in the rack, a node card or an issue linked to a node to compare nodes. Review condition changes, related Pods and warnings, then open an individual resource for details. Sharing a node does not establish a cause. Above 12 nodes the list opens by default. You can switch to cards or sort by zone.
+
+The strip shows node observations over the last hour. Click it to see minute counts for each state. Overview records usage samples on refresh for the current view session and supplements readiness with available menu bar history from the same connection. Gaps remain empty. CPU and memory percentages use only nodes with valid samples and their corresponding allocatable resources.
+
+Choose **Cluster resources → Connect host metrics** for this overview session. Kubernetes is preselected. Collection starts when you click **Connect**. Host boot time and node object creation time are separate. I/O sums disk read and write rates in MiB/s. Dashes indicate missing data.
+
+- **Kubernetes** reads each kubelet’s full `stats/summary` and `metrics/cadvisor` through the API server proxy. The summary provides boot time. If root cgroup disk byte counters are available, a second sample follows after about 10 seconds to calculate throughput. Subsequent automatic samples are at least 15 seconds apart. Boot time can still appear without disk counters. Use only existing [nodes/proxy access](https://kubernetes.io/docs/concepts/security/rbac-good-practices/), which also permits privileged operations.
+- **Prometheus** is an optional manual alternative. Enter the namespace, service name and port of an in-cluster HTTP Service. This mode requires service proxy read access and node_exporter metrics. Use a service monitoring only this cluster. The node label or host part of instance must match the node name or internal IP. This source reports five-minute average disk rates.
 
 ## Find resources across namespaces
 

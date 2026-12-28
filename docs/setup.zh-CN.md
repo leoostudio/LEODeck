@@ -2,18 +2,18 @@
 
 [LEO Deck](../README.zh-CN.md) · [English](setup.md)
 
-[安装](#安装) · [首次打开](#首次打开与工具依赖) · [连接集群](#连接-kubernetes-集群) · [AWS 认证](#aws-认证) · [常见问题](#常见问题) · [更新](#应用更新)
+[安装](#安装) · [首次打开](#首次打开与工具依赖) · [连接集群](#连接-kubernetes-集群) · [Namespace 分组](#namespace-分组) · [AWS 认证](#aws-认证) · [常见问题](#常见问题) · [更新](#应用更新)
 
 ## 安装
 
-LEO Deck 0.2.27 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。
+LEO Deck 0.2.28 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。
 
-[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.27/LEO-Deck-0.2.27-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.27) · [从源码构建](../README.zh-CN.md#构建和运行)
+[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.28/LEO-Deck-0.2.28-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.28) · [从源码构建](../README.zh-CN.md#构建和运行)
 
 下载后，在终端进入 DMG 所在目录，运行以下命令。
 
 ```sh
-shasum -a 256 LEO-Deck-0.2.27-arm64.dmg
+shasum -a 256 LEO-Deck-0.2.28-arm64.dmg
 ```
 
 将输出的校验值与上方发布页中的 **DMG SHA-256** 逐位核对。如果不一致，请停止安装并重新下载。确认一致后，打开 DMG，将 **LEO Deck.app** 拖到「应用程序」。复制完成后从「应用程序」打开应用。
@@ -42,6 +42,16 @@ Kubernetes 功能需要单独安装与集群版本兼容的 `kubectl`。[macOS �
 3. 在**设置 → 环境**中点选 Context 卡片，可设置其显示名称、颜色、图标、命名空间别名，以及新工作台的默认命名空间，点按「保存环境」后应用。开启**此 Context 只读**可限制 LEO Deck 内的操作，并停止应用对该目标的端口转发。集群仍根据当前凭据执行 Kubernetes 权限检查。也可以从工具栏的 **Context** 或 **Namespace** 菜单打开此设置。
 
 如果**集群连接**中有未保存的修改，切换设置页或关闭设置窗口时，可以选择**保存并重新检测**、**放弃修改**或**继续编辑**。
+
+## Namespace 分组
+
+1. 在**设置 → 环境**选择 Context，进入 **Namespace**，先添加要使用的命名空间。
+2. 切到**分组**，点**新建分组**，填写名称、选择颜色并勾选成员。同一命名空间可以加入多个组。点**保存环境**保留当前选择，或点**保存并使用**直接切到新组。
+3. 在顶部 **Namespace** 选择器点组名查看整组资源。点右侧箭头展开成员，选择一个成员单独查看，再点工具栏的**返回全组**。搜索框支持组名、命名空间名称和别名。用 ↑ ↓ 选择结果，回车确认。搜索并打开当前组的成员时仍可返回全组。若要离开分组，展开**单个 Namespace** 直接选择。
+
+编辑分组时，**全选匹配项**和**取消选择匹配项**只影响搜索结果，其他成员保持不变。从配置移除命名空间时会提示受影响的分组，保存后会删除因此清空的组。
+
+每个窗口分别记住各 Context 的选择。要让新窗口直接使用某个组，在**新工作台默认范围**中选择该组并保存。从概览选择整组会打开 Pods 列表。菜单栏监控仍使用单个命名空间。分组保存在本机，删除分组会保留命名空间和集群资源。
 
 ## AWS 认证
 

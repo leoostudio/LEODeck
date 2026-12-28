@@ -410,7 +410,7 @@ extension DesktopWorkspace {
         navigationIssue = nil
         setKind(resource.kind)
         if !resource.namespace.isEmpty, namespace != .named(resource.namespace) {
-            setNamespace(.named(resource.namespace), source: .resourceNavigation)
+            focusNamespace(resource.namespace, source: .resourceNavigation)
         }
         clearNavigationFilters()
         pendingSelection = resource
@@ -424,7 +424,7 @@ extension DesktopWorkspace {
         rememberNavigation()
         restoringNavigation = nil
         setKind(.events)
-        setNamespace(.named(name), source: .resourceNavigation)
+        focusNamespace(name, source: .resourceNavigation)
         clearNavigationFilters()
     }
 
@@ -453,7 +453,7 @@ extension DesktopWorkspace {
         let inspection = preservingRelation ? relationInspection : nil
         let focus = inspection?.target ?? selected
         let state = activeWorkloadInspector.flatMap { $0.resource == focus ? $0 : nil }
-        history.append(.resource(.init(request: request, namespaceSource: namespaceSource,
+        history.append(.resource(.init(request: request, namespaceGroupID: activeNamespaceGroup?.id, namespaceSource: namespaceSource,
                              resource: selected, search: search, searchMode: searchMode, invertSearch: invertSearch,
                              warningsOnly: warningsOnly, podStatuses: podStatusFilters,
                              batchStatuses: batchStatusFilters, workloadStatuses: workloadStatusFilters,
@@ -474,7 +474,13 @@ extension DesktopWorkspace {
         }
         guard case .resource(let step) = destination, connection == step.request.connection else { return }
         let source: NamespaceSource = step.namespaceSource == .fromMenuBar ? .fromMenuBar : .resourceNavigation
-        if namespace != step.request.namespace, !setNamespace(step.request.namespace, source: source) {
+        if let id = step.namespaceGroupID {
+            guard selectNamespaceGroup(id, member: step.request.namespace.name, source: source) else {
+                navigationIssue = studioText("此命名空间不在当前 Context 的配置中。")
+                return
+            }
+        } else if (namespace != step.request.namespace || activeNamespaceGroup != nil),
+                  !setNamespace(step.request.namespace, source: source) {
             navigationIssue = studioText("此命名空间不在当前 Context 的配置中。")
             return
         }
@@ -533,7 +539,7 @@ extension DesktopWorkspace {
         }
         if kind == .pods { rememberWorkloadPageFilters() }
         setKind(.pods)
-        if namespace != .named(owner.namespace) { setNamespace(.named(owner.namespace), source: .resourceNavigation) }
+        if namespace != .named(owner.namespace) { focusNamespace(owner.namespace, source: .resourceNavigation) }
         relatedOwner = owner
         labelSelector = ""
         search = ""

@@ -464,6 +464,8 @@ extension DesktopResourceTable {
                 // Grouping reparents rows. Recreate the native list so it doesn't mutate the selection during the move.
                 .id(workspace.groupPodsByWorkload)
                 .id(workspace.podListIdentity)
+                // A scope switch can restore a different selection and section tree in the same update.
+                .id(workspace.namespace)
                 .focused(resourceTableFocused)
                 .accessibilityIdentifier("desktopResourceTable")
                 .contextMenu(forSelectionType: DesktopResourceRow.ID.self) { ids in

@@ -722,7 +722,7 @@ struct DesktopInspector: View {
                     let name = row.reference.name
                     let canSelect = workspace.canSelectNamespace(name)
                     Button(studioText("使用此命名空间")) {
-                        guard workspace.setNamespace(.named(name)) else { return }
+                        guard workspace.focusNamespace(name) else { return }
                         workspace.setKind(.pods)
                     }
                     .buttonStyle(.link)

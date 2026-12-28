@@ -321,6 +321,7 @@ struct DesktopWorkspaceView: View {
                                   close: workspace.closeCommandHistory)
         } else if workspace.showingPulse && workspace.pulseScope != nil {
             DesktopPulse(workspace: workspace, scrollSection: $pulseScrollSection, commandFilter: $pulseCommandFilter)
+                .id(workspace.connectionGeneration)
         } else if workspace.isShowingBatchArchive, let scope = workspace.batchArchiveScope {
             DesktopBatchArchiveBrowser(workspace: workspace, archive: workbench.batchLogArchive, scope: scope)
                 .id(scope)

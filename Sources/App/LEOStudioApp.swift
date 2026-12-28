@@ -32,10 +32,11 @@ enum LEOStudioApp {
             }
             return
         }
-        let application = NSApplication.shared
         #if DESKTOP_GUI_REGRESSION
+        let application = DesktopGUIRegressionApplication.shared
         let delegate = DesktopGUIRegression.makeDelegate()
         #else
+        let application = NSApplication.shared
         let delegate = LEOStudioDelegate()
         #endif
         application.delegate = delegate
@@ -230,7 +231,8 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func showSettings() { presentSettings() }
 
     private func presentSettings(_ section: StudioSettingsSection? = nil, connectionFocus: ConnectionFocus? = nil,
-                                 environment: DesktopContextKey? = nil, awsContext: String? = nil, focusMenuBar: Bool = false) {
+                                 environment: DesktopContextKey? = nil, groups: StudioSettingsNavigation.GroupRoute? = nil,
+                                 awsContext: String? = nil, focusMenuBar: Bool = false) {
         closePanel()
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
@@ -241,10 +243,13 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             )
         }
         guard let settingsWindow else { return }
+        settingsWindow.navigation.useNamespaceGroup = { [weak self] scope, id, origin in
+            self?.useNamespaceGroup(id, in: scope, origin: origin)
+        }
         if focusMenuBar {
             settingsWindow.navigation.request(.menuBarFields)
         } else if section == .environment {
-            settingsWindow.navigation.request(.environment(environment))
+            settingsWindow.navigation.request(.environment(environment, groups: groups))
         } else if let awsContext {
             settingsWindow.navigation.request(.aws(awsContext))
         } else if let section {
@@ -254,6 +259,21 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.activate()
         settingsWindow.showWindow(nil)
         settingsWindow.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func useNamespaceGroup(_ id: UUID, in scope: DesktopContextKey, origin: DesktopWorkspace?) {
+        guard let context = model.contexts.first(where: { model.contextScope(for: $0) == scope }) else { return }
+        let candidates = desktopWindows.filter {
+            !$0.isShowingQuickStart && $0.workspace.namespaceScope == scope && $0.window?.attachedSheet == nil
+        }
+        let controller = candidates.first(where: { $0.workspace === origin })
+            ?? candidates.first(where: { $0 === preferredDesktop }) ?? candidates.last ?? createDesktop()
+        let workspace = controller.workspace
+        workspace.setContext(context, workbench: model)
+        workspace.synchronize(with: model)
+        guard workspace.selectNamespaceGroup(id) else { return }
+        if !workspace.hasResourceBrowser { workspace.setKind(.pods) }
+        showDesktop(controller)
     }
 
     private func presentQuickActionEditor() {
@@ -305,7 +325,9 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             openAISettings: { [weak self] in self?.presentSettings(.aiAssistant) },
             openAWSSettings: { [weak self] context in self?.presentSettings(.aws, awsContext: context) },
             openTerminalSettings: { [weak self] in self?.presentSettings(.terminal) },
-            openEnvironmentSettings: { [weak self] scope in self?.presentSettings(.environment, environment: scope) },
+            openEnvironmentSettings: { [weak self] scope, route in
+                self?.presentSettings(.environment, environment: scope, groups: route)
+            },
             didClose: { [weak self] closed in self?.desktopWindows.removeAll { $0 === closed } }
         )
         if desktopWindows.isEmpty {

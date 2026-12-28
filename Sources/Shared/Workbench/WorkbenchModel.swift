@@ -744,6 +744,7 @@ final class WorkbenchModel: ObservableObject {
     func saveContextSettings(displayName: String?, readOnly: Bool?, appearance: DesktopScopeAppearance? = nil,
                              operationPolicy: ResourceOperationPolicy? = nil,
                              defaultNamespace: DesktopDefaultNamespaceUpdate = .unchanged,
+                             namespaceGrouping: DesktopNamespaceGrouping? = nil,
                              namespaceChanges: [String: DesktopNamespaceSettingsChange] = [:],
                              for scope: DesktopContextKey) -> Bool {
         guard contexts.contains(where: { contextScope(for: $0) == scope }),
@@ -792,6 +793,20 @@ final class WorkbenchModel: ObservableObject {
             scoped.namespaceAppearances = appearances.isEmpty ? nil : appearances
             scoped.configuredNamespaces = configured.isEmpty ? nil : configured
         }
+        var grouping = namespaceGrouping ?? scoped.namespaceGrouping ?? .init()
+        if let name = scoped.defaultNamespace { configured.insert(name) }
+        if namespaceGrouping == nil {
+            grouping.restrict(to: configured)
+            if case .set = defaultNamespace { grouping.defaultScope = nil }
+        }
+        guard grouping.isValid(in: configured) else { return false }
+        // A default can be the only reason a namespace appears in the picker.
+        // Keep it configured once grouped so importing a new default cannot drop the member.
+        if let name = scoped.defaultNamespace, grouping.groups.contains(where: { $0.members.contains(name) }) {
+            scoped.configuredNamespaces = configured
+        }
+        for i in grouping.groups.indices { grouping.groups[i].name = grouping.groups[i].name.trimmed }
+        scoped.namespaceGrouping = grouping == .init() ? nil : grouping
         settings[scope] = scoped
         next.contextSettings = settings
         if case .set = defaultNamespace { return persistWithTerminalSelection(next) }

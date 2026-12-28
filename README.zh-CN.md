@@ -1,6 +1,6 @@
 # LEO Deck
 
-[English](README.md) · [下载 v0.2.27 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.27/LEO-Deck-0.2.27-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.27) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
+[English](README.md) · [下载 v0.2.28 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.28/LEO-Deck-0.2.28-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.28) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏发现异常，在工作台对照退出记录、上次日志和部署变更。内置排查步骤无需接入 AI。
 
@@ -26,10 +26,17 @@ LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏�
 
 默认按需采集。要在收起菜单后继续监控，请打开 **设置 → 监控与通知**。系统通知需单独开启。[查看告警规则和趋势说明](docs/monitoring.zh-CN.md)
 
+## 在概览中排查节点问题
+
+多个 Pod 同时出现异常时，打开「概览」，点击机架中的节点或节点卡片，[对照节点状态变化、关联 Pod 和警告事件](docs/workspace.zh-CN.md#在概览中巡检节点)，看看异常 Pod 是否集中在同一台主机。节点用量覆盖整个集群，卡片上的 Pod 数量取自当前选中的命名空间。
+
+最近一小时的时间条会留出未采样的分钟。需要查看主机启动时间和磁盘 I/O 时，在「集群资源 → 接入主机指标」选择 Kubernetes 或 Prometheus 并连接。连接仅在本次概览中生效。
+
 ## 常用操作
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
+| [一起查看多个命名空间](docs/setup.zh-CN.md#namespace-分组) | 在「设置 → 环境 → Namespace → 分组」新建分组。在工具栏选中分组，展开查看单个成员后，点「返回全组」恢复整组视图。 |
 | [区分不同命名空间下的同名 Pod](docs/workspace.zh-CN.md#跨命名空间查找) | 在资源列表按 `⌘K`，输入名称，选中目标命名空间的结果。 |
 | [按镜像、节点或标签查找资源](docs/workspace.zh-CN.md#扩展搜索) | 按 `⌘K`，扩大搜索范围，试试 `ns:qa image:nginx`。 |
 | [创建或更新资源](docs/workspace.zh-CN.md#创建或应用资源) | 在可写工作台按 `⇧⌘N`，从模板开始或导入 YAML。核对服务端预检结果后，再确认「仅创建」或 Apply。 |
@@ -45,6 +52,8 @@ LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏�
 ## 可选的 AI 辅助诊断
 
 AI 助手默认关闭。在 **设置 → Beta 功能** 中开启后，打开快捷助手即可查看[本页建议](docs/ai.zh-CN.md#跟随当前页面的建议)。浏览建议只使用本机数据，不会创建模型会话。
+
+点击「概览」底部输入框旁的时钟，即可[继续会话或查看待确认项](docs/ai.zh-CN.md#ai-会话与全局对话)。输入问题后按回车会先打开草稿，确认后再发送。
 
 需要模型辅助诊断时，可以选择联网 CLI、模型 API 或离线 CLI。只读调查中，读取上次日志和把日志发送给模型需要分别确认。请先检查接收方和完整请求，自动脱敏可能遗漏业务信息。
 

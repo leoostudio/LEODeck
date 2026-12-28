@@ -302,6 +302,11 @@ def fixture_patch(root, context, args, namespace, operand):
         print(f"certificate.{CERT_GROUP}/checkout-tls")
 
 
+PULSE_NODES = ["control-01"] + [f"worker-{index:02}" for index in range(1, 6)]
+PULSE_IMAGES = ["Ubuntu 24.04.2 LTS", "Debian GNU/Linux 12 (bookworm)", "Ubuntu 22.04.5 LTS",
+                "Rocky Linux 9.5", "Container-Optimized OS from Google 121-18867.90.52", "Ubuntu 24.04.2 LTS"]
+
+
 def cluster_edit_rows(root, resource, namespace):
     if not (root / "cluster-edits").is_file():
         return []
@@ -311,6 +316,25 @@ def cluster_edit_rows(root, resource, namespace):
 
     if resource == "namespaces":
         return [item("Namespace", name, status={"phase": "Active"}) for name in NAMESPACES]
+    if resource == "nodes" and not namespace and (root / "pulse-fixture").exists():
+        output = []
+        names = PULSE_NODES
+        if (root / "pulse-fixture").read_bytes() == b"extended":
+            names = names + ["worker-06", "worker-production-eu-central-1-pool-007"]
+        for index, name in enumerate(names):
+            conditions = [{"type": "Ready", "status": "False" if index == 3 else "True",
+                           "lastTransitionTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 420))}]
+            if index == 5:
+                conditions.append({"type": "DiskPressure", "status": "True",
+                                   "lastTransitionTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1020))})
+            node = item("Node", name, status={"conditions": conditions,
+                        "addresses": [{"type": "InternalIP", "address": f"10.24.0.{index + 20}"}],
+                        "nodeInfo": {"osImage": PULSE_IMAGES[index % len(PULSE_IMAGES)], "kubeletVersion": "v1.34.2"},
+                        "allocatable": {"cpu": "8", "memory": "32Gi", "pods": "110"}})
+            if not index:
+                node["metadata"]["labels"]["node-role.kubernetes.io/control-plane"] = ""
+            output.append(node)
+        return output
     if resource == "nodes" and not namespace:
         node = item("Node", "worker-ui-01", status={"conditions": [{"type": "Ready", "status": "True"}]})
         node["metadata"]["labels"] = {"nodepool": "general", "team": "platform", "kubernetes.io/hostname": "worker-ui-01"}
@@ -374,9 +398,29 @@ def rows(resource, namespace):
         return {"apiVersion": "apps/v1", "kind": kind, "name": name,
                 "uid": metadata(kind, name, "qa")["uid"], "controller": True}
 
+    if resource == "events" and namespace == "qa" and (root / "pulse-fixture").exists():
+        return [{"apiVersion": "v1", "kind": "Event", "metadata": metadata("Event", "api-03.unhealthy", namespace),
+                 "involvedObject": {"kind": "Pod", "uid": "desktop-qa-Pod-api-03", "namespace": "qa", "name": "api-03"},
+                 "type": "Warning", "reason": "Unhealthy", "message": "Readiness probe failed",
+                 "lastTimestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 300)), "count": 1}]
     if resource == "pods":
         items = [pod(name, scope) for scope in (NAMESPACES if not namespace else [namespace])
                  for name in (QA_PODS if scope == "qa" else ("api-02",))]
+        gate = root / "hold-qa-pods"
+        if namespace == "qa" and gate.exists():
+            (root / "qa-pods-started").touch()
+            deadline = time.monotonic() + 8
+            while gate.exists() and time.monotonic() < deadline:
+                time.sleep(0.025)
+        if (root / "recreate-ops-pod").exists():
+            for item in items:
+                if item["metadata"]["namespace"] == "ops":
+                    item["metadata"]["uid"] += "-replacement"
+        if (root / "pulse-fixture").exists():
+            for index, item in enumerate(items):
+                item["spec"]["nodeName"] = PULSE_NODES[1 + index % 5]
+                if index in (1, 2):
+                    item["status"]["containerStatuses"][0]["ready"] = False
         if (not namespace or namespace == "qa") and (root / "context-browsing").exists():
             items.extend(pod(f"browse-{index:02}", "qa") for index in range(10))
         if failure:
@@ -544,6 +588,36 @@ def kubectl(args):
                   "namespaced": True, "verbs": ["get", "create"]}]})
             return
         path = urlsplit(flag("--raw"))
+        if (root / "pulse-fixture").exists() and path.path.startswith("/api/v1/nodes/"):
+            node, _, endpoint = path.path.removeprefix("/api/v1/nodes/").partition("/proxy/")
+            if node not in PULSE_NODES or node == "worker-03":
+                fail("Error from server (Forbidden): nodes/proxy is forbidden")
+            index = PULSE_NODES.index(node)
+            if endpoint == "stats/summary":
+                boot = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(1735732800 + index * 123456))
+                emit({"node": {"nodeName": node, "startTime": boot}, "pods": []})
+                return
+            if endpoint == "metrics/cadvisor":
+                if node == "worker-04":
+                    print("# no root IO counters")
+                    return
+                stamp = int(time.time())
+                for operation, rate in [("reads", index + 1), ("writes", 1)]:
+                    metric = f"container_fs_{operation}_bytes_total"
+                    print(f'{metric}{{device="sda",id="/",pod=""}} {stamp * rate * 1048576} {stamp * 1000}')
+                    print(f'{metric}{{device="sda",id="/kubepods",pod="api"}} {stamp * 1048576} {stamp * 1000}')
+                return
+            fail("unexpected kubelet endpoint")
+        if (root / "pulse-fixture").exists() and path.path == "/api/v1/namespaces/qa/services/fixture-metrics:9090/proxy/api/v1/query":
+            timestamp = time.time()
+            results = []
+            for index, name in enumerate(PULSE_NODES):
+                if name == "worker-03":
+                    continue
+                for key, value in [("boot", 1735732800 + index * 123456), ("read", 1048576 * (index + 1)), ("write", 524288)]:
+                    results.append({"metric": {"node": name, "pulse": key}, "value": [timestamp, str(value)]})
+            emit({"status": "success", "data": {"resultType": "vector", "result": results}})
+            return
         parts = path.path.strip("/").split("/")
         scope = parts[parts.index("namespaces") + 1] if "namespaces" in parts[:-1] else ""
         resource = parts[-1]
@@ -564,6 +638,12 @@ def kubectl(args):
             if custom_get(root, context, group, version, scope, *rest):
                 return
         record(root, "list", scope, resource=resource)
+        if (root / "pulse-fixture").exists() and "metrics.k8s.io" in parts and resource == "nodes":
+            timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            emit(inventory([{"metadata": {"name": name}, "timestamp": timestamp,
+                             "usage": {"cpu": str(index + 1), "memory": f"{7 + 4 * index}Gi"}}
+                            for index, name in enumerate(PULSE_NODES) if index != 3]))
+            return
         emit(inventory([] if "metrics.k8s.io" in parts else rows(resource, scope) + cluster_edit_rows(root, resource, scope)))
     elif op == "get":
         resource, _, name = operand.partition("/")

@@ -2,18 +2,18 @@
 
 [LEO Deck](../README.md) · [简体中文](setup.zh-CN.md)
 
-[Install](#install) · [First launch](#first-launch-and-tools) · [Connect](#connect-to-a-kubernetes-cluster) · [AWS](#aws-authentication) · [Troubleshooting](#troubleshooting) · [Updates](#app-updates)
+[Install](#install) · [First launch](#first-launch-and-tools) · [Connect](#connect-to-a-kubernetes-cluster) · [Namespace groups](#namespace-groups) · [AWS](#aws-authentication) · [Troubleshooting](#troubleshooting) · [Updates](#app-updates)
 
 ## Install
 
-LEO Deck 0.2.27 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later.
+LEO Deck 0.2.28 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later.
 
-[Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.27/LEO-Deck-0.2.27-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.27) · [Build from source](../README.md#build-and-launch)
+[Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.28/LEO-Deck-0.2.28-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.28) · [Build from source](../README.md#build-and-launch)
 
 In Terminal, go to the folder containing the downloaded DMG and run the following command.
 
 ```sh
-shasum -a 256 LEO-Deck-0.2.27-arm64.dmg
+shasum -a 256 LEO-Deck-0.2.28-arm64.dmg
 ```
 
 Compare the entire digest with **DMG SHA-256** on the release page above. If they differ, stop and download the file again. Once they match, open the DMG and drag **LEO Deck.app** to **Applications**. Wait for the copy to finish, then open the app from **Applications**.
@@ -42,6 +42,16 @@ LEO Deck searches its process `PATH` and common locations such as `/opt/homebrew
 3. In **Settings → Environment**, select a Context card to edit its display name, color, icon, namespace aliases, or default namespace for new workspaces. Save the environment to apply the changes. Enable **Read-only Context** to restrict actions in LEO Deck and stop its active port forwards for that target. The cluster enforces Kubernetes permissions according to the credentials in use. The toolbar’s **Context** and **Namespace** menus can open the same settings.
 
 When you leave **Cluster Connection** or close Settings with pending changes, you can save and scan again, discard the changes, or keep editing.
+
+## Namespace groups
+
+1. In **Settings → Environment**, select a context. Under **Namespace**, configure the namespaces you want to use.
+2. Choose **Groups → New Group**, enter a name, pick a color and select members. A namespace can belong to several groups. Choose **Save Environment** to keep your current selection or **Save and Use** to open the new group.
+3. Open **Namespace** in the toolbar and select a group to see its resources. Expand the arrow beside a group to focus on one member. Use **Back to Group** in the toolbar to return. Search by group name, namespace or alias. Use ↑ and ↓ to highlight a result and Return to open it. Opening a member of the current group from search keeps **Back to Group** available. To leave the group, choose a name under **Individual Namespaces**.
+
+In the group editor, **Select matches** and **Deselect matches** only affect the search results. Removing a namespace from settings shows the affected groups. Saving deletes any groups emptied by the removal.
+
+Each window remembers its selection for each context. To start new windows in a group, choose it under **Default workspace scope** and save. Selecting a group from Overview opens Pods. Menu bar monitoring still uses one namespace. Groups are local preferences. Deleting a group keeps its namespaces and cluster resources.
 
 ## AWS authentication
 

@@ -3,9 +3,22 @@ import AppKit
 import CryptoKit
 import SwiftUI
 
+/// AppKit can catch an exception and continue the event loop after unwinding a Swift task.
+/// Stop the isolated runner at the first failure, before a later layout pass obscures it.
+@MainActor
+final class DesktopGUIRegressionApplication: NSApplication {
+    override func reportException(_ exception: NSException) {
+        let frames = exception.callStackSymbols.prefix(16).joined(separator: "\n")
+        let message = "FAIL Desktop UI: \(exception.name.rawValue) \(exception.reason ?? "")\n\(frames)\n"
+        FileHandle.standardError.write(Data(message.utf8))
+        exit(EXIT_FAILURE)
+    }
+}
+
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
+        case namespaceNew, namespaceName, namespaceQuery, namespaceManage, namespaceUse, namespaceMember(String), namespaceMemberSearch, namespaceMatches
         case groupUsage(Int?), stopGroupUsage(UUID)
         case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
         case groupShortfall(UUID), panelShortfall(UUID), groupElapsed(UUID)
@@ -24,7 +37,12 @@ enum DesktopGUIRegression {
         case agentStart, agentResult, agentCancel, agentHelp, agentReport, agentLocalCheck, agentFullCheck, codexService, codexCustomFields, httpWarning, draftTest, draftSave
         case aiProgressViewport, aiWave, aiWavePhase, aiProgressToggle, aiProgressDetails, aiElapsed, aiGrant, aiCancelReview, aiVerification(String, Int), aiFailure, aiSwitchSelected, aiExpandDraft, aiRefreshStale, aiInvestigation
         case aiPinResource, aiPageAction, aiComposerTarget, aiPageHandoff, aiDismissPageSuggestion
-        case pulseShowAI, pulseSessions, pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
+        case pulseCapacity, pulseRackSlot(String), pulseRackNext, pulseRackPrevious
+        case pulseHostSource, pulseFallback, pulseHostDetails(String), pulseThroughput(String)
+        case pulseViewport, pulseScroll, pulseComposer, pulseQuestion, pulsePreview
+        case pulseNode(String), pulseBack, pulseInspector, pulseEvent(String), pulseIssue(String)
+        case pulseHistory, pulseHistoryNew, pulseHistoryAll, pulseResume(UUID)
+        case pulseAssistant, aiComposer, aiComposerRow, aiSend, aiStop, aiEvidence, aiOverview, aiConversation, aiCheck(String), aiWaitingCard
         case aiConversationLists, aiRestoreConversation, aiRestoredAnswer, aiLastSuggestion, aiMoreSuggestions
         case aiSessions, aiSessionsPanel, aiMemory, aiMemoryPanel, aiTimeline, aiShowTimeline, aiReturnToChat, aiServiceMenu, aiNextStep, aiSuggestion, aiSidebarFocus, aiWorkbenchQuick, aiPreview
         case aiTimelineOptions, aiTimelineExport, aiTimelineFilter, aiTimelineChannel, aiTimelineAttempt(UUID)
@@ -84,6 +102,11 @@ enum DesktopGUIRegression {
                 context.setBlendMode(.destinationOver)
                 context.setFillColor(window.backgroundColor.cgColor)
                 context.fill(CGRect(x: 0, y: 0, width: image.pixelsWide, height: image.pixelsHigh))
+                // The system material behind native popovers is outside their cached content view.
+                if !window.isOpaque {
+                    context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+                    context.fill(CGRect(x: 0, y: 0, width: image.pixelsWide, height: image.pixelsHigh))
+                }
             }
         }
         let file = StudioLanguage.preference.rawValue + "-" + name + ".png"
@@ -101,6 +124,7 @@ enum DesktopGUIRegression {
     }
 
     static func makeDelegate() -> LEOStudioDelegate {
+        guard NSApp is DesktopGUIRegressionApplication else { fail("Missing AppKit exception reporter") }
         guard let path = ProcessInfo.processInfo.environment["LEODECK_DESKTOP_GUI_FIXTURE"] else {
             fail("Run scripts/test-desktop-ui.command to prepare an isolated fixture.")
         }
@@ -132,7 +156,9 @@ enum DesktopGUIRegression {
             .onDisappear {
                 // These assertions must follow mounted controls, not cached frames from a previous page.
                 switch element {
-                case .aiDismissPageSuggestion, .aiComposerTarget, .aiPageHandoff, .aiSwitchSelected,
+                case .pulseRackSlot, .pulseRackNext, .pulseRackPrevious,
+                     .pulseHistory, .pulsePreview,
+                     .aiDismissPageSuggestion, .aiComposerTarget, .aiPageHandoff, .aiSwitchSelected,
                      .ingressCheck, .ingressPath, .ingressCandidate, .ingressTLS:
                     observations[element] = nil
                     actions[element] = nil
@@ -232,6 +258,16 @@ enum DesktopGUIRegression {
             }
             // Let the launch window finish becoming key before opening a second settings window.
             try await focus(window, before: "workbench startup")
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_PULSE_ONLY"] == "1" {
+                try await verifyPulse(window, workspace: controller.workspace, model: model)
+                complete()
+                return
+            }
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_NAMESPACE_GROUPS_ONLY"] == "1" {
+                try await verifyNamespaceGroups(window: window, workspace: controller.workspace, model: model)
+                complete()
+                return
+            }
             if let phase = ProcessInfo.processInfo.environment["LEODECK_TEST_ARCHIVE_PHASE"], phase != "normal" {
                 try await prepareNarrowFixture(window: window, workspace: controller.workspace, model: model)
                 try await verifyArchiveRelaunch(window: window, workspace: controller.workspace, phase: phase)
@@ -1721,17 +1757,11 @@ enum DesktopGUIRegression {
             if wide.width >= 1300 && wide.height >= 570 {
                 try await verifyAIFocus(window, workspace, cluster)
             }
-            try clickButton(.pulseShowAI, in: window)
-            do {
-                try await wait("Pulse AI conversation shortcut") {
-                    guard let panel = observations[.pulseSessions]?.frame else { return false }
-                    return panel.minY >= 0 && panel.maxY < window.frame.height && panel.height > 80
-                }
-            } catch {
-                try captureFixture(window, "overview-shortcut-failure")
-                throw DesktopReadError("Pulse panel \(String(describing: observations[.pulseSessions]?.frame)), button \(try bounds(of: .pulseShowAI))")
-            }
-            try captureFixture(window, "overview-sessions")
+            workspace.hideAssistant()
+            let picker = try await openPulseHistory(window)
+            try captureFixture(picker, "overview-sessions")
+            try clickHistory(.pulseResume(cluster.id), in: picker)
+            try await wait("resume in the overview sidebar") { workspace.showsPulseAssistant && assistant.current === cluster }
             window.setFrame(frame, display: true)
             workspace.panes.sessionsVisible = sessions
             try await wait("overview assistant compact page") {
@@ -2024,6 +2054,650 @@ enum DesktopGUIRegression {
             if let button = find(in: accessory.view) { return button }
         }
         throw DesktopReadError("Missing toolbar button \(id)")
+    }
+
+    // A closed SwiftUI popover can keep its hosting view alive. Look up controls in the
+    // actual window under test, rather than sharing geometry across successive popovers.
+    static func historyProbe(_ element: Element, message: String? = nil) -> some View {
+        GeometryReader { geometry in
+            HistoryMarker(element: element, message: message, area: geometry.frame(in: .global))
+        }
+    }
+
+    private struct HistoryMarker: NSViewRepresentable {
+        final class Marker: NSView {
+            var element: Element?
+            var message: String?
+            var area: CGRect = .zero
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+        let element: Element
+        let message: String?
+        let area: CGRect
+        func makeNSView(context: Context) -> Marker { Marker() }
+        func updateNSView(_ view: Marker, context: Context) {
+            view.element = element
+            view.message = message
+            view.area = area
+        }
+    }
+
+    private static func historyMarker(_ element: Element, in window: NSWindow) -> HistoryMarker.Marker? {
+        func find(_ view: NSView?) -> HistoryMarker.Marker? {
+            if let marker = view as? HistoryMarker.Marker, marker.element == element { return marker }
+            for child in view?.subviews ?? [] {
+                if let match = find(child) { return match }
+            }
+            return nil
+        }
+        return find(window.contentView)
+    }
+
+    private static func historyFrame(_ element: Element, in window: NSWindow) throws -> CGRect {
+        guard let marker = historyMarker(element, in: window), !marker.area.isEmpty,
+              marker.area.minY >= 0, marker.area.maxY <= window.frame.height else {
+            throw DesktopReadError("Missing visible history control \(element)")
+        }
+        return marker.area
+    }
+
+    private static func clickHistory(_ element: Element, in window: NSWindow) throws {
+        let area = try historyFrame(element, in: window)
+        try click(NSPoint(x: area.midX, y: area.midY), in: window)
+    }
+
+    private static func openPulseHistory(_ window: NSWindow) async throws -> NSWindow {
+        if !NSApp.isActive || !window.isKeyWindow {
+            try await focus(window, before: "opening Pulse history")
+        }
+        try await waitForStableFrame(.pulseHistory, in: window)
+        let before = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        try clickButton(.pulseHistory, in: window)
+        var previous: CGRect?
+        var panel: NSWindow?
+        try await wait("active history window with stable controls") {
+            guard let current = NSApp.windows.first(where: {
+                $0.isVisible && !before.contains(ObjectIdentifier($0)) && historyMarker(.pulseHistoryAll, in: $0) != nil
+            }),
+                  let area = try? historyFrame(.pulseHistoryAll, in: current),
+                  area.height >= 30, area.width >= 320 else {
+                previous = nil
+                return false
+            }
+            let frame = area.offsetBy(dx: current.frame.minX, dy: current.frame.minY)
+            defer {
+                previous = frame
+                panel = current
+            }
+            return current === panel && frame == previous
+        }
+        guard let panel else { throw DesktopReadError("Missing active history window") }
+        try require(panel.isVisible, "History closed before interaction")
+        return panel
+    }
+
+    private static func verifyPulseHistory(_ window: NSWindow, workspace: DesktopWorkspace) async throws {
+        let assistant = workspace.aiAssistant
+        let empty = try await openPulseHistory(window)
+        try require(historyMarker(.pulseHistoryAll, in: empty)?.message == "0", "Unexpected conversation in fresh overview")
+        try captureFixture(empty, "pulse-empty-history")
+        try clickHistory(.pulseHistoryAll, in: empty)
+        try await wait("history closes before using the conversation center") { !empty.isVisible }
+        try await wait("history opens the conversation center") {
+            window.attachedSheet?.identifier?.rawValue == "desktopAIConversationCenter"
+        }
+        try await wait("conversation center receives keyboard input") { window.attachedSheet?.isKeyWindow == true }
+        if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        try await wait("conversation center closed") { window.attachedSheet == nil }
+        try await focus(window, before: "return from the conversation center")
+        let picker = try await openPulseHistory(window)
+        try clickHistory(.pulseHistoryNew, in: picker)
+        try await wait("history opens a blank conversation") {
+            !picker.isVisible && workspace.isAssistantVisible && assistant.current.phase == .idle && assistant.scope != nil
+        }
+        let draft = assistant.current
+        guard let scope = draft.scope else { throw DesktopReadError("Missing history scope") }
+        try require(draft.question.isEmpty && draft.timeline.attempts.isEmpty, "New chat sent or copied the floating draft")
+        draft.title = "worker-03 · CPU"
+        draft.question = "Check worker-03"
+        workspace.hideAssistant()
+        try await wait("return to floating draft") { observations[.pulsePreview]?.message == "ready" }
+
+        try require(assistant.create(scope), "Cannot create approval fixture")
+        let approval = assistant.current
+        approval.title = "api-gateway · CrashLoopBackOff"
+        approval.taskPlan = AITaskPlan(question: "Check logs", scope: scope, snapshot: nil, excluded: [])
+        try require(assistant.create(scope), "Cannot create reply fixture")
+        let reply = assistant.current
+        reply.title = "worker-05 · Memory"
+        reply.unread = true
+        try require(assistant.create(scope), "Cannot create activity fixture")
+        let active = assistant.current
+        active.title = "control-01 · I/O"
+        active.phase = .sending
+        try require(assistant.create(scope), "Cannot create hidden fixture")
+        assistant.current.archived = true
+        assistant.current.unread = true
+        try await wait("simultaneous approval, unread and active reminders") {
+            guard let help = observations[.pulseHistory]?.message else { return false }
+            return help.contains(studioText("待确认会话 \(1)")) && help.contains(studioText("未读会话 \(1)"))
+                && help.contains(studioText("分析中 \(1)"))
+        }
+        try captureFixture(window, "pulse-approval", region: .pulseComposer)
+        let history = try await openPulseHistory(window)
+        try require(historyMarker(.pulseHistoryAll, in: history)?.message == "4", "Hidden session included in Pulse history")
+        for item in [approval, active, reply, draft] {
+            try require(try historyFrame(.pulseResume(item.id), in: history).height >= 40, "Clipped history row")
+        }
+        try require(try historyFrame(.pulseResume(approval.id), in: history).minY < historyFrame(.pulseResume(active.id), in: history).minY,
+                    "Approval should be above running work")
+        try captureFixture(history, "pulse-history")
+        try clickHistory(.pulseResume(draft.id), in: history)
+        try await wait("resume the exact draft") {
+            !history.isVisible && workspace.isAssistantVisible && assistant.current === draft && assistant.question == "Check worker-03"
+        }
+        active.phase = .idle
+        approval.taskPlan = nil
+        workspace.hideAssistant()
+        try await wait("unread badge without approval") {
+            observations[.pulseHistory]?.message == studioText("会话历史") + " · " + studioText("未读会话 \(1)")
+        }
+        try captureFixture(window, "pulse-unread", region: .pulseComposer)
+        let unread = try await openPulseHistory(window)
+        try clickHistory(.pulseResume(reply.id), in: unread)
+        try await wait("only the selected unread session clears") {
+            !unread.isVisible && workspace.isAssistantVisible && assistant.current === reply && !reply.unread
+        }
+        workspace.hideAssistant()
+        try await wait("history dismissal retains the original question") {
+            observations[.pulseHistory]?.message == studioText("会话历史") && observations[.pulsePreview]?.message == "ready"
+        }
+        try require(assistant.create(scope), "Cannot create review fixture")
+        let review = assistant.current
+        review.verification.opened(.init(turnID: UUID(), kind: .nextStep, index: 0), check: .events,
+                                   revision: 1, capturedAt: Date())
+        try await wait("open check reminder") {
+            observations[.pulseHistory]?.message?.contains(studioText("待核验会话 \(1)")) == true
+        }
+        try await exerciseHistoryScrolling(window, assistant: assistant, review: review, reply: reply)
+        try await waitForStableFrame(.pulsePreview, in: window)
+    }
+
+    private static func exerciseHistoryScrolling(_ window: NSWindow, assistant: DesktopAIAssistant,
+                                                 review: AIConversationSession, reply: AIConversationSession) async throws {
+        func list(in view: NSView?) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view?.subviews ?? [] {
+                if let found = list(in: child) { return found }
+            }
+            return nil
+        }
+
+        // SwiftUI's documentView need not implement optional NSStandardKeyBindingResponding
+        // commands. Route keys through AppKit and send wheel input only to this fixture's scroll view.
+        func key(_ code: UInt16, text: String, in panel: NSWindow) throws {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero,
+                    modifierFlags: code == 53 ? [] : [.function], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: panel.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+                    isARepeat: false, keyCode: code) else { throw DesktopReadError("Missing history key event") }
+                NSApp.sendEvent(event)
+            }
+        }
+
+        func wheel(_ pixels: Int32, in scroll: NSScrollView) throws {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                   wheel1: pixels, wheel2: 0, wheel3: 0),
+                  let event = NSEvent(cgEvent: cg) else { throw DesktopReadError("Missing history wheel event") }
+            scroll.scrollWheel(with: event)
+        }
+
+        let stress = ProcessInfo.processInfo.environment["LEODECK_TEST_PULSE_STRESS"] == "1"
+        let rounds = stress ? 10 : 2
+        var round = 0
+        var interruptions = 0
+        while round < rounds {
+            let panel = try await openPulseHistory(window)
+            try require(historyMarker(.pulseHistoryAll, in: panel)?.message == "5", "Fifth conversation was dropped")
+            guard let scroll = list(in: panel.contentView), let document = scroll.documentView else {
+                throw DesktopReadError("Missing history scroll view")
+            }
+            try require(document.bounds.height > scroll.contentSize.height, "Long history must scroll")
+            try wheel(-96, in: scroll)
+            try await wait("wheel to last conversation") {
+                abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) < 1
+            }
+            if stress && round == rounds - 1 {
+                // Stay open beyond two 15-second relative-time refreshes and the original fault interval.
+                let deadline = ContinuousClock.now + .seconds(32)
+                while .now < deadline && NSApp.isActive && panel.isKeyWindow && panel.isVisible {
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                if !NSApp.isActive && interruptions < 2 {
+                    // A transient popover closes on deactivation. Do not send keys to a stale
+                    // window or count the interrupted cycle towards the dwell-time check.
+                    interruptions += 1
+                    print("History interrupted by app deactivation, repeating cycle \(round + 1)")
+                    try await wait("dismiss history on deactivation") { !panel.isVisible }
+                    try require(assistant.current === review && observations[.pulsePreview]?.message == "ready",
+                                "App deactivation changed the draft")
+                    continue
+                }
+                try require(panel.isKeyWindow && panel.isVisible && NSApp.isActive && .now >= deadline,
+                            "History lost focus before End (active=\(NSApp.isActive), key=\(panel.isKeyWindow), visible=\(panel.isVisible), remaining=\(ContinuousClock.now.duration(to: deadline)))")
+            }
+            try wheel(96, in: scroll)
+            try await wait("wheel back to first conversation") {
+                abs(scroll.documentVisibleRect.minY - document.bounds.minY) < 1
+            }
+            try key(119, text: "\u{f72b}", in: panel) // End
+            try require(panel.isKeyWindow && panel.isVisible,
+                        "History lost focus after End on round \(round) (active=\(NSApp.isActive), visible=\(panel.isVisible))")
+            if round % 2 == 0 {
+                reply.archived = true
+                try await wait("shrink history while open, round \(round)") {
+                    historyMarker(.pulseHistoryAll, in: panel)?.message == "4" && historyMarker(.pulseResume(reply.id), in: panel) == nil &&
+                        document.bounds.height <= scroll.contentSize.height
+                }
+                reply.archived = false
+                try await wait("restore scrollable history, round \(round)") {
+                    historyMarker(.pulseHistoryAll, in: panel)?.message == "5" && historyMarker(.pulseResume(reply.id), in: panel) != nil &&
+                        document.bounds.height > scroll.contentSize.height
+                }
+            }
+            try require(panel.isKeyWindow, "History lost keyboard focus on round \(round)")
+            try key(53, text: "\u{1b}", in: panel)
+            try await wait("Escape dismisses history on round \(round)") {
+                !panel.isVisible && window.isKeyWindow && observations[.pulseHistory] != nil
+            }
+            try require(assistant.current === review && observations[.pulsePreview]?.message == "ready",
+                        "Escape changed the selected conversation or the overview draft")
+            round += 1
+        }
+        print("PASS Pulse history: \(rounds) wheel, End, live list and Escape cycles")
+    }
+
+    private static func verifyPulse(_ window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        model.setTheme(StudioLanguage.preference.resolved() == .english ? .light : .dark)
+        let fixture = model.files.directory.appendingPathComponent("pulse-fixture")
+        try Data().write(to: fixture)
+        try await prepareConnection(workspace: workspace, model: model)
+        window.setContentSize(NSSize(width: 1280, height: 910))
+        window.center()
+        workspace.openPulse()
+        try await wait("Pulse cards and metrics") { observations[.pulseNode("worker-02")]?.message == "sample" }
+        try await wait("grouped node and Pod") { observations[.pulseIssue("worker-03")]?.message == "1" }
+        func verifyComposer() throws {
+            let viewport = try bounds(of: .pulseViewport)
+            let scroll = try bounds(of: .pulseScroll)
+            let bar = try bounds(of: .pulseComposer)
+            try require(abs(scroll.maxY - viewport.maxY) < 1 && bar.width <= 440,
+                        "Pulse composer should float over a full-height scroll view")
+            try require(viewport.insetBy(dx: -1, dy: -1).contains(bar) && abs(viewport.midX - bar.midX) < 2 &&
+                        viewport.maxY - bar.maxY < 12, "Pulse composer not anchored at bottom center: \(bar) in \(viewport)")
+        }
+        try await waitForStableFrame(.pulseComposer, in: window)
+        try verifyComposer()
+        let cards = try ["worker-03", "worker-05", "worker-02", "control-01"].map { try bounds(of: .pulseNode($0)) }
+        try require(cards.prefix(3).allSatisfy { abs($0.minY - cards[0].minY) < 1 } &&
+                    cards[1].minX > cards[0].maxX && cards[2].minX > cards[1].maxX && cards[3].minY > cards[0].maxY,
+                    "Expected three separate node cards per row in a wide overview")
+        try captureFixture(window, "pulse-nodes")
+        try captureFixture(window, "pulse-capacity", region: .pulseCapacity)
+        let control = Element.pulseHostDetails("control-01")
+        let controlImage = studioText("控制平面") + "|Ubuntu 24.04.2 LTS|"
+        try require(observations[control]?.message == controlImage + "—", "Boot time must be absent without host metrics")
+        try invokeInspectorAction(.pulseHostSource, in: window)
+        let boot = Date(timeIntervalSince1970: 1735732800).ISO8601Format()
+        try await wait("node role, OS image and measured boot time") { observations[control]?.message == controlImage + boot }
+        try await wait("kubelet counter delta excludes Pods", timeout: .seconds(20)) {
+            observations[.pulseThroughput("control-01")]?.message == "2.0"
+        }
+        try require(observations[.pulseThroughput("worker-04")]?.message == "—" &&
+                    observations[.pulseHostDetails("worker-04")]?.message?.hasSuffix("|—") == false,
+                    "No counters should still allow host boot time")
+        try require(observations[.pulseHostDetails("worker-03")]?.message == studioText("工作节点") + "|Rocky Linux 9.5|—",
+                    "Missing boot sample must not use the creation time")
+        try await waitForStableFrame(.pulseNode("control-01"), in: window)
+        let first = try bounds(of: .pulseNode("worker-03"))
+        let third = try bounds(of: .pulseNode("worker-02"))
+        let last = try bounds(of: .pulseNode("worker-04"))
+        try require(abs(first.minY - third.minY) < 1 && third.minX > first.maxX && abs(last.height - first.height) < 1,
+                    "Host metadata should keep three columns with uniform card height")
+        try captureFixture(window, "pulse-hosts")
+        try captureFixture(window, "pulse-card", region: .pulseNode("control-01"))
+        try invokeInspectorAction(.pulseFallback, in: window)
+        try await wait("manual switch to Prometheus") { observations[.pulseThroughput("control-01")]?.message == "1.5" }
+        try clickButton(.pulseNode("worker-03"), in: window)
+        try await wait("Pulse compare node") { observations[.pulseInspector]?.message == "worker-03" }
+        try await wait("event for the selected node's Pod") { observations[.pulseEvent("api-03.unhealthy")] != nil }
+        try captureFixture(window, "pulse-compare")
+        try clickButton(.pulseNode("worker-02"), in: window)
+        try await wait("change selected node") { observations[.pulseInspector]?.message == "worker-02" }
+        try clickButton(.pulseBack, in: window)
+        try await wait("return to overview") { observations[.pulseRackSlot("worker-05")] != nil }
+        try clickButton(.pulseRackSlot("worker-05"), in: window)
+        try await wait("open node from resource panel") { observations[.pulseInspector]?.message == "worker-05" }
+        try clickButton(.pulseBack, in: window)
+        try await wait("return from resource panel") { observations[.pulseNode("worker-02")]?.message == "sample" }
+        try Data("extended".utf8).write(to: fixture, options: .atomic)
+        workspace.refresh()
+        try await waitForStableFrame(.pulseRackNext, in: window)
+        try clickButton(.pulseRackNext, in: window)
+        let longName = "worker-production-eu-central-1-pool-007"
+        try await wait("second rack page with long name") {
+            observations[.pulseRackSlot(longName)]?.message?.hasPrefix(longName) == true
+        }
+        try captureFixture(window, "pulse-rack-page", region: .pulseCapacity)
+        try clickButton(.pulseRackSlot(longName), in: window)
+        try await wait("long rack name opens correct node") {
+            observations[.pulseInspector]?.message == longName && observations[.pulseRackSlot(longName)] == nil
+        }
+        try clickButton(.pulseBack, in: window)
+        try await wait("rack page retained after comparison") { observations[.pulseRackSlot(longName)] != nil }
+        try clickButton(.pulseRackPrevious, in: window)
+        try await wait("previous rack page") {
+            observations[.pulseRackSlot("control-01")] != nil && observations[.pulseRackSlot(longName)] == nil
+        }
+        try clickButton(.pulseRackNext, in: window)
+        try await wait("second rack page before shrink") { observations[.pulseRackSlot(longName)] != nil }
+        try Data().write(to: fixture, options: .atomic)
+        workspace.refresh()
+        try await wait("rack clamps to the remaining page") {
+            observations[.pulseRackNext] == nil && observations[.pulseRackSlot("worker-05")] != nil
+        }
+        print("PASS Rack pagination, long name selection, return and inventory shrink")
+        // Exercise the tightest side-by-side layout before the two panels stack.
+        // Measure after the sidebar collapses, since its width changes at this breakpoint.
+        window.setContentSize(NSSize(width: 690, height: 780))
+        try await wait("stacked overview") { (observations[.pulseViewport]?.frame.width ?? 1000) < 694 }
+        try await waitForStableFrame(.pulseViewport, in: window)
+        let chrome = window.contentLayoutRect.width - (try bounds(of: .pulseViewport)).width
+        window.setContentSize(NSSize(width: chrome + 698, height: 780))
+        try await wait("two overview panels") { (observations[.pulseViewport]?.frame.width ?? 0) >= 694 }
+        try await waitForStableFrame(.pulseCapacity, in: window)
+        let capacity = try bounds(of: .pulseCapacity)
+        let rack = try bounds(of: .pulseRackSlot("control-01"))
+        try captureFixture(window, "pulse-split", region: .pulseCapacity)
+        try require(capacity.width < 370 && capacity.contains(rack) && capacity.maxX - rack.maxX >= 145,
+                    "Rack crowds node meters at the split breakpoint: \(rack) in \(capacity)")
+        window.setContentSize(NSSize(width: 690, height: 570))
+        try await Task.sleep(for: .milliseconds(350))
+        try verifyComposer()
+        try captureFixture(window, "pulse-narrow")
+        try clickButton(.pulseIssue("worker-03"), in: window)
+        try await wait("narrow comparison") { observations[.pulseInspector]?.message == "worker-03" }
+        observations[.pulseQuestion] = nil
+        try clickButton(.pulseBack, in: window)
+        try await waitForStableFrame(.pulseQuestion, in: window)
+        try clickButton(.pulseQuestion, in: window)
+        try await wait("Pulse question field focus") { window.firstResponder is NSTextView }
+        guard let editor = window.firstResponder as? NSTextView else { throw DesktopReadError("Missing question editor") }
+        editor.insertText("Review cluster health", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await wait("Pulse question ready to preview") { observations[.pulsePreview]?.message == "ready" }
+        try captureFixture(window, "pulse-question", region: .pulseComposer)
+        try await verifyPulseHistory(window, workspace: workspace)
+        try verifyComposer()
+        try clickButton(.pulsePreview, in: window)
+        try await wait("overview question opens as a draft") {
+            workspace.isAssistantVisible && workspace.aiAssistant.question == "Review cluster health"
+        }
+        try require(workspace.aiAssistant.current.timeline.attempts.isEmpty, "Pulse auto-sent an AI draft")
+        print("PASS Pulse rack, cards, issues, floating composer, history, reminders, resume and unsent AI draft")
+    }
+
+    private static func verifyNamespaceGroups(window: NSWindow, workspace: DesktopWorkspace, model: WorkbenchModel) async throws {
+        try await prepareNarrowFixture(window: window, workspace: workspace, model: model)
+        guard let scope = workspace.connection?.environmentScope else { throw DesktopReadError("Missing context") }
+        let group = DesktopNamespaceGroup(name: "Checkout", color: .blue, members: ["qa", "ops"])
+        let other = DesktopNamespaceGroup(name: "Platform", color: .purple, members: ["ops", "monitoring"])
+        try require(model.saveContextSettings(displayName: nil, readOnly: nil,
+            namespaceGrouping: .init(groups: [group, other], defaultScope: .group(group.id)),
+            namespaceChanges: ["qa": .init(displayName: "QA", includeInSettings: true),
+                               "ops": .init(includeInSettings: true), "monitoring": .init(includeInSettings: true)],
+            for: scope), "Could not configure namespace groups")
+        workspace.synchronize(with: model)
+        try require(workspace.selectNamespaceGroup(group.id, member: "qa"), "Cannot focus group member")
+        let back = try toolbarButton("desktopNamespaceReturnToGroup", in: window)
+        try await wait("return to namespace group button") { !back.isHidden && back.frame.width > 0 }
+        back.performClick(nil)
+        try await wait("whole namespace group") {
+            workspace.namespace == .configured(["ops", "qa"]) && workspace.rows.count == 5 && back.isHidden
+        }
+        let button = try toolbarButton("desktopNamespace", in: window)
+        try require(button.accessibilityValue() as? String == group.title, "Missing group label")
+        func openPicker() async throws -> NSWindow {
+            // A different foreground app dismisses transient popovers. Only retry that
+            // interruption, never a missing first responder in an active app.
+            for attempt in 0..<3 {
+                try await focus(window, before: "open namespace picker")
+                observations[.namespaceQuery] = nil
+                actions[.namespaceManage] = nil
+                try toolbarButton("desktopNamespace", in: window).performClick(nil)
+                try await wait("namespace picker search field") { observations[.namespaceQuery] != nil }
+                try await wait("namespace picker settings link") { actions[.namespaceManage] != nil }
+                guard let popover = NSApp.windows.first(where: {
+                    $0.isVisible && $0 !== window && $0.frame.width >= 350 && $0.frame.width < 400 && $0.frame.height > 160
+                }) else {
+                    if !NSApp.isActive && attempt < 2 { continue }
+                    throw DesktopReadError("Missing namespace picker")
+                }
+                try await waitForStableFrame(.namespaceManage, in: popover)
+                try await wait("keyboard focus on namespace picker") {
+                    !NSApp.isActive || (popover.isKeyWindow && popover.firstResponder is NSTextView)
+                }
+                if NSApp.isActive { return popover }
+                try await wait("dismiss transient namespace picker after deactivation") { !popover.isVisible }
+            }
+            throw DesktopReadError("Test app repeatedly lost foreground while opening the namespace picker")
+        }
+        func press(_ code: UInt16, _ text: String, in popover: NSWindow) throws {
+            let flags: NSEvent.ModifierFlags = code == 36 ? [] : [.function, .numericPad]
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: popover.windowNumber,
+                context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+            else { throw DesktopReadError("Could not send namespace picker key") }
+            NSApp.sendEvent(event)
+        }
+        workspace.selection = workspace.rows.first(where: { $0.namespace == "qa" })?.id
+        try require(workspace.selection != nil && window.title.contains(group.title), "Missing group title or test selection")
+        let picker = try await openPicker()
+        try captureFixture(picker, "namespace-picker")
+        (picker.firstResponder as? NSTextView)?.insertText("ops", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await wait("highlight the matching member") { observations[.namespaceQuery]?.message == "ops" }
+        try press(125, "\u{f701}", in: picker)
+        try await wait("down key selects related group") { observations[.namespaceQuery]?.message == group.name }
+        try press(126, "\u{f700}", in: picker)
+        try await wait("up key selects shared member") { observations[.namespaceQuery]?.message == "ops" }
+        try captureFixture(picker, "namespace-search")
+        try press(36, "\r", in: picker)
+        try await wait("search preserves group") {
+            !picker.isVisible && workspace.namespace == .named("ops") && workspace.activeNamespaceGroup == group && !back.isHidden
+        }
+        try require(workspace.selectedRow?.namespace != "qa" && window.title.contains("Checkout › ops"),
+                    "Switching to a member left the old selection or window title visible")
+        try await focus(window, before: "return from namespace search")
+        back.performClick(nil)
+        try await wait("return from search") { workspace.namespace.isAggregate && back.isHidden }
+        _ = try await openPicker()
+        actions[.namespaceManage]?()
+        try await wait("group settings") { observations[.namespaceUse]?.message == group.name }
+        guard let settings = NSApp.windows.first(where: { $0.windowController is StudioSettingsWindowController }) else {
+            throw DesktopReadError("Expected environment settings window")
+        }
+        try await focus(settings, before: "use namespace group")
+        let original = settings.frame
+        defer { settings.setFrame(original, display: true) }
+        settings.setContentSize(NSSize(width: 660, height: 690))
+        try await waitForStableFrame(.namespaceUse, in: settings)
+        try captureFixture(settings, "namespace-settings-compact")
+        settings.setContentSize(NSSize(width: 944, height: 790))
+        try await waitForStableFrame(.namespaceMember("ops"), in: settings)
+        try captureFixture(settings, "namespace-settings")
+        try await enter("mon", in: .namespaceMemberSearch, sheet: settings)
+        try await waitForStableFrame(.namespaceMatches, in: settings)
+        try captureFixture(settings, "namespace-settings-search")
+        try clickButton(.namespaceMatches, in: settings)
+        try await wait("select matching members") { observations[.namespaceMember("monitoring")]?.message == "in" }
+        try await waitForStableFrame(.namespaceMatches, in: settings)
+        try clickButton(.namespaceMatches, in: settings)
+        try await wait("deselect only matched members") { observations[.namespaceMember("monitoring")]?.message == "out" }
+        // Filtered-out rows can leave a previous frame in the probe cache.
+        observations[.namespaceMember("qa")] = nil
+        observations[.namespaceMember("ops")] = nil
+        try await enter("", in: .namespaceMemberSearch, sheet: settings)
+        try await waitForStableFrame(.namespaceMember("ops"), in: settings)
+        try require(observations[.namespaceMember("qa")]?.message == "in", "Bulk selection lost hidden members")
+        let member = try bounds(of: .namespaceMember("ops"))
+        try click(NSPoint(x: member.minX + 15, y: member.midY), in: settings)
+        try await wait("remove a member in the settings draft") { observations[.namespaceMember("ops")]?.message == "out" }
+        try require(workspace.activeNamespaceGroup == group, "Draft unexpectedly changed live selection")
+        try require(workspace.setNamespace(.named("ops")), "Cannot switch to a single namespace")
+        try await focus(settings, before: "save group membership")
+        try await waitForStableFrame(.namespaceUse, in: settings)
+        try clickButton(.namespaceUse, in: settings)
+        try await wait("settings persists group membership") {
+            model.preferences.contextSettings?[scope]?.namespaceGrouping?.group(group.id)?.members == ["qa"]
+        }
+        try await wait("selection applied to originating workspace") {
+            workspace.activeNamespaceGroup?.id == group.id && workspace.namespace == .configured(["qa"])
+        }
+        try await wait("original window key after Save and Use") { window.isKeyWindow }
+        try require(workspace.selectNamespaceGroup(group.id, member: "qa"), "Cannot start with a selected member")
+        _ = try await openPicker()
+        actions[.namespaceNew]?()
+        try await wait("new group editor") { settings.isKeyWindow && observations[.namespaceName]?.message == "" }
+        try await waitForStableFrame(.namespaceName, in: settings)
+        try require(observations[.namespaceMember("qa")]?.message == "in", "New group should include the focused namespace")
+        try await enter("Release", in: .namespaceName, sheet: settings)
+        try await wait("new group name") { observations[.namespaceUse]?.message == "Release" }
+        try await waitForStableFrame(.namespaceMember("ops"), in: settings)
+        let ops = try bounds(of: .namespaceMember("ops"))
+        try click(NSPoint(x: ops.minX + 15, y: ops.midY), in: settings)
+        try await wait("new group second member") { observations[.namespaceMember("ops")]?.message == "in" }
+        try await focus(settings, before: "save and use new group")
+        try await waitForStableFrame(.namespaceUse, in: settings)
+        try clickButton(.namespaceUse, in: settings)
+        try await wait("new group is applied without replacing the default") {
+            window.isKeyWindow && workspace.activeNamespaceGroup?.name == "Release"
+                && workspace.namespace == .configured(["ops", "qa"]) && workspace.namespaceGrouping.defaultScope == .group(group.id)
+        }
+        try await verifyNamespacePodSelection(window, workspace: workspace, fixture: model.files.directory)
+        print("PASS create a group from the current member without replacing the default")
+        print("PASS namespace keyboard search, shared member return, Settings deep link, filtered selection and workspace handoff")
+    }
+
+    private static func verifyNamespacePodSelection(_ window: NSWindow, workspace: DesktopWorkspace, fixture: URL) async throws {
+        guard let group = workspace.activeNamespaceGroup else { throw DesktopReadError("No active namespace group") }
+        let aggregate = DesktopNamespace.configured(["ops", "qa"])
+        let qa = "desktop-qa-Pod-api-02"
+        let ops = "desktop-ops-Pod-api-02"
+        let qaIDs = Set(["api-01", "api-02", "api-03", "api-02-worker"].map { "desktop-qa-Pod-" + $0 })
+        let replacement = ops + "-replacement"
+        let flag = fixture.appendingPathComponent("recreate-ops-pod")
+        defer { try? FileManager.default.removeItem(at: flag) }
+        window.setContentSize(NSSize(width: 1140, height: 730))
+        try await focus(window, before: "namespace Pod selection")
+        workspace.panes.showingInspector = true
+
+        // Read actual native rows, excluding SwiftUI section headers and other tables.
+        func podTable(_ view: NSView?) -> (NSTableView, [Int: String])? {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            if let table = view as? NSTableView {
+                var ids: [Int: String] = [:]
+                for index in 0..<table.numberOfRows {
+                    if let row = table.rowView(atRow: index, makeIfNecessary: false) {
+                        ids[index] = DesktopResourceRowIdentity.rowID(in: row)
+                    }
+                }
+                if !ids.isEmpty { return (table, ids) }
+            }
+            for child in view.subviews {
+                if let result = podTable(child) { return result }
+            }
+            return nil
+        }
+        func verify(_ scope: DesktopNamespace, _ ids: Set<String>, selected: String?, line: Int = #line) async throws {
+            do {
+                try await wait("Pod rows and inspector for \(scope), selection \(selected ?? "none") at \(line)") {
+                    guard workspace.namespace == scope, workspace.request?.namespace == scope,
+                          workspace.filledRequest == workspace.request, !workspace.loading, workspace.listError == nil,
+                          Set(workspace.rows.map(\.id)) == ids, workspace.selection == selected,
+                          workspace.inspectedRow?.id == selected,
+                          let (table, visible) = podTable(window.contentView) else { return false }
+                    return visible.count == ids.count && Set(visible.values) == ids &&
+                        table.numberOfSelectedRows == (selected == nil ? 0 : 1) && visible[table.selectedRow] == selected
+                }
+            } catch {
+                try? captureFixture(window, "namespace-pod-failure", toolbar: true, topHeight: 680)
+                let native = podTable(window.contentView)
+                let current = native.flatMap { $0.1[$0.0.selectedRow] } ?? "none"
+                throw DesktopReadError("\(error.localizedDescription) key=\(window.isKeyWindow), scope=\(workspace.namespace), rows=\(workspace.rows.map(\.id)), selected=\(workspace.selection ?? "none"), inspector=\(workspace.inspectedRow?.id ?? "none"), native=\(current)")
+            }
+        }
+        func clickPod(_ id: String) async throws {
+            try await focus(window, before: "click Pod \(id)")
+            var previous: NSRect?
+            try await wait("stable, visible Pod row \(id)") {
+                guard let (table, ids) = podTable(window.contentView), let index = ids.first(where: { $0.value == id })?.key
+                else { return false }
+                let rect = table.convert(table.rect(ofRow: index), to: nil)
+                let hit = window.contentView?.superview?.hitTest(NSPoint(x: rect.midX, y: rect.midY))
+                defer { previous = rect }
+                return rect == previous && (hit === table || hit?.isDescendant(of: table) == true)
+            }
+            guard let rect = previous else { throw DesktopReadError("Missing Pod row \(id)") }
+            try click(NSPoint(x: rect.midX, y: window.frame.height - rect.midY), in: window)
+        }
+        try await wait("group list ready") { workspace.filledRequest == workspace.request && workspace.rows.count == 5 }
+        try await verify(aggregate, qaIDs.union([ops]), selected: workspace.selection)
+        try await clickPod(qa)
+        try await verify(aggregate, qaIDs.union([ops]), selected: qa)
+        try require(workspace.setNamespace(.named("ops")) && workspace.activeNamespaceGroup == nil, "Standalone ops")
+        try await verify(.named("ops"), [ops], selected: nil)
+        try await clickPod(ops)
+        try await verify(.named("ops"), [ops], selected: ops)
+        try require(workspace.selectNamespaceGroup(group.id), "Return to selected group")
+        try await verify(aggregate, qaIDs.union([ops]), selected: qa)
+        try captureFixture(window, "namespace-pods-group", toolbar: true, topHeight: 680)
+        try require(workspace.selectNamespaceGroup(group.id, member: "ops"), "Focus ops")
+        try await verify(.named("ops"), [ops], selected: ops)
+        try captureFixture(window, "namespace-pods-member", toolbar: true, topHeight: 680)
+        let before = workspace.updatedAt
+        workspace.refresh()
+        try await wait("forced Pod refresh") { workspace.updatedAt != before && !workspace.loading }
+        try await verify(.named("ops"), [ops], selected: ops)
+        try Data().write(to: flag)
+        workspace.refresh()
+        try await verify(.named("ops"), [replacement], selected: nil)
+        try toolbarButton("desktopNamespaceReturnToGroup", in: window).performClick(nil)
+        try await verify(aggregate, qaIDs.union([replacement]), selected: qa)
+        // Let an actual group read complete after we have changed to a single namespace.
+        guard let request = workspace.request else { throw DesktopReadError("Missing group request") }
+        let gate = fixture.appendingPathComponent("hold-qa-pods")
+        let started = fixture.appendingPathComponent("qa-pods-started")
+        try Data().write(to: gate)
+        let pending = Task { await workspace.load(request, revision: workspace.revision) }
+        defer {
+            pending.cancel()
+            try? FileManager.default.removeItem(at: gate)
+            try? FileManager.default.removeItem(at: started)
+        }
+        try await wait("group read in progress") { FileManager.default.fileExists(atPath: started.path) }
+        try require(workspace.setNamespace(.named("ops")), "Return to standalone ops")
+        try await verify(.named("ops"), [replacement], selected: nil)
+        try await clickPod(replacement)
+        try await verify(.named("ops"), [replacement], selected: replacement)
+        try require(!pending.isCancelled && workspace.namespace == .named("ops"), "Lost single scope")
+        let refreshed = workspace.updatedAt
+        try FileManager.default.removeItem(at: gate)
+        await pending.value
+        try require(workspace.updatedAt == refreshed, "Late group read overwrote the single namespace list")
+        try await verify(.named("ops"), [replacement], selected: replacement)
+        try require(workspace.selectNamespaceGroup(group.id), "Return to group after a delayed read")
+        try await verify(aggregate, qaIDs.union([replacement]), selected: qa)
+        print("PASS late group refresh preserves the current namespace, selection and inspector")
+        print("PASS native Pod rows, independent selections, inspector, refresh and same-name UID replacement")
     }
 
     private static func verifyResourceSidebar(_ workspace: DesktopWorkspace, _ model: WorkbenchModel) throws {
@@ -4785,8 +5459,8 @@ enum DesktopGUIRegression {
             .count { $0.operation == operation && (resource == nil || $0.resource == resource) }
     }
 
-    private static func wait(_ label: String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+    private static func wait(_ label: String, timeout: Duration = .seconds(10), until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
         while !condition() {
             guard .now < deadline else { throw DesktopReadError("Timed out waiting for \(label).") }
             try await Task.sleep(for: .milliseconds(70))

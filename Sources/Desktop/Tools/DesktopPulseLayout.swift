@@ -6,6 +6,7 @@ struct DesktopPulseGrid: Layout {
     let minimumColumnWidth: CGFloat
     let columnOptions: [Int]
     var spacing: CGFloat = 12
+    var equalHeight = false
 
     private func columns(for width: CGFloat) -> Int {
         columnOptions.last {
@@ -30,7 +31,7 @@ struct DesktopPulseGrid: Layout {
                 guard index < subviews.count else { break }
                 let x = bounds.minX + CGFloat(column) * (grid.columnWidth + spacing)
                 subviews[index].place(at: .init(x: x, y: y), anchor: .topLeading,
-                                      proposal: .init(width: grid.columnWidth, height: nil))
+                                      proposal: .init(width: grid.columnWidth, height: equalHeight ? height : nil))
             }
             y += height + spacing
         }
@@ -51,13 +52,14 @@ struct DesktopPulseGrid: Layout {
 struct DesktopPulsePanel<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     var fill: Color?
+    var stretch = false
     @ViewBuilder var content: Content
 
     var body: some View {
         let palette = WorkbenchPalette(scheme: scheme)
         VStack(alignment: .leading, spacing: 8) { content }
             .padding(12)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: stretch ? .infinity : nil, alignment: .topLeading)
             .background(fill ?? palette.surface, in: .rect(cornerRadius: 10))
             .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border).allowsHitTesting(false) }
     }
@@ -110,114 +112,257 @@ extension AIConversationSession {
     }
 }
 
+private extension AIConversationSession {
+    var pulseNeedsApproval: Bool {
+        approval != nil || taskPlan != nil || investigation?.approval != nil || investigation?.phase == .awaitingApproval
+    }
+
+    var pulseNeedsReview: Bool {
+        verification.records.values.contains { $0.verdict == nil || $0.verdict == .insufficient }
+    }
+
+    func pulseStatus(_ palette: WorkbenchPalette) -> (label: String, symbol: String, color: Color) {
+        if pulseNeedsApproval { return (studioText("需确认"), "lock.open", palette.warning) }
+        if pulseNeedsReview && phase == .idle && issue == nil {
+            return (studioText("待核验"), "circle.dashed", palette.warning)
+        }
+        let status = activityStatus
+        return (status.label, status.symbol, status.color == .accentColor ? palette.reference : status.color)
+    }
+}
+
+@MainActor
+private struct PulseChatHistory {
+    let items: [AIConversationSession]
+    let approvals: Int
+    let reviews: Int
+    let unread: Int
+    let running: Int
+
+    init(_ sessions: [AIConversationSession], in workspace: DesktopWorkspace) {
+        // Keep the badge and the picker scoped to conversations that can actually resume here.
+        items = AIConversationSession.visibleByActivity(sessions).filter {
+            $0.scope.map(workspace.matchesAIEnvironment) == true
+        }
+        approvals = items.count(where: \.pulseNeedsApproval)
+        reviews = items.count(where: \.pulseNeedsReview)
+        unread = items.count(where: \.unread)
+        running = items.count { $0.phase != .idle }
+    }
+
+    var help: String {
+        var parts = [studioText("会话历史")]
+        if approvals > 0 { parts.append(studioText("待确认会话 \(approvals)")) }
+        if unread > 0 { parts.append(studioText("未读会话 \(unread)")) }
+        if running > 0 { parts.append(studioText("分析中 \(running)")) }
+        if reviews > 0 { parts.append(studioText("待核验会话 \(reviews)")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Isolate assistant updates and the draft from DesktopPulse's resource grids.
-struct DesktopPulseAI: View {
+struct PulseAIComposer: View {
+    private static let height: CGFloat = 42
+    private static let offset: CGFloat = 6
+    static let clearance = height + offset + 10
+
     let workspace: DesktopWorkspace
     @ObservedObject var assistant: DesktopAIAssistant
     let suggestions: [String]
+    let palette: WorkbenchPalette
+    @Binding var question: String
+    @FocusState private var focused: Bool
+    @State private var showingHistory = false
+
+    var body: some View {
+        let history = PulseChatHistory(assistant.sessions, in: workspace)
+        let outline = RoundedRectangle(cornerRadius: 20, style: .circular)
+        HStack(spacing: 10) {
+            Group {
+                if history.running > 0 {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "sparkles").font(.title3).foregroundStyle(palette.reference)
+                }
+            }
+            .frame(width: 18).accessibilityHidden(true)
+            TextField(studioText("询问当前集群…"), text: $question)
+                .textFieldStyle(.plain).font(.body)
+                .focused($focused)
+                .frame(minHeight: 38).contentShape(Rectangle())
+                .onTapGesture { focused = true }
+                .onSubmit { compose() }
+                .accessibilityIdentifier("pulseAIQuestion")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.probe(.pulseQuestion))
+                #endif
+            historyButton(history)
+            Menu {
+                ForEach(suggestions, id: \.self) { suggestion in
+                    Button(suggestion) { workspace.startAIChat(.cluster, question: suggestion) }
+                }
+            } label: {
+                Label(studioText("建议问题"), systemImage: "lightbulb")
+                    .labelStyle(.iconOnly).font(.title3)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help(studioText("建议问题"))
+            .accessibilityIdentifier("pulseAISuggestions")
+            Button(action: compose) {
+                Label(studioText("在 AI 助手中预览问题"), systemImage: "arrow.up.circle.fill")
+                    .labelStyle(.iconOnly).font(.system(size: 26))
+                    .foregroundStyle(question.trimmed.isEmpty ? palette.muted : Color.accentColor)
+            }
+            .buttonStyle(.plain).disabled(question.trimmed.isEmpty)
+            .help(studioText("在 AI 助手中预览问题"))
+            .accessibilityIdentifier("pulseAICompose")
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.probe(.pulsePreview, message: question.trimmed.isEmpty ? "empty" : "ready"))
+            #endif
+        }
+        .padding(.leading, 16).padding(.trailing, 9)
+        .frame(maxWidth: 440, minHeight: Self.height)
+        .background(.regularMaterial, in: outline)
+        .overlay {
+            outline.strokeBorder(focused ? palette.reference : palette.muted.opacity(0.4),
+                                 lineWidth: focused ? 1.5 : 1).allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(palette.scheme == .dark ? 0.28 : 0.12), radius: 8, y: 3)
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.pulseComposer))
+        #endif
+        .padding(.horizontal, 12).padding(.bottom, Self.offset)
+    }
+
+    private func historyButton(_ history: PulseChatHistory) -> some View {
+        Button { showingHistory.toggle() } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(showingHistory ? palette.reference : palette.muted)
+                .frame(width: 26, height: 30)
+                .overlay(alignment: .topTrailing) {
+                    if history.approvals > 0 || history.unread > 0 {
+                        let approval = history.approvals > 0
+                        Text(verbatim: approval ? "!" : String(history.unread))
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundStyle(approval ? Color.black : .white)
+                            .frame(width: 14, height: 14)
+                            .background(approval ? Color.orange : .blue, in: Circle())
+                            .offset(x: 4, y: -1)
+                    } else if history.reviews > 0 {
+                        Circle().fill(.orange).frame(width: 7, height: 7).offset(y: 2)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(history.help)
+        .accessibilityLabel(history.help)
+        .accessibilityIdentifier("pulseAIHistory")
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.probe(.pulseHistory, message: history.help))
+        #endif
+        .popover(isPresented: $showingHistory, arrowEdge: .bottom) {
+            PulseChatHistoryPicker(workspace: workspace, assistant: assistant)
+        }
+    }
+
+    private func compose() {
+        let draft = question.trimmed
+        guard !draft.isEmpty else { return }
+        if workspace.startAIChat(.cluster, question: draft) { question = "" }
+    }
+}
+
+private struct PulseChatHistoryPicker: View {
+    private static let rowHeight: CGFloat = 50
+    let workspace: DesktopWorkspace
+    @ObservedObject var assistant: DesktopAIAssistant
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @State private var question = ""
+    @State private var hovered: UUID?
 
     private var palette: WorkbenchPalette { .init(scheme: scheme) }
 
     var body: some View {
-        let items = AIConversationSession.visibleByActivity(assistant.sessions)
-        DesktopPulsePanel {
-            ViewThatFits(in: .horizontal) {
-                HStack { title(items.count); Spacer(minLength: 8); actions }
-                VStack(alignment: .leading, spacing: 5) { title(items.count); actions }
-            }
-            let approvals = items.filter { $0.approval != nil || $0.taskPlan != nil || $0.investigation?.approval != nil }
-            let checks = items.filter { $0.verification.records.values.contains { $0.verdict == nil || $0.verdict == .insufficient } }
-            let unread = items.filter(\.unread)
-            if !approvals.isEmpty || !checks.isEmpty || !unread.isEmpty {
-                HStack(spacing: 10) {
-                    pendingMenu(studioText("待确认"), approvals)
-                    pendingMenu(studioText("待核验"), checks)
-                    pendingMenu(studioText("未读"), unread)
+        let history = PulseChatHistory(assistant.sessions, in: workspace)
+        // Stable sort keeps the shared activity order within each priority group.
+        let items = history.items.sorted { $0.pulseNeedsApproval && !$1.pulseNeedsApproval }
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(studioText("会话历史")).font(.headline)
+                if !items.isEmpty {
+                    Text(items.count.formatted()).foregroundStyle(palette.muted).font(.callout)
                 }
-            }
-            ForEach(items.prefix(3)) { item in
-                Divider()
-                session(item)
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles").foregroundStyle(palette.reference).accessibilityHidden(true)
-                TextField(studioText("询问当前集群…"), text: $question)
-                    .textFieldStyle(.plain).onSubmit { compose() }
-                    .accessibilityIdentifier("pulseAIQuestion")
-                Menu {
-                    ForEach(suggestions, id: \.self) { suggestion in
-                        Button(suggestion) { workspace.startAIChat(.cluster, question: suggestion) }
-                    }
+                Spacer()
+                Button {
+                    dismiss()
+                    workspace.startAIChat(.cluster)
                 } label: {
-                    Label(studioText("建议问题"), systemImage: "lightbulb")
+                    Label(studioText("新对话"), systemImage: "plus")
                 }
-                .menuStyle(.borderlessButton).fixedSize()
-                .help(studioText("建议问题"))
-                .accessibilityIdentifier("pulseAISuggestions")
-                Button(action: compose) {
-                    Label(studioText("在 AI 助手中预览问题"), systemImage: "arrow.up.circle.fill")
-                        .labelStyle(.iconOnly).font(.title2)
-                }
-                .buttonStyle(.borderless).help(studioText("在 AI 助手中预览问题"))
-                .accessibilityIdentifier("pulseAICompose")
+                .controlSize(.small).accessibilityIdentifier("pulseAINew")
+                #if DESKTOP_GUI_REGRESSION
+                .background(DesktopGUIRegression.historyProbe(.pulseHistoryNew).allowsHitTesting(false))
+                #endif
             }
-            .padding(8)
-            .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(palette.reference.opacity(0.4)).allowsHitTesting(false) }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("pulseAISessions")
-    }
-
-    private func compose() {
-        if workspace.startAIChat(.cluster, question: question.trimmed) { question = "" }
-    }
-
-    private func title(_ count: Int) -> some View {
-        HStack(spacing: 5) {
-            Label(studioText("AI 会话"), systemImage: "sparkles").font(.headline).foregroundStyle(palette.reference)
-            Text(count.formatted()).font(.caption).foregroundStyle(palette.muted)
-        }.fixedSize()
-    }
-
-    private var actions: some View {
-        HStack(spacing: 12) {
-            Button(studioText("查看全部")) { workspace.showAIConversationCenter() }
-                .buttonStyle(.link).accessibilityIdentifier("pulseAIAll")
-            Button { workspace.startAIChat(.cluster) } label: {
-                Label(studioText("新对话"), systemImage: "plus")
-            }.accessibilityIdentifier("pulseAINew")
-        }.fixedSize().controlSize(.small)
-    }
-
-    @ViewBuilder private func pendingMenu(_ title: String, _ sessions: [AIConversationSession]) -> some View {
-        if !sessions.isEmpty {
-            Menu {
-                forEachSession(sessions)
+            .padding(.horizontal, 14).padding(.vertical, 11)
+            Divider()
+            if items.isEmpty {
+                Label(studioText("没有可继续的会话"), systemImage: "bubble.left.and.bubble.right")
+                    .font(.callout).foregroundStyle(palette.muted).padding(.vertical, 24)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(items) { item in session(item) }
+                    }
+                    .padding(.horizontal, 6)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: CGFloat(min(items.count, 4)) * Self.rowHeight)
+                .padding(.vertical, 5)
+            }
+            Divider()
+            Button {
+                dismiss()
+                workspace.showAIConversationCenter()
             } label: {
-                Text(title + " · " + String(sessions.count))
-            }.menuStyle(.borderlessButton).fixedSize().font(.caption)
-        }
-    }
-
-    private func forEachSession(_ sessions: [AIConversationSession]) -> some View {
-        ForEach(sessions) { item in
-            Button { workspace.resumeAIConversation(item) } label: {
-                Text(verbatim: item.displayTitle + " · " + (item.scope?.title ?? "—"))
+                HStack(spacing: 5) {
+                    Text(studioText("查看全部"))
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(palette.reference).frame(maxWidth: .infinity, minHeight: 36)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain).accessibilityIdentifier("pulseAIAll")
+            #if DESKTOP_GUI_REGRESSION
+            .background(DesktopGUIRegression.historyProbe(.pulseHistoryAll, message: String(items.count)).allowsHitTesting(false))
+            #endif
         }
+        .frame(width: 380)
+        .onExitCommand { dismiss() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pulseAIHistoryPicker")
     }
 
     private func session(_ item: AIConversationSession) -> some View {
-        let status = item.activityStatus
+        let status = item.pulseStatus(palette)
         let symbol = item.mode == .resource ? item.scope?.pod.kind.symbol : item.mode.symbol
-        return Button { workspace.resumeAIConversation(item) } label: {
+        return Button {
+            dismiss()
+            workspace.resumeAIConversation(item)
+        } label: {
             HStack(spacing: 9) {
                 Image(systemName: item.isInspection ? "waveform.path.ecg" : symbol ?? item.mode.symbol)
                     .foregroundStyle(palette.reference)
                     .frame(width: 28, height: 28)
                     .background(palette.reference.opacity(0.1), in: .rect(cornerRadius: 7))
+                    .overlay(alignment: .topTrailing) {
+                        if item.unread && status.symbol != "circle.fill" {
+                            Circle().fill(.blue).frame(width: 7, height: 7).offset(x: 1, y: -1)
+                                .accessibilityLabel(studioText("未读"))
+                        }
+                    }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: item.displayTitle).font(.callout.weight(.medium)).lineLimit(1)
                         .truncationMode(.middle).help(item.displayTitle)
@@ -227,20 +372,25 @@ struct DesktopPulseAI: View {
                     }
                 }
                 Spacer(minLength: 2)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) { state(status); timestamp(item) }.fixedSize()
-                    VStack(alignment: .trailing, spacing: 2) { state(status); timestamp(item) }.fixedSize()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Label(status.label, systemImage: status.symbol).foregroundStyle(status.color)
+                    timestamp(item)
                 }
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.muted)
+                .font(.caption).fixedSize()
             }
-            .padding(.vertical, 2).contentShape(Rectangle())
+            .padding(.horizontal, 8).frame(height: Self.rowHeight)
+            .background(hovered == item.id ? palette.reference.opacity(0.12) : .clear, in: .rect(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hovered = item.id }
+            else if hovered == item.id { hovered = nil }
+        }
         .accessibilityIdentifier("pulseAIResume")
-    }
-
-    private func state(_ status: (label: String, symbol: String, color: Color)) -> some View {
-        Label(status.label, systemImage: status.symbol).font(.caption).foregroundStyle(status.color)
+        #if DESKTOP_GUI_REGRESSION
+        .background(DesktopGUIRegression.historyProbe(.pulseResume(item.id)).allowsHitTesting(false))
+        #endif
     }
 
     private func timestamp(_ item: AIConversationSession) -> some View {

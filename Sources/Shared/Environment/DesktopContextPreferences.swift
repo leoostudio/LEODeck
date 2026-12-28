@@ -72,7 +72,72 @@ struct DesktopContextSettings: Codable, Sendable {
     var appearance: DesktopScopeAppearance?
     var namespaceAppearances: [String: DesktopScopeAppearance]?
     var configuredNamespaces: Set<String>?
+    var namespaceGrouping: DesktopNamespaceGrouping?
     var batchDisplayTimeZone: String?
+}
+
+struct DesktopNamespaceGroup: Codable, Equatable, Identifiable, Sendable {
+    var id = UUID()
+    var name: String
+    var color: DesktopScopeColor
+    var members: Set<String>
+
+    var appearance: DesktopScopeAppearance { .init(color: color, icon: .folders) }
+    var title: String { "\(name) · \(members.count)" }
+}
+
+struct DesktopNamespaceGrouping: Codable, Equatable, Sendable {
+    enum DefaultScope: Codable, Equatable, Sendable {
+        case group(UUID), configured
+    }
+
+    var groups: [DesktopNamespaceGroup] = []
+    // nil preserves the existing single-namespace preference, also used by the menu bar.
+    var defaultScope: DefaultScope?
+
+    func group(_ id: UUID) -> DesktopNamespaceGroup? { groups.first { $0.id == id } }
+
+    func validationIssue(for group: DesktopNamespaceGroup) -> String? {
+        if group.name.trimmed.isEmpty || group.name.contains(where: \.isNewline) {
+            return studioText("请输入分组名称。")
+        }
+        if groups.contains(where: { $0.id != group.id && $0.name.trimmed.caseInsensitiveCompare(group.name.trimmed) == .orderedSame }) {
+            return studioText("当前 Context 已有同名分组。")
+        }
+        if group.members.isEmpty { return studioText("请至少选择一个命名空间。") }
+        return nil
+    }
+
+    func isValid(in configured: Set<String>) -> Bool {
+        guard Set(groups.map(\.id)).count == groups.count,
+              groups.allSatisfy({ validationIssue(for: $0) == nil && $0.members.isSubset(of: configured) }) else { return false }
+        switch defaultScope {
+        case .group(let id): return group(id) != nil
+        case .configured: return !configured.isEmpty
+        case nil: return true
+        }
+    }
+
+    mutating func remove(_ id: UUID) {
+        groups.removeAll { $0.id == id }
+        if defaultScope == .group(id) { defaultScope = nil }
+    }
+
+    mutating func removeMember(_ name: String) {
+        // Leave unrelated drafts (including an unfinished empty group) intact.
+        for index in groups.indices.reversed() {
+            guard groups[index].members.remove(name) != nil, groups[index].members.isEmpty else { continue }
+            let id = groups.remove(at: index).id
+            if defaultScope == .group(id) { defaultScope = nil }
+        }
+    }
+
+    mutating func restrict(to names: Set<String>) {
+        for i in groups.indices { groups[i].members.formIntersection(names) }
+        groups.removeAll { $0.members.isEmpty }
+        if case .group(let id) = defaultScope, group(id) == nil { defaultScope = nil }
+        if names.isEmpty { defaultScope = nil }
+    }
 }
 
 enum DesktopDefaultNamespaceUpdate {
@@ -111,6 +176,7 @@ enum DesktopScopeIcon: String, CaseIterable, Codable, Sendable {
     case server = "server.rack"
     case grid = "square.grid.2x2"
     case folder = "folder"
+    case folders = "square.stack.3d.up"
     case warning = "exclamationmark.shield"
     case flask = "flask"
     case shippingBox = "shippingbox"
@@ -121,6 +187,7 @@ enum DesktopScopeIcon: String, CaseIterable, Codable, Sendable {
         case .server: studioText("服务器")
         case .grid: studioText("方格")
         case .folder: studioText("文件夹")
+        case .folders: studioText("Namespace 分组")
         case .warning: studioText("警示盾牌")
         case .flask: studioText("烧瓶")
         case .shippingBox: studioText("箱子")

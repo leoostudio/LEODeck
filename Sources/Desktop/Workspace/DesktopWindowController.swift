@@ -13,7 +13,8 @@ private extension DesktopWorkspace {
     var scopeChanges: AnyPublisher<Void, Never> {
         Publishers.MergeMany([
             $connection.changed(), $contextName.changed(), $namespace.changed(), $namespaceSource.changed(),
-            $configuredNamespaces.changed(), $showingPulse.changed(), $showingCommandHistory.changed()
+            $configuredNamespaces.changed(), $activeNamespaceGroup.changed(), $namespaceGrouping.changed(),
+            $showingPulse.changed(), $showingCommandHistory.changed()
         ]).eraseToAnyPublisher()
     }
 }
@@ -25,7 +26,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
     private let didClose: (DesktopWindowController) -> Void
-    private let openEnvironmentSettings: (DesktopContextKey?) -> Void
+    private let openEnvironmentSettings: (DesktopContextKey?, StudioSettingsNavigation.GroupRoute?) -> Void
     private let openToolsSettings: (ConnectionFocus) -> Void
     private let openAWSSettings: (String) -> Void
     private let openAISettings: () -> Void
@@ -61,7 +62,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
          openAISettings: @escaping () -> Void,
          openAWSSettings: @escaping (String) -> Void,
          openTerminalSettings: @escaping () -> Void,
-         openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void,
+         openEnvironmentSettings: @escaping (DesktopContextKey?, StudioSettingsNavigation.GroupRoute?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
         self.didClose = didClose
@@ -132,9 +133,9 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         .prepend(())
         .receive(on: DispatchQueue.main)
         .sink { [weak layout] _ in layout?.updateVisibility() }
-        titleUpdates = workspace.$contextName.combineLatest(workspace.$namespace, workspace.$connection)
-            .sink { [weak self, weak window] context, namespace, connection in
-                window?.title = context.map { "\($0) / \(namespace.title) · \(DeckBrand.name)" } ?? DeckBrand.name
+        titleUpdates = workspace.$contextName.combineLatest(workspace.$namespace, workspace.$connection, workspace.$activeNamespaceGroup)
+            .sink { [weak self, weak window] context, namespace, connection, group in
+                window?.title = Self.windowTitle(context, namespace, group)
                 self?.finderButton?.isEnabled = connection != nil
                 if let finder = self?.workspace.resourceFinder,
                    finder.connection != connection || finder.namespace != namespace {
@@ -225,10 +226,14 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         return true
     }
 
+    private static func windowTitle(_ context: String?, _ namespace: DesktopNamespace, _ group: DesktopNamespaceGroup?) -> String {
+        guard let context else { return DeckBrand.name }
+        let scope = group.map { $0.label(member: namespace.name) } ?? namespace.title
+        return "\(context) / \(scope) · \(DeckBrand.name)"
+    }
+
     func updateLocalizedLabels() {
-        window?.title = workspace.contextName.map {
-            "\($0) / \(workspace.namespace.title) · \(DeckBrand.name)"
-        } ?? DeckBrand.name
+        window?.title = Self.windowTitle(workspace.contextName, workspace.namespace, workspace.activeNamespaceGroup)
         installToolbar()
     }
 
@@ -842,6 +847,7 @@ class DesktopScopeCapsule: NSView {
     private let content = DesktopScopeContent()
     fileprivate let contextButton = DesktopScopeButton(defaultIcon: .server)
     fileprivate let namespaceButton = DesktopScopeButton(defaultIcon: .folder)
+    fileprivate let returnToGroup = DesktopToolbarButton(symbol: .system("arrow.uturn.backward.circle"), pointSize: 15)
     private let separator = NSImageView()
     private var availableWidth: CGFloat = .greatestFiniteMagnitude
     private let capsuleHeight: CGFloat = 36
@@ -850,7 +856,8 @@ class DesktopScopeCapsule: NSView {
     private let separatorWidth: CGFloat = 16
     private let minimumButtonWidth: CGFloat = 88
 
-    private var horizontalInsets: CGFloat { 2 * inset + separatorWidth }
+    private var returnWidth: CGFloat { returnToGroup.isHidden ? 0 : 26 }
+    private var horizontalInsets: CGFloat { 2 * inset + separatorWidth + returnWidth }
     private var capsuleFrame: NSRect {
         NSRect(x: capsulePadding, y: bounds.midY - capsuleHeight / 2,
                width: max(0, bounds.width - 2 * capsulePadding), height: capsuleHeight)
@@ -877,6 +884,8 @@ class DesktopScopeCapsule: NSView {
         content.addSubview(contextButton)
         content.addSubview(separator)
         content.addSubview(namespaceButton)
+        returnToGroup.isHidden = true
+        content.addSubview(returnToGroup)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -907,12 +916,13 @@ class DesktopScopeCapsule: NSView {
         let preferredNamespaceWidth = namespaceButton.preferredWidth
         let contextWidth = min(preferredContextWidth, max(floor(available / 2), available - preferredNamespaceWidth))
         let namespaceWidth = min(preferredNamespaceWidth, available - contextWidth)
-        let leading = max(inset, (glass.bounds.width - contextWidth - separatorWidth - namespaceWidth) / 2)
+        let leading = max(inset, (glass.bounds.width - contextWidth - separatorWidth - namespaceWidth - returnWidth) / 2)
         let y = glass.bounds.midY - 14
         contextButton.frame = NSRect(x: leading, y: y, width: contextWidth, height: 28)
         separator.frame = NSRect(x: contextButton.frame.maxX + (separatorWidth - 8) / 2,
                                  y: glass.bounds.midY - 7, width: 8, height: 14)
         namespaceButton.frame = NSRect(x: contextButton.frame.maxX + separatorWidth, y: y, width: namespaceWidth, height: 28)
+        returnToGroup.frame = NSRect(x: namespaceButton.frame.maxX, y: y, width: returnWidth, height: 28)
         content.scopeColor = namespaceButton.symbolColor ?? contextButton.symbolColor
     }
 }
@@ -958,22 +968,29 @@ struct StudioScopeCapsulePreview: View {
     }
 }
 
+private extension DesktopNamespaceGroup {
+    func label(member: String?) -> String {
+        member.map { "\(name) › \($0)" } ?? title
+    }
+}
+
 private final class DesktopScopeControls: DesktopScopeCapsule {
     private enum MenuAction {
         case context(KubernetesContext)
         case manageContext
         case refresh
-        case namespace(DesktopNamespace)
         case temporaryNamespace
-        case useEnvironmentDefaultNamespace
+        case manageGroups
         case manageEnvironment
     }
 
     private let workspace: DesktopWorkspace
     private let workbench: WorkbenchModel
-    private let openEnvironmentSettings: (DesktopContextKey?) -> Void
+    private let openEnvironmentSettings: (DesktopContextKey?, StudioSettingsNavigation.GroupRoute?) -> Void
     private let scopeEditor = NSPopover()
     private let namespaceEditor = NSPopover()
+    private let namespacePicker = NSPopover()
+    private var pickerScope: DesktopContextKey?
     private var editingContext: DesktopContextKey?
     private var updates: AnyCancellable?
 
@@ -988,7 +1005,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         return NamespacePresentation(name: workspace.namespace.title, alias: nil, source: workspace.namespaceSource)
     }
 
-    init(workspace: DesktopWorkspace, workbench: WorkbenchModel, openEnvironmentSettings: @escaping (DesktopContextKey?) -> Void) {
+    init(workspace: DesktopWorkspace, workbench: WorkbenchModel, openEnvironmentSettings: @escaping (DesktopContextKey?, StudioSettingsNavigation.GroupRoute?) -> Void) {
         self.workspace = workspace
         self.workbench = workbench
         self.openEnvironmentSettings = openEnvironmentSettings
@@ -996,8 +1013,13 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         identifier = NSUserInterfaceItemIdentifier("desktopScopeControls")
         configureMenuButton(contextButton, label: "Context", id: "desktopContext", action: #selector(showContexts))
         configureMenuButton(namespaceButton, label: "Namespace", id: "desktopNamespace", action: #selector(showNamespaces))
+        returnToGroup.target = self
+        returnToGroup.action = #selector(showWholeGroup)
+        returnToGroup.setAccessibilityIdentifier("desktopNamespaceReturnToGroup")
         scopeEditor.behavior = .transient
         namespaceEditor.behavior = .transient
+        namespacePicker.behavior = .transient
+        namespacePicker.animates = false
 
         updatePresentation()
         setFrameSize(intrinsicContentSize)
@@ -1022,7 +1044,7 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         let contextAppearance = context.map { workbench.preferences.contextAppearance(in: workbench.contextScope(for: $0)) }
             ?? DesktopScopeAppearance()
         let hasNamespaces = !workspace.configuredNamespaces.isEmpty
-        let namespaceAppearance = workspace.connection.map {
+        let namespaceAppearance = workspace.activeNamespaceGroup?.appearance ?? workspace.connection.map {
             workbench.preferences.namespaceAppearance(for: workspace.namespace.name, in: $0.environmentScope)
         } ?? contextAppearance
         let contextLabel = context.map { workbench.contextAlias(for: $0) ?? $0.label }
@@ -1036,13 +1058,22 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         }
 
         if namespaceEditor.isShown, hasNamespaces || workspace.connection == nil { namespaceEditor.performClose(nil) }
+        if namespacePicker.isShown, !hasNamespaces || workspace.connection?.environmentScope != pickerScope {
+            namespacePicker.performClose(nil)
+        }
         namespaceButton.isEnabled = context != nil
+        returnToGroup.isHidden = workspace.activeNamespaceGroup == nil || workspace.namespace.isAggregate
+        returnToGroup.toolTip = studioText("返回全组")
+        returnToGroup.setAccessibilityLabel(studioText("返回全组"))
         let current = currentNamespacePresentation
         let namespaceHelp: String
         let namespaceValue: String
         if context == nil {
             namespaceValue = studioText("命名空间")
             namespaceHelp = studioText("请先选择 Context")
+        } else if let group = workspace.activeNamespaceGroup {
+            namespaceValue = group.label(member: workspace.namespace.name == nil ? nil : current.title)
+            namespaceHelp = namespaceValue + "\n" + group.members.sorted().joined(separator: " · ")
         } else if workspace.isShowingPulse, workspace.namespace.isAggregate {
             namespaceValue = studioText("选择一个命名空间")
             namespaceHelp = namespaceValue
@@ -1104,61 +1135,48 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
         scopeEditor.show(relativeTo: contextButton.bounds, of: contextButton, preferredEdge: .minY)
     }
 
+    @objc private func showWholeGroup() {
+        workspace.synchronize(with: workbench)
+        if let group = workspace.activeNamespaceGroup { workspace.selectNamespaceGroup(group.id) }
+    }
+
     @objc private func showNamespaces() {
         guard let context = selectedContext else { return }
         workspace.synchronize(with: workbench)
+        let scope = workbench.contextScope(for: context)
+        if !workspace.configuredNamespaces.isEmpty, workspace.connection != nil {
+            guard !namespacePicker.isShown else { namespacePicker.performClose(nil); return }
+            pickerScope = scope
+            let picker = DesktopNamespacePicker(workspace: workspace, workbench: workbench, scope: scope,
+                context: context, close: { [weak self] in self?.namespacePicker.performClose(nil) },
+                manage: { [weak self] create in
+                    guard let self else { return }
+                    self.namespacePicker.performClose(nil)
+                    self.openEnvironmentSettings(scope, .init(workspace: self.workspace, create: create))
+                })
+            let host = NSHostingController(rootView: picker.studioLocalized())
+            namespacePicker.contentViewController = host
+            namespacePicker.show(relativeTo: namespaceButton.bounds, of: namespaceButton, preferredEdge: .minY)
+            if NSApp.isActive, namespacePicker.isShown { host.view.window?.makeKey() }
+            return
+        }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let scope = workbench.contextScope(for: context)
-        let preferences = workbench.preferences
-        let aliases = workbench.namespaceDisplayNames(in: scope)
-        let configured = workspace.configuredNamespaces
-        let canSwitch = workspace.connection != nil && !configured.isEmpty
-        if configured.isEmpty {
-            menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
+        menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
+        if workspace.configuredNamespaces.isEmpty {
             let temporary = menuItem(studioText("切换临时命名空间…"), action: .temporaryNamespace)
             temporary.isEnabled = workspace.connection != nil
             temporary.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
             menu.addItem(temporary)
-        } else {
-            menu.addNamespaceHeader(currentNamespacePresentation, hasRealName: !workspace.namespace.isAggregate)
-            let preferred = preferences.workspaceNamespace(for: context, scope: scope, configuredNamespaces: configured).name
-            let title = scopeTitle(preferred, displayName: aliases[preferred])
-            let reset = menuItem(NamespacePresentation.resetTitle(target: workspace.namespace == .named(preferred) ? nil : title),
-                                 action: .useEnvironmentDefaultNamespace)
-            reset.isEnabled = canSwitch
-            applyNamespaceAppearance(to: reset, name: preferred, in: scope, detail: title)
-            menu.addItem(reset)
-            menu.addItem(.separator())
-        }
-        if !workspace.isShowingPulse, !configured.isEmpty {
-            let all = menuItem(DesktopNamespace.configured(configured).title, action: .namespace(.all), checked: workspace.namespace.isAggregate)
-            all.isEnabled = canSwitch
-            applyNamespaceAppearance(to: all, name: nil, in: scope,
-                                     detail: studioText("仅查询在设置中保存的命名空间。"))
-            menu.addItem(all)
-        }
-        for name in configured {
-            let choice = DesktopNamespace.named(name)
-            let title = scopeTitle(name, displayName: aliases[name])
-            let item = menuItem(title, action: .namespace(choice), checked: workspace.namespace == choice)
-            item.isEnabled = canSwitch
-            applyNamespaceAppearance(to: item, name: name, in: scope, detail: title)
-            menu.addItem(item)
         }
         menu.addItem(.separator())
         let manage = menuItem(studioText("在设置中管理命名空间…"), action: .manageEnvironment)
         manage.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         menu.addItem(manage)
+        let groups = menuItem(studioText("在设置中管理分组…"), action: .manageGroups)
+        groups.image = NSImage(systemSymbolName: DesktopScopeIcon.folders.rawValue, accessibilityDescription: nil)
+        menu.addItem(groups)
         namespaceButton.show(menu)
-    }
-
-    private func applyNamespaceAppearance(to item: NSMenuItem, name: String?, in scope: DesktopContextKey, detail: String) {
-        let appearance = workbench.preferences.namespaceAppearance(for: name, in: scope)
-        item.setScopeAppearance(appearance, defaultIcon: .folder)
-        let color = appearance.color?.title ?? studioText("无颜色")
-        let icon = (appearance.icon ?? .folder).title
-        item.toolTip = detail + "\n" + studioText("颜色：\(color) · 图标：\(icon)")
     }
 
     private func scopeTitle(_ name: String, displayName: String?) -> String {
@@ -1184,19 +1202,325 @@ private final class DesktopScopeControls: DesktopScopeCapsule {
             DispatchQueue.main.async { [weak self] in self?.showContextEditor() }
         case .refresh:
             Task { await workbench.refresh() }
-        case .namespace(let namespace):
-            workspace.synchronize(with: workbench)
-            guard !workspace.isShowingPulse || namespace.name != nil else { return }
-            workspace.setNamespace(namespace)
         case .temporaryNamespace:
-            DispatchQueue.main.async { [weak self] in self?.showNamespaceEditor() }
-        case .useEnvironmentDefaultNamespace:
-            workspace.synchronize(with: workbench)
-            workspace.useEnvironmentDefaultNamespace(workbench: workbench)
+            showNamespaceEditor()
+        case .manageGroups:
+            guard let context = selectedContext else { return }
+            let scope = workbench.contextScope(for: context)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.openEnvironmentSettings(scope, .init(workspace: self.workspace, create: false))
+            }
         case .manageEnvironment:
             let scope = selectedContext.map(workbench.contextScope(for:))
-            DispatchQueue.main.async { [weak self] in self?.openEnvironmentSettings(scope) }
+            DispatchQueue.main.async { [weak self] in self?.openEnvironmentSettings(scope, nil) }
         }
+    }
+}
+
+private struct DesktopNamespacePicker: View {
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    let scope: DesktopContextKey
+    let context: KubernetesContext
+    let close: () -> Void
+    let manage: (Bool) -> Void
+    @State private var query = ""
+    @State private var expanded: UUID?
+    @State private var showSingles = false
+    @FocusState private var searching: Bool
+
+    private var grouping: DesktopNamespaceGrouping { workspace.namespaceGrouping }
+    private var filter: String { query.trimmed }
+    private var preferred: String {
+        workbench.preferences.workspaceNamespace(for: context, scope: scope,
+            configuredNamespaces: workspace.configuredNamespaces).name
+    }
+    private var defaultTitle: String {
+        switch grouping.defaultScope {
+        case .group(let id): grouping.group(id)?.title ?? preferred
+        case .configured: DesktopNamespace.configured(workspace.configuredNamespaces).title
+        case nil: preferred
+        }
+    }
+    private func matches(_ name: String) -> Bool {
+        filter.isEmpty || name.localizedStandardContains(filter)
+            || workbench.preferences.namespaceAlias(for: name, in: scope)?.localizedStandardContains(filter) == true
+    }
+    @Environment(\.colorScheme) private var scheme
+    @State private var highlighted: Choice?
+    private enum Choice: Hashable {
+        case group(UUID), namespace(String, UUID?), all, singles
+    }
+
+    private var atDefault: Bool {
+        switch grouping.defaultScope {
+        case .group(let id): workspace.activeNamespaceGroup?.id == id && workspace.namespace.isAggregate
+        case .configured: workspace.activeNamespaceGroup == nil && workspace.namespace.isAggregate
+        case nil: workspace.activeNamespaceGroup == nil && workspace.namespace.name == preferred
+        }
+    }
+
+    private var choices: [Choice] {
+        let names = workspace.configuredNamespaces
+        var rows: [Choice] = []
+        func appendGroup(_ group: DesktopNamespaceGroup) {
+            rows.append(.group(group.id))
+            if expanded == group.id {
+                rows += group.members.sorted().map { .namespace($0, group.id) }
+            }
+        }
+        if filter.isEmpty {
+            grouping.groups.forEach(appendGroup)
+            rows.append(.all)
+            if !grouping.groups.isEmpty { rows.append(.singles) }
+            if showSingles || grouping.groups.isEmpty { rows += names.map { .namespace($0, nil) } }
+        } else {
+            let found = names.filter(matches)
+            let matchingNames = Set(found)
+            let active = workspace.activeNamespaceGroup
+            let exact = grouping.groups.first { $0.name.caseInsensitiveCompare(filter) == .orderedSame }
+            if let exact { appendGroup(exact) }
+            let exactName = found.first { $0.caseInsensitiveCompare(filter) == .orderedSame }
+            for name in [exactName].compactMap({ $0 }) + found.filter({ $0 != exactName }) {
+                if let active, active.id == expanded && active.members.contains(name) { continue }
+                rows.append(.namespace(name, active?.members.contains(name) == true ? active?.id : nil))
+            }
+            for group in grouping.groups where group.id != exact?.id {
+                if group.name.localizedStandardContains(filter) || !group.members.isDisjoint(with: matchingNames) {
+                    appendGroup(group)
+                }
+            }
+        }
+        return rows
+    }
+
+    private func activate(_ choice: Choice) {
+        switch choice {
+        case .all: choose { workspace.setNamespace(.all) }
+        case .group(let id): choose { workspace.selectNamespaceGroup(id) }
+        case .namespace(let name, let id):
+            choose {
+                if let id { workspace.selectNamespaceGroup(id, member: name) }
+                else { workspace.setNamespace(.named(name)) }
+            }
+        case .singles:
+            showSingles.toggle()
+            if showSingles { expanded = nil }
+        }
+    }
+
+    private func move(_ offset: Int, rows: [Choice]) -> KeyPress.Result {
+        guard !rows.isEmpty else { return .ignored }
+        let index = highlighted.flatMap { rows.firstIndex(of: $0) } ?? (offset > 0 ? -1 : rows.count)
+        highlighted = rows[min(max(index + offset, 0), rows.count - 1)]
+        return .handled
+    }
+
+    #if DESKTOP_GUI_REGRESSION
+    private var highlightedTitle: String? {
+        switch highlighted {
+        case .group(let id): grouping.group(id)?.name
+        case .namespace(let name, _): name
+        default: nil
+        }
+    }
+    #endif
+
+    private func searchField(_ rows: [Choice]) -> some View {
+        let palette = WorkbenchPalette(scheme: scheme)
+        return HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(studioText("搜索分组、Namespace 或别名"), text: $query)
+                .textFieldStyle(.plain).focused($searching)
+                .accessibilityIdentifier("desktopNamespaceSearch")
+                .onSubmit {
+                    if let highlighted, rows.contains(highlighted) { activate(highlighted) }
+                }
+                .onKeyPress(.downArrow) { move(1, rows: rows) }
+                .onKeyPress(.upArrow) { move(-1, rows: rows) }
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.namespaceQuery, message: highlightedTitle) }
+                #endif
+            if !query.isEmpty {
+                Button { query = ""; searching = true } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain).accessibilityLabel(studioText("清除搜索"))
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 7)
+        .background(palette.well, in: RoundedRectangle(cornerRadius: 8))
+        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(searching ? palette.reference : palette.border) }
+    }
+
+    var body: some View {
+        let rows = choices
+        VStack(alignment: .leading, spacing: 7) {
+            searchField(rows)
+            HStack {
+                Text(filter.isEmpty ? studioText("Namespace 分组") : studioText("搜索结果"))
+                    .font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                Spacer()
+                Button { manage(true) } label: { Label(studioText("新建分组"), systemImage: "plus") }
+                    .buttonStyle(.borderless).controlSize(.small)
+                    .accessibilityIdentifier("desktopNamespaceNewGroup")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.namespaceNew, action: { manage(true) }) }
+                    #endif
+            }.padding(.horizontal, 5)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if rows.isEmpty {
+                            Text(studioText("没有匹配的分组或命名空间")).foregroundStyle(.secondary).padding(8)
+                        } else if filter.isEmpty && grouping.groups.isEmpty {
+                            Text(studioText("还没有 Namespace 分组")).foregroundStyle(.secondary).padding(8)
+                        }
+                        ForEach(rows, id: \.self) { row in
+                            VStack(alignment: .leading, spacing: 2) {
+                                if row == .all { Divider().padding(.vertical, 3) }
+                                choiceRow(row)
+                                    .overlay {
+                                        if highlighted == row {
+                                            RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 1.5)
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                            }
+                        }
+                    }.buttonStyle(PanelPressStyle()).padding(.trailing, 3)
+                }
+                .onChange(of: highlighted) { _, row in
+                    if let row { scroll.scrollTo(row) }
+                }
+                .onChange(of: filter) { _, term in
+                    expanded = term.isEmpty ? workspace.activeNamespaceGroup?.id : nil
+                    highlighted = term.isEmpty ? nil : choices.first
+                    if let first = choices.first { scroll.scrollTo(first, anchor: .top) }
+                }
+            }
+            .frame(height: min(335, CGFloat(max(3, workspace.configuredNamespaces.count)) * 32
+                + CGFloat(grouping.groups.count) * 49 + 48))
+            Divider()
+            if let group = workspace.activeNamespaceGroup, workspace.namespace.name != nil {
+                Button { choose { workspace.selectNamespaceGroup(group.id) } } label: {
+                    Label(studioText("返回全组") + " · " + group.name, systemImage: "arrow.uturn.backward")
+                }
+            } else if !atDefault {
+                Button { choose { workspace.useEnvironmentDefaultNamespace(workbench: workbench) } } label: {
+                    Label(NamespacePresentation.resetTitle(target: defaultTitle), systemImage: "arrow.counterclockwise")
+                }
+            }
+            Button { manage(false) } label: {
+                Label(studioText("在设置中管理分组…"), systemImage: "gearshape")
+            }.accessibilityIdentifier("desktopNamespaceManageGroups")
+            #if DESKTOP_GUI_REGRESSION
+            .background { DesktopGUIRegression.probe(.namespaceManage, action: { manage(false) }) }
+            #endif
+        }
+        .font(.callout).lineLimit(1).buttonStyle(.borderless).padding(12).frame(width: 352)
+        .background(WorkbenchPalette(scheme: scheme).surface)
+        .defaultFocus($searching, true)
+        .onAppear {
+            expanded = workspace.activeNamespaceGroup?.id
+            showSingles = expanded == nil && workspace.namespace.name != nil
+        }
+        .onExitCommand(perform: close)
+    }
+
+    private var check: some View { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+
+    @ViewBuilder private func choiceRow(_ choice: Choice) -> some View {
+        switch choice {
+        case .all:
+            Button { activate(choice) } label: {
+                HStack {
+                    Label(DesktopNamespace.configured(workspace.configuredNamespaces).title, systemImage: "square.grid.2x2")
+                    Spacer()
+                    if grouping.defaultScope == .configured { Text(studioText("默认")).font(.caption) }
+                    if workspace.namespace.isAggregate && workspace.activeNamespaceGroup == nil { check }
+                }.padding(7).contentShape(Rectangle())
+            }.accessibilityIdentifier("desktopNamespaceAll")
+        case .singles:
+            Button { activate(choice) } label: {
+                HStack {
+                    Label(studioText("单个 Namespace"), systemImage: "folder")
+                    Spacer()
+                    Image(systemName: showSingles ? "chevron.down" : "chevron.right").font(.caption)
+                }.padding(7).contentShape(Rectangle())
+            }
+        case .group(let id):
+            if let group = grouping.group(id) { groupRow(group) }
+        case .namespace(let name, let id):
+            namespaceRow(name, group: id.flatMap(grouping.group))
+                .padding(.leading, id != nil && id == expanded ? 28 : 0)
+        }
+    }
+
+    private func namespaceRow(_ name: String, group: DesktopNamespaceGroup?) -> some View {
+        let appearance = workbench.preferences.namespaceAppearance(for: name, in: scope)
+        let selected = workspace.namespace.name == name && group?.id == workspace.activeNamespaceGroup?.id
+        return Button { activate(.namespace(name, group?.id)) } label: {
+            HStack(spacing: 7) {
+                DesktopScopeLabel(title: name, appearance: appearance, defaultIcon: .folder)
+                if let alias = workbench.preferences.namespaceAlias(for: name, in: scope), alias != name {
+                    Text(verbatim: alias).font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 2)
+                if let group, !filter.isEmpty && expanded != group.id {
+                    Text(verbatim: group.name).font(.caption).foregroundStyle(group.color.foreground)
+                }
+                if grouping.defaultScope == nil && name == preferred { Text(studioText("默认")).font(.caption) }
+                if selected { check }
+            }.padding(.horizontal, 8).padding(.vertical, 6).contentShape(Rectangle())
+        }
+        .background(Color.accentColor.opacity(selected ? 0.10 : 0), in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(name).accessibilityIdentifier("desktopNamespaceMember." + name)
+    }
+
+    @ViewBuilder private func groupRow(_ group: DesktopNamespaceGroup) -> some View {
+        let selected = workspace.activeNamespaceGroup?.id == group.id && workspace.namespace.isAggregate
+        let open = expanded == group.id
+        let members = group.members.sorted()
+        HStack(spacing: 3) {
+            Button { choose { workspace.selectNamespaceGroup(group.id) } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: DesktopScopeIcon.folders.rawValue).foregroundStyle(group.color.foreground)
+                        .frame(width: 28, height: 28)
+                        .background(group.color.foreground.opacity(0.11), in: RoundedRectangle(cornerRadius: 7))
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(verbatim: group.name).fontWeight(.medium)
+                            Text(members.count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            if grouping.defaultScope == .group(group.id) {
+                                Text(studioText("默认")).font(.caption).foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        if !open {
+                            Text(verbatim: members.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if selected { check }
+                }.padding(6).contentShape(Rectangle())
+            }.accessibilityAddTraits(selected ? .isSelected : [])
+            .help(group.title).accessibilityIdentifier("desktopNamespaceGroup." + group.id.uuidString)
+            Button {
+                expanded = open ? nil : group.id
+                if !open { showSingles = false }
+                highlighted = nil
+            } label: {
+                Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption)
+                    .frame(width: 26, height: 28).contentShape(Rectangle())
+            }.accessibilityLabel(studioText("组内成员") + " · " + group.name)
+        }.background(Color.accentColor.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func choose(_ action: () -> Void) {
+        workspace.synchronize(with: workbench)
+        if workspace.connection?.environmentScope == scope { action() }
+        close()
     }
 }
 

@@ -29,6 +29,8 @@ final class DesktopWorkspace: ObservableObject {
     @Published private(set) var namespaceSource: NamespaceSource?
     @Published private(set) var kind: DesktopResourceKind = .pods
     @Published private(set) var configuredNamespaces: [String] = []
+    @Published private(set) var namespaceGrouping = DesktopNamespaceGrouping()
+    @Published private(set) var activeNamespaceGroup: DesktopNamespaceGroup?
     @Published private(set) var rows: [DesktopResourceRow] = [] {
         didSet {
             selectedIndex = nil
@@ -258,7 +260,12 @@ final class DesktopWorkspace: ObservableObject {
     var resourceSearchActive = false
 
     var namespaceScope: DesktopContextKey?
-    private var namespacesByContext: [DesktopContextKey: DesktopNamespace] = [:]
+    // A group's identity is independent of its current members and of the resolved list request.
+    private enum NamespaceChoice {
+        case namespace(DesktopNamespace)
+        case group(UUID, member: String?)
+    }
+    private var namespacesByContext: [DesktopContextKey: NamespaceChoice] = [:]
     var filledRequest: DesktopListRequest?
     var displayedRequest: DesktopListRequest?
     let listReads = DesktopResourceReads<DesktopListRequest, DesktopResourceList>()
@@ -409,6 +416,7 @@ final class DesktopWorkspace: ObservableObject {
 
     struct NavigationStep {
         let request: DesktopListRequest
+        let namespaceGroupID: UUID?
         let namespaceSource: NamespaceSource?
         let resource: DesktopResourceReference
         let search: String
@@ -620,6 +628,7 @@ final class DesktopWorkspace: ObservableObject {
     }
 
     func environmentColor(in workbench: WorkbenchModel) -> DesktopScopeColor? {
+        if let activeNamespaceGroup { return activeNamespaceGroup.color }
         if let connection {
             return workbench.preferences.namespaceAppearance(for: namespace.name, in: connection.environmentScope).color
         }
@@ -670,15 +679,30 @@ final class DesktopWorkspace: ObservableObject {
         let updated = workbench.connection(for: context)
         if updated != connection { replaceConnection(with: updated) }
         let configured = workbench.preferences.configuredNamespaces(in: scope).sorted()
-        if configuredNamespaces != configured {
+        let configurationChanged = configuredNamespaces != configured
+        if configurationChanged {
             configuredNamespaces = configured
             revision &+= 1
             cancelInventoryReads()
-            if namespace.isAggregate || namespace.name.map({ !configured.contains($0) }) == true {
-                if namespace.name != nil { namespacesByContext.removeValue(forKey: scope) }
+        }
+        updateNamespaceGroups(in: scope, workbench: workbench)
+        if let current = activeNamespaceGroup {
+            guard namespaceGrouping.group(current.id) != current else { return }
+            if !selectNamespaceGroup(current.id, member: namespace.name, source: namespaceSource ?? .manual),
+               !selectNamespaceGroup(current.id, source: namespaceSource ?? .manual) {
+                namespacesByContext.removeValue(forKey: scope)
                 applySavedNamespace(for: context, workbench: workbench)
             }
+        } else if configurationChanged && (namespace.isAggregate || namespace.name.map({ !configured.contains($0) }) == true) {
+            if namespace.name != nil { namespacesByContext.removeValue(forKey: scope) }
+            applySavedNamespace(for: context, workbench: workbench)
         }
+    }
+
+    private func updateNamespaceGroups(in scope: DesktopContextKey, workbench: WorkbenchModel) {
+        var grouping = workbench.preferences.contextSettings?[scope]?.namespaceGrouping ?? .init()
+        grouping.restrict(to: Set(configuredNamespaces))
+        if namespaceGrouping != grouping { namespaceGrouping = grouping }
     }
 
     func setContext(_ context: KubernetesContext, workbench: WorkbenchModel, preservingWindowNamespace: Bool = false) {
@@ -695,10 +719,12 @@ final class DesktopWorkspace: ObservableObject {
         readOnly = workbench.isReadOnly(scope)
         replaceConnection(with: workbench.connection(for: context))
         configuredNamespaces = workbench.preferences.configuredNamespaces(in: scope).sorted()
+        updateNamespaceGroups(in: scope, workbench: workbench)
         // Preserve a window's own selection when its kubeconfig definition changes endpoints.
-        if namespacesByContext[scope] == nil, let windowChoice, windowChoice == namespace,
+        if namespacesByContext[scope] == nil, case .namespace(let old) = windowChoice, old == namespace,
            namespace.name.map(canSelectNamespace) ?? (namespace.configuredNames == configuredNamespaces) {
             namespacesByContext[scope] = windowChoice
+            activeNamespaceGroup = nil
         } else {
             applySavedNamespace(for: context, workbench: workbench)
         }
@@ -707,16 +733,39 @@ final class DesktopWorkspace: ObservableObject {
 
     private func applySavedNamespace(for context: KubernetesContext, workbench: WorkbenchModel) {
         guard let namespaceScope else { return }
-        let remembered = namespacesByContext[namespaceScope]
-        if remembered?.isAggregate == true, !configuredNamespaces.isEmpty {
+        switch namespacesByContext[namespaceScope] {
+        case .group(let id, let member):
+            if selectNamespaceGroup(id, member: member, source: .windowHistory)
+                || selectNamespaceGroup(id, source: .windowHistory) { return }
+        case .namespace(let remembered) where remembered.isAggregate && !configuredNamespaces.isEmpty:
             applyNamespace(.configured(configuredNamespaces), source: .windowHistory)
-        } else if let remembered, let name = remembered.name, configuredNamespaces.isEmpty || configuredNamespaces.contains(name) {
+            return
+        case .namespace(let remembered) where remembered.name.map(canSelectNamespace) == true:
             applyNamespace(remembered, source: .windowHistory)
-        } else {
-            namespacesByContext.removeValue(forKey: namespaceScope)
-            let preferred = preferredNamespace(for: context, workbench: workbench)
-            applyNamespace(.named(preferred.name), source: preferred.source)
+            return
+        default: break
         }
+        namespacesByContext.removeValue(forKey: namespaceScope)
+        switch namespaceGrouping.defaultScope {
+        case .group(let id):
+            if selectNamespaceGroup(id, source: .environment) { return }
+        case .configured where !configuredNamespaces.isEmpty:
+            namespacesByContext[namespaceScope] = .namespace(.all)
+            applyNamespace(.configured(configuredNamespaces), source: .environment)
+            return
+        default: break
+        }
+        let preferred = preferredNamespace(for: context, workbench: workbench)
+        applyNamespace(.named(preferred.name), source: preferred.source)
+    }
+
+    @discardableResult
+    func selectNamespaceGroup(_ id: UUID, member: String? = nil, source: NamespaceSource = .manual) -> Bool {
+        guard let namespaceScope, let group = namespaceGrouping.group(id), !group.members.isEmpty,
+              member.map(group.members.contains) ?? true else { return false }
+        namespacesByContext[namespaceScope] = .group(id, member: member)
+        applyNamespace(member.map(DesktopNamespace.named) ?? .configured(group.members.sorted()), source: source, group: group)
+        return true
     }
 
     private func preferredNamespace(for context: KubernetesContext, workbench: WorkbenchModel) -> NamespaceDefault {
@@ -777,6 +826,15 @@ final class DesktopWorkspace: ObservableObject {
         clearResult()
     }
 
+    /// Follow a resource without forgetting the group the user was browsing.
+    @discardableResult
+    func focusNamespace(_ name: String, source: NamespaceSource = .manual) -> Bool {
+        if let group = activeNamespaceGroup, group.members.contains(name) {
+            return selectNamespaceGroup(group.id, member: name, source: source)
+        }
+        return setNamespace(.named(name), source: source)
+    }
+
     @discardableResult
     func setNamespace(_ value: DesktopNamespace, source: NamespaceSource = .manual) -> Bool {
         let selected: DesktopNamespace
@@ -788,7 +846,7 @@ final class DesktopWorkspace: ObservableObject {
             guard source == .fromMenuBar ? Self.validNamespace(name) : canSelectNamespace(name) else { return false }
             selected = value
         }
-        if let namespaceScope, selected.name.map(canSelectNamespace) ?? true { namespacesByContext[namespaceScope] = selected }
+        if let namespaceScope, selected.name.map(canSelectNamespace) ?? true { namespacesByContext[namespaceScope] = .namespace(selected) }
         applyNamespace(selected, source: source)
         return true
     }
@@ -804,12 +862,13 @@ final class DesktopWorkspace: ObservableObject {
     func useEnvironmentDefaultNamespace(workbench: WorkbenchModel) {
         guard !configuredNamespaces.isEmpty, let connection, let namespaceScope,
               workbench.contextScope(for: connection.context) == namespaceScope else { return }
-        let configured = preferredNamespace(for: connection.context, workbench: workbench)
         namespacesByContext.removeValue(forKey: namespaceScope)
-        applyNamespace(.named(configured.name), source: configured.source)
+        applySavedNamespace(for: connection.context, workbench: workbench)
     }
 
-    private func applyNamespace(_ value: DesktopNamespace, source: NamespaceSource) {
+    private func applyNamespace(_ value: DesktopNamespace, source: NamespaceSource, group: DesktopNamespaceGroup? = nil) {
+        if value.isAggregate && isShowingPulse { setKind(.pods) }
+        if activeNamespaceGroup != group { activeNamespaceGroup = group }
         if namespaceSource != source { namespaceSource = source }
         guard value != namespace else { return }
         clearCatalogInspection()
@@ -839,6 +898,7 @@ final class DesktopWorkspace: ObservableObject {
     static func validNamespace(_ name: String) -> Bool { KubernetesResourceKind.validNamespace(name) }
 
     var namespaceChoices: [String] {
+        if let group = activeNamespaceGroup { return group.members.sorted() }
         if !configuredNamespaces.isEmpty { return configuredNamespaces }
         return Set([connection?.context.context.namespace, namespace.name, "default"].compactMap { $0 }).sorted()
     }
@@ -846,7 +906,8 @@ final class DesktopWorkspace: ObservableObject {
     var crossNamespaceScope: DesktopNamespace { namespace.configuredNames == nil ? .all : namespace }
 
     var clusterNamespaceScope: DesktopNamespace {
-        configuredNamespaces.isEmpty ? .all : .configured(configuredNamespaces)
+        if let group = activeNamespaceGroup { return .configured(group.members.sorted()) }
+        return configuredNamespaces.isEmpty ? .all : .configured(configuredNamespaces)
     }
 
     func setKind(_ value: DesktopResourceKind) {

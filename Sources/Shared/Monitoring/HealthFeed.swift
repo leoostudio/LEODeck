@@ -7,6 +7,7 @@ final class HealthFeed {
     enum Mode { case stopped, visible, standard, economy }
     typealias Rows = [DesktopResourceRow]
     typealias Snapshot = DesktopInventorySnapshot<Rows>
+    var overviewSamples: ((KubernetesConnection) -> [HealthSample])?
     var receive: ((KubernetesConnection, DesktopNamespace, DesktopResourceKind, Result<Rows, Error>, Date) -> Void)?
 
     // Share only an in-flight LIST, never an earlier result or partially applied Watch.

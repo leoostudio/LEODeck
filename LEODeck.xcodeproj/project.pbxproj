@@ -173,6 +173,9 @@
         31EB4ACBD97645DA805ECC38 /* DesktopIngressMutationForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 789BE11205C6487A941B061F; };
         57175C33832D401BB6CF9B28 /* IngressConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D79526263FB49FCB2762CB5; };
         A885B4829E3B47EAA6000011 /* DesktopPulseLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A885B4829E3B47EAA6000012; };
+        E13CDA17B21A489BB2000001 /* DesktopPulseInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = E13CDA17B21A489BB2000002; };
+        E13CDA17B21A489BB2000011 /* DesktopPulseNodes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E13CDA17B21A489BB2000012; };
+        E13CDA17B21A489BB2000021 /* DesktopPulseHostMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = E13CDA17B21A489BB2000022; };
         CD114D93236E44DA81420001 /* DesktopPVCs.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420002; };
         CD114D93236E44DA81420003 /* DesktopPVCViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD114D93236E44DA81420004; };
         5D535F152D03F199080AF874 /* DesktopInspectorBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DA0A49052E5A23F50403C95; };
@@ -402,6 +405,9 @@
         2D79526263FB49FCB2762CB5 /* IngressConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IngressConfiguration.swift; sourceTree = "<group>"; };
         789BE11205C6487A941B061F /* DesktopIngressMutationForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopIngressMutationForm.swift; sourceTree = "<group>"; };
         A885B4829E3B47EAA6000012 /* DesktopPulseLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseLayout.swift; sourceTree = "<group>"; };
+        E13CDA17B21A489BB2000002 /* DesktopPulseInventory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseInventory.swift; sourceTree = "<group>"; };
+        E13CDA17B21A489BB2000012 /* DesktopPulseNodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseNodes.swift; sourceTree = "<group>"; };
+        E13CDA17B21A489BB2000022 /* DesktopPulseHostMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPulseHostMetrics.swift; sourceTree = "<group>"; };
         CD114D93236E44DA81420002 /* DesktopPVCs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCs.swift; sourceTree = "<group>"; };
         CD114D93236E44DA81420004 /* DesktopPVCViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPVCViews.swift; sourceTree = "<group>"; };
         1DA0A49052E5A23F50403C95 /* DesktopInspectorBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopInspectorBatch.swift"; sourceTree = "<group>"; };
@@ -709,6 +715,9 @@
                 000000000000000000000156 /* DesktopHelmReader.swift */,
                 000000000000000000000111 /* DesktopPulse.swift */,
                 A885B4829E3B47EAA6000012 /* DesktopPulseLayout.swift */,
+                E13CDA17B21A489BB2000002 /* DesktopPulseInventory.swift */,
+                E13CDA17B21A489BB2000012 /* DesktopPulseNodes.swift */,
+                E13CDA17B21A489BB2000022 /* DesktopPulseHostMetrics.swift */,
                 A885B4829E3B47EAA6000002 /* DesktopClusterSetup.swift */,
                 A885B4829E3B47EAA6000004 /* DesktopQuickStartView.swift */,
                 000000000000000000000153 /* DesktopResourceSnapshots.swift */,
@@ -1136,6 +1145,9 @@
                 000000000000000000000121 /* DesktopResourceWatch.swift in Sources */,
                 000000000000000000000101 /* DesktopPulse.swift in Sources */,
                 A885B4829E3B47EAA6000011 /* DesktopPulseLayout.swift in Sources */,
+                E13CDA17B21A489BB2000001 /* DesktopPulseInventory.swift in Sources */,
+                E13CDA17B21A489BB2000011 /* DesktopPulseNodes.swift in Sources */,
+                E13CDA17B21A489BB2000021 /* DesktopPulseHostMetrics.swift in Sources */,
                 A885B4829E3B47EAA6000001 /* DesktopClusterSetup.swift in Sources */,
                 A885B4829E3B47EAA6000003 /* DesktopQuickStartView.swift in Sources */,
                 000000000000000000000102 /* DesktopBatchAndNodeMaintenance.swift in Sources */,
@@ -1225,12 +1237,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 29;
+                CURRENT_PROJECT_VERSION = 30;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.27;
+                MARKETING_VERSION = 0.2.28;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -1242,12 +1254,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 29;
+                CURRENT_PROJECT_VERSION = 30;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.27;
+                MARKETING_VERSION = 0.2.28;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

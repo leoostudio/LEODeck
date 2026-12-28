@@ -514,9 +514,15 @@ struct DesktopNodeStatus: Sendable {
     let allocatable: DesktopCompute
     let internalIP: String?
     let podCapacity: String?
+    let osImage: String?
+    let kubeletVersion: String?
+    let changes: [(date: Date, type: String, condition: String)]
 
     init(spec: [String: Any], status: [String: Any]) {
         let reported = status["conditions"] as? [[String: Any]] ?? []
+        let info = status["nodeInfo"] as? [String: Any]
+        osImage = info?["osImage"] as? String
+        kubeletVersion = info?["kubeletVersion"] as? String
         let ready = reported.first { $0["type"] as? String == "Ready" }?["status"] as? String
         switch ready {
         case "True": readiness = .ready
@@ -525,6 +531,12 @@ struct DesktopNodeStatus: Sendable {
         }
         schedulingDisabled = spec["unschedulable"] as? Bool == true
         let pressureTypes: Set<String> = ["MemoryPressure", "DiskPressure", "PIDPressure", "NetworkUnavailable"]
+        changes = reported.compactMap { condition in
+            guard let type = condition["type"] as? String, type == "Ready" || pressureTypes.contains(type),
+                  let date = DesktopCronJobTiming.timestamp(condition["lastTransitionTime"] as? String) else { return nil }
+            let fields = [type, condition["status"] as? String, condition["reason"] as? String].compactMap { $0 }
+            return (date, type, fields.joined(separator: " · "))
+        }.sorted { $0.date > $1.date }
         transitions = reported.compactMap { condition in
             guard let type = condition["type"] as? String, type == "Ready" || pressureTypes.contains(type) else { return nil }
             return [type, condition["status"] as? String ?? "—", condition["reason"] as? String ?? "",

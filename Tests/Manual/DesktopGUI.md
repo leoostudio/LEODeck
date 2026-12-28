@@ -10,6 +10,16 @@ Run the suite from an unlocked macOS session. Keep the test window in front whil
 
 The script builds a separate test app and uses a fresh offline Kubernetes fixture for each language. It launches each instance in the foreground with LaunchServices and checks for a completion line matching the requested language. A crash or early quit fails the run even if the launcher exits successfully. If a focus check fails, inspect the reported activation, key window, sheet and occlusion states. Keep the desktop unlocked and avoid switching Spaces during the run.
 
+Run `LEODECK_TEST_PULSE_ONLY=1 ./scripts/test-desktop-ui.command` for Overview. The fixture starts with six nodes, one missing usage sample, two unready Pods and a warning for one of those Pods. The test opens a card, checks the related event, switches nodes, selects a server in the rack and opens a grouped issue in a narrow window. It checks the role, OS image and boot time across three columns of cards in a wide window, including long image names, denied kubelet access and a missing disk counter. It verifies two root cgroup samples exclude Pod I/O, then switches to a separate offline Prometheus fixture. Two extra nodes exercise pagination, long hostnames, selection, restoring the rack page after comparison and returning to one page when the nodes disappear. The question field must float at the bottom center of the full-height scroll view in both sizes and open a draft without sending. Set `LEODECK_REVIEW_FIXTURES` to an existing output directory for captures in both languages.
+
+The Overview check sends wheel input to the history scroll view, sends End and Escape through AppKit, and changes the number of visible conversations while the picker is open. It checks both scroll limits, the selected session and the original draft. For ten cycles per language with a 32-second pause across two timestamp refreshes, run
+
+```sh
+LEODECK_TEST_PULSE_ONLY=1 LEODECK_TEST_PULSE_STRESS=1 ./scripts/test-desktop-ui.command
+```
+
+The test app stops on the first AppKit exception and writes its name, reason and stack to the test log. Check this failure before investigating a later layout crash. Send key events through AppKit because a SwiftUI scroll view's document view may omit optional key-binding methods.
+
 At 690 × 520 points it checks the empty and filtered list guides, clicks to expand the HTTP 503 diagnostic, verifies both recovery buttons remain visible, and clicks Retry. The fixture audit must show a new successful CRD read.
 
 Run `LEODECK_TEST_GROUP_LOGS_ONLY=1 ./scripts/test-desktop-ui.command` for just the log gestures. Verify that double-clicking a collapsed or expanded group name preserves disclosure and selection. Check the arrows, single clicks, Pod double clicks, revision tabs and reuse across Pods and Deployments. Hover over each name, move to the icon and click it. Confirm that labels stay in place and that the same tab opens without changing selection. Scroll through a long list, then enter batch mode and check for stale icons.
@@ -41,6 +51,8 @@ Also drag the divider in the conflict view and the YAML preview. Confirm both pa
 The test also switches between namespaces with the Helm browser open and verifies that saving a resource snapshot opens its YAML.
 
 ## Focused workspace checks
+
+Run `LEODECK_TEST_NAMESPACE_GROUPS_ONLY=1 ./scripts/test-desktop-ui.command` to check keyboard search, returning from a shared member, opening group settings, bulk selection within search results and applying a group to the original workspace in Chinese and English. The test also clicks the two Pods named `api-02` in `qa` and `ops`. It checks native row identities, selection and inspector identity after changing scopes and refreshing. Replacing the selected Pod with a new UID must clear the selection without selecting the replacement. A delayed group read completes after switching back to a standalone namespace and must leave that list and its selection intact.
 
 Run one command at a time from the repository root in an unlocked macOS session. Each command uses the offline fixture in both languages.
 
@@ -74,9 +86,9 @@ For a separate manual check in an isolated test account, use a test environment 
 Use two disposable workspaces with the offline fixture and repeat in Chinese and English.
 
 1. Turn AI Assistant off. Check that the sidebar, overview, toolbar and View menu have no AI controls. Bind Shift–Command–I to Find Resources, enable AI Assistant and confirm the View menu offers Shift–Command–J for the assistant. Restore the default search shortcut and confirm Shift–Command–I opens and hides the assistant. Shift–Command–A must still mark visible batch rows.
-2. Open the assistant on the cluster overview without selecting a resource. Submit a fixture question, hide the assistant before the answer arrives and navigate to Pods. Check the toolbar for activity followed by an unread count. Return to the overview, reopen the matching conversation and verify the count clears. Check the toolbar help with VoiceOver.
+2. Open the assistant on the cluster overview without selecting a resource. Submit a fixture question, hide the assistant before the answer arrives and navigate to Pods. Check the toolbar for activity followed by an unread count. Return to Overview and type a question in the floating field. Check the clock beside the lightbulb for the same unread count. With a pending approval, check for an orange exclamation mark and both counts in VoiceOver. Open **Chat history**, press Escape and check the draft. Reopen the picker, scroll past the fourth row, resume the unread conversation and verify the count clears. Hide the assistant and check the original draft. Check that Overview has no separate AI header button or conversation list.
 3. Create several conversations including two with the same resource name in different windows. Leave a different unsent draft in each window. In the first window, use **View → AI Conversation Center** and compare the window numbers, contexts, namespaces and activity with the overview. Check that hidden conversations and on-disk archives are absent. Press Escape and check both drafts.
-4. Hide the second assistant and minimize its window. From **View All** on the first overview, choose the conversation in the second window. Check that its window comes forward with the same draft and evidence. Verify the source window retained its own selection, scope and draft. Repeat with a different conversation in the current window.
+4. Hide the second assistant and minimize its window. From **Chat history → View all** in the floating field on the first overview, choose the conversation in the second window. Check that its window comes forward with the same draft and evidence. Verify the source window retained its own selection, scope and draft. Repeat with a different conversation in the current window.
 5. Leave a dialog or Quick Start open in the destination. Check that the center explains why the jump failed and stays open. Change the destination namespace, hide a conversation or close the window while the center is open. Its obsolete rows must disappear and never reopen a different conversation.
 
 ## Encrypted chat recovery

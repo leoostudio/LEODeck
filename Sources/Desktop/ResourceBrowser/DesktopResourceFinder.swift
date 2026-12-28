@@ -118,7 +118,11 @@ struct DesktopResourceFinder: View {
         self.scope = scope
         self.updateSearch = updateSearch
         closeFinder = close
-        _searchScope = State(initialValue: DesktopResourceSearchScope(scope.namespace))
+        var initial = DesktopResourceSearchScope(scope.namespace)
+        if workspace.activeNamespaceGroup != nil, let names = scope.namespace.configuredNames {
+            for name in names { initial.set(.named(name), selected: true) }
+        }
+        _searchScope = State(initialValue: initial)
     }
 
     private var connection: DesktopConnection { scope.connection }

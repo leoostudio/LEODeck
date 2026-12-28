@@ -82,9 +82,17 @@ enum ConnectionFocus: Hashable {
 
 @MainActor
 final class StudioSettingsNavigation: ObservableObject {
+    struct GroupRoute: Equatable {
+        let id = UUID()
+        weak var workspace: DesktopWorkspace?
+        var create: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    }
+
     enum Destination: Equatable {
         case section(StudioSettingsSection, focus: ConnectionFocus? = nil)
-        case environment(DesktopContextKey?)
+        case environment(DesktopContextKey?, groups: GroupRoute? = nil)
         case aws(String)
         case menuBarFields
         case close
@@ -94,6 +102,8 @@ final class StudioSettingsNavigation: ObservableObject {
     @Published var connectionFocus: ConnectionFocus?
     @Published var menuBarFocusRequest: UUID?
     @Published private(set) var environmentSelection: DesktopContextKey?
+    @Published var groupRoute: GroupRoute?
+    var useNamespaceGroup: ((DesktopContextKey, UUID, DesktopWorkspace?) -> Void)?
     @Published var awsContextName: String?
     @Published var pendingDeparture: Destination?
     var closeWindow: () -> Void = {}
@@ -111,8 +121,8 @@ final class StudioSettingsNavigation: ObservableObject {
         switch destination {
         case .section(let target, _) where target == section:
             proceed(to: destination)
-        case .environment(let scope) where section == .environment && scope == environmentSelection:
-            break
+        case .environment(let scope, let route) where section == .environment && scope == environmentSelection:
+            if let route { groupRoute = route }
         default:
             if editedSections.contains(section) { pendingDeparture = destination }
             else { proceed(to: destination) }
@@ -136,7 +146,8 @@ final class StudioSettingsNavigation: ObservableObject {
         case .section(let target, let focus):
             section = target
             connectionFocus = focus
-        case .environment(let scope):
+        case .environment(let scope, let route):
+            groupRoute = route
             environmentSelection = scope
             section = .environment
         case .aws(let name):
@@ -193,6 +204,7 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
     func windowShouldClose(_ sender: NSWindow) -> Bool { navigation.canClose() }
 
     func windowWillClose(_ notification: Notification) {
+        navigation.groupRoute = nil
         navigation.connectionFocus = nil
         navigation.menuBarFocusRequest = nil
     }

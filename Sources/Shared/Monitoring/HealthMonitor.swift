@@ -80,6 +80,10 @@ final class HealthMonitor: ObservableObject {
         history = storage.load(HealthHistory.self, named: "History.plist") ?? HealthHistory()
         deliver = { [weak notifications] in notifications?.send(title: $0, body: $1, identifier: $2) }
         prune(at: .now)
+        feed.overviewSamples = { [weak self] connection in
+            guard let self, self.scope?.connection == connection, self.settings.history else { return [] }
+            return self.nodeHistory
+        }
         feed.receive = { [weak self] in self?.receive($0, namespace: $1, kind: $2, result: $3, at: $4) }
     }
 

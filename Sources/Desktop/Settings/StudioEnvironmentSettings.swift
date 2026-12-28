@@ -231,6 +231,14 @@ private struct StudioEnvironmentDetail: View {
     let scope: DesktopContextKey
 
     @State private var draft: ContextDraft
+    @State private var grouping: DesktopNamespaceGrouping
+    @State private var showGroups = false
+    @State private var selectedGroup: UUID?
+    @State private var memberQuery = ""
+    @State private var confirmGroupDeletion = false
+    @State private var pendingRemoval: String?
+    @State private var onlyMembers = false
+    @FocusState private var groupNameFocused: Bool
     @State private var defaultNamespaceDraft: String?
     @State private var namespaceChanges: [String: DesktopNamespaceSettingsChange] = [:]
     @State private var namespaceEditor: NamespaceEditorTarget?
@@ -258,6 +266,7 @@ private struct StudioEnvironmentDetail: View {
                                                   readOnly: model.isReadOnly(scope),
                                                   operationPolicy: model.preferences.contextSettings?[scope]?.operationPolicy ?? .init(),
                                                   appearance: model.preferences.contextAppearance(in: scope)))
+        _grouping = State(initialValue: model.preferences.contextSettings?[scope]?.namespaceGrouping ?? .init())
         _defaultNamespaceDraft = State(initialValue: model.preferences.contextSettings?[scope]?.defaultNamespace)
     }
 
@@ -267,13 +276,31 @@ private struct StudioEnvironmentDetail: View {
                      appearance: model.preferences.contextAppearance(in: scope))
     }
     private var connection: KubernetesConnection? { model.connection(for: context) }
+    private var savedGrouping: DesktopNamespaceGrouping {
+        model.preferences.contextSettings?[scope]?.namespaceGrouping ?? .init()
+    }
+    private var currentGroup: DesktopNamespaceGroup? {
+        selectedGroup.flatMap(grouping.group) ?? grouping.groups.first
+    }
+    private var defaultGroup: DesktopNamespaceGroup? {
+        guard case .group(let id) = grouping.defaultScope else { return nil }
+        return grouping.group(id)
+    }
+    private var aggregateTitle: String? {
+        if let defaultGroup { return defaultGroup.title }
+        if grouping.defaultScope == .configured { return DesktopNamespace.configured(namespaceChoices).title }
+        return nil
+    }
+    private var validEnvironment: Bool {
+        validDefaultNamespace && grouping.isValid(in: Set(namespaceChoices))
+    }
     private var savedDefaultNamespace: String? { model.preferences.contextSettings?[scope]?.defaultNamespace }
     private var proposedDefaultNamespace: String? { defaultNamespaceDraft?.trimmed }
     private var validDefaultNamespace: Bool { proposedDefaultNamespace.map(KubernetesResourceKind.validNamespace) ?? true }
     private var hasChanges: Bool {
         draft.alias.trimmed != saved.alias || draft.readOnly != saved.readOnly
             || draft.operationPolicy != saved.operationPolicy || draft.appearance != saved.appearance
-            || proposedDefaultNamespace != savedDefaultNamespace || !namespaceChanges.isEmpty
+            || proposedDefaultNamespace != savedDefaultNamespace || !namespaceChanges.isEmpty || grouping != savedGrouping
     }
     private var namespaceDefault: NamespaceDefault {
         model.preferences.workspaceNamespace(for: context, scope: scope,
@@ -299,9 +326,9 @@ private struct StudioEnvironmentDetail: View {
     private var displayName: String { draft.alias.trimmed.isEmpty ? context.label : draft.alias.trimmed }
     private var capsulePreview: StudioScopeCapsulePreview {
         let name = namespaceDefault.name
-        return StudioScopeCapsulePreview(contextName: displayName, namespaceName: namespaceAlias(name) ?? name,
+        return StudioScopeCapsulePreview(contextName: displayName, namespaceName: aggregateTitle ?? namespaceAlias(name) ?? name,
                                          contextAppearance: draft.appearance,
-                                         namespaceAppearance: namespaceAppearance(name).inheriting(draft.appearance))
+                                         namespaceAppearance: defaultGroup?.appearance ?? (aggregateTitle == nil ? namespaceAppearance(name).inheriting(draft.appearance) : draft.appearance))
     }
 
     var body: some View {
@@ -317,12 +344,16 @@ private struct StudioEnvironmentDetail: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if width >= 650 {
                         scopePreview
-                        HStack(alignment: .top, spacing: 11) {
-                            identityPane.frame(maxWidth: .infinity)
-                            namespacePane.frame(maxWidth: .infinity)
+                        if showGroups {
+                            namespacePane
+                        } else {
+                            HStack(alignment: .top, spacing: 11) {
+                                identityPane.frame(maxWidth: .infinity)
+                                namespacePane.frame(maxWidth: .infinity)
+                            }
                         }
                     } else {
-                        compactScopePreview
+                        if pane == .identity || !showGroups { compactScopePreview }
                         if pane == .identity { identityPane } else { namespacePane }
                     }
                 }
@@ -342,6 +373,31 @@ private struct StudioEnvironmentDetail: View {
             if draft.readOnly == old.readOnly { draft.readOnly = new.readOnly }
             if draft.appearance.color == old.appearance.color { draft.appearance.color = new.appearance.color }
             if draft.appearance.icon == old.appearance.icon { draft.appearance.icon = new.appearance.icon }
+        }
+        .onChange(of: navigation.groupRoute?.id, initial: true) { _, _ in
+            guard let route = navigation.groupRoute, navigation.environmentSelection == scope else { return }
+            pane = .namespaces
+            showGroups = true
+            memberQuery = ""
+            selectedGroup = route.workspace?.activeNamespaceGroup?.id
+            if route.create && !namespaceChoices.isEmpty {
+                navigation.groupRoute?.create = false
+                addGroup()
+            }
+        }
+        .onChange(of: savedGrouping) { old, new in
+            if grouping == old { grouping = new }
+        }
+        .onChange(of: currentGroup?.id) { _, _ in
+            memberQuery = ""
+            onlyMembers = false
+        }
+        .onChange(of: namespaceChoices) { old, names in
+            // Changing an implicit default must not silently discard a group member.
+            for name in Set(old).subtracting(names) where grouping.groups.contains(where: { $0.members.contains(name) }) {
+                namespaceChanges[name, default: .init()].includeInSettings = true
+            }
+            if names.isEmpty && grouping.defaultScope == .configured { grouping.defaultScope = nil }
         }
         .onChange(of: savedDefaultNamespace) { old, new in
             if defaultNamespaceDraft == old { defaultNamespaceDraft = new }
@@ -383,7 +439,7 @@ private struct StudioEnvironmentDetail: View {
             Button(studioText("保存")) {
                 if saveEnvironment() { navigation.confirmDeparture(to: destination) }
             }
-            .disabled(!validDefaultNamespace)
+            .disabled(!validEnvironment)
             Button(studioText("放弃修改"), role: .destructive) {
                 resetDraft()
                 navigation.confirmDeparture(to: destination)
@@ -452,6 +508,7 @@ private struct StudioEnvironmentDetail: View {
 
     private var namespaceCheck: String {
         if !validDefaultNamespace { return studioText("请输入有效的 Namespace。") }
+        if let aggregateTitle { return aggregateTitle }
         if loadingNamespaces { return studioText("正在读取 Namespace") }
         if namespaceIssue != nil { return studioText("读取失败，无法判断默认命名空间是否存在。") }
         guard connection != nil, refreshRequest != nil else {
@@ -557,7 +614,284 @@ private struct StudioEnvironmentDetail: View {
     private var namespacePane: some View {
         VStack(alignment: .leading, spacing: 8) {
             if width >= 650 { Text("Namespace").font(.headline).accessibilityAddTraits(.isHeader) }
-            PanelCard { defaultNamespaceSettings }
+            if !showGroups || width >= 650 || enteringDefaultNamespace {
+                PanelCard { defaultNamespaceSettings }
+            }
+            HStack {
+                Picker("Namespace", selection: $showGroups) {
+                    Text(studioText("命名空间") + " \(namespaceChoices.count)").tag(false)
+                    Text(studioText("分组") + " \(grouping.groups.count)").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                .accessibilityIdentifier("settingsNamespaceTabs")
+                Spacer(minLength: 3)
+                if showGroups {
+                    Button(action: addGroup) { Label(studioText("新建分组"), systemImage: "plus") }
+                        .controlSize(.small).disabled(namespaceChoices.isEmpty || !validEnvironment)
+                        .accessibilityIdentifier("settingsNamespaceNewGroup")
+                }
+            }
+            if showGroups {
+                groupPane
+                if width < 650 && !enteringDefaultNamespace { PanelCard { defaultNamespaceSettings } }
+            } else { namespaceList }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func addGroup() {
+        if let invalid = grouping.groups.first(where: { grouping.validationIssue(for: $0) != nil }) {
+            selectedGroup = invalid.id
+            return
+        }
+        let colors: [DesktopScopeColor] = [.blue, .purple, .green, .amber, .red]
+        var members = Set<String>()
+        if let workspace = navigation.groupRoute?.workspace, workspace.namespaceScope == scope,
+           let name = workspace.namespace.name, namespaceChoices.contains(name) { members.insert(name) }
+        let group = DesktopNamespaceGroup(name: "", color: colors[grouping.groups.count % colors.count], members: members)
+        grouping.groups.append(group)
+        selectedGroup = group.id
+        memberQuery = ""
+        groupNameFocused = true
+    }
+
+    private var groupPane: some View {
+        PanelCard {
+            if let group = currentGroup {
+                if width >= 600 {
+                    HStack(alignment: .top, spacing: 0) {
+                        Group {
+                            if grouping.groups.count > 5 {
+                                ScrollViewReader { scroll in
+                                    ScrollView { groupList }.frame(height: 252)
+                                        .onChange(of: currentGroup?.id, initial: true) { _, id in
+                                            if let id { scroll.scrollTo(id) }
+                                        }
+                                }
+                            } else { groupList }
+                        }
+                        .frame(width: min(218, width * 0.3))
+                        Divider()
+                        groupDetails(group)
+                    }
+                } else {
+                    Menu {
+                        ForEach(grouping.groups) { item in
+                            Button {
+                                selectedGroup = item.id
+                                memberQuery = ""
+                            } label: {
+                                DesktopScopeLabel(title: item.name.trimmed.isEmpty ? studioText("未命名分组") : item.title,
+                                                  appearance: item.appearance, defaultIcon: .folders)
+                            }
+                        }
+                    } label: {
+                        DesktopScopeLabel(title: group.name.trimmed.isEmpty ? studioText("未命名分组") : group.title,
+                                          appearance: group.appearance, defaultIcon: .folders)
+                    }
+                    .lineLimit(1).padding(8)
+                    Divider()
+                    groupDetails(group)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: DesktopScopeIcon.folders.rawValue).font(.title2).foregroundStyle(.secondary)
+                    Text(studioText("还没有 Namespace 分组")).font(.headline)
+                    if namespaceChoices.isEmpty {
+                        Button(studioText("配置 Namespace…")) { showGroups = false }
+                    } else {
+                        Text(studioText("选择多个已配置的命名空间，在工作台一键切换。")).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity).padding(24)
+            }
+        }
+        .alert(studioText("删除分组？"), isPresented: $confirmGroupDeletion, presenting: currentGroup) { group in
+            Button(studioText("删除分组"), role: .destructive) { removeGroup(group.id) }
+            Button(studioText("取消"), role: .cancel) {}
+        } message: { group in
+            Text(studioText("仅删除分组「\(group.name)」，命名空间和集群资源会保留。"))
+        }
+    }
+
+    private func removeGroup(_ id: UUID) {
+        let index = grouping.groups.firstIndex { $0.id == id } ?? 0
+        grouping.remove(id)
+        selectedGroup = grouping.groups.dropFirst(index).first?.id ?? grouping.groups.last?.id
+        memberQuery = ""
+    }
+
+    private var groupList: some View {
+        VStack(spacing: 3) {
+            ForEach(grouping.groups) { group in
+                let active = currentGroup?.id == group.id
+                Button {
+                    selectedGroup = group.id
+                    memberQuery = ""
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: DesktopScopeIcon.folders.rawValue).foregroundStyle(group.color.foreground)
+                            .frame(width: 26, height: 26)
+                            .background(group.color.foreground.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: group.name.trimmed.isEmpty ? studioText("未命名分组") : group.name)
+                                .font(.callout.weight(.medium)).lineLimit(1)
+                            Text(studioText("\(group.members.count) 个命名空间")).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 2)
+                        if grouping.validationIssue(for: group) != nil {
+                            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                        } else if grouping.defaultScope == .group(group.id) {
+                            Text(studioText("默认")).font(.caption).foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(8).background(Color.accentColor.opacity(active ? 0.11 : 0), in: RoundedRectangle(cornerRadius: 8))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PanelPressStyle())
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .help(group.title)
+                .id(group.id)
+            }
+        }.padding(7)
+    }
+
+    private func groupDetails(_ group: DesktopNamespaceGroup) -> some View {
+        let isNew = savedGrouping.group(group.id) == nil
+        let binding = Binding<DesktopNamespaceGroup>(get: { grouping.group(group.id) ?? group }, set: { updated in
+            if let index = grouping.groups.firstIndex(where: { $0.id == group.id }) {
+                grouping.groups[index] = updated
+            }
+        })
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(studioText("分组名称")).font(.callout.weight(.medium))
+                    TextField(studioText("分组名称"), text: binding.name)
+                        .textFieldStyle(.roundedBorder).focused($groupNameFocused)
+                        .accessibilityIdentifier("settingsNamespaceGroupName")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.namespaceName, message: group.name) }
+                        #endif
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(studioText("分组颜色")).font(.callout.weight(.medium))
+                    HStack(spacing: 5) {
+                        ForEach(DesktopScopeColor.allCases, id: \.self) { color in
+                            Button { binding.color.wrappedValue = color } label: {
+                                Circle().fill(color.foreground).frame(width: 16, height: 16)
+                                    .overlay {
+                                        if group.color == color {
+                                            Circle().strokeBorder(color.foreground, lineWidth: 1.5).padding(-3)
+                                        }
+                                    }.frame(width: 22, height: 24)
+                            }
+                            .buttonStyle(.plain).help(color.title).accessibilityLabel(color.title)
+                            .accessibilityAddTraits(group.color == color ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            Divider()
+            memberPicker(binding)
+            if let issue = grouping.validationIssue(for: group) {
+                let prompt = isNew && (group.name.trimmed.isEmpty || group.members.isEmpty)
+                Label(issue, systemImage: prompt ? "info.circle" : "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(prompt ? WorkbenchPalette(scheme: scheme).muted : WorkbenchPalette(scheme: scheme).critical)
+            }
+            HStack {
+                Text(studioText("同一 Namespace 可以加入多个分组。")).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(isNew ? studioText("取消新建") : studioText("删除分组…")) {
+                    if isNew { removeGroup(group.id) } else { confirmGroupDeletion = true }
+                }.buttonStyle(.borderless).foregroundStyle(.red)
+            }
+        }.padding(13).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func memberPicker(_ group: Binding<DesktopNamespaceGroup>) -> some View {
+        let choices = namespaceChoices
+        let members = group.wrappedValue.members
+        let term = memberQuery.trimmed
+        let names = choices.filter { name in
+            (!onlyMembers || members.contains(name)) && (term.isEmpty || namespaceTitle(name).localizedStandardContains(term))
+        }
+        let allSelected = !names.isEmpty && members.isSuperset(of: names)
+        let action = term.isEmpty
+            ? (allSelected ? studioText("取消全选") : studioText("全选"))
+            : (allSelected ? studioText("取消选择匹配项") : studioText("全选匹配项"))
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(studioText("组内成员")).font(.callout.weight(.medium))
+                Text("\(members.count) / \(choices.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Spacer()
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(studioText("搜索名称或别名"), text: $memberQuery)
+                        .textFieldStyle(.plain).accessibilityIdentifier("settingsNamespaceMemberSearch")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.namespaceMemberSearch) }
+                        #endif
+                    if !memberQuery.isEmpty {
+                        Button { memberQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel(studioText("清除搜索"))
+                    }
+                }.font(.callout).padding(.horizontal, 7).padding(.vertical, 5).frame(maxWidth: 190)
+                .background(WorkbenchPalette(scheme: scheme).well, in: RoundedRectangle(cornerRadius: 6))
+            }
+            if choices.count > 4 || !term.isEmpty || onlyMembers {
+                HStack {
+                    Toggle(studioText("仅看已选"), isOn: $onlyMembers).toggleStyle(.checkbox)
+                        .disabled(members.isEmpty && !onlyMembers)
+                    Spacer()
+                    if !onlyMembers && !names.isEmpty {
+                        Button(action) {
+                            if allSelected { group.wrappedValue.members.subtract(names) }
+                            else { group.wrappedValue.members.formUnion(names) }
+                        }
+                        .buttonStyle(.borderless).accessibilityIdentifier("settingsNamespaceSelectMatches")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.namespaceMatches) }
+                        #endif
+                    }
+                }.controlSize(.small)
+            }
+            if names.isEmpty {
+                Text(studioText("没有匹配的命名空间")).foregroundStyle(.secondary).padding(.vertical, 7)
+            } else {
+                let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 182), spacing: 8)], spacing: 3) {
+                    ForEach(names, id: \.self) { name in groupMember(name, group: group) }
+                }
+                if names.count > 10 {
+                    ScrollView { grid.padding(.trailing, 6) }.frame(height: 200).id(group.wrappedValue.id)
+                } else { grid }
+            }
+        }
+    }
+
+    private func groupMember(_ name: String, group: Binding<DesktopNamespaceGroup>) -> some View {
+        let included = Binding(get: { group.wrappedValue.members.contains(name) }, set: { selected in
+            if selected { group.wrappedValue.members.insert(name) }
+            else { group.wrappedValue.members.remove(name) }
+        })
+        return Toggle(isOn: included) {
+            HStack(spacing: 5) {
+                DesktopScopeLabel(title: name, appearance: namespaceAppearance(name).inheriting(draft.appearance), defaultIcon: .folder)
+                Spacer(minLength: 0)
+                if let alias = namespaceAlias(name), alias != name {
+                    Text(verbatim: alias).font(.caption).foregroundStyle(.secondary)
+                }
+            }.lineLimit(1).truncationMode(.middle).contentShape(Rectangle())
+        }
+        .toggleStyle(.checkbox).font(.callout).help(namespaceTitle(name))
+        .padding(7).background(Color.accentColor.opacity(included.wrappedValue ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
+        .accessibilityIdentifier("settingsNamespaceGroupMember." + name)
+        #if DESKTOP_GUI_REGRESSION
+        .background { DesktopGUIRegression.probe(.namespaceMember(name), message: included.wrappedValue ? "in" : "out") }
+        #endif
+    }
+
+    private var namespaceList: some View {
+        VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
                 HStack { namespaceListTitle.fixedSize(); Spacer(minLength: 3); namespaceActions.fixedSize() }
                 VStack(alignment: .leading, spacing: 5) { namespaceListTitle; namespaceActions }
@@ -577,7 +911,10 @@ private struct StudioEnvironmentDetail: View {
                     if name != names.first { Divider() }
                     HStack(spacing: 0) {
                         namespaceRow(name, configured: true)
-                        Button { removeNamespace(name) } label: {
+                        Button {
+                            if grouping.groups.contains(where: { $0.members.contains(name) }) { pendingRemoval = name }
+                            else { removeNamespace(name) }
+                        } label: {
                             Image(systemName: "minus.circle").foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
@@ -600,6 +937,26 @@ private struct StudioEnvironmentDetail: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .alert(studioText("从配置中移除命名空间？"), isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { name in
+            Button(studioText("移除"), role: .destructive) { removeNamespace(name) }
+            Button(studioText("取消"), role: .cancel) {}
+        } message: { name in
+            Text(removalMessage(name))
+        }
+    }
+
+    private func removalMessage(_ name: String) -> String {
+        let affected = grouping.groups.filter { $0.members.contains(name) }
+        let empty = affected.filter { $0.members.count == 1 }
+        let groups = affected.map(\.name).joined(separator: " · ")
+        var message = studioText("保存后，\(name) 将从这些分组中移除：\(groups)。集群资源会保留。")
+        if !empty.isEmpty {
+            let titles = empty.map(\.name).joined(separator: " · ")
+            message += "\n" + studioText("以下分组将因没有成员而删除：\(titles)。")
+        }
+        return message
     }
 
     private var namespaceListTitle: some View {
@@ -663,7 +1020,7 @@ private struct StudioEnvironmentDetail: View {
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if configured && name == namespaceDefault.name {
+                if configured && grouping.defaultScope == nil && name == namespaceDefault.name {
                     Text(studioText("默认")).font(.caption2.weight(.medium)).foregroundStyle(WorkbenchPalette(scheme: scheme).reference)
                         .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(WorkbenchPalette(scheme: scheme).reference.opacity(0.10), in: Capsule())
@@ -680,6 +1037,7 @@ private struct StudioEnvironmentDetail: View {
     }
 
     private func removeNamespace(_ name: String) {
+        grouping.removeMember(name)
         let wasExplicitlySaved = model.preferences.contextSettings?[scope]?.configuredNamespaces?.contains(name) == true
         namespaceChanges[name] = wasExplicitlySaved ? .init(includeInSettings: false) : nil
         if proposedDefaultNamespace == name { defaultNamespaceDraft = nil }
@@ -700,6 +1058,9 @@ private struct StudioEnvironmentDetail: View {
             if !validDefaultNamespace {
                 Text(studioText("使用 1–63 位小写字母、数字或连字符，首尾使用字母或数字。"))
                     .font(.caption).foregroundStyle(WorkbenchPalette(scheme: scheme).critical)
+            } else if let aggregateTitle {
+                Text(studioText("新工作台将使用 \(aggregateTitle) · \(NamespaceSource.environment.title)"))
+                    .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(studioText("新工作台将使用 \(namespaceTitle(namespaceDefault.name)) · \(namespaceDefault.source.title)"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -710,18 +1071,38 @@ private struct StudioEnvironmentDetail: View {
     }
 
     private var defaultNamespaceLabel: some View {
-        Text(studioText("默认 Namespace")).font(.callout.weight(.medium))
+        Text(studioText("新工作台默认范围")).font(.callout.weight(.medium))
     }
 
     private var defaultNamespaceMenu: some View {
         Menu {
             Button(studioText("继承配置")) {
+                grouping.defaultScope = nil
                 defaultNamespaceDraft = nil
                 enteringDefaultNamespace = false
+            }
+            if !namespaceChoices.isEmpty {
+                Button(DesktopNamespace.configured(namespaceChoices).title) {
+                    grouping.defaultScope = .configured
+                    enteringDefaultNamespace = false
+                }
+            }
+            if !grouping.groups.isEmpty {
+                Section(studioText("Namespace 分组")) {
+                    ForEach(grouping.groups) { group in
+                        Button {
+                            grouping.defaultScope = .group(group.id)
+                            enteringDefaultNamespace = false
+                        } label: {
+                            DesktopScopeLabel(title: group.title, appearance: group.appearance, defaultIcon: .folders)
+                        }.disabled(grouping.validationIssue(for: group) != nil)
+                    }
+                }
             }
             Divider()
             ForEach(namespaceChoices, id: \.self) { name in
                 Button {
+                    grouping.defaultScope = nil
                     defaultNamespaceDraft = name
                     enteringDefaultNamespace = false
                 } label: {
@@ -730,12 +1111,13 @@ private struct StudioEnvironmentDetail: View {
             }
             Divider()
             Button(studioText("指定 Namespace…")) {
+                grouping.defaultScope = nil
                 defaultNamespaceDraft = defaultNamespaceDraft ?? ""
                 enteringDefaultNamespace = true
                 defaultNamespaceFocused = true
             }
         } label: {
-            Text(proposedDefaultNamespace.flatMap { $0.isEmpty ? nil : namespaceTitle($0) }
+            Text(aggregateTitle ?? proposedDefaultNamespace.flatMap { $0.isEmpty ? nil : namespaceTitle($0) }
                  ?? (enteringDefaultNamespace ? studioText("指定 Namespace…") : studioText("继承配置")))
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 160)
         }
@@ -747,7 +1129,15 @@ private struct StudioEnvironmentDetail: View {
         VStack(alignment: .leading, spacing: 7) {
             Divider()
             HStack(spacing: 7) {
-                if hasChanges { Text(studioText("有未保存的修改。")).font(.caption).foregroundStyle(.secondary) }
+                if !validEnvironment && validDefaultNamespace {
+                    Button(studioText("请检查分组")) {
+                        pane = .namespaces
+                        showGroups = true
+                        selectedGroup = grouping.groups.first(where: { grouping.validationIssue(for: $0) != nil })?.id
+                    }.buttonStyle(.borderless)
+                } else if hasChanges && (!showGroups || width >= 650) {
+                    Text(studioText("有未保存的修改。")).font(.caption).foregroundStyle(.secondary)
+                }
                 else if savedFeedback {
                     Label(studioText("环境设置已保存。"), systemImage: "checkmark.circle")
                         .font(.caption).foregroundStyle(WorkbenchPalette(scheme: scheme).positive)
@@ -758,8 +1148,19 @@ private struct StudioEnvironmentDetail: View {
                         .accessibilityIdentifier("settingsEnvironmentRevertContext")
                 }
                 Button(studioText("保存环境")) { saveEnvironment() }
-                    .buttonStyle(.borderedProminent).disabled(!hasChanges || !validDefaultNamespace)
+                    .buttonStyle(.borderedProminent).disabled(!hasChanges || !validEnvironment)
                     .accessibilityIdentifier("settingsEnvironmentSaveContext")
+                if showGroups && (width >= 650 || pane == .namespaces), let group = currentGroup {
+                    Button(hasChanges ? studioText("保存并使用") : studioText("在工作台使用")) {
+                        guard !hasChanges || saveEnvironment() else { return }
+                        navigation.useNamespaceGroup?(scope, group.id, navigation.groupRoute?.workspace)
+                    }
+                    .disabled(!validEnvironment || connection == nil || navigation.useNamespaceGroup == nil)
+                    .accessibilityIdentifier("settingsNamespaceUseGroup")
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.namespaceUse, message: group.name) }
+                    #endif
+                }
             }
             .controlSize(.small)
         }
@@ -798,7 +1199,7 @@ private struct StudioEnvironmentDetail: View {
     }
 
     @discardableResult private func saveEnvironment() -> Bool {
-        guard validDefaultNamespace else { return false }
+        guard validEnvironment else { return false }
         let name = draft.alias.trimmed
         let defaultUpdate: DesktopDefaultNamespaceUpdate = proposedDefaultNamespace == savedDefaultNamespace
             ? .unchanged : .set(proposedDefaultNamespace)
@@ -806,7 +1207,8 @@ private struct StudioEnvironmentDetail: View {
                                         readOnly: draft.readOnly == saved.readOnly ? nil : draft.readOnly,
                                         appearance: draft.appearance == saved.appearance ? nil : draft.appearance,
                                         operationPolicy: draft.operationPolicy == saved.operationPolicy ? nil : draft.operationPolicy,
-                                        defaultNamespace: defaultUpdate, namespaceChanges: namespaceChanges,
+                                        defaultNamespace: defaultUpdate, namespaceGrouping: grouping,
+                                        namespaceChanges: namespaceChanges,
                                         for: scope) else { return false }
         resetDraft()
         savedFeedback = true
@@ -816,6 +1218,9 @@ private struct StudioEnvironmentDetail: View {
     private func resetDraft() {
         draft = saved
         defaultNamespaceDraft = savedDefaultNamespace
+        grouping = savedGrouping
+        memberQuery = ""
+        onlyMembers = false
         namespaceChanges = [:]
         enteringDefaultNamespace = false
         savedFeedback = false

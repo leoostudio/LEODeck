@@ -445,7 +445,7 @@ struct DesktopResourceTable: View {
             Button(studioText("复制名称")) { workbench.copy(row.reference.name) }
         }
         if !row.namespace.isEmpty {
-            Button(studioText("使用此命名空间")) { workspace.setNamespace(.named(row.namespace)) }
+            Button(studioText("使用此命名空间")) { workspace.focusNamespace(row.namespace) }
         }
     }
 

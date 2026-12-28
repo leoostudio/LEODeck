@@ -14,6 +14,7 @@ enum WorkspaceP2Regression {
         if ProcessInfo.processInfo.environment["LEODECK_BENCHMARK_LISTS"] == "1" {
             try await benchmarkLists(in: root)
         }
+        try verifyPulseInventory()
         try await verifyPulseHome(in: root)
         let fixture = try Fixture(in: root)
         defer { fixture.close() }
@@ -43,6 +44,7 @@ enum WorkspaceP2Regression {
         try await verifyBatchRefreshSelection(in: root)
         try await verifyPartialBatchReturn(in: root)
         try await verifyConfiguredNamespaces(in: root)
+        try await verifyNamespaceGroups(in: root)
         try await verifyMenuBarHandoff(in: root)
         print("PASS workspace connection replacement, versioned configuration, and Finder and relation refresh")
     }
@@ -521,6 +523,94 @@ enum WorkspaceP2Regression {
         print("PASS PVC list and relation inspection, Kubelet usage, shared-volume deduplication, permissions and stale samples")
     }
 
+    private static func verifyPulseInventory() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let stamp = now.ISO8601Format()
+        func node(_ name: String, _ uid: String, _ ready: String, pressure: Bool = false) throws -> DesktopResourceRow {
+            let conditions = [["type": "Ready", "status": ready, "lastTransitionTime": stamp],
+                              ["type": "DiskPressure", "status": pressure ? "True" : "False"]]
+            return try require(DesktopResourceRow(kind: .nodes, object: [
+                "metadata": ["name": name, "uid": uid, "creationTimestamp": now.addingTimeInterval(-90).ISO8601Format()],
+                "status": ["conditions": conditions, "allocatable": ["cpu": "4", "memory": "8Gi"],
+                           "nodeInfo": ["osImage": "Fixture OS", "kubeletVersion": "v1.33.1"]]
+            ])?.sharedSummary, "fixture node")
+        }
+        let a = try node("worker-a", "a", "True")
+        let b = try node("worker-b", "b", "False")
+        let c = try node("worker-c", "c", "True", pressure: true)
+        let pod = try require(DesktopResourceRow(kind: .pods, object: [
+            "metadata": ["name": "api", "uid": "p", "namespace": "qa"],
+            "spec": ["nodeName": a.name], "status": ["phase": "Failed"]
+        ])?.sharedSummary, "fixture Pod")
+        func sample(_ seconds: Double, _ cpu: String) -> DesktopNodeMetric {
+            .init(metadata: .init(name: a.name), timestamp: now.addingTimeInterval(seconds).ISO8601Format(),
+                  usage: .init(cpu: cpu, memory: "4Gi"))
+        }
+        let inventory = PulseInventory(rows: [a, b, c], pods: [pod],
+            samples: [sample(0, "1"), sample(-10, "2"), sample(20, "3")], hosts: [:], now: now)
+        let worker = try require(inventory.byName[a.name], "Pulse worker")
+        try check(inventory.nodes.map(\.id) == [b.reference, c.reference, a.reference] && inventory.ready == 2,
+                  "Node readiness, pressure and Pod problems are distinct")
+        try check(worker.cpu == 0.25 && worker.memory == 0.5 && worker.problems.map(\.id) == [pod.id],
+                  "Newest valid sample, allocatable capacity and related Pod")
+        try check(a.nodeStatus?.osImage == "Fixture OS" && a.nodeStatus?.kubeletVersion == "v1.33.1" &&
+                  a.nodeStatus?.changes.first?.date == now, "Pulse node metadata survives shared summaries")
+        func event(_ uid: String) -> DesktopEventDetail {
+            .init(["involvedObject": ["name": "api", "namespace": "qa", "kind": "Pod", "uid": uid]], lastObserved: now)
+        }
+        try check(worker.matches(event("p")) && !worker.matches(event("old")), "Only exact related Pod UIDs match")
+        var history = PulseHistory()
+        history.record(inventory, at: now, now: now)
+        let next = now.addingTimeInterval(120)
+        let replacement = try node("worker-a", "new", "True")
+        let other = PulseInventory(rows: [replacement], pods: nil, samples: [sample(-100, "3")], hosts: [:], now: next)
+        history.record(other, at: next, now: next)
+        let states = history.states(now: next, monitor: [])
+        try check(states.count == 60 && states[57] == .unavailable && states[58] == nil && states[59] == .ready,
+                  "Unobserved minutes remain visibly distinct from healthy samples")
+        try check(history.series(replacement.reference, now: next).compactMap { $0 }.isEmpty &&
+                  history.series(a.reference, now: next)[57]?.cpu == 0.25 && other.nodes.first?.pods == nil,
+                  "Recreated nodes cannot inherit usage and missing Pod access stays unknown")
+        let config = try require(PulsePrometheus(namespace: "monitoring", service: "metrics", port: "9090"), "Service")
+        try check(config.path.hasPrefix("/api/v1/namespaces/monitoring/services/metrics:9090/proxy/api/v1/query?query=") &&
+                  PulsePrometheus(namespace: "qa", service: "../pods", port: "9090") == nil, "Fixed service proxy path")
+        func vector(_ key: String, _ number: String, job: String = "node") -> [String: Any] {
+            ["metric": ["instance": "10.0.0.1:9100", "job": job, "pulse": key], "value": [now.timeIntervalSince1970, number]]
+        }
+        func host(_ values: [[String: Any]]) throws -> PulseHost? {
+            let data = try JSONSerialization.data(withJSONObject: ["status": "success", "data": ["result": values]])
+            return try PulsePrometheus.decode(data, now: now)["10.0.0.1"]
+        }
+        let rates = [vector("read", "1048576"), vector("write", "2097152"), vector("boot", "1700000000")]
+        let result = try host(rates)
+        let ambiguous = try host(rates + [vector("read", "1", job: "duplicate")])
+        try check(result?.throughput == 3 && result?.boot == Date(timeIntervalSince1970: 1_700_000_000) && ambiguous == nil,
+                  "Prometheus rates use MiB/s and ambiguous instances are excluded")
+        let summary = Data(#"{"node":{"nodeName":"worker-a","startTime":"2025-01-01T12:00:00Z","io":{"psi":{}}}}"#.utf8)
+        try check(PulseKubelet.bootTime(summary, node: "worker-a", now: now) == Date(timeIntervalSince1970: 1735732800) &&
+                  PulseKubelet.bootTime(summary, node: "worker-b", now: now) == nil &&
+                  PulseKubelet.bootTime(summary, node: "worker-a", now: .distantPast) == nil, "Only valid host boot times")
+        func counters(_ seconds: Int, _ bytes: Int, device: String = "sda") -> PulseKubelet.Counters? {
+            let stamp = (Int(now.timeIntervalSince1970) + seconds) * 1000
+            let data = """
+            container_fs_reads_bytes_total{device="sda",id="/kubepods"} 999999
+            container_fs_reads_bytes_total{device="\(device)",id="/",name=""} \(bytes) \(stamp)
+            container_fs_writes_bytes_total{id="/",device="\(device)"} \(bytes) \(stamp)
+            """
+            return PulseKubelet.Counters.parse(Data(data.utf8), now: now)
+        }
+        let prior = try require(counters(-10, 1_048_576), "Initial cAdvisor sample")
+        let current = try require(counters(0, 11_534_336), "Second cAdvisor sample")
+        let rate = current.rate(after: prior)
+        try check(rate?.read == 1 && rate?.write == 1 && prior.rate(after: prior) == nil &&
+                  counters(0, 0)?.rate(after: prior) == nil && counters(0, 1234567, device: "sdb")?.rate(after: prior) == nil &&
+                  counters(-121, 0) == nil, "Root rates respect sample time, device changes, counter resets and freshness")
+        let native = PulseKubelet(host: PulseHost(read: 1, write: 1, boot: now), counters: current, sampledAt: now)
+        let newNode = PulseInventory(rows: [replacement], pods: nil, samples: [], hosts: [:], now: now, native: [a.reference: native])
+        try check(newNode.nodes.first?.host == nil, "A replacement node cannot inherit kubelet samples from an old UID")
+        print("PASS Pulse node comparison, event identity, metrics coverage, history and optional host readings")
+    }
+
     private static func verifyPulseHome(in root: URL) async throws {
         let fixture = try Fixture(in: root)
         defer { fixture.close() }
@@ -664,6 +754,111 @@ enum WorkspaceP2Regression {
         let current = try require(DesktopResourceRow(kind: .pods, object: replaced), "replacement Pod")
         try check(DesktopPodMetric.summarize([zero.key: zero], for: [current], now: now).samples == 0,
                   "Pulse ignores a metric from an older Pod with the same name")
+    }
+
+    private static func verifyNamespaceGroups(in root: URL) async throws {
+        let fixture = try Fixture(in: root)
+        defer { fixture.close() }
+        let model = fixture.model
+        let workspace = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults))
+        defer { workspace.close() }
+        try await fixture.changeConnection(to: "namespace-groups", in: workspace)
+        let context = try require(model.activeContext, "group context")
+        let key = model.contextScope(for: context)
+        try fixture.configureNamespaces(["qa", "ops", "web"], in: workspace)
+        var checkout = DesktopNamespaceGroup(name: "Checkout", color: .blue, members: ["qa", "web"])
+        let shared = DesktopNamespaceGroup(name: "Shared", color: .green, members: ["ops", "web"])
+        func save(_ groups: [DesktopNamespaceGroup], defaultScope: DesktopNamespaceGrouping.DefaultScope? = nil) -> Bool {
+            model.saveContextSettings(displayName: nil, readOnly: nil,
+                namespaceGrouping: .init(groups: groups, defaultScope: defaultScope), for: key)
+        }
+        var bad = DesktopNamespaceGroup(name: " checkout ", color: .blue, members: shared.members)
+        try check(!save([checkout, bad]), "group names are unique within a context")
+        bad.name = "Other"
+        bad.members = ["outside"]
+        try check(!save([bad]) && !save([checkout, checkout]) && !save([], defaultScope: .group(shared.id)),
+                  "reject unconfigured members, duplicate IDs and dangling defaults")
+        bad.members = []
+        try check(!save([bad]), "empty groups cannot trigger an unbounded request")
+        var removal = DesktopNamespaceGrouping(groups: [checkout, shared, bad], defaultScope: .group(checkout.id))
+        removal.removeMember("web")
+        try check(removal.group(checkout.id)?.members == ["qa"] && removal.group(shared.id)?.members == ["ops"],
+                  "removing a shared namespace updates all affected groups")
+        removal.removeMember("qa")
+        try check(removal.defaultScope == nil && removal.group(checkout.id) == nil && removal.group(bad.id) == bad,
+                  "removing the last member clears a dangling default without losing unrelated drafts")
+        try check(save([checkout, shared], defaultScope: .group(checkout.id)), "save overlapping groups")
+        let settings = try require(model.preferences.contextSettings?[key], "persisted group configuration")
+        let restored = try JSONDecoder().decode(DesktopContextSettings.self, from: JSONEncoder().encode(settings))
+        try check(restored.namespaceGrouping == settings.namespaceGrouping, "group configuration round trip")
+        workspace.synchronize(with: model)
+        try check(workspace.namespace == .named("qa"), "changing the default leaves open workspaces alone")
+        let fresh = DesktopWorkspace(maintenance: MaintenanceSessions(), betaPreferences: .init(defaults: fixture.defaults),
+                                     startsOnPulse: true)
+        defer { fresh.close() }
+        fresh.synchronize(with: model)
+        try check(fresh.activeNamespaceGroup == checkout && fresh.namespace == .configured(["qa", "web"])
+                  && !fresh.isShowingPulse, "new workspace starts in the default group")
+        workspace.useEnvironmentDefaultNamespace(workbench: model)
+        let request = try require(workspace.request, "group list")
+        try check(request.namespace == .configured(["qa", "web"]) && DesktopWatchSource(request) == nil,
+                  "group reads never request all configured namespaces or a cluster-wide watch")
+        let pods = ["qa", "ops", "web"].map { name in
+            var row = pod("api", uid: name, version: "1", phase: "Running")
+            var metadata = row["metadata"] as? [String: Any] ?? [:]
+            metadata["namespace"] = name
+            row["metadata"] = metadata
+            return row
+        }
+        try fixture.writePods(pods, includeDetails: false)
+        await workspace.load(request, revision: workspace.revision)
+        try check(Set(workspace.rows.map(\.namespace)) == checkout.members && workspace.rows.count == 2,
+                  "same-name Pods are distinct and only group members appear")
+        let member = try require(workspace.rows.first(where: { $0.namespace == "web" }), "member resource")
+        workspace.navigate(to: member.reference)
+        try check(workspace.activeNamespaceGroup == checkout && workspace.namespace == .named("web"),
+                  "following a resource keeps the original group even for a shared member")
+        try check(workspace.focusNamespace("ops") && workspace.activeNamespaceGroup == nil
+                  && workspace.namespace == .named("ops"), "a resource outside the group leaves it")
+        try check(workspace.selectNamespaceGroup(checkout.id) && workspace.setNamespace(.named("web"))
+                  && workspace.activeNamespaceGroup == nil, "explicit standalone selection leaves the group")
+        try check(!workspace.selectNamespaceGroup(checkout.id, member: "ops")
+                  && workspace.selectNamespaceGroup(checkout.id, member: "web")
+                  && workspace.namespace == .named("web") && workspace.activeNamespaceGroup == checkout,
+                  "drill down only into a group member")
+        checkout.name = "API"
+        checkout.members = ["qa"]
+        try check(save([checkout, shared], defaultScope: .group(checkout.id)), "update the selected group by ID")
+        workspace.synchronize(with: model)
+        try check(workspace.activeNamespaceGroup == checkout && workspace.namespace == .configured(["qa"]),
+                  "removing the focused member returns to the updated group")
+        try check(workspace.selectNamespaceGroup(shared.id) && workspace.selectNamespaceGroup(shared.id, member: "web")
+                  && workspace.selectNamespaceGroup(shared.id) && workspace.namespace == .configured(["ops", "web"]),
+                  "return to the whole group")
+        try await fixture.changeConnection(to: "another", in: workspace, contextName: "different")
+        try check(workspace.activeNamespaceGroup == nil && workspace.namespaceGrouping.groups.isEmpty, "groups stay in context")
+        try await fixture.changeConnection(to: "namespace-groups", in: workspace)
+        try fixture.selectContext(in: workspace)
+        try check(workspace.activeNamespaceGroup == shared && workspace.namespace == .configured(["ops", "web"]),
+                  "restoring a context restores the exact group rather than all configured names")
+        try check(save([checkout], defaultScope: .group(checkout.id)), "delete current group")
+        workspace.synchronize(with: model)
+        try check(workspace.activeNamespaceGroup == checkout && workspace.configuredNamespaces == ["ops", "qa", "web"],
+                  "deleting an active group restores the default without deleting namespaces")
+        try check(workspace.setNamespace(.all) && workspace.activeNamespaceGroup == nil
+                  && workspace.namespace == .configured(["ops", "qa", "web"]), "all configured remains an explicit selection")
+        let implicit = DesktopNamespaceGroup(name: "Support", color: .green, members: ["support"])
+        try check(model.saveDefaultNamespace("support", for: key) && save([implicit]),
+                  "a namespace included only through the default can join a group")
+        let baseline = model.namespaceConfiguration(in: key)
+        let incoming = DesktopNamespaceConfiguration(defaultNamespace: "qa", namespaces: [])
+        try check(model.importNamespaceConfiguration(incoming, into: key, replacingConflicts: true, reviewed: baseline),
+                  "replace the default through a namespace import")
+        workspace.synchronize(with: model)
+        try check(model.namespaceConfiguration(in: key) == baseline.merging(incoming, replacingConflicts: true)
+                  && workspace.selectNamespaceGroup(implicit.id) && workspace.namespace == .configured(["support"]),
+                  "importing a new default preserves the former default's group and matches the preview")
+        print("PASS Namespace group persistence, exact reads, drill-down, live changes and context isolation")
     }
 
     private static func verifyConfiguredNamespaces(in root: URL) async throws {
