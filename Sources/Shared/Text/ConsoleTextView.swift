@@ -16,6 +16,7 @@ struct ConsoleTextView: NSViewRepresentable {
     var nextMatch = 0
     var colorMode = PodLogColorMode.plain
     var scrollIdentifier: String? = nil
+    var consolePressed: (() -> Void)? = nil
     var selectionChanged: ((Selection?) -> Void)? = nil
     var citationID: UUID? = nil
     var citationRanges: [NSRange] = []
@@ -36,10 +37,20 @@ struct ConsoleTextView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    private final class OutputView: NSTextView {
+        var onPress: (() -> Void)?
+
+        override func mouseDown(with event: NSEvent) {
+            // TextKit tracks the mouse itself, even if the selection never changes.
+            onPress?()
+            super.mouseDown(with: event)
+        }
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.identifier = scrollIdentifier.map(NSUserInterfaceItemIdentifier.init(rawValue:))
-        let textView = NSTextView(frame: scroll.contentView.bounds)
+        let textView = OutputView(frame: scroll.contentView.bounds)
         textView.autoresizingMask = [.width]
         textView.minSize = .zero
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -70,7 +81,8 @@ struct ConsoleTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView else { return }
+        guard let view = scroll.documentView as? OutputView else { return }
+        view.onPress = consolePressed
         let coordinator = context.coordinator
         coordinator.scrolledAway = scrolledAway
         coordinator.selectionChanged = selectionChanged
@@ -213,6 +225,7 @@ struct ConsoleTextView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        (scroll.documentView as? OutputView)?.onPress = nil
         coordinator.saveScrollOrigin?(scroll.contentView.bounds.origin)
     }
 

@@ -1,6 +1,6 @@
 # LEO Deck
 
-[简体中文](README.zh-CN.md) · [Download v0.2.26 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.26/LEO-Deck-0.2.26-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.26) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
+[简体中文](README.zh-CN.md) · [Download v0.2.27 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.27/LEO-Deck-0.2.27-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.27) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck is an open-source, native Kubernetes client for macOS. Spot issues in the menu bar, then compare container exits, logs and rollout changes in the workspace. The built-in troubleshooting steps work without AI.
 

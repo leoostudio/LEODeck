@@ -387,6 +387,7 @@ struct DesktopLogView<SessionTabs: View>: View {
                                 wraps: session.wrap, followsTail: session.followTail,
                                 jump: jump, nextMatch: nextMatch, colorMode: shown.isEmpty ? .plain : colorMode,
                                 scrollIdentifier: "desktopLogConsole",
+                                consolePressed: { if guidance { aiFocus.log = session.id } },
                                 selectionChanged: { selection = $0 }, citationID: citationID,
                                 citationRanges: citationRanges ?? [],
                                 logSearchID: showingCitation || term.isEmpty ? nil : presentation.searchID,
@@ -400,9 +401,6 @@ struct DesktopLogView<SessionTabs: View>: View {
                    selectionCommands: logCommands(source, shown: shown, lines: filtering ? presentation.matchingLines : nil)) {
                     session.followTail = false
                 }
-                .simultaneousGesture(TapGesture().onEnded {
-                    if guidance { aiFocus.log = session.id }
-                })
                 .accessibilityIdentifier("desktopLogOutput")
                 .overlay(alignment: .topLeading) {
                     if display.isEmpty {

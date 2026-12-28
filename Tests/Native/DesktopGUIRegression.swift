@@ -2444,8 +2444,14 @@ enum DesktopGUIRegression {
         try await focus(window, before: "C04 refocus previous log")
         let point = view.convert(NSPoint(x: view.visibleRect.midX, y: view.visibleRect.midY), to: nil)
         try click(NSPoint(x: point.x, y: window.frame.height - point.y), in: window)
-        try await wait("C04 refocus unchanged console") {
-            workspace.aiPageTarget == target && workspace.inspectedResource == other.reference
+        do {
+            try await wait("C04 refocus unchanged console") {
+                workspace.aiPageTarget == target && workspace.inspectedResource == other.reference
+            }
+        } catch {
+            let hit = window.contentView?.hitTest(point)
+            let receiver = hit.map { String(describing: type(of: $0)) } ?? "none"
+            throw DesktopReadError("C04 log click at \(point) hit \(receiver), visible \(view.visibleRect), key \(window.isKeyWindow), active log focused \(workspace.aiFocus.log == workspace.activeLog), inspector retained \(workspace.inspectedResource == other.reference)")
         }
         print("PASS C04 previous log selection belongs to A, B inspector retains focus after navigation")
     }

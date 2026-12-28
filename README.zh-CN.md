@@ -1,6 +1,6 @@
 # LEO Deck
 
-[English](README.md) · [下载 v0.2.26 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.26/LEO-Deck-0.2.26-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.26) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
+[English](README.md) · [下载 v0.2.27 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.27/LEO-Deck-0.2.27-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.27) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏发现异常，在工作台对照退出记录、上次日志和部署变更。内置排查步骤无需接入 AI。
 
