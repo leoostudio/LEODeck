@@ -18,7 +18,7 @@ The Xcode project uses LEO Deck’s public GitHub OAuth Client ID by default. Fo
 ./scripts/test-maintenance.command
 ```
 
-The tests require Xcode and Python 3 on `PATH`. Local fixtures simulate `kubectl` and Helm to cover resource operations, troubleshooting, and other app behavior without a cluster or credentials. [GitHub Actions](../.github/workflows/ci.yml) runs the Debug build and smoke tests on pushes and pull requests targeting `main`.
+The tests require Xcode and Python 3 on `PATH`. Local fixtures simulate `kubectl` and Helm to cover resource operations, troubleshooting, and other app behavior without a cluster or credentials. [GitHub Actions](../.github/workflows/ci.yml) runs the Debug build and smoke tests on pushes and pull requests targeting `main`. Both jobs build the arm64 app. Smoke tests run on Intel Macs for pushes and Apple Silicon Macs for pull requests.
 
 Run `LEODECK_INSPECT_CODEX="$(command -v codex)" ./scripts/test-maintenance.command` to verify the installed CLI signature, an empty Keychain namespace and file fallback. It uses a temporary directory and synthetic credentials without sending model requests.
 

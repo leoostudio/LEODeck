@@ -18,7 +18,7 @@ Xcode 项目默认使用 LEO Deck 的公开 GitHub OAuth Client ID。若使用�
 ./scripts/test-maintenance.command
 ```
 
-测试需要 Xcode 和可从 `PATH` 找到的 Python 3。测试夹具模拟 `kubectl` 和 Helm，覆盖资源操作、故障排查等应用逻辑，无需真实集群或凭据。推送到 `main` 或发起以 `main` 为目标的拉取请求时，[GitHub Actions](../.github/workflows/ci.yml) 会执行 Debug 构建和冒烟测试。
+测试需要 Xcode 和可从 `PATH` 找到的 Python 3。测试夹具模拟 `kubectl` 和 Helm，覆盖资源操作、故障排查等应用逻辑，无需真实集群或凭据。推送到 `main` 或发起以 `main` 为目标的拉取请求时，[GitHub Actions](../.github/workflows/ci.yml) 会执行 Debug 构建和冒烟测试。两种任务都构建 arm64 应用。推送时在 Intel Mac 上运行冒烟测试，拉取请求则在 Apple 芯片 Mac 上运行。
 
 使用 `LEODECK_INSPECT_CODEX="$(command -v codex)" ./scripts/test-maintenance.command` 可验证签名、空钥匙串命名空间及文件回退。测试使用临时目录和模拟凭据，不发送模型请求。
 

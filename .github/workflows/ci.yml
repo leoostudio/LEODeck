@@ -11,8 +11,10 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: macos-26
-    timeout-minutes: 20
+    # Split runner demand across architectures. Both build arm64, and each
+    # runs the smoke suite natively on its host.
+    runs-on: ${{ github.event_name == 'push' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +29,7 @@ jobs:
           set -eo pipefail
           log="$RUNNER_TEMP/leodeck-build.log"
           if xcodebuild -project LEODeck.xcodeproj -scheme LEODeck \
-            -configuration Debug -destination 'platform=macOS' \
+            -configuration Debug -destination 'generic/platform=macOS' ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             -derivedDataPath .build/Debug build 2>&1 | tee "$log"; then
             exit 0
           else
