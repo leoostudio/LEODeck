@@ -28,6 +28,8 @@ Xcode 项目默认使用 LEO Deck 的公开 GitHub OAuth Client ID。若使用�
 
 如需在没有 AWS CLI 的环境中验证真实集群，用已就绪的临时 kind 集群运行 `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`。测试会检查 context 发现、资源列表、日志、端口转发和内置终端。
 
+已安装 `kubectl` 时，运行 `LEODECK_TEST_KUBECTL="$(command -v kubectl)" ./scripts/test-maintenance.command` 可验证 Kustomize 本地渲染、补丁变更和文件访问限制。测试使用临时项目文件，无需连接集群。
+
 ### 原生桌面测试
 
 在已登录的 macOS 桌面会话中运行 `./scripts/test-desktop-ui.command`。脚本构建独立测试应用，并使用离线夹具在简体中文和英文下操作窄窗口工作台与编辑对话框。[桌面测试覆盖范围与手动检查](../Tests/Manual/DesktopGUI.md)

@@ -6,6 +6,7 @@ struct StudioSettingsView: View {
     @ObservedObject var navigation: StudioSettingsNavigation
     @ObservedObject var updates: StudioUpdateController
     @ObservedObject var betaPreferences: DesktopBetaPreferences
+    let projects: ProjectWindows?
     let chooseFile: (@escaping (URL) -> Void) -> Void
     let chooseKubeconfigFiles: (@escaping ([URL]) -> Void) -> Void
     let editQuickActions: () -> Void
@@ -245,9 +246,23 @@ struct StudioSettingsView: View {
                 ForEach(DesktopBetaFeature.allCases) { feature in
                     Toggle(feature.title, isOn: Binding(
                         get: { betaPreferences.enabled.contains(feature) },
-                        set: { betaPreferences.setEnabled($0, for: feature) }
+                        set: { enabled in
+                            if feature == .projects, !enabled, projects?.closeAll() == false { return }
+                            betaPreferences.setEnabled(enabled, for: feature)
+                        }
                     ))
                     .accessibilityIdentifier("betaFeature." + feature.rawValue)
+                    if feature == .projects, !betaPreferences.enabled.contains(.projects) {
+                        Text(studioText("打开本地 YAML 目录，使用表单编辑或预览 Kustomize。"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if betaPreferences.enabled.contains(.projects), let projects {
+                Section(studioText("项目工作台")) {
+                    ProjectOpenControls(projects: projects)
+                    Text(studioText("编辑本地 YAML，预览并导出 Kustomize 清单。每个项目独立关联 Context，无需访问集群。"))
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }

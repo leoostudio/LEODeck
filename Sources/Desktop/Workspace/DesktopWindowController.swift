@@ -33,6 +33,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private let openTerminalSettings: () -> Void
     private let workspaceContent = NSViewController()
     private var quickStartContent: NSViewController?
+    private let projects: ProjectWindows?
     var isShowingQuickStart: Bool { quickStartContent != nil }
     private var sidebarAccessory: DesktopToolbarAccessory?
     private var paneAccessory: DesktopToolbarAccessory?
@@ -56,6 +57,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
     private var inspectorClick: Task<Void, Never>?
 
     init(workbench: WorkbenchModel, maintenance: MaintenanceSessions, betaPreferences: DesktopBetaPreferences,
+         projects: ProjectWindows? = nil,
          showQuickStart: Bool = false,
          openQuickCommands: @escaping (DesktopWorkspace) -> Void,
          openToolsSettings: @escaping (ConnectionFocus) -> Void,
@@ -65,6 +67,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
          openEnvironmentSettings: @escaping (DesktopContextKey?, StudioSettingsNavigation.GroupRoute?) -> Void,
          didClose: @escaping (DesktopWindowController) -> Void) {
         self.workbench = workbench
+        self.projects = projects
         self.didClose = didClose
         self.openEnvironmentSettings = openEnvironmentSettings
         self.openToolsSettings = openToolsSettings
@@ -96,7 +99,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
         window.acceptsMouseMovedEvents = true
         window.minSize = minimum
         window.collectionBehavior.insert(.fullScreenPrimary)
-        let layout = DesktopSplitLayout(workspace: workspace, workbench: workbench,
+        let layout = DesktopSplitLayout(workspace: workspace, workbench: workbench, projects: projects,
                                         openQuickCommands: { [weak workspace] in
                                             if let workspace { openQuickCommands(workspace) }
                                         }, openToolsSettings: openToolsSettings,
@@ -190,7 +193,7 @@ final class DesktopWindowController: NSWindowController, NSWindowDelegate {
             openAISettings: openAISettings, openTerminalSettings: openTerminalSettings,
             openPods: { [weak self] in self?.openQuickStartPods(connection: $0, namespace: $1) ?? false },
             dismiss: { [weak self] in self?.dismissQuickStart() }
-        ).studioLocalized())
+        ).environment(\.projectWindows, projects).studioLocalized())
         host.sizingOptions = []
         quickStartContent = host
         for index in window.titlebarAccessoryViewControllers.indices.reversed() {
@@ -1752,7 +1755,7 @@ private final class DesktopScopeButton: DesktopToolbarButton {
     }
 }
 
-private final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
+final class DesktopToolbarAccessory: NSTitlebarAccessoryViewController {
     init(groups: [[DesktopToolbarButton]], edge: NSLayoutConstraint.Attribute, spacing: CGFloat) {
         let groups = groups.map { DesktopToolbarGroup(buttons: $0) }
         let width = groups.reduce(CGFloat.zero) { $0 + $1.intrinsicContentSize.width + spacing }
@@ -1930,7 +1933,7 @@ private final class DesktopPaneToolbarButton: DesktopToolbarButton {
     required init?(coder: NSCoder) { nil }
 }
 
-private class DesktopToolbarButton: NSButton {
+class DesktopToolbarButton: NSButton {
     enum Symbol: Equatable {
         case system(String)
         case asset(ImageResource)

@@ -68,6 +68,18 @@ enum CrashLoopEvidenceRegression {
                                CrashLoopEvidence.missingVariables(in: "  \(timestamp)  Missing required env redis_url") == ["redis_url"] &&
                                CrashLoopEvidence.missingVariables(in: "\t\(timestamp)  missing REDIS_URL") == [variable],
                                "bare diagnostics require uppercase identifiers, explicit env diagnostics preserve case and timestamps")
+        let localSignals = CrashLoopEvidence.localLogFindings(in: """
+        ERROR: dial failed: no such host internal-fixture.invalid
+        ERROR: connect to internal-fixture.invalid: connection refused
+        ERROR: permission denied token=never-emit
+        ERROR: no space left on device
+        """)
+        MaintenanceSmoke.check(localSignals == [
+            studioText("片段报告名称解析失败。请核对依赖地址和集群 DNS。"),
+            studioText("片段报告连接失败或超时。请核对报错时间、依赖服务及其就绪端点。"),
+            studioText("片段报告认证或访问失败。请核对应用身份、配置引用与依赖的访问权限。")
+        ] && !localSignals.joined().contains("internal-fixture") && !localSignals.joined().contains("never-emit"),
+        "local log checks report up to three useful clues without copying log text")
         let stale = try failure(restarts: 3)
         let replaced = try failure(uid: "new-pod")
         for wrong in try [revision(stale), revision(replaced), revision(original, current: false), revision(original, optional: true),

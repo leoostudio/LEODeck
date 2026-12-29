@@ -28,14 +28,15 @@ final class DesktopSplitLayout {
     private var preferredInspectorWidths: [DesktopInspectorSplitView.WidthMode: CGFloat] = [:]
     private var centerWidth: CGFloat = 0
 
-    init(workspace: DesktopWorkspace, workbench: WorkbenchModel,
+    init(workspace: DesktopWorkspace, workbench: WorkbenchModel, projects: ProjectWindows? = nil,
          openQuickCommands: @escaping () -> Void,
          openToolsSettings: @escaping (ConnectionFocus) -> Void, openAISettings: @escaping () -> Void, refreshResources: @escaping () -> Void) {
         self.workspace = workspace
         let sidebarHost = Self.host(DesktopResourceSidebar(workspace: workspace, workbench: workbench,
-                                                          openQuickCommands: openQuickCommands))
+                                                          openQuickCommands: openQuickCommands).environment(\.projectWindows, projects))
         resourceHost = Self.host(DesktopWorkspaceView(workspace: workspace, workbench: workbench,
-                                                       openToolsSettings: openToolsSettings), protecting: workspace.dialogs.editorSession)
+                                                       openToolsSettings: openToolsSettings)
+            .environment(\.projectWindows, projects), protecting: workspace.dialogs.editorSession)
         let inspectorHost = Self.host(DesktopWorkspaceRightPane(workspace: workspace, workbench: workbench))
         let consoleHost = Self.host(DesktopSessionPane(workspace: workspace, workbench: workbench,
                                                        maintenance: workspace.maintenance))
@@ -46,11 +47,15 @@ final class DesktopSplitLayout {
         // Keep one SwiftUI tree across both AI presentations, including in-flight interactions.
         assistantHost = Self.host(DesktopAssistantSurface(workspace: workspace, workbench: workbench,
                                                            openSettings: openAISettings))
-        sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
+        if #available(macOS 27, *) {
+            sidebar = NSSplitViewItem(sidebarWithViewController: sidebarHost)
+        } else {
+            sidebar = Self.flushSidebar(host: sidebarHost)
+        }
         sidebar.minimumThickness = DesktopResourceSidebar.width
         sidebar.maximumThickness = DesktopResourceSidebar.width
         sidebar.canCollapse = true
-        sidebarWidth = sidebarHost.view.widthAnchor.constraint(equalToConstant: DesktopResourceSidebar.expandedWidth)
+        sidebarWidth = sidebar.viewController.view.widthAnchor.constraint(equalToConstant: DesktopResourceSidebar.expandedWidth)
         sidebarWidth?.priority = .init(rawValue: 489)
         sidebar.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
 
@@ -324,6 +329,24 @@ final class DesktopSplitLayout {
 
     private func set(_ item: NSSplitViewItem, collapsed: Bool) {
         if item.isCollapsed != collapsed { item.isCollapsed = collapsed }
+    }
+
+    // macOS 26 floats native sidebars. Use the sidebar material across the entire
+    // plain split pane so it meets the window edges without an inset glass panel.
+    private static func flushSidebar(host: NSViewController) -> NSSplitViewItem {
+        let background = NSVisualEffectView()
+        background.material = .sidebar
+        let container = NSViewController()
+        container.view = background
+        container.addChild(host)
+        host.view.frame = background.bounds
+        host.view.autoresizingMask = [.width, .height]
+        background.addSubview(host.view)
+
+        let item = NSSplitViewItem(viewController: container)
+        item.canCollapseFromWindowResize = true
+        item.isSpringLoaded = true
+        return item
     }
 
     private static func host<V: View>(_ view: V, protecting editor: StudioEditorSession = .init()) -> NSViewController {

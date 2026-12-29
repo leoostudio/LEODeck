@@ -85,13 +85,43 @@ struct YAMLDocumentView: View {
 /// Search strings deliberately stay in the local view, off the shared find pasteboard.
 @MainActor
 final class YAMLEditorSession {
-    fileprivate var view: CodeTextView?
+    var view: CodeTextView?
     fileprivate var scrollOrigin: NSPoint?
-    fileprivate var wraps = true
+    var wraps = true
+    var pendingProjectSelection: NSRange?
+    var pendingProjectFind = false
 
     func reveal(_ position: YAMLPosition) {
         guard let view, let coordinator = view.delegate as? YAMLCodeView.Coordinator else { return }
         coordinator.reveal(position, in: view)
+    }
+
+    // Forms edit the same backing text view while the source tab is detached.
+    // A stale undo stack must not survive an external reload of the file.
+    func recordFormEdit(_ edit: YAMLTextEdit, source: String) {
+        let editor = view ?? CodeTextView(usingTextLayoutManager: false)
+        if view == nil {
+            editor.isRichText = false
+            editor.allowsUndo = true
+            view = editor
+        }
+        guard editor.delegate == nil else { return }
+        if !editor.string.utf8.elementsEqual(source.utf8) {
+            editor.string = source
+            editor.undoManager?.removeAllActions()
+        }
+        editor.apply(edit)
+    }
+
+    func canReplay(source: String, redo: Bool) -> Bool {
+        guard let view, view.string.utf8.elementsEqual(source.utf8), let manager = view.undoManager else { return false }
+        return redo ? manager.canRedo : manager.canUndo
+    }
+
+    func replay(source: String, redo: Bool) -> String? {
+        guard let view, canReplay(source: source, redo: redo) else { return nil }
+        if redo { view.undoManager?.redo() } else { view.undoManager?.undo() }
+        return view.string
     }
 }
 
@@ -102,6 +132,8 @@ struct YAMLCodeEditor: View {
     var submittedIssue: YAMLDiagnostic?
     var baseline: String?
     var session: YAMLEditorSession?
+    var reportedIssue: Binding<YAMLDiagnostic?>?
+    var project: ProjectEditorConfiguration?
     var validate: ((String) async throws -> Void)?
 
     @State private var validation: Validation?
@@ -110,12 +142,29 @@ struct YAMLCodeEditor: View {
     @State private var wraps = true
     @State private var changes = IndexSet()
     @State private var searching = false
+    @State private var replacing = false
     @State private var query = ""
     @State private var replacement = ""
     @State private var searchError: String?
     @FocusState private var searchFocused: Bool
+    @FocusState private var replacementFocused: Bool
 
     private var editor: YAMLEditorSession { session ?? localSession }
+
+    private var projectConfiguration: ProjectEditorConfiguration? {
+        guard var project else { return nil }
+        project.find = {
+            searching = true
+            searchFocused = true
+        }
+        project.cancelFind = {
+            guard searching else { return false }
+            closeSearch()
+            return true
+        }
+        project.wrap = { wraps.toggle() }
+        return project
+    }
 
     private struct Revision: Equatable {
         let source: String
@@ -139,10 +188,10 @@ struct YAMLCodeEditor: View {
         let revision = Revision(source: text)
         let result = validate != nil && validation?.revision == revision ? validation : nil
         let issue = submittedIssue ?? result?.issue
-        VStack(alignment: .leading, spacing: 5) {
-            controls
+        VStack(alignment: .leading, spacing: project == nil ? 5 : 0) {
+            if project == nil || searching { controls }
             YAMLCodeView(text: $text, editable: editable, wraps: wraps, label: label, issue: issue, jump: jump,
-                         session: editor, changes: changes)
+                         session: editor, changes: changes, project: projectConfiguration)
                 .id(ObjectIdentifier(editor))
             if let issue {
                 diagnostic(issue)
@@ -153,7 +202,15 @@ struct YAMLCodeEditor: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .onAppear { wraps = editor.wraps }
+        .onAppear {
+            wraps = editor.wraps
+            if project != nil, editor.pendingProjectFind {
+                editor.pendingProjectFind = false
+                searching = true
+                searchFocused = true
+            }
+        }
+        .onChange(of: issue, initial: true) { reportedIssue?.wrappedValue = issue }
         .onChange(of: wraps) { _, value in editor.wraps = value }
         .task(id: Comparison(baseline: baseline.map { Revision(source: $0) }, draft: revision)) {
             changes = []
@@ -181,16 +238,31 @@ struct YAMLCodeEditor: View {
     private var controls: some View {
         VStack(spacing: 4) {
             HStack(spacing: 8) {
-                Button {
-                    searching = true
-                    searchFocused = true
-                } label: { Label(studioText("查找"), systemImage: "magnifyingglass") }
-                .keyboardShortcut("f")
-                .help(studioText("查找"))
-                .accessibilityIdentifier("yamlFind")
+                if project == nil {
+                    Button {
+                        searching = true
+                        searchFocused = true
+                    } label: { Label(studioText("查找"), systemImage: "magnifyingglass") }
+                    .keyboardShortcut("f")
+                    .help(studioText("查找"))
+                    .accessibilityIdentifier("yamlFind")
+                } else if editable {
+                    Button(studioText("替换"), systemImage: replacing ? "chevron.down" : "chevron.right") { replacing.toggle() }
+                        .help(studioText("替换"))
+                        .accessibilityIdentifier("projectToggleReplace")
+                }
                 if searching {
-                    TextField(studioText("查找"), text: $query)
-                        .focused($searchFocused)
+                    Group {
+                        if project != nil {
+                            ProjectSearchField(prompt: studioText("查找"), text: $query, focus: $searchFocused,
+                                               identifier: "project.findInFile")
+                                #if DESKTOP_GUI_REGRESSION
+                                .background { DesktopGUIRegression.probe(.projectFindInFile) }
+                                #endif
+                        } else {
+                            TextField(studioText("查找"), text: $query).focused($searchFocused)
+                        }
+                    }
                         .onSubmit { find() }
                         .onChange(of: query) { searchError = nil }
                         .onExitCommand { closeSearch() }
@@ -215,9 +287,18 @@ struct YAMLCodeEditor: View {
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
-            if searching && editable {
+            if searching && editable && (project == nil || replacing) {
                 HStack(spacing: 6) {
-                    TextField(studioText("替换"), text: $replacement)
+                    Group {
+                        if project != nil {
+                            TextField(studioText("替换"), text: $replacement)
+                                .textFieldStyle(.plain).font(.body).focused($replacementFocused)
+                                .padding(.horizontal, 12).frame(height: ProjectMetrics.control)
+                                .modifier(ProjectGlass(focused: replacementFocused))
+                        } else {
+                            TextField(studioText("替换"), text: $replacement)
+                        }
+                    }
                         .onSubmit { replace(all: false) }
                         .onExitCommand { closeSearch() }
                     Button(studioText("替换")) { replace(all: false) }.disabled(query.isEmpty)
@@ -231,10 +312,12 @@ struct YAMLCodeEditor: View {
         .controlSize(.small)
         .padding(.horizontal, 6)
         .padding(.top, 4)
+        .padding(.bottom, project == nil ? 0 : 4)
     }
 
     private func closeSearch() {
         searching = false
+        replacing = false
         query = ""
         replacement = ""
         searchError = nil
@@ -303,6 +386,7 @@ struct YAMLCodeView: NSViewRepresentable {
     var jump = 0
     var session: YAMLEditorSession?
     var changes = IndexSet()
+    var project: ProjectEditorConfiguration?
 
     @Environment(\.colorScheme) private var scheme
 
@@ -316,7 +400,8 @@ struct YAMLCodeView: NSViewRepresentable {
     }
 
     init(text: Binding<String>, editable: Bool = false, wraps: Bool = true, label: String = "YAML",
-         issue: YAMLDiagnostic? = nil, jump: Int = 0, session: YAMLEditorSession? = nil, changes: IndexSet = []) {
+         issue: YAMLDiagnostic? = nil, jump: Int = 0, session: YAMLEditorSession? = nil, changes: IndexSet = [],
+         project: ProjectEditorConfiguration? = nil) {
         _text = text
         self.editable = editable
         self.wraps = wraps
@@ -325,6 +410,7 @@ struct YAMLCodeView: NSViewRepresentable {
         self.jump = jump
         self.session = session
         self.changes = changes
+        self.project = project
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -341,7 +427,7 @@ struct YAMLCodeView: NSViewRepresentable {
         view.isRichText = false
         view.allowsUndo = true
         view.drawsBackground = false
-        view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        view.font = .monospacedSystemFont(ofSize: project == nil ? 12 : 13, weight: .regular)
         view.textColor = .labelColor
         view.textContainerInset = NSSize(width: 7, height: 7)
         view.isAutomaticQuoteSubstitutionEnabled = false
@@ -357,6 +443,7 @@ struct YAMLCodeView: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = view
+        if let project { view.project = ProjectEditing(view, configuration: project) }
         let ruler = LineNumberRuler(scrollView: scroll, orientation: .verticalRuler)
         ruler.clientView = view
         ruler.updateLines(YAMLSourceLines(""))
@@ -371,6 +458,8 @@ struct YAMLCodeView: NSViewRepresentable {
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         guard let view = scroll.documentView as? CodeTextView, view.delegate === coordinator else { return }
         coordinator.session?.scrollOrigin = scroll.contentView.bounds.origin
+        view.project?.detach()
+        view.project = nil
         view.delegate = nil
         view.textStorage?.delegate = nil
         scroll.documentView = nil
@@ -403,6 +492,9 @@ struct YAMLCodeView: NSViewRepresentable {
         if !coordinator.initialized || !coordinator.source.utf8.elementsEqual(text.utf8) {
             if !view.string.utf8.elementsEqual(text.utf8) {
                 view.string = text
+                if project != nil && !coordinator.initialized {
+                    view.setSelectedRange(NSRange(location: 0, length: 0))
+                }
                 view.undoManager?.removeAllActions()
                 session?.scrollOrigin = nil
             }
@@ -419,6 +511,9 @@ struct YAMLCodeView: NSViewRepresentable {
         if coordinator.changes != changes {
             coordinator.changes = changes
             coordinator.applyChanges(to: view)
+        }
+        if let project {
+            view.project?.update(project)
         }
         ruler.needsDisplay = true
 
@@ -439,13 +534,22 @@ struct YAMLCodeView: NSViewRepresentable {
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
         }
+        if project != nil, let session, let range = session.pendingProjectSelection {
+            DispatchQueue.main.async { [weak view, weak coordinator, weak session] in
+                guard let view, let coordinator, view.delegate === coordinator,
+                      session?.pendingProjectSelection == range else { return }
+                session?.projectReveal(range)
+            }
+        }
     }
 
-    final class Coordinator: NSObject, NSTextViewDelegate, NSTextStorageDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate, @MainActor NSTextStorageDelegate {
         var selectionChanged: ((NSRange) -> Void)?
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let view = notification.object as? NSTextView, let selectionChanged else { return }
+            guard let view = notification.object as? CodeTextView else { return }
+            view.project?.selectionChanged()
+            guard let selectionChanged else { return }
             let range = view.selectedRange()
             DispatchQueue.main.async { selectionChanged(range) }
         }
@@ -468,6 +572,7 @@ struct YAMLCodeView: NSViewRepresentable {
                          range editedRange: NSRange, changeInLength delta: Int) {
             guard initialized, editedMask.contains(.editedCharacters) else { return }
             pendingLines = (pendingLines ?? lines).updating(textStorage.string as NSString, edited: editedRange, delta: delta)
+            session?.view?.project?.edited(range: editedRange, delta: delta)
         }
 
         func textDidChange(_ notification: Notification) {
@@ -480,6 +585,7 @@ struct YAMLCodeView: NSViewRepresentable {
             source = view.string
             lines = pendingLines ?? YAMLSourceLines(source as NSString)
             pendingLines = nil
+            (view as? CodeTextView)?.project?.sourceChanged(source, lines: lines)
             if let ruler = view.enclosingScrollView?.verticalRulerView as? LineNumberRuler {
                 ruler.updateLines(lines)
             }
@@ -524,6 +630,7 @@ struct YAMLCodeView: NSViewRepresentable {
             guard let layout = view.layoutManager, let length = view.textStorage?.length else { return }
             (view.enclosingScrollView?.verticalRulerView as? LineNumberRuler)?.changes = changes
             layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
+            if (view as? CodeTextView)?.project != nil { return }
             for block in changes.rangeView {
                 guard block.lowerBound > 0, block.lowerBound <= lines.starts.count else { continue }
                 let start = lines.starts[block.lowerBound - 1]
@@ -536,6 +643,7 @@ struct YAMLCodeView: NSViewRepresentable {
 
         func applyColors(to view: NSTextView) {
             guard let layout = view.layoutManager else { return }
+            (view as? CodeTextView)?.project?.tokens = tokens
             clearColors(in: view)
             let palette = YAMLColors(dark: dark)
             let colors = Dictionary(uniqueKeysWithValues: YAMLSyntax.Kind.allCases.map { ($0, palette.color($0)) })
@@ -583,10 +691,67 @@ struct YAMLCodeView: NSViewRepresentable {
     }
 }
 
-private final class CodeTextView: NSTextView {
+final class CodeTextView: NSTextView {
     private let textUndoManager = UndoManager()
+    private var handlingKey = false
+    var project: ProjectEditing?
 
     override var undoManager: UndoManager? { textUndoManager }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, project?.shortcut(event) == true { return true }
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if window?.firstResponder === self, isEditable, !hasMarkedText(),
+           event.charactersIgnoringModifiers?.lowercased() == "z" {
+            if flags == .command, textUndoManager.canUndo { textUndoManager.undo(); return true }
+            if flags == [.command, .shift], textUndoManager.canRedo { textUndoManager.redo(); return true }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let project, isEditable, !hasMarkedText() else { super.keyDown(with: event); return }
+        if project.handle(event) { return }
+        let before = project.revision
+        handlingKey = true
+        super.keyDown(with: event)
+        handlingKey = false
+        if before != project.revision && !hasMarkedText() { project.typed(event) }
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        if handlingKey, replacementRange.location == NSNotFound, !hasMarkedText(),
+           let character = string as? String, character.utf16.count == 1,
+           project?.insertPair(character) == true { return }
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        if project?.expandBeforeEdit(affectedCharRange) == false { return false }
+        return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        project?.dismiss()
+        super.mouseDown(with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { project?.dismiss() }
+        return resigned
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event)
+        guard let project else { return menu }
+        return project.menu(menu ?? NSMenu(), at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        project?.draw(dirtyRect)
+        super.draw(dirtyRect)
+    }
 
     func apply(_ edit: YAMLTextEdit) {
         guard isEditable, !hasMarkedText() else { return }
@@ -598,16 +763,18 @@ private final class CodeTextView: NSTextView {
 
     override func insertNewline(_ sender: Any?) {
         guard isEditable, !hasMarkedText() else { super.insertNewline(sender); return }
-        apply(.newline(string as NSString, selection: selectedRange()))
+        apply(project?.newline() ?? .newline(string as NSString, selection: selectedRange()))
     }
 
     override func insertTab(_ sender: Any?) {
         guard isEditable, !hasMarkedText() else { super.insertTab(sender); return }
+        if project?.stepPlaceholder(backwards: false) == true { return }
         if let edit = YAMLTextEdit.indent(string as NSString, selection: selectedRange(), outdent: false) { apply(edit) }
     }
 
     override func insertBacktab(_ sender: Any?) {
         guard isEditable, !hasMarkedText() else { super.insertBacktab(sender); return }
+        if project?.stepPlaceholder(backwards: true) == true { return }
         if let edit = YAMLTextEdit.indent(string as NSString, selection: selectedRange(), outdent: true) { apply(edit) }
     }
 }
@@ -616,6 +783,7 @@ private final class CodeScrollView: NSScrollView {
     override func reflectScrolledClipView(_ clipView: NSClipView) {
         super.reflectScrolledClipView(clipView)
         verticalRulerView?.needsDisplay = true
+        (documentView as? CodeTextView)?.project?.reposition()
     }
 }
 
@@ -630,14 +798,27 @@ private final class LineNumberRuler: NSRulerView {
 
     func updateLines(_ lines: YAMLSourceLines) {
         self.lines = lines
-        let width = max(35, CGFloat(String(lines.starts.count).count) * 7 + 20)
+        let project = (clientView as? CodeTextView)?.project != nil
+        let width = max(35, CGFloat(String(lines.starts.count).count) * 7 + 20) + (project ? 25 : 0)
         if ruleThickness != width { ruleThickness = width }
         needsDisplay = true
     }
 
+    override func mouseDown(with event: NSEvent) {
+        if let view = clientView as? CodeTextView, let project = view.project {
+            let point = view.convert(event.locationInWindow, from: nil)
+            let offset = view.characterIndexForInsertion(at: NSPoint(x: view.textContainerOrigin.x + 1, y: point.y))
+            project.gutterClick(line: lines.number(at: offset), x: convert(event.locationInWindow, from: nil).x, width: bounds.width)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.045).setFill()
-        dirtyRect.fill()
+        if (clientView as? CodeTextView)?.project == nil {
+            NSColor.labelColor.withAlphaComponent(dark ? 0.07 : 0.045).setFill()
+            dirtyRect.fill()
+        }
         guard let view = clientView as? NSTextView, let container = view.textContainer,
               let layout = view.layoutManager, let scrollView else { return }
 
@@ -666,6 +847,11 @@ private final class LineNumberRuler: NSRulerView {
     private func draw(_ line: Int, at rect: NSRect, origin: NSPoint, in view: NSTextView) {
         let y = convert(NSPoint(x: 0, y: rect.minY + origin.y), from: view).y
         guard y + rect.height >= bounds.minY, y <= bounds.maxY else { return }
+        if let project = (view as? CodeTextView)?.project {
+            project.drawGutter(line: line, changed: changes.contains(line),
+                               rect: NSRect(x: 0, y: y, width: bounds.width, height: rect.height))
+            return
+        }
         let error = line == errorLine
         let text = String(line) as NSString
         let attributes: [NSAttributedString.Key: Any] = [

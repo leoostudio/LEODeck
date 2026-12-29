@@ -1,4 +1,4 @@
-# AI Assistant, read-only investigations and privacy
+# AI Assistant, goal mode and privacy
 
 [LEO Deck](../README.md) · [简体中文](ai.zh-CN.md)
 
@@ -10,14 +10,15 @@ AI Assistant is off by default. Enable it in **Settings → Beta Features** and 
 
 <a href="images/en/evidence.png"><picture><source media="(max-width: 600px)" srcset="showcase/en/evidence-mobile.webp"><img src="showcase/en/evidence.webp" alt="Evidence and privacy shows a simulated destination, container status and the Preview Full Request button"></picture></a>
 
-Only container status is selected here. Verify the destination and model, then choose **Preview Full Request**. In a read-only investigation, approving access to previous logs still requires a separate decision to share them with the model.
+Only container status is selected here. Verify the destination and model, then choose **Preview Full Request**. Goal mode analyzes Pod logs locally. To share a specific excerpt with the model, select it in the log view and review it using the regular send flow.
 
 ## AI-assisted diagnosis
 
 Enable AI Assistant, then right-click a Pod, workload, Service, Ingress, PVC, node, or namespace and choose **AI-assisted diagnosis**. You can also start from an issue on the Overview page or a log selection. Opening a diagnosis reads the target status and can include recent cached metrics. The assistant plans the required evidence locally. Clear definition questions can omit cluster data. Simple status checks can run locally.
 
-- **Read-only investigation**. Enter a troubleshooting question in a Pod conversation and click the magnifying glass beside Send, or choose **Read-only investigation** from More actions. **Test investigation support** uses sample data for up to two calls to the selected provider. Online services may charge for them. After the test, choose what to allow for this investigation. Regular Send stays available independently.
-- Each investigation uses at most three model calls and two additional checks. It can finish early, check warnings or request logs for a specific previous exit. Review every request by default, or allow automatic sending of the question, status and approved redacted warnings for this investigation. Reading logs and sending them require separate approval. Requests containing logs, history, revisions or related data always require review. Expand the investigation trace for steps and timings. Stopping cannot recall an already submitted request.
+- **Goal mode**. Enter a troubleshooting question in a Pod conversation and click the target icon beside Send, or choose **Goal mode** from More actions. **Test investigation support** uses sample data for up to two calls to the selected provider. Online services may charge for them. You can allow a local read of the log shown at launch. Other reads prompt for approval when needed.
+- For restart loops, Goal mode checks logs from the matching previous exit. For a problem in a running container, it can check the last five minutes of the current instance. Each read is limited to 100 lines. Before finishing, the assistant checks whether it has matching logs and reports gaps such as denied or failed reads. Logs and locally extracted findings stay on this Mac.
+- Each investigation uses at most three model calls and two additional checks. Review every model request by default, or allow automatic sending of the question, status and approved redacted warnings for the investigation. Expand the investigation trace for steps and timings.
 - **Review evidence** before allowing reads of warnings, related status or the previous container log for a specific exit. You can use existing data alone. After collection, review the recipient, redacted evidence and full request in the conversation. Additional evidence can be requested twice per task. Without new evidence, the loop stops. Diagnosis never changes cluster resources.
 - **Intervene at any time** with ⌘Enter. Add details during collection, redirect the task, or queue a separate question. Once the request has been sent, new details are held for a later review. Withdraw them or stop and reassess. Stopping locally cannot recall a request and charges may still apply. The queue stays in session memory.
 - **Inspect progress** by clicking the stage label beside the animated waveform. Elapsed time appears after two seconds. The answer keeps conclusions, citations and warnings visible. Expand **Next steps** to see suggestions and available read-only actions, or expand the evidence and checks for additional findings and recovery criteria.

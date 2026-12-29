@@ -108,6 +108,9 @@ struct PodResult: Sendable {
         var tty = false
         var health: PodContainerStatus? = nil
         var imageID: String? = nil
+        var containerID: String? = nil
+        var startedAt: String? = nil
+        var terminatedContainerID: String? = nil
         var id: String { name }
         var declaredImage: PodImageReference? { .init(image) }
         var presentationStatus: StudioStatus { health?.presentationStatus ?? .resource(state, warning: false) }
@@ -387,7 +390,10 @@ enum RenderedCommandResult: Sendable {
                                         terminationReason: exited?["reason"] as? String, terminationExitCode: exited?["exitCode"] as? Int,
                                         terminatedAt: exited?["finishedAt"] as? String,
                                         isRunning: state["running"] != nil, stdin: definition["stdin"] as? Bool == true,
-                                        tty: definition["tty"] as? Bool == true, health: health, imageID: imageID))
+                                        tty: definition["tty"] as? Bool == true, health: health, imageID: imageID,
+                                        containerID: entry["containerID"] as? String,
+                                        startedAt: dictionary(state["running"])["startedAt"] as? String,
+                                        terminatedContainerID: exited?["containerID"] as? String))
             }
         }
         let phase = status["phase"] as? String ?? "Unknown"

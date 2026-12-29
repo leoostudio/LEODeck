@@ -86,7 +86,7 @@ struct AITaskPlan: Sendable, Identifiable {
         let exit = snapshot?.failure
         let logCandidate = diagnose && !focused && scope.isPod && !excluded.contains(.log) &&
             exit?.previous != nil && exit?.pod == scope.pod &&
-            !(snapshot?.evidence.contains { $0.kind == .log } ?? false) &&
+            snapshot?.hasMatchingLog(.previousLog) != true &&
             ((exit?.kind == .crash && intent == .diagnose) || matches(#"日志|\blogs?\b"#))
         var offerEvents = events && (refreshRequired || snapshot?.collectedEvents != true)
         var offerRelations = relations && (refreshRequired || snapshot?.collectedRelations != true)

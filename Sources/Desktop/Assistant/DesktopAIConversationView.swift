@@ -113,7 +113,7 @@ extension DesktopAIAssistantPane {
                 switch entry {
                 case .local(let answer):
                     VStack(alignment: .leading, spacing: 6) {
-                        questionBubble(answer.question)
+                        if !answer.isSupplement { questionBubble(answer.question) }
                         Label(studioText("本机核对") + " · " + evidenceTime(answer.date), systemImage: "desktopcomputer")
                             .font(Typography.chatDetail).foregroundStyle(.secondary).help(answer.date.formatted())
                         Text(verbatim: answer.summary)

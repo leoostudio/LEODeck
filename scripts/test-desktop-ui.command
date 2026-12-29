@@ -54,6 +54,7 @@ for language in "${languages[@]}"; do
             --env "PATH=$fixture:$PATH" --env "LEODECK_DESKTOP_GUI_FIXTURE=$fixture" \
             --env "LEODECK_TEST_ARCHIVE_PHASE=$phase" --env "LEODECK_TEST_ARCHIVE_KEY=$archive_key" \
             --env "LEODECK_TEST_GROUP_LOGS_ONLY=${LEODECK_TEST_GROUP_LOGS_ONLY:-0}" \
+            --env "LEODECK_TEST_PROJECTS_ONLY=${LEODECK_TEST_PROJECTS_ONLY:-0}" \
             --env "LEODECK_TEST_CREATION_ONLY=${LEODECK_TEST_CREATION_ONLY:-0}" \
             --env "LEODECK_TEST_PROTECTION_ONLY=${LEODECK_TEST_PROTECTION_ONLY:-0}" \
             --env "LEODECK_TEST_FINDER_ONLY=${LEODECK_TEST_FINDER_ONLY:-0}" \

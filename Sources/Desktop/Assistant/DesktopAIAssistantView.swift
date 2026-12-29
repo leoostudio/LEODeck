@@ -797,7 +797,7 @@ struct DesktopAIAssistantPane: View {
         Menu {
             if scope.mode == .resource && scope.isPod && assistant.page == .conversation && !assistant.expired {
                 Button { showingInvestigation = true } label: {
-                    Label(studioText("只读调查…"), systemImage: "text.magnifyingglass")
+                    Label(studioText("目标模式…"), systemImage: "scope")
                 }
                 .disabled(assistant.phase != .idle || assistant.current.hasTask || assistant.failedTarget != nil)
             }

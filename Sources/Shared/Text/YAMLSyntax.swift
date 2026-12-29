@@ -65,7 +65,7 @@ struct YAMLSourceLines: Sendable {
 }
 
 /// A single undoable edit. NSTextView selections and ranges use UTF-16 offsets.
-struct YAMLTextEdit {
+struct YAMLTextEdit: Equatable, Sendable {
     let range: NSRange
     let replacement: String
     var selection: NSRange?

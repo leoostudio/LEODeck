@@ -146,6 +146,7 @@ enum AIEvidenceText {
 
 struct AILogEvidence: Sendable {
     var exit: PreviousExit?
+    var currentInstance: CurrentLogTarget?
     let evidence: AIEvidence
     let capturedAt: Date
     let container: String
@@ -316,6 +317,7 @@ struct AILogRequest: Sendable {
             return positions.isEmpty ? nil : DesktopLogAnchor(bufferID: source.bufferID, lines: positions)
         }
         result?.exit = source.exit
+        result?.currentInstance = source.currentInstance
         return result
     }
 }
@@ -330,4 +332,5 @@ struct AILogSource: Sendable {
     let previous: Bool
     var displayMode: PodLogTimestampMode = .original
     var exit: PreviousExit?
+    var currentInstance: CurrentLogTarget?
 }

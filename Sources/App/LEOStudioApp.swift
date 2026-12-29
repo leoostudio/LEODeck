@@ -56,6 +56,10 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let showQuickStartOnLaunch: Bool
     private let updates = StudioUpdateController()
     private let betaPreferences = DesktopBetaPreferences()
+    private(set) lazy var projects = ProjectWindows(model: model, beta: betaPreferences,
+        betaSettings: { [weak self] in self?.presentSettings(.beta) }) { [weak self] in
+        self?.presentSettings(.tools, connectionFocus: .kubectl)
+    }
     private let panel = WorkbenchPanel()
     private let menuEditor = StudioEditorSession()
     private var outsideClickMonitor: Any?
@@ -94,6 +98,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .removeDuplicates()
             .sink { NSApp.appearance = $0.appearance }
         installMainMenu()
+        projects.installShortcuts()
         let assistantEnabled = betaPreferences.$enabled.map { $0.contains(.aiAssistant) }.removeDuplicates()
         let searchShortcut = model.$preferences.map(\.desktopSearchShortcut).removeDuplicates()
         assistantEnabled.combineLatest(searchShortcut)
@@ -200,6 +205,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard StudioEditorSession.confirmDiscard(count: drafts, quitting: true) else { return .terminateCancel }
         let sessions = desktopWindows.flatMap { $0.workspace.runningTerminalTitles }
         guard DesktopTerminalInteraction.confirmClose(sessions, quitting: true) else { return .terminateCancel }
+        guard projects.confirmClose() else { return .terminateCancel }
         let writes = DesktopAIAssistant.pendingArchiveWrites
         guard !writes.isEmpty else { return .terminateNow }
         Task.detached {
@@ -214,6 +220,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         monitoring.removeAll()
+        projects.shutdown()
         model.health.shutdown()
         desktopWindows.forEach { $0.workspace.close() }
         maintenance.stopAll()
@@ -237,6 +244,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if settingsWindow == nil {
             settingsWindow = StudioSettingsWindowController(
                 model: model, updates: updates, betaPreferences: betaPreferences,
+                projects: projects,
                 chooseFile: { [weak self] selection in self?.chooseFile(selection) },
                 chooseKubeconfigFiles: { [weak self] selection in self?.chooseFiles(allowsMultipleSelection: true, selection) },
                 editQuickActions: { [weak self] in self?.presentQuickActionEditor() }
@@ -317,7 +325,7 @@ final class LEOStudioDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let lastWindow = NSApp.mainWindow
         let controller = DesktopWindowController(
             workbench: model, maintenance: maintenance, betaPreferences: betaPreferences,
-            showQuickStart: showQuickStart,
+            projects: projects, showQuickStart: showQuickStart,
             openQuickCommands: { [weak self] workspace in
                 self?.showQuickCommands(from: workspace)
             },

@@ -28,7 +28,8 @@ extension DesktopAIAssistant {
     }
 
     func startInvestigation(_ config: AIProviderConfiguration, events: Bool,
-                            automatic: Bool, client: (any AIModelClient)? = nil) {
+                            automatic: Bool, goalMode: Bool = false, goalLogGrant: AIGoalLogTarget? = nil,
+                            client: (any AIModelClient)? = nil) {
         let state = current
         let text = question.trimmed
         let intent = AITaskPlan.Intent.classify(text)
@@ -50,7 +51,7 @@ extension DesktopAIAssistant {
         }
         let run = AIInvestigationRun(owner: self, state: state, scope: scope, snapshot: snapshot,
             config: config, identity: identity, seed: draft, events: events,
-            automatic: automatic, client: client)
+            automatic: automatic, goalMode: goalMode, goalLogGrant: goalLogGrant, client: client)
         run.start()
     }
 
@@ -83,6 +84,52 @@ extension DesktopAIAssistant {
         state.investigation?.clearApproval()
         state.investigation?.phase = .preparing
         waiter.resume(returning: approved)
+    }
+}
+
+enum AIGoalLogTarget: Equatable, Sendable {
+    case previous(PreviousExit)
+    case current(CurrentLogTarget)
+
+    init?(_ snapshot: AIPodSnapshot) {
+        switch snapshot.failure?.kind {
+        case .crash:
+            guard let target = snapshot.previousLogTarget else { return nil }
+            self = .previous(target)
+        case .memory, .image, .configuration:
+            return nil
+        case nil:
+            guard let target = snapshot.currentLogTarget else { return nil }
+            self = .current(target)
+        }
+    }
+
+    var action: AIDecisionAction {
+        switch self {
+        case .previous: .previousLog
+        case .current: .currentLog
+        }
+    }
+
+    var container: String {
+        switch self {
+        case .previous(let target): target.container
+        case .current(let target): target.container
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .previous(let target): target.container + " · " + target.finished
+        case .current(let target): target.container + " · " + studioText("当前实例 · 最近 5 分钟")
+        }
+    }
+
+    func matches(_ row: DesktopResourceRow) -> Bool {
+        switch self {
+        case .previous(let target): PreviousExit(row, container: target.container) == target
+        case .current(let target): target.matches(row)
+        }
     }
 }
 
@@ -176,6 +223,11 @@ private final class AIInvestigationRun {
     let keys: String
     let supplied: (any AIModelClient)?
     let history: [AIDiagnosisTurn]
+    let goalMode: Bool
+    let goalLogGrant: AIGoalLogTarget?
+    var goalLog: (target: AIGoalLogTarget, evidence: AILogEvidence)?
+    var goalLogIssue: String?
+    var goalEventIssue: String?
     let language = StudioLanguage.preference.resolved()
     let investigation: CrashLoopCase?
     var policy: AIInvestigationPolicy
@@ -188,7 +240,7 @@ private final class AIInvestigationRun {
 
     init(owner: DesktopAIAssistant, state: AIConversationSession, scope: AIPodScope, snapshot: AIPodSnapshot,
          config: AIProviderConfiguration, identity: AIConnectionIdentity, seed: AIRequestPreview, events: Bool,
-         automatic: Bool, client: (any AIModelClient)?) {
+         automatic: Bool, goalMode: Bool, goalLogGrant: AIGoalLogTarget?, client: (any AIModelClient)?) {
         self.owner = owner
         self.state = state
         self.scope = scope
@@ -197,17 +249,24 @@ private final class AIInvestigationRun {
         self.identity = identity
         self.seed = seed
         self.supplied = client
+        self.goalMode = goalMode
+        self.goalLogGrant = goalMode && goalLogGrant == AIGoalLogTarget(snapshot) ? goalLogGrant : nil
         excluded = state.excluded
         keys = owner.customKeys
-        history = state.turns.filter { seed.plan.included.contains($0.id) }
+        history = goalMode ? [] : state.turns.filter { seed.plan.included.contains($0.id) }
         revision = state.revision
-        log = excluded.contains(.log) ? nil : state.log
+        log = goalMode || excluded.contains(.log) ? nil : state.log
         investigation = owner.activeInvestigation?().flatMap { $0.scope == scope && snapshot.capturedAt >= $0.started ? $0 : nil }
         var grants = Set<AIDecisionAction>()
         if events { grants.insert(.podWarnings) }
         policy = .init(grants: grants, automatic: automatic, primaryOnly: AIWorkRequest.primaryOnly(state.question))
         policy.finalOnly = AITaskPlan.existingOnly(state.question)
         policy.review = seed.requiresConfirmation || state.needsReview || state.refreshSummary?.isEmpty == false
+        if goalMode, !excluded.contains(.log), let target = AIGoalLogTarget(snapshot), let attached = state.log,
+           snapshot.hasMatchingLog(target.action),
+           (!seed.policy.strict || attached.strictAtCapture), attached.customKeysAtCapture == keys {
+            goalLog = (target, attached)
+        }
     }
 
     func start() {
@@ -284,7 +343,9 @@ private final class AIInvestigationRun {
         state.investigation?.approval = send
         state.investigation?.requested = read
         state.investigation?.purpose = purpose
-        if read == .previousLog, let exit = snapshot.failure {
+        if let read, goalMode, let target = AIGoalLogTarget(snapshot), read == target.action {
+            state.investigation?.logLabel = target.label
+        } else if read == .previousLog, let exit = snapshot.failure {
             state.investigation?.logLabel = exit.container + " · " + (exit.finished ?? exit.status)
         }
         let revision = goalRevision
@@ -326,14 +387,19 @@ private final class AIInvestigationRun {
     }
 
     private func build(_ context: AIDecisionContext) throws -> AIRequestPreview {
+        let exclusions = goalMode ? goalReadExclusions : excluded
         let items = snapshot.evidence.filter {
-            !excluded.contains($0.kind) && !(policy.primaryOnly && ($0.source == .related || $0.source == .revision))
+            !exclusions.contains($0.kind) && !(goalMode && $0.kind == .log) &&
+                !(policy.primaryOnly && ($0.source == .related || $0.source == .revision))
         }
-        var plan = seed.plan
+        // A previous question, reply, or selected finding may quote a log.
+        // Goal mode uses only sources from this run.
+        var plan = goalMode ? AIMemoryPlan() : seed.plan
+        plan.remember = seed.plan.remember
         plan.revision = revision
         let draft = try builder.build(configuration: seed.configuration, question: goal,
-            evidence: items, notices: (excluded.contains(.event) ? [] : snapshot.notices) +
-                (excluded.contains(.log) ? [] : snapshot.logNotices),
+            evidence: items, notices: (exclusions.contains(.event) ? [] : snapshot.notices) +
+                (goalMode || exclusions.contains(.log) ? [] : snapshot.logNotices),
             logTime: log?.capturedAt, history: history, changes: [], language: language,
             plan: plan, decision: context)
         guard draft.canSend else { throw AIModelError.requestTooLarge }
@@ -359,6 +425,7 @@ private final class AIInvestigationRun {
             guard row.reference == scope.pod,
                   !snapshot.differs(from: row) || policy.calls == 0 && log == nil else { throw Stop.changed }
             if let exit = log?.exit, PreviousExit(row, container: exit.container) != exit { throw Stop.changed }
+            if let target = goalLog?.target, !target.matches(row) { throw Stop.changed }
         } catch {
             state.timeline.endRead(id: id, result: .changed)
             try verify()
@@ -414,15 +481,15 @@ private final class AIInvestigationRun {
         }
     }
 
-    private func read(_ option: AIDecisionOption, purpose: String) async throws {
-        let action = option.kind
+    private func read(_ action: AIDecisionAction, purpose: String, goalTarget: AIGoalLogTarget? = nil) async throws {
         let title: String = switch action {
         case .podWarnings: AIEvidence.Kind.event.title
         case .previousLog: PodCheck.previousLog.title
+        case .currentLog: studioText("读取当前日志（最近 5 分钟，最多 100 行）")
         case .relatedSummary: studioText("关联资源")
         }
         let allowed: Bool
-        if policy.grants.contains(action) { allowed = true }
+        if policy.grants.contains(action) || (goalTarget != nil && goalTarget == goalLogGrant) { allowed = true }
         else { allowed = try await ask(read: action, purpose: purpose) }
         try verify()
         // An operator or a slow model may have spent the lifetime of S1.
@@ -431,23 +498,39 @@ private final class AIInvestigationRun {
         try policy.consume(action, allowed: allowed, scope: scope)
         guard allowed else {
             state.investigation?.record(title, detail: studioText("已拒绝"))
+            if goalMode { recordGoalIssue(action, detail: studioText("用户跳过本次读取")) }
             return
         }
         let pool = owner.coordinator.tools
         let lease = try await slot(pool)
         defer { pool.release(lease) }
         try verify()
-        guard AIToolRegistry.available(scope: scope, snapshot: snapshot, excluded: excluded).contains(action)
+        if goalMode && !goalReadStillAllowed(action) { return }
+        if let goalTarget, AIGoalLogTarget(snapshot) != goalTarget { throw Stop.changed }
+        guard AIToolRegistry.available(scope: scope, snapshot: snapshot, excluded: excluded,
+                                      includeCurrentLog: goalMode).contains(action)
         else { throw Stop.revoked }
         transition(.reading, title)
         state.investigation?.reads = policy.reads
         let began = ContinuousClock.now
-        let result = try await AIToolRegistry.execute(action, scope: scope, snapshot: snapshot, strict: seed.policy.strict)
+        let result = try await AIToolRegistry.execute(action, scope: scope, snapshot: snapshot,
+                                                      strict: seed.policy.strict, includeCurrentLog: goalMode)
         try verify()
+        if goalMode && !goalReadStillAllowed(action) { return }
         transition(.observing, title)
         let detail: String
         switch result.outcome {
         case .successWithData, .successEmpty:
+            if let goalTarget {
+                if let evidence = result.log {
+                    goalLog = (goalTarget, evidence)
+                    detail = studioText("已获取匹配的日志，仅在本机分析")
+                } else {
+                    detail = studioText("对应容器没有可用日志输出")
+                    recordGoalIssue(action, detail: detail)
+                }
+                break
+            }
             guard AIEvidenceStore.changed(from: snapshot, to: result.snapshot) else {
                 policy.finalOnly = true
                 state.investigation?.record(title, detail: studioText("没有新证据"), since: began)
@@ -462,8 +545,104 @@ private final class AIInvestigationRun {
         case .unavailable: detail = studioText("无法读取")
         case .changed: throw Stop.changed
         }
+        if goalMode && result.outcome != .successWithData && result.outcome != .successEmpty {
+            recordGoalIssue(action, detail: detail)
+        }
         policy.outcomes.append(action.rawValue + ":" + result.outcome.rawValue)
         state.investigation?.record(title, detail: detail, since: began)
+    }
+
+    private func recordGoalIssue(_ action: AIDecisionAction, detail: String) {
+        switch action {
+        case .previousLog, .currentLog: goalLogIssue = detail
+        case .podWarnings: goalEventIssue = detail
+        case .relatedSummary: break
+        }
+    }
+
+    private var goalReadExclusions: Set<AIEvidence.Kind> {
+        excluded.union(AITaskPlan.exclusions(in: state.preflightDraft ?? goal))
+    }
+
+    private func goalReadStillAllowed(_ action: AIDecisionAction) -> Bool {
+        guard !AITaskPlan.existingOnly(state.preflightDraft ?? goal) else { return false }
+        return !goalReadExclusions.contains(action == .podWarnings ? .event : .log)
+    }
+
+    private var goalEventsRequired: Bool {
+        switch snapshot.failure?.kind {
+        case .memory, .image, .configuration: true
+        case .crash, nil: false
+        }
+    }
+
+    private func prepareGoalEvidence() async throws {
+        guard !AITaskPlan.existingOnly(state.preflightDraft ?? goal), !policy.finalOnly else { return }
+        if let target = AIGoalLogTarget(snapshot), goalLog?.target != target, !goalReadExclusions.contains(.log) {
+            try await prepareGoalRead(target.action, purpose: studioText("核对故障容器的日志并在本机提取线索。"),
+                                      target: target)
+        }
+        if (goalEventsRequired || policy.grants.contains(.podWarnings)), !snapshot.collectedEvents,
+           !goalReadExclusions.contains(.event) {
+            try await prepareGoalRead(.podWarnings, purpose: studioText("核对与当前 Pod 相关的告警和时间。"))
+        }
+    }
+
+    private func prepareGoalRead(_ action: AIDecisionAction, purpose: String,
+                                 target: AIGoalLogTarget? = nil) async throws {
+        guard !policy.consumed.contains(action),
+              AIToolRegistry.available(scope: scope, snapshot: snapshot, excluded: goalReadExclusions,
+                                       includeCurrentLog: true).contains(action) else { return }
+        guard policy.reads < 2, policy.clusterReads + AIToolRegistry.cost(action, scope: scope) + 2 <= 12 else {
+            recordGoalIssue(action, detail: studioText("已达调查次数上限"))
+            return
+        }
+        try await read(action, purpose: purpose, goalTarget: target)
+    }
+
+    private var goalEvidenceGap: String? {
+        if let target = AIGoalLogTarget(snapshot), goalLog?.target != target || goalReadExclusions.contains(.log) {
+            let reason: String
+            if goalReadExclusions.contains(.log) { reason = studioText("本轮排除了日志") }
+            else if AITaskPlan.existingOnly(goal) { reason = studioText("本轮仅分析已有证据") }
+            else { reason = goalLogIssue ?? studioText("尚未取得匹配容器实例的日志") }
+            return studioText("日志证据缺失 · \(reason)")
+        }
+        if snapshot.failure?.kind == .crash && snapshot.previousLogTarget == nil {
+            return studioText("缺少可核对的退出记录，无法确定要读取的上次日志。")
+        }
+        if snapshot.failure == nil && snapshot.isRunningPod && AIGoalLogTarget(snapshot) == nil {
+            return studioText("无法唯一确定运行中的目标容器。请选择故障容器及对应时间的日志。")
+        }
+        if goalEventsRequired && (!snapshot.collectedEvents || goalReadExclusions.contains(.event)) {
+            let reason = goalReadExclusions.contains(.event) ? studioText("本轮排除了事件")
+                : goalEventIssue ?? studioText("尚未核对 Pod 告警")
+            return studioText("事件证据缺失 · \(reason)")
+        }
+        return nil
+    }
+
+    private var goalLocalFinding: String? {
+        if !goalReadExclusions.contains(.log), let goalLog {
+            let heading = goalLog.target.label + " · " + studioText("已在本机核对日志")
+            let excerpt = goalLog.evidence.evidence
+            var findings = [heading] + CrashLoopEvidence.localLogFindings(in: excerpt.text)
+            if excerpt.truncated { findings.append(studioText("日志已截取。")) }
+            return findings.joined(separator: "\n")
+        }
+        switch snapshot.failure?.kind {
+        case .memory:
+            return studioText("优先核对终止原因、资源限制和退出前的内存峰值。日志仅作补充。")
+        case .image, .configuration:
+            return studioText("容器在启动前失败，优先核对事件。")
+        case .crash, nil:
+            return nil
+        }
+    }
+
+    private func appendLocalFinding(_ summary: String, isSupplement: Bool = false) {
+        state.localAnswers.append(.init(question: goal, summary: builder.mask(summary), isSupplement: isSupplement))
+        if state.localAnswers.count > 100 { state.localAnswers.removeFirst() }
     }
 
     private func execute() async {
@@ -480,9 +659,14 @@ private final class AIInvestigationRun {
                     _ = try await preflight()
                     try verify()
                 }
+                if goalMode {
+                    try await prepareGoalEvidence()
+                    try verify()
+                }
                 let goalVersion = goalRevision
                 if goalVersion > 0 { policy.review = true }
-                let context = policy.context(scope, snapshot, excluded)
+                let context = goalMode ? AIDecisionContext(options: [], callsRemaining: 1, outcomes: [])
+                    : policy.context(scope, snapshot, excluded)
                 let draft = try build(context)
                 if policy.needsReview(draft) {
                     let accepted = try await ask(send: draft)
@@ -493,7 +677,7 @@ private final class AIInvestigationRun {
                 try verify()
                 switch decision {
                 case .read(let option, let purpose):
-                    try await read(option, purpose: purpose)
+                    try await read(option.kind, purpose: purpose)
                 case .final(let answer):
                     finish(answer, draft: draft)
                     return
@@ -530,12 +714,26 @@ private final class AIInvestigationRun {
         state.includeHistory = true
         state.remember = true
         state.declinedMaterials = true
-        state.investigation?.record(studioText("调查完成"))
-        transition(.completed, studioText("调查完成"))
+        let gap = goalMode ? goalEvidenceGap : nil
+        let final: AIDiagnosis
+        if let gap {
+            state.investigation?.record(studioText("证据不完整"), detail: gap)
+            transition(.partial, studioText("已给出初步判断"))
+            final = .init(summary: studioText("初步判断") + " · " + answer.summary,
+                          evidenceIDs: answer.evidenceIDs, nextSteps: answer.nextSteps,
+                          missingInformation: [gap, answer.missingInformation].compactMap { $0 }.joined(separator: "\n"),
+                          observations: answer.observations, hypotheses: answer.hypotheses,
+                          recoveryChecks: answer.recoveryChecks, checks: answer.checks)
+        } else {
+            state.investigation?.record(studioText("调查完成"))
+            transition(.completed, studioText("调查完成"))
+            final = answer
+        }
         let attempt = AIConversationAttempt(id: id, turnID: turnID, configuration: seed.configuration, preview: draft,
             historical: false, keys: keys, excluded: excluded, ordinal: state.questionCount)
         owner.commitAnswer(state, attempt: attempt, snapshot: snapshot, submittedAt: submitted, sourceLog: log,
-                           diagnosis: answer, investigation: investigation, revisionDate: state.revisionCapturedAt)
+                           diagnosis: final, investigation: investigation, revisionDate: state.revisionCapturedAt)
+        if goalMode, let finding = goalLocalFinding { appendLocalFinding(finding, isSupplement: true) }
     }
 
     /// No unverified model output is ever used to construct a partial answer.
@@ -570,9 +768,9 @@ private final class AIInvestigationRun {
             transition(.partial, studioText("调查未完成"))
             let facts = [snapshot.capturedAt.ISO8601Format(), snapshot.status.title,
                          excluded.contains(.event) ? nil : snapshot.warningCount.map { studioText("告警事件") + " \($0)" }]
-            let summary = facts.compactMap { $0 }.joined(separator: " · ") + "\n" + reason
-            state.localAnswers.append(.init(question: goal, summary: builder.mask(summary)))
-            if state.localAnswers.count > 100 { state.localAnswers.removeFirst() }
+            let local = goalMode ? [goalLocalFinding, goalEvidenceGap].compactMap { $0 } : []
+            let summary = ([facts.compactMap { $0 }.joined(separator: " · "), reason] + local).joined(separator: "\n")
+            appendLocalFinding(summary)
         }
         state.unread = owner.current !== state
         state.finish()

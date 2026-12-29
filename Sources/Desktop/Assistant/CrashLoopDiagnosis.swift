@@ -9,6 +9,7 @@ struct PreviousExit: Equatable, Sendable {
     let finished: String
     let reason: String?
     let code: Int?
+    let containerID: String?
 
     init?(_ row: DesktopResourceRow, container: String) {
         guard row.reference.kind == .pods, row.reference.uid?.isEmpty == false,
@@ -21,6 +22,33 @@ struct PreviousExit: Equatable, Sendable {
         finished = time
         reason = item.terminationReason
         code = item.terminationExitCode
+        containerID = item.terminatedContainerID
+    }
+}
+
+struct CurrentLogTarget: Equatable, Sendable {
+    let pod: DesktopResourceReference
+    let container: String
+    private let containerID: String
+    private let restarts: Int
+    private let startedAt: String?
+
+    init?(pod: DesktopResourceReference, container: PodResult.Container) {
+        guard pod.kind == .pods, pod.uid?.isEmpty == false, container.isRunning,
+              container.observedRestarts, let id = container.containerID, !id.isEmpty,
+              KubernetesResourceKind.validName(container.name) else { return nil }
+        self.pod = pod
+        self.container = container.name
+        containerID = id
+        restarts = container.restarts
+        startedAt = container.startedAt
+    }
+
+    func matches(_ row: DesktopResourceRow) -> Bool {
+        guard row.reference == pod, let item = row.pod?.containers.first(where: { $0.name == container }) else {
+            return false
+        }
+        return Self(pod: row.reference, container: item) == self
     }
 }
 
@@ -413,16 +441,50 @@ enum CrashReader {
             throw ResourceMutationFailure.conflict
         }
         try Task.checkCancellation()
-        let source = AILogSource(output: String(decoding: data, as: UTF8.self), bufferID: UUID(), offset: 0,
-                                 truncated: true, sessionID: UUID(), container: container, previous: true)
-        guard var log = AILogRequest(source: source, portion: .original, shown: "", matchingLines: nil, strict: strict).prepare()
-        else { throw DesktopReadError(studioText("上次日志不可用。")) }
-        log.exit = exit
+        guard let log = logEvidence(data, container: container, strict: strict, exit: exit)
+        else { throw EmptyPodLog.previous }
         return log
     }
 
     static func previousLog(_ scope: AIPodScope, exit: CrashExit, strict: Bool) async throws -> AILogEvidence {
         try await comparisonLog(for: scope.pod, in: scope.connection, container: exit.container, strict: strict, expected: exit)
+    }
+
+    enum EmptyPodLog: LocalizedError {
+        case previous, current
+
+        var errorDescription: String? {
+            switch self {
+            case .previous: studioText("上次日志不可用。")
+            case .current: studioText("容器日志不可用")
+            }
+        }
+    }
+
+    static func currentLog(_ scope: AIPodScope, target: CurrentLogTarget, strict: Bool) async throws -> AILogEvidence {
+        let pod = scope.pod
+        guard target.pod == pod, scope.workspaceNamespace.contains(pod.namespace)
+        else { throw ResourceMutationFailure.changedScope }
+        let row = try await DesktopResourceReader.row(pod, in: scope.connection)
+        guard target.matches(row) else { throw ResourceMutationFailure.conflict }
+        let command = scope.connection.command(
+            ["logs", pod.name, "-c", target.container, "--since=5m", "--tail=100", "--timestamps=true"],
+            namespace: DesktopNamespace.named(pod.namespace).listArguments)
+        let data = try await DesktopResourceReader.read(command, outputLimit: 512 * 1024)
+        let confirmed = try await DesktopResourceReader.row(pod, in: scope.connection)
+        guard target.matches(confirmed) else { throw ResourceMutationFailure.conflict }
+        try Task.checkCancellation()
+        guard let log = logEvidence(data, container: target.container, strict: strict, instance: target)
+        else { throw EmptyPodLog.current }
+        return log
+    }
+
+    private static func logEvidence(_ data: Data, container: String, strict: Bool, exit: PreviousExit? = nil,
+                                    instance: CurrentLogTarget? = nil) -> AILogEvidence? {
+        let source = AILogSource(output: String(decoding: data, as: UTF8.self), bufferID: UUID(), offset: 0,
+                                 truncated: true, sessionID: UUID(), container: container, previous: exit != nil,
+                                 exit: exit, currentInstance: instance)
+        return AILogRequest(source: source, portion: .original, shown: "", matchingLines: nil, strict: strict).prepare()
     }
 }
 

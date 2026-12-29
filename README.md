@@ -1,6 +1,6 @@
 # LEO Deck
 
-[简体中文](README.zh-CN.md) · [Download v0.2.28 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.28/LEO-Deck-0.2.28-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.28) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
+[简体中文](README.zh-CN.md) · [Download v0.2.29 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.29/LEO-Deck-0.2.29-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.29) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck is an open-source, native Kubernetes client for macOS. Spot issues in the menu bar, then compare container exits, logs and rollout changes in the workspace. The built-in troubleshooting steps work without AI.
 
@@ -39,6 +39,7 @@ The last hour of observations shows gaps where no samples were collected. To add
 | [View several namespaces together](docs/setup.md#namespace-groups) | In **Settings → Environment → Namespace → Groups**, create a group. Pick it in the toolbar, open a member, then choose **Back to Group** to see all members again. |
 | [Tell apart Pods with the same name](docs/workspace.md#find-resources-across-namespaces) | Press `⌘K` in the resource list, type a name and select the result in the right namespace. |
 | [Find resources by image, node or label](docs/workspace.md#extended-search) | In `⌘K`, expand the search scope and try `ns:qa image:nginx`. |
+| [Edit a local YAML project](docs/workspace.md#project-workspace) (Beta) | Enable **Project Workspace** in **Settings → Beta Features**. Open **YAML Projects** in the sidebar and choose a folder containing your bases and overlays. Edit in Source or Form, save, then press `⌘B` to preview the result locally. Project windows never deploy resources. |
 | [Create or update resources](docs/workspace.md#create-or-apply-resources) | Press `⇧⌘N` in a writable workspace. Start from a template or import YAML. Review the server dry run before confirming **Create Only** or **Apply**. |
 | [Set confirmation rules](docs/workspace.md#operation-protection) | In **Settings → Environment**, choose a context and open **Operation protection** to review deletion, batch and scaling safeguards. |
 | [Inspect a Pod’s dependencies](docs/workspace.md#inspect-the-dependency-tree) | Right-click the Pod and choose **Open Dependency Tree**. Select a related resource in XRay. |
@@ -55,7 +56,9 @@ AI Assistant is off by default. Enable it in **Settings → Beta Features** and 
 
 In **Overview**, use the clock beside the question field to [resume a conversation or review pending approvals](docs/ai.md#ai-conversations-across-the-workspace). Press Return in the field to preview your question before sending.
 
-For model-assisted diagnosis, choose a connected CLI, model API or offline CLI. In a read-only investigation, reading previous logs and sending them to a model require separate approvals. Check the destination and full request before sending. Automatic redaction may miss sensitive information.
+In a Pod conversation, enter a question and click the target beside Send to start [Goal mode](docs/ai.md#ai-assisted-diagnosis). With your permission, it checks logs from the previous exit or the running container. Logs and findings extracted from them stay on your Mac.
+
+To share an excerpt with a connected CLI, model API or offline CLI, select it in the log view and review the destination and full request before sending. Automatic redaction may miss sensitive information.
 
 [Evidence and privacy](docs/ai.md) · [Provider setup and troubleshooting](docs/ai-setup.md)
 

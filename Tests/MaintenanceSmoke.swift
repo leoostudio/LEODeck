@@ -71,6 +71,12 @@ struct MaintenanceSmoke {
             try await verifyKindWithoutAWS(kubeconfig: kubeconfig, in: root)
         }
         verifyDesktopBetaPreferences()
+        try verifyProjectPreferences()
+        try await ProjectFilesTests.run(in: root)
+        try await ProjectEditorTests.run()
+        try await ProjectAnalysisTests.run(in: root)
+        try await verifyProjectForms()
+        try await ProjectRenderTests.run(in: root)
         try await verifyUpdateChecks()
         try await verifyGitHubAuthorization()
         try await AIAssistantRegression.verifyTransport()

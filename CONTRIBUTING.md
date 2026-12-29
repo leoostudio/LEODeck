@@ -30,6 +30,7 @@ The app builds as one Xcode target. The folders group code by responsibility and
 | [Desktop/Inspector](Sources/Desktop/Inspector) | Resource details, relationships, X-Ray, Pod metrics, and RBAC |
 | [Desktop/Operations](Sources/Desktop/Operations) | Resource changes, workload maintenance, batch and node actions, and forward presets |
 | [Desktop/Sessions](Sources/Desktop/Sessions) | Logs and local or in-container terminals |
+| [Desktop/Projects](Sources/Desktop/Projects) | Local YAML project windows, file operations, source and form editors, diagnostics, and Kustomize rendering |
 | [Desktop/Tools](Sources/Desktop/Tools) | Cluster health, Helm, and resource snapshots |
 | [Desktop/Settings](Sources/Desktop/Settings) | Settings windows, environment controls, and quick-action editing |
 | [Desktop/Assistant](Sources/Desktop/Assistant) | Assistant views, providers, and local CLI clients |

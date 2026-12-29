@@ -92,7 +92,8 @@ enum AIRuntimeRegression {
         app.providerForScope = { _ in provider }
 
         func start(_ model: any AIModelClient, _ scenario: String = "empty",
-                   automatic: Bool = true, question: String = "Why does this workload keep failing?") async throws -> AIConversationSession {
+                   automatic: Bool = true, question: String = "Why does this workload keep failing?",
+                   goalMode: Bool = false, preauthorizeLog: Bool = false) async throws -> AIConversationSession {
             app.close()
             let scope = try AIToolRegression.scope(in: directory, mode: scenario)
             guard app.open(scope).opened else { throw DesktopReadError("Missing fixture session") }
@@ -100,7 +101,9 @@ enum AIRuntimeRegression {
             await state.task?.value
             guard state.snapshot != nil else { throw DesktopReadError("No initial investigation snapshot") }
             app.question = question
-            app.startInvestigation(provider, events: true, automatic: automatic, client: model)
+            let grant = preauthorizeLog ? state.snapshot.flatMap(AIGoalLogTarget.init) : nil
+            app.startInvestigation(provider, events: true, automatic: automatic, goalMode: goalMode,
+                                   goalLogGrant: grant, client: model)
             guard state.investigation != nil else { throw DesktopReadError("Run did not start: " + (app.issue ?? "")) }
             return state
         }
@@ -143,6 +146,70 @@ enum AIRuntimeRegression {
         try await completed(simple)
         try check(simple.turns.count == 1 && simple.investigation?.calls == 1 && simple.investigation?.reads == 0,
                   "a final decision completes with no optional tool")
+
+        func completeGoal(_ state: AIConversationSession) async throws {
+            var reviewed = Set<UUID>()
+            while state.investigation?.active == true {
+                try await MaintenanceSmoke.wait {
+                    guard let run = state.investigation, run.active else { return true }
+                    return run.requested != nil || run.approval != nil && !reviewed.contains(run.approvalID)
+                }
+                guard let run = state.investigation, run.active else { break }
+                guard let draft = run.approval, reviewed.insert(run.approvalID).inserted,
+                      !draft.input.evidence.contains(where: { $0.kind == .log }) else {
+                    throw DesktopReadError("Unexpected goal approval: \(String(describing: run.requested)) · \(run.stage)")
+                }
+                app.approveInvestigation(run.approvalID)
+            }
+            try await completed(state)
+        }
+
+        for scenario in ["warning", "running"] {
+            let model = Model(.direct)
+            let goal = try await start(model, scenario, goalMode: true, preauthorizeLog: true)
+            try await completeGoal(goal)
+            let requests = await model.inputs
+            let payload = await model.requests.flatMap { $0 }.map(\.content).joined(separator: "\n")
+            try check(goal.investigation?.phase == .completed && goal.investigation?.reads == 2 &&
+                      goal.investigation?.calls == 1 && requests.count == 1 && requests[0].finalOnly &&
+                      !requests[0].ids.contains("L1") && goal.turns.first?.log == nil &&
+                      goal.localAnswers.count == 1 && !payload.contains("DATABASE_HOST") &&
+                      !payload.contains("Readiness handler deadline exceeded"),
+                      "goal mode reads the relevant log before the model can finish and keeps it local")
+        }
+
+        for scenario in ["previous-empty", "current-forbidden"] {
+            let model = Model(.direct)
+            let goal = try await start(model, scenario, goalMode: true, preauthorizeLog: true)
+            try await completeGoal(goal)
+            try check(goal.investigation?.phase == .partial && goal.investigation?.calls == 1 &&
+                      goal.turns.first?.diagnosis.missingInformation?.contains("日志证据缺失") == true &&
+                      goal.turns.first?.diagnosis.missingInformation?.contains(
+                        scenario == "previous-empty" ? "没有可用日志输出" : "无读取权限") == true,
+                      "an empty or forbidden log read can only produce a partial result")
+        }
+
+        let imageGoal = try await start(Model(.direct), "image-pull", goalMode: true)
+        try await completeGoal(imageGoal)
+        try check(imageGoal.investigation?.reads == 1 && imageGoal.investigation?.phase == .completed,
+                  "a pre-start failure checks events and skips application logs")
+
+        let goalDenied = try await start(Model(.direct), "warning", goalMode: true)
+        let goalLogApproval = try await checkpoint(goalDenied)
+        try check(goalLogApproval.requested == .previousLog && goalLogApproval.calls == 0,
+                  "goal mode asks for ungranted previous logs before invoking the model")
+        app.skipInvestigation(goalLogApproval.approvalID)
+        try await completeGoal(goalDenied)
+        try check(goalDenied.investigation?.phase == .partial && goalDenied.investigation?.reads == 1 &&
+                  goalDenied.turns.first?.diagnosis.missingInformation?.contains("用户跳过") == true,
+                  "a declined goal log stays declined while the run considers other authorized evidence")
+
+        let goalExisting = try await start(Model(.direct), question: "为什么失败？仅分析已有信息",
+                                           goalMode: true, preauthorizeLog: true)
+        try await completeGoal(goalExisting)
+        try check(goalExisting.investigation?.reads == 0 && goalExisting.investigation?.phase == .partial &&
+                  goalExisting.turns.first?.diagnosis.missingInformation?.contains("本轮仅分析已有证据") == true,
+                  "only using existing evidence overrides even an explicit goal log grant")
 
         let early = Model()
         let warning = try await start(early, "warning")

@@ -7,6 +7,7 @@ struct AILocalAnswer: Identifiable {
     let date = Date()
     let question: String
     let summary: String
+    var isSupplement = false
 }
 
 /// Unsent messages live only in their original session. Never persist drafts in the timeline.

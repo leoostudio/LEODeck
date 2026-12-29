@@ -167,6 +167,7 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
     let navigation = StudioSettingsNavigation()
 
     init(model: WorkbenchModel, updates: StudioUpdateController, betaPreferences: DesktopBetaPreferences,
+         projects: ProjectWindows? = nil,
          chooseFile: @escaping (@escaping (URL) -> Void) -> Void,
          chooseKubeconfigFiles: @escaping (@escaping ([URL]) -> Void) -> Void,
          editQuickActions: @escaping () -> Void) {
@@ -184,6 +185,7 @@ final class StudioSettingsWindowController: NSWindowController, NSWindowDelegate
         window.titlebarAppearsTransparent = true
         let host = NSHostingController(rootView: StudioSettingsView(
             model: model, navigation: navigation, updates: updates, betaPreferences: betaPreferences,
+            projects: projects,
             chooseFile: chooseFile, chooseKubeconfigFiles: chooseKubeconfigFiles, editQuickActions: editQuickActions
         ).frame(minWidth: minimum.width, minHeight: minimum.height).studioLocalized())
         host.sizingOptions = [.minSize]

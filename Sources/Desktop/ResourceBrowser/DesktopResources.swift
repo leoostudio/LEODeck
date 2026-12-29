@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 enum DesktopBetaFeature: String, CaseIterable, Identifiable {
-    case cluster, rbac, tools, aiAssistant
+    case cluster, rbac, tools, aiAssistant, projects
 
     var id: Self { self }
     var defaultsKey: String { "desktop.betaFeatures." + rawValue }
@@ -13,23 +13,34 @@ enum DesktopBetaFeature: String, CaseIterable, Identifiable {
         case .rbac: "RBAC"
         case .tools: studioText("工具")
         case .aiAssistant: studioText("AI 助手")
+        case .projects: studioText("项目工作台")
         }
     }
 }
 
 @MainActor
 final class DesktopBetaPreferences: ObservableObject {
+    static let projectID = "desktopYAMLProjects"
     @Published private(set) var enabled: Set<DesktopBetaFeature>
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         enabled = Set(DesktopBetaFeature.allCases.filter { defaults.bool(forKey: $0.defaultsKey) })
+        // Existing Beta users keep their rail as-is until they opt in to the new shortcut.
+        if enabled.contains(.projects), !defaults.bool(forKey: "desktop.projects.sidebarIntroduced") {
+            let key = "desktop.sidebarHiddenItems"
+            var hidden = Set((defaults.string(forKey: key) ?? "").split(separator: ",").map(String.init))
+            hidden.insert(Self.projectID)
+            defaults.set(hidden.sorted().joined(separator: ","), forKey: key)
+            defaults.set(true, forKey: "desktop.projects.sidebarIntroduced")
+        }
     }
 
     func setEnabled(_ isEnabled: Bool, for feature: DesktopBetaFeature) {
         guard enabled.contains(feature) != isEnabled else { return }
         defaults.set(isEnabled, forKey: feature.defaultsKey)
+        if feature == .projects, isEnabled { defaults.set(true, forKey: "desktop.projects.sidebarIntroduced") }
         if isEnabled { enabled.insert(feature) } else { enabled.remove(feature) }
     }
 }

@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 struct DesktopWorkspaceView: View {
+    @Environment(\.projectWindows) private var projects
     @ObservedObject var workspace: DesktopWorkspace
     @ObservedObject var workbench: WorkbenchModel
     let openToolsSettings: (ConnectionFocus) -> Void
@@ -396,6 +397,11 @@ struct DesktopWorkspaceView: View {
                 DesktopSetupContextMenu(workbench: workbench, contexts: contexts) { context in
                     workspace.setContext(context, workbench: workbench)
                 }
+            }
+            if workspace.connection == nil, workspace.shows(.projects), let projects {
+                Button(action: projects.choose) {
+                    Label(studioText("打开本地 YAML 项目…"), systemImage: "folder")
+                }.buttonStyle(.link).accessibilityIdentifier("project.offline")
             }
         }
         .padding(16)

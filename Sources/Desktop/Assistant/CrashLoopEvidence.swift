@@ -152,4 +152,36 @@ struct CrashLoopEvidence: Sendable {
             return String(line[span])
         })
     }
+
+    static func localLogFindings(in excerpt: String) -> [String] {
+        var findings: [String] = []
+        let missing = missingVariables(in: excerpt).count
+        if missing > 0 {
+            findings.append(studioText("片段中有 \(missing) 项环境变量缺失的报错。请核对应用需求、配置引用和发布差异。"))
+        }
+        let signals: [(pattern: String, finding: StudioMessage)] = [
+            (#"(?i)\b(?:no such host|name or service not known|temporary failure in name resolution|nxdomain)\b"#,
+             "片段报告名称解析失败。请核对依赖地址和集群 DNS。"),
+            (#"(?i)\b(?:connection refused|connection reset by peer|i/o timeout|connect(?:ion)? timed out|context deadline exceeded)\b"#,
+             "片段报告连接失败或超时。请核对报错时间、依赖服务及其就绪端点。"),
+            (#"(?i)\b(?:permission denied|authentication failed|invalid credentials|access denied)\b"#,
+             "片段报告认证或访问失败。请核对应用身份、配置引用与依赖的访问权限。"),
+            (#"(?i)\b(?:no space left on device|disk quota exceeded|read-only file system)\b"#,
+             "片段报告存储写入失败。请核对挂载、容量和文件系统状态。"),
+            (#"(?i)\b(?:address already in use|eaddrinuse)\b"#,
+             "片段报告监听地址被占用。请核对启动配置和容器监听端口。")
+        ]
+        for signal in signals where findings.count < 3 {
+            if excerpt.range(of: signal.pattern, options: .regularExpression) != nil {
+                findings.append(studioText(signal.finding))
+            }
+        }
+        if findings.isEmpty {
+            if excerpt.range(of: #"(?im)^[^\n]{0,96}\b(?:ERROR|FATAL|PANIC)\b"#, options: .regularExpression) != nil {
+                return [studioText("片段包含错误级别的输出。请对齐事件与报错时间，再核实应用依赖。")]
+            }
+            return [studioText("在已检查的片段中未提取到明确的启动错误，仍需结合退出记录与事件判断。")]
+        }
+        return findings
+    }
 }

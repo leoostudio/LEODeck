@@ -28,6 +28,8 @@ Run `LEODECK_TEST_CODEX_HTTPS=1 ./scripts/test-maintenance.command` to also chec
 
 To also verify against a disposable, ready kind cluster without the AWS CLI, run `LEODECK_TEST_KIND_KUBECONFIG=/path/to/cluster.kubeconfig ./scripts/test-maintenance.command`. The test checks context discovery, resource lists, logs, port forwarding, and the embedded terminal.
 
+Run `LEODECK_TEST_KUBECTL="$(command -v kubectl)" ./scripts/test-maintenance.command` with a local `kubectl` installation to test Kustomize rendering, patch changes and file access restrictions. The test uses temporary project files and needs no cluster.
+
 ### Native desktop tests
 
 Run `./scripts/test-desktop-ui.command` from a logged-in macOS desktop. It builds an isolated test app and drives the narrow-window workbench and edit dialogs in English and Simplified Chinese using offline fixtures. [Desktop test coverage and manual checks](../Tests/Manual/DesktopGUI.md)

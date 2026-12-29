@@ -298,14 +298,14 @@ extension DesktopAIAssistantPane {
             contextControls(draft).frame(height: 28)
             if assistant.current.mode == .resource && assistant.scope?.isPod == true && !isWorking {
                 Button { showingInvestigation = true } label: {
-                    Image(systemName: "text.magnifyingglass").frame(width: 24, height: 28)
+                    Image(systemName: "scope").frame(width: 24, height: 28)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(palette.reference)
                 .accessibilityIdentifier("aiInvestigation")
-                .accessibilityLabel(studioText("只读调查…"))
-                .help(studioText("只读调查…"))
+                .accessibilityLabel(studioText("目标模式…"))
+                .help(studioText("目标模式…"))
                 #if DESKTOP_GUI_REGRESSION
                 .background(DesktopGUIRegression.probe(.aiInvestigation))
                 #endif

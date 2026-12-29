@@ -38,7 +38,8 @@ xcrun swiftc -j 5 -target "$(uname -m)-apple-macos26.0" -sdk "$sdk_path" \
     "$project_root/Sources/Desktop/Workspace/"{DesktopSearchShortcut,DesktopWorkspace,DesktopWorkspaceModels,DesktopWorkspaceRequests}.swift \
     "$project_root/Sources/Desktop/Workspace/"DesktopWorkspace+*.swift \
     "$project_root/Sources/Desktop/Assistant/"{AIRunCoordinator,AIInvestigation,AIDecisionProtocol,AIToolRegistry,AIModelClient,AILocalCLIClient,AIAgentCLIClient,AICodexEnvironment,AICodexService,AICodexImport,AICodexDiagnostics,AIFollowUp,AITaskPlan,AITaskScheduler,AIConversationMemory,AIConversationRecovery,AIVerificationLedger,AIConversationArchive,AIConversationTimeline,AIConnectionTest,AIProviderCatalog,AIClusterSummary,AIAutoInspection,DesktopAIAssistant,AIEvidencePrivacy,AIPodDiagnosis,CrashLoopDiagnosis,CrashLoopEvidence,CrashLoopTimeline,CrashLoopCrossCheck,CrashLoopCase,AIRequestBuilder,AIResourceDiagnosis}.swift \
-    "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery}.swift \
+    "$project_root/Sources/Shared/Text/"{YAMLSyntax,YAMLMergeEngine,YAMLRecovery,YAMLCodeView}.swift \
+    "$project_root/Sources/Desktop/Projects/"{ProjectFiles,ProjectLanguage,ProjectAnalysis,ProjectSchema,ProjectControls,ProjectEditor,ProjectProvenance,ProjectRenderer,ProjectForm,ProjectPreferences,ProjectWorkspace}.swift \
     "$project_root/Sources/MenuBar/Workbench/MenuBarPresentation.swift" \
     "$project_root/Sources/Kubernetes/Diagnostics/"{CommandResultPresentation,PodDescribe}.swift \
     "$project_root/Sources/Kubernetes/Operations/"{WorkloadMaintenance,ResourceOperationPolicy,ResourceApply,KubernetesResourceTemplate,KubernetesResourceName,MaintenanceSessions,ResourceMutations,ClusterResourceEdits,IngressConfiguration,NodeMaintenance,PodMaintenance,BatchResourceOperations,BatchLogArchive}.swift \

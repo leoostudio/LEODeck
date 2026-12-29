@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct DesktopQuickStartView: View {
+    @Environment(\.projectWindows) private var projects
     @ObservedObject var workbench: WorkbenchModel
     @ObservedObject var workspace: DesktopWorkspace
     let openToolsSettings: (ConnectionFocus) -> Void
@@ -82,6 +83,14 @@ struct DesktopQuickStartView: View {
                                 .foregroundStyle(palette.muted)
                             Button(studioText("AI 助手设置…"), action: openAISettings).buttonStyle(.link)
                             Button(studioText("终端集成设置…"), action: openTerminalSettings).buttonStyle(.link)
+                            if let projects {
+                                if workspace.shows(.projects) {
+                                    Button(studioText("打开本地 YAML 项目…"), action: projects.choose).buttonStyle(.link)
+                                } else {
+                                    Button(studioText("在 Beta 功能中启用 YAML 项目…"), action: projects.betaSettings)
+                                        .buttonStyle(.link)
+                                }
+                            }
                         }
                         .padding(.top, 7)
                         .frame(maxWidth: .infinity, alignment: .leading)

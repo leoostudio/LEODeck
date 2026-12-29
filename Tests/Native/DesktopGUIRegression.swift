@@ -18,6 +18,9 @@ final class DesktopGUIRegressionApplication: NSApplication {
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
+        case projectOpenRow(String)
+        case projectSourceMode, projectFormMode, projectResourcesMode, projectYAMLMode, projectQuickOpen, projectFindInFile
+        case projectExport, projectReplicas, projectFilterBar, projectFilter, projectClearFilter
         case namespaceNew, namespaceName, namespaceQuery, namespaceManage, namespaceUse, namespaceMember(String), namespaceMemberSearch, namespaceMatches
         case groupUsage(Int?), stopGroupUsage(UUID)
         case jumpGroupUsage(UUID), manageGroupUsage(UUID), retryGroupLive(UUID)
@@ -258,6 +261,12 @@ enum DesktopGUIRegression {
             }
             // Let the launch window finish becoming key before opening a second settings window.
             try await focus(window, before: "workbench startup")
+            if ProcessInfo.processInfo.environment["LEODECK_TEST_PROJECTS_ONLY"] == "1" {
+                await model.refresh()
+                try await verifyProjectWindows(model)
+                complete()
+                return
+            }
             if ProcessInfo.processInfo.environment["LEODECK_TEST_PULSE_ONLY"] == "1" {
                 try await verifyPulse(window, workspace: controller.workspace, model: model)
                 complete()
@@ -325,10 +334,455 @@ enum DesktopGUIRegression {
             try await verifySnapshotSelection(workspace: controller.workspace, model: model)
             try await verifyClusterEdits(window: window, workspace: controller.workspace, fixture: model.files.directory)
             try await verifyMenuHealth(model)
+            try await verifyProjectWindows(model)
             complete()
         } catch {
             fail(error.localizedDescription)
         }
+    }
+
+    private static func verifyProjectQuickOpen(_ project: ProjectWorkspace, in window: NSWindow) async throws {
+        func press(_ code: UInt16, _ key: String, in target: NSWindow, flags: NSEvent.ModifierFlags = []) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
+                context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false,
+                keyCode: code) else { throw DesktopReadError("Cannot construct Quick Open event") }
+            NSApp.sendEvent(event)
+        }
+
+        try await focus(window, before: "Quick Open")
+        let paths = project.files.paths
+        try require(paths.count == 2, "Quick Open fixture should contain two files")
+        try press(35, "p", in: window, flags: .command)
+        try await wait("Quick Open sheet") {
+            window.attachedSheet?.isKeyWindow == true && observations[.projectQuickOpen]?.message == paths.first
+        }
+        guard let sheet = window.attachedSheet else { throw DesktopReadError("Missing Quick Open sheet") }
+        try press(125, "\u{f701}", in: sheet, flags: [.function, .numericPad])
+        try await wait("Quick Open next row") { observations[.projectQuickOpen]?.message == paths.last }
+        try await waitForStableFrame(.projectQuickOpen, in: sheet)
+        let frame = try bounds(of: .projectQuickOpen)
+        try require(frame.minX >= 16 && frame.maxX <= sheet.frame.width - 16, "Clipped Quick Open results: \(frame)")
+        try captureFixture(sheet, "project-quick-open")
+        try press(126, "\u{f700}", in: sheet, flags: [.function, .numericPad])
+        try await wait("Quick Open previous row") { observations[.projectQuickOpen]?.message == paths.first }
+        try press(36, "\r", in: sheet)
+        try await wait("Quick Open selection") { window.attachedSheet == nil && project.files.selected == paths.first }
+    }
+
+    private static func switchProject(from window: NSWindow, to target: NSWindow, root: URL,
+                                      clickFolder: Bool) async throws {
+        guard let capsule = window.titlebarAccessoryViewControllers.flatMap({ $0.view.subviews })
+            .first(where: { $0.identifier?.rawValue == "project.title" }) as? NSGlassEffectView else {
+            throw DesktopReadError("Missing glass project switcher")
+        }
+        let rect = capsule.convert(capsule.bounds, to: nil)
+        try captureFixture(window, "project-switch-control", toolbar: true, topHeight: 122)
+        try click(NSPoint(x: clickFolder ? rect.minX + 20 : rect.maxX - 16,
+                          y: window.frame.height - rect.midY), in: window)
+        let row = Element.projectOpenRow(root.path)
+        var panel: NSWindow?
+        do {
+            try await wait("project switcher popover") {
+                panel = NSApp.windows.first { $0.isVisible && historyMarker(row, in: $0) != nil }
+                return panel?.alphaValue == 1
+            }
+        } catch {
+            let visible = NSApp.windows.filter(\.isVisible).map { "\(type(of: $0)) \($0.frame.size)" }
+            throw DesktopReadError("Missing project chooser (folder: \(clickFolder), frame: \(rect), active: \(NSApp.isActive), windows: \(visible))")
+        }
+        guard let panel, let marker = historyMarker(row, in: panel) else {
+            throw DesktopReadError("Missing project row in switcher")
+        }
+        if clickFolder { try captureFixture(panel, "project-switcher") }
+        let frame = marker.convert(marker.bounds, to: nil)
+        try click(NSPoint(x: frame.midX, y: panel.frame.height - frame.midY), in: panel)
+        try await wait("activate selected project window") { target.isKeyWindow && !panel.isVisible }
+    }
+
+    private static func verifyProjectWindows(_ model: WorkbenchModel) async throws {
+        let suite = "LEODeck.ProjectUI." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite),
+              let first = model.contexts.first(where: { $0.name == "desktop-fixture" }),
+              let second = model.contexts.first(where: { $0.name == "desktop-restricted" }) else {
+            throw DesktopReadError("Missing isolated project UI fixture.")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = model.activeContext
+        let beta = DesktopBetaPreferences(defaults: defaults)
+        let projects = ProjectWindows(model: model, beta: beta, preferences: .init(defaults: defaults)) {}
+        defer { projects.shutdown() }
+        func menuLayout() -> [String] {
+            // AppKit maintains a dynamic list of windows and updates command titles with focus.
+            // Verify app navigation and file commands independently of these system items.
+            guard let menu = NSApp.mainMenu else { return [] }
+            let commands = menu.items.first { $0.submenu?.title == studioText("文件") }?.submenu?.items ?? []
+            return menu.items.map(\.title) + commands.map { $0.title + "|" + $0.keyEquivalent }
+        }
+        let before = menuLayout()
+        let store = model.files.directory.appendingPathComponent("store-api", isDirectory: true)
+        let billing = model.files.directory.appendingPathComponent("billing", isDirectory: true)
+        let source = """
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: store-api
+        spec:
+          replicas: 2 # shared setting
+          selector:
+            matchLabels:
+              app: store-api
+          template:
+            metadata:
+              labels:
+                app: store-api
+            spec:
+              containers:
+                - name: api
+                  image: store/api:v1.8.0
+                  ports:
+                    - containerPort: 8080
+        ---
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: store-api
+        spec:
+          ports:
+            - port: 80
+              targetPort: 8080
+        """
+        let path = "deployment.yaml"
+        let storeFile = store.appendingPathComponent(path)
+        for dir in [store, billing] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try source.write(to: dir.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        }
+        try "resources:\n  - deployment.yaml\n".write(to: billing.appendingPathComponent("kustomization.yaml"),
+                                                       atomically: true, encoding: .utf8)
+        projects.open(store)
+        try require(projects.windows.isEmpty && projects.recent.isEmpty, "Project access should be gated by Beta.")
+        beta.setEnabled(true, for: .projects)
+        projects.installShortcuts()
+        projects.open(store)
+        guard let controller = projects.windows.first, let window = controller.window else {
+            throw DesktopReadError("Project window did not open.")
+        }
+        let project = controller.workspace
+        let preferredWidth = project.treeWidth
+        project.treeWidth = 190
+        try await waitForStableFrame(.projectFilterBar, in: window)
+        try captureFixture(window, "project-filter-narrow", region: .projectFilterBar)
+        try await focus(window, before: "project source")
+        try await wait("initial local project preview") {
+            project.output?.resources.map(\.kind) == ["Deployment", "Service"] && project.exportable &&
+                creationEditor(window.contentView)?.string == source
+        }
+        try clickButton(.projectFilter, in: window)
+        try await wait("project filter focus") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        guard let filterEditor = window.firstResponder as? NSTextView else { throw DesktopReadError("Missing file filter editor") }
+        filterEditor.insertText("deploy", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await waitForStableFrame(.projectClearFilter, in: window)
+        try require(observations[.projectFilter]?.message == "deploy", "Filter did not receive input")
+        try captureFixture(window, "project-filter-active", region: .projectFilterBar)
+        try clickButton(.projectClearFilter, in: window)
+        try await wait("clear project filter") { observations[.projectFilter]?.message == "" }
+        window.makeFirstResponder(nil)
+        project.treeWidth = preferredWidth
+        let storeScope = model.contextScope(for: first)
+        let billingScope = model.contextScope(for: second)
+        project.associate(storeScope)
+        projects.open(billing)
+        guard projects.windows.count == 2, let other = projects.windows.last?.workspace else {
+            throw DesktopReadError("Missing second project window.")
+        }
+        try await wait("local Kustomize entry detection") { other.entry == "." && !other.files.scanning }
+        try require(other.context == nil && !other.authorized && other.output == nil && !other.rendering,
+                    "Opening a project inherited an association or ran an unapproved build.")
+        guard let billingWindow = projects.windows.last?.window else { throw DesktopReadError("Missing billing window") }
+        try await verifyProjectQuickOpen(other, in: billingWindow)
+        other.associate(billingScope)
+        other.select(nil)
+        other.files.open(path)
+        try await wait("second project's single-file preview") { other.exportable && other.resource?.kind == "Deployment" }
+        other.select(".")
+        try require(other.output == nil && !other.exportable, "Changing entry retained the previous preview.")
+        projects.open(store.appendingPathComponent("."))
+        try await focus(window, before: "reactivated project")
+        try require(projects.windows.count == 2 && projects.recent.count == 2,
+                    "Duplicate project generated \(projects.windows.count) windows and \(projects.recent.count) recent entries.")
+        try require(project.context == storeScope && other.context == billingScope && model.activeContext == previous,
+                    "Opening a project changed the other project's context or the menu bar context.")
+        try require(!before.isEmpty && menuLayout() == before, "Menu changed from \(before) to \(menuLayout()).")
+        try await wait("project document outline and startup cursor") {
+            project.analysis.symbols[path]?.filter { $0.depth == 0 }.count == 2 && project.cursor.line == 1
+        }
+        let accessories = window.titlebarAccessoryViewControllers
+        let glass = accessories.flatMap { $0.view.subviews }.compactMap { $0 as? NSGlassEffectView }
+        try require(window.toolbarStyle == .unified && window.toolbar != nil && glass.count == 8,
+                    "Project toolbar must use workbench glass groups")
+        guard let destination = glass.first(where: { $0.identifier?.rawValue == "project.destination" }),
+              let issuesGroup = glass.first(where: { $0.identifier?.rawValue == "project.issueGroup" }),
+              let saveGroup = glass.first(where: { $0.identifier?.rawValue == "project.saveGroup" }) else {
+            throw DesktopReadError("Missing adaptive project toolbar controls")
+        }
+        func verifyToolbar() throws {
+            // SwiftUI can publish compact mode before the next AppKit layout pass.
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            for accessory in accessories { accessory.view.layoutSubtreeIfNeeded() }
+            guard let title = glass.first(where: { $0.identifier?.rawValue == "project.title" }) else {
+                throw DesktopReadError("Missing project capsule")
+            }
+            try require(!title.isHidden && !destination.isHidden && glass.filter(\.isHidden).allSatisfy { $0.frame.isEmpty },
+                        "Hidden toolbar surfaces should release their frames")
+            let controls = glass.filter { !$0.isHidden }
+            let frames = controls.map { $0.convert($0.bounds, to: nil) }.sorted { $0.minX < $1.minX }
+            try require(frames.allSatisfy { abs($0.midY - frames[0].midY) < 1 && $0.height == 36 && $0.minX > 0 && $0.maxX <= window.frame.width }
+                && zip(frames, frames.dropFirst()).allSatisfy { $0.maxX <= $1.minX },
+                        "Overlapping or clipped project controls \(frames)")
+            guard let split = accessories.flatMap({ $0.view.subviews }).first(where: { $0.identifier?.rawValue == "project.split" }) else {
+                throw DesktopReadError("Missing project column separator")
+            }
+            let layout = ProjectColumns(width: window.frame.width, workspace: project)
+            if layout.preview > 0 {
+                let end = destination.convert(destination.bounds, to: nil).maxX
+                try require(abs(end - (window.frame.width - layout.preview - 8)) < 1,
+                            "Render destination should stay aligned with editor trailing edge")
+            }
+            let splitX = split.convert(split.bounds, to: nil).minX
+            try require(split.isHidden == (layout.tree == 0) && (split.isHidden || abs(splitX - layout.tree) < 1),
+                        "Toolbar split at \(splitX) does not align with file tree at \(layout.tree)")
+        }
+        try verifyToolbar()
+        let normal = destination.frame
+        try require(normal.width < 320, "A short destination should not fill the entire toolbar allowance")
+        func checkDestination(_ scope: DesktopContextKey?, _ name: String) async throws {
+            project.associate(scope)
+            let expected = ProjectDestinationLayout(project).preferredWidth
+            try await wait("adaptive destination " + name) { destination.frame.width == expected }
+            try verifyToolbar()
+            try require(abs(destination.frame.maxX - normal.maxX) < 1, "Destination trailing edge moved")
+            try captureFixture(window, "project-destination-" + name, toolbar: true, topHeight: 92)
+        }
+        try await checkDestination(nil, "unlinked")
+        try require(destination.frame.width < normal.width, "Unlinking context left extra padding")
+        let longScope = DesktopContextKey(kubeconfig: storeScope.kubeconfig,
+            context: "desktop-fixture-production-europe-west-operations", cluster: nil, user: nil,
+            definitionSources: nil, preferenceTarget: nil)
+        try await checkDestination(longScope, "long")
+        try require(destination.frame.width == 320, "Long context should respect the glass width cap")
+        try await checkDestination(storeScope, "normal")
+        try require(destination.frame == normal, "Restoring context did not restore the capsule")
+        try await switchProject(from: window, to: billingWindow, root: other.root, clickFolder: true)
+        try await switchProject(from: billingWindow, to: window, root: project.root, clickFolder: false)
+        try require(projects.windows.count == 2 && other.context == billingScope && project.context == storeScope &&
+                    model.activeContext == previous && menuLayout() == before, "Project switching changed the global scope or menu")
+        let treeWidth = project.treeWidth
+        for width in [190.0, 224.0, 320.0, treeWidth] {
+            project.treeWidth = width
+            try await Task.sleep(for: .milliseconds(100))
+            try verifyToolbar()
+            try await waitForStableFrame(.projectFilterBar, in: window)
+            let bar = try bounds(of: .projectFilterBar)
+            try require(abs(bar.minX - 8) < 1 && abs(bar.maxX - width + 8) < 1 && bar.height == 28,
+                        "File filter does not align with navigator at \(width): \(bar)")
+        }
+        try toolbarButton("project.sidebar", in: window).performClick(nil)
+        try require(!project.showSidebar, "Glass navigation button did not collapse sidebar")
+        try await Task.sleep(for: .milliseconds(100))
+        try verifyToolbar()
+        try toolbarButton("project.sidebar", in: window).performClick(nil)
+        try require(project.showSidebar, "Glass navigation button did not restore sidebar")
+        try await Task.sleep(for: .milliseconds(100))
+        try verifyToolbar()
+        let play = try toolbarButton("project.render", in: window)
+        let stop = try toolbarButton("project.stop", in: window)
+        try require(play.isEnabled && !play.isHidden && stop.isHidden && saveGroup.isHidden && issuesGroup.isHidden,
+                    "Only the primary action should be visible on a clean, valid project")
+        let renderFrame = play.convert(play.bounds, to: nil)
+        play.performClick(nil)
+        window.contentView?.superview?.layoutSubtreeIfNeeded()
+        try require(project.rendering && play.isHidden && !stop.isHidden && stop.isEnabled &&
+                    stop.convert(stop.bounds, to: nil) == renderFrame, "Stop must replace Play in the same location")
+        stop.performClick(nil)
+        try require(project.renderCancelled && !project.exportable && !play.isHidden && stop.isHidden,
+                    "Stop did not restore Play and block export of the previous preview")
+        play.performClick(nil)
+        try require(project.rendering, "Play did not restart the active project's render")
+        try await wait("project title bar render") { project.exportable && !stop.isEnabled && play.isEnabled }
+        try await waitForStableFrame(.projectExport, in: window)
+        try clickButton(.projectExport, in: window)
+        try await wait("export from inspector") { project.showingExport && window.attachedSheet != nil }
+        project.showingExport = false
+        try await wait("dismiss export") { window.attachedSheet == nil }
+        try await focus(window, before: "project after export")
+        try await waitForStableFrame(.projectFormMode, in: window)
+        try await waitForStableFrame(.projectYAMLMode, in: window)
+        let editorMode = try bounds(of: .projectFormMode)
+        let inspectorMode = try bounds(of: .projectYAMLMode)
+        try require(abs(editorMode.midY - inspectorMode.midY) < 1 && editorMode.height == inspectorMode.height,
+                    "Editor mode and inspector mode should align: \(editorMode), \(inspectorMode)")
+        try captureFixture(window, "project-source", toolbar: true, topHeight: window.frame.height)
+        if ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"] != nil {
+            let savedAppearance = window.appearance
+            for dark in [false, true] {
+                window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                try await Task.sleep(for: .milliseconds(280))
+                try captureFixture(window, dark ? "project-glass-dark" : "project-glass-light", toolbar: true, topHeight: 360)
+                try captureFixture(window, dark ? "project-filter-dark" : "project-filter-light", region: .projectFilterBar)
+            }
+            window.appearance = savedAppearance
+        }
+        project.navigate(to: .outline)
+        let replicaRange = (source as NSString).range(of: "replicas")
+        project.reveal(path, position: .init(line: 6, column: 3), range: replicaRange)
+        try await wait("outline navigation") { creationEditor(window.contentView)?.selectedRange() == replicaRange }
+        project.navigate(to: .files)
+        observations[.projectReplicas] = nil
+        try clickButton(.projectFormMode, in: window)
+        try await waitForStableFrame(.projectReplicas, in: window)
+        try captureFixture(window, "project-form", toolbar: true, topHeight: window.frame.height)
+        try await enter("7", in: .projectReplicas, sheet: window)
+        window.makeFirstResponder(nil)
+        let edited = source.replacingOccurrences(of: "replicas: 2", with: "replicas: 7")
+        try await wait("form draft and stale preview") {
+            project.files.active?.text == edited && project.stale && !project.exportable && window.isDocumentEdited
+        }
+        try await wait("form draft Save button") { !saveGroup.isHidden }
+        try verifyToolbar()
+        try require(project.output?.rawYAML == source && other.files.active?.text == source,
+                    "Form edit escaped its document or rendered the draft before saving.")
+        try require(project.files.active?.session.canReplay(source: edited, redo: false) == true,
+                    "The form failed to register the replica change on the source undo stack.")
+        try clickButton(.projectSourceMode, in: window)
+        try await wait("return to project source") { creationEditor(window.contentView)?.string == edited }
+        guard let editor = creationEditor(window.contentView), window.makeFirstResponder(editor) else {
+            throw DesktopReadError("Missing editable project YAML.")
+        }
+        editor.insertText("v2.4.0", replacementRange: (edited as NSString).range(of: "v1.8.0"))
+        let final = edited.replacingOccurrences(of: "v1.8.0", with: "v2.4.0")
+        try await wait("source draft") { project.files.active?.text == final }
+        try require(try String(contentsOf: storeFile, encoding: .utf8) == source, "Editing wrote to disk before Save.")
+        try await focus(window, before: "project Command-S")
+        guard let save = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1) else {
+            throw DesktopReadError("Cannot construct project Save shortcut.")
+        }
+        NSApp.sendEvent(save)
+        try await wait("Command-S clears project dirty state") { !window.isDocumentEdited }
+        try await wait("saved project preview") { project.exportable && project.output?.rawYAML == final }
+        try await wait("hide Save after Command-S") { saveGroup.isHidden }
+        try require(try String(contentsOf: storeFile, encoding: .utf8) == final, "Command-S saved unexpected bytes.")
+        try clickButton(.projectYAMLMode, in: window)
+        func renderedYAML(in view: NSView?) -> Bool {
+            guard let view, !view.isHiddenOrHasHiddenAncestor else { return false }
+            if let text = view as? NSTextView, !text.isEditable, text.string.contains("replicas: 7") { return true }
+            return view.subviews.contains { renderedYAML(in: $0) }
+        }
+        if window.frame.width >= 790 {
+            try await wait("readonly rendered YAML") { renderedYAML(in: window.contentView) }
+        }
+        try captureFixture(window, "project-preview", toolbar: true, topHeight: window.frame.height)
+        let partial = final.replacingOccurrences(of: "replicas: 7 # shared setting", with: "re")
+        let token = (partial as NSString).range(of: "  re\n")
+        try require(token.location != NSNotFound, "Completion fixture lacks a partial key")
+        project.files.update(path, text: partial)
+        try await wait("completion fixture") { editor.string == partial }
+        editor.setSelectedRange(NSRange(location: token.location + 4, length: 0))
+        project.files.active?.session.projectComplete()
+        try await wait("native completion palette") {
+            project.cursor.line == 6 && editor.enclosingScrollView?.subviews.contains { $0.accessibilityIdentifier() == "projectEditorPalette" } == true
+        }
+        try captureFixture(window, "project-completion", toolbar: true, topHeight: window.frame.height)
+        try require(project.files.active?.session.projectCancel() == true, "Escape should close completion")
+        let typo = final.replacingOccurrences(of: "image: store", with: "imagePullPolcy: Always\n          image: store")
+        project.files.update(path, text: typo)
+        try await wait("draft diagnostics") { project.issues.contains { $0.fix?.replacement == "imagePullPolicy" } }
+        guard let issue = project.issues.first(where: { $0.fix != nil }) else { throw DesktopReadError("No fix.") }
+        project.navigate(to: .issues)
+        project.reveal(path, position: issue.position, range: issue.range)
+        try await wait("issue range") { creationEditor(window.contentView)?.selectedRange() == issue.range && project.cursor == issue.position }
+        try await wait("project toolbar issue indicator") { !issuesGroup.isHidden && !saveGroup.isHidden }
+        try verifyToolbar()
+        try captureFixture(window, "project-issues", toolbar: true, topHeight: window.frame.height)
+        let fullSize = window.contentLayoutRect.size
+        window.setContentSize(.init(width: 660, height: 550))
+        try await wait("narrow toolbar with diagnostics and save") { project.usesCompactTree }
+        try verifyToolbar()
+        try captureFixture(window, "project-issues-compact", toolbar: true, topHeight: 165)
+        let regularWidth = destination.frame.width
+        project.associate(DesktopContextKey(kubeconfig: storeScope.kubeconfig, context: "dev", cluster: nil,
+                                            user: nil, definitionSources: nil, preferenceTarget: nil))
+        let short = ProjectDestinationLayout(project)
+        let compactWidth = short.fittedWidth(in: 150)
+        try require(compactWidth < 112 && short.showsContext(in: compactWidth), "Short context should remain visible")
+        try await wait("short context in compact toolbar") { destination.frame.width == short.fittedWidth(in: regularWidth) }
+        try verifyToolbar()
+        try require(ProjectDestinationLayout(project).showsContext(in: destination.frame.width),
+                    "Short context was reduced to an icon despite room for its full name")
+        try captureFixture(window, "project-short-context", toolbar: true, topHeight: 92)
+        project.associate(storeScope)
+        try await wait("restore compact destination") { destination.frame.width == regularWidth }
+        window.setContentSize(fullSize)
+        try await wait("restore editor after compact diagnostics") { !project.usesCompactTree }
+        guard let editing = (editor as? CodeTextView)?.project else { throw DesktopReadError("Missing code services") }
+        editing.show(issue)
+        try await wait("native quick fix") {
+            editor.enclosingScrollView?.subviews.contains { $0.accessibilityIdentifier() == "projectEditorPalette" } == true
+        }
+        try captureFixture(window, "project-fix", toolbar: true, topHeight: window.frame.height)
+        editing.fix()
+        try await wait("fixed draft") { project.files.active?.text.contains("imagePullPolicy: Always") == true }
+        editor.undoManager?.undo()
+        try await wait("undo fix") { project.files.active?.text == typo }
+        try require(project.output?.rawYAML == final && !project.exportable, "Draft issues affected saved render.")
+        project.files.update(path, text: final)
+        try require(project.issues.isEmpty, "Stale fix survived source change.")
+        project.navigate(to: .files)
+        project.files.update(path, text: "invalid: [\n")
+        try require(project.files.save(path), "Could not save invalid fixture.")
+        try await wait("invalid project YAML diagnosis") { project.error != nil && project.panel == .issues }
+        try require(!project.exportable && project.output?.rawYAML == final && project.location?.path == path,
+                    "Invalid input should preserve the previous result, identify the file and block export.")
+        try captureFixture(window, "project-failure", toolbar: true, topHeight: window.frame.height)
+        project.revealError()
+        project.files.update(path, text: final)
+        try await wait("Save reappears for corrected fixture") { !saveGroup.isHidden }
+        try toolbarButton("project.save", in: window).performClick(nil)
+        try await wait("project render recovery") { project.error == nil && project.exportable && issuesGroup.isHidden }
+        project.panel = nil
+        for width in [960, 750, 660] {
+            window.setContentSize(.init(width: width, height: 550))
+            try await Task.sleep(for: .milliseconds(175))
+            try verifyToolbar()
+            try captureFixture(window, "project-width-\(width)", toolbar: true, topHeight: 165)
+        }
+        window.setContentSize(.init(width: 690, height: 550))
+        try await wait("compact toolbar geometry") { project.usesDrawer }
+        try toolbarButton("project.inspectorToggle", in: window).performClick(nil)
+        try await wait("compact project preview") {
+            creationEditor(window.contentView) == nil && renderedYAML(in: window.contentView)
+        }
+        try verifyToolbar()
+        try captureFixture(window, "project-narrow", toolbar: true, topHeight: window.frame.height)
+        guard let find = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3) else {
+            throw DesktopReadError("Cannot construct project Find shortcut.")
+        }
+        NSApp.sendEvent(find)
+        try await wait("return to narrow source") { creationEditor(window.contentView)?.string == final }
+        try await waitForStableFrame(.projectFindInFile, in: window)
+        try await wait("focused find field after compact preview") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        try captureFixture(window, "project-find", toolbar: true, topHeight: 225)
+        try require(project.files.active?.session.projectCancel() == true, "Failed to close file search")
+        project.associate(nil)
+        try require(projects.preferences.association(store) == nil && projects.preferences.association(billing) == billingScope &&
+                    model.activeContext == previous, "Unlinking a project changed another association or the active context.")
+        try require(projects.closeAll(), "Project windows still have unexpected drafts.")
+        try await wait("closed project windows") { projects.windows.isEmpty }
+        print("PASS native project Beta, menu layout, isolated windows and contexts, form/source round trip, Command-S, render failure and recovery")
     }
 
     private static func verifyMenuHealth(_ model: WorkbenchModel) async throws {
@@ -1696,6 +2150,7 @@ enum DesktopGUIRegression {
                   keyCode: code) else { throw DesktopReadError("Cannot send assistant shortcut") }
             NSApp.postEvent(event, atStart: false)
         }
+        try await focus(window, before: "keyboard evidence")
         try shortcut("E", code: 14, flags: [.command, .shift])
         try await wait("keyboard evidence") { workspace.aiAssistant.page == .evidence }
         try shortcut("\u{1b}", code: 53, flags: [])
@@ -2730,7 +3185,19 @@ enum DesktopGUIRegression {
                 try require(sidebar.catalogTitles(matching: query)[id] == title, "Missing sidebar match for \(query) → \(title)")
             }
         }
-        print("PASS localized sidebar names and legacy search aliases")
+        let projectID = DesktopBetaPreferences.projectID
+        try require(sidebar.catalogTitles(matching: "YAML")[projectID] == nil, "Project leaked through Beta gate")
+        features.setEnabled(false, for: .tools)
+        features.setEnabled(true, for: .projects)
+        let offline = DesktopWorkspace(maintenance: workspace.maintenance, betaPreferences: features)
+        let projectSidebar = DesktopResourceSidebar(workspace: offline, workbench: model, openQuickCommands: {})
+        for term in ["YAML", "YML", "Kustomize", "项目", "IDE"] {
+            try require(projectSidebar.catalogTitles(matching: term)[projectID] == studioText("YAML 项目"),
+                        "Missing offline project alias \(term)")
+        }
+        features.setEnabled(false, for: .projects)
+        features.setEnabled(true, for: .tools)
+        print("PASS localized sidebar names, offline project Beta and legacy search aliases")
         guard ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"]?.isEmpty == false else { return }
         preview.panes.sidebarHasRoom = true
         for dark in [false, true] {
@@ -2755,12 +3222,28 @@ enum DesktopGUIRegression {
     }
 
     private static func verifyToolbar(_ window: NSWindow, _ workspace: DesktopWorkspace, _ model: WorkbenchModel) async throws {
+        guard let split = window.contentViewController?.children.compactMap({ $0 as? NSSplitViewController }).first,
+              let item = split.splitViewItems.first else { throw DesktopReadError("Missing workspace sidebar") }
+        func verifySidebar(width: CGFloat) async throws {
+            try await wait("sidebar width \(width)") { split.splitView.arrangedSubviews.first?.frame.width == width }
+            if #available(macOS 27, *) {
+                try require(item.behavior == .sidebar, "The workspace must retain the native sidebar on macOS 27+")
+            } else {
+                guard item.behavior == .default, let background = item.viewController.view as? NSVisualEffectView,
+                      background.material == .sidebar else { throw DesktopReadError("Missing flush sidebar material") }
+                let frame = background.convert(background.bounds, to: split.splitView)
+                try require(frame.minX == 0 && frame.minY == 0 && frame.width == width && frame.height == split.splitView.bounds.height
+                            && item.viewController.children.first?.view.frame == background.bounds,
+                            "The sidebar and its content must fill the leading pane: \(frame)")
+            }
+        }
         let sidebar = try toolbarButton("desktopToggleSidebarLabels", in: window)
         let console = try toolbarButton("desktopSessionsToggle", in: window)
         let context = try toolbarButton("desktopContext", in: window)
         let finder = try toolbarButton("desktopResourceFinderButton", in: window)
         let assistant = try toolbarButton("desktopAssistantToggle", in: window)
         try await wait("wide toolbar") { sidebar.isEnabled && workspace.showsSidebarLabels && finder.frame.width > 0 }
+        try await verifySidebar(width: DesktopResourceSidebar.expandedWidth)
         let original = sidebar.convert(sidebar.bounds, to: nil)
         let scope = context.convert(context.bounds, to: nil)
         try require(original.width > 0 && original.maxX <= scope.minX && abs(original.midY - scope.midY) <= 1,
@@ -2769,9 +3252,11 @@ enum DesktopGUIRegression {
                     "AI toolbar icon lost its compact width or accessibility label")
         sidebar.performClick(nil)
         try await wait("collapse sidebar labels") { !workspace.showsSidebarLabels && workspace.panes.showingSidebar }
+        try await verifySidebar(width: DesktopResourceSidebar.width)
         try require(sidebar.convert(sidebar.bounds, to: nil) == original, "Sidebar toggle moved when collapsed")
         sidebar.performClick(nil)
         try await wait("restore sidebar labels") { workspace.showsSidebarLabels }
+        try await verifySidebar(width: DesktopResourceSidebar.expandedWidth)
         let initiallyVisible = workspace.isConsoleVisible
         for visible in [!initiallyVisible, initiallyVisible] {
             console.performClick(nil)
@@ -3783,6 +4268,9 @@ enum DesktopGUIRegression {
         try await verifyBatch(window: window, sheet: sheet, workspace: workspace, model: model,
                               batchEditor: batchEditor, initial: initial, locate: false)
         print("PASS native creation shortcut, draft protection, preview-only Command-Return, Escape and discard confirmation")
+        // The sheet may detach before the workbench becomes key again.
+        try await focus(window, before: "template creation")
+        try require(workspace.canPresentResourceCreation, "Creation still blocked after dismissing the batch")
         workspace.presentResourceCreation(.template(.deployments))
         try await wait("template editor") { window.attachedSheet?.isKeyWindow == true && observations[.templateName] != nil }
         guard let form = window.attachedSheet else { throw DesktopReadError("Missing template sheet") }
@@ -4152,8 +4640,11 @@ enum DesktopGUIRegression {
         }
         func visible(_ id: String) -> Bool { cell(id, in: window.contentView) != nil }
         func press(_ id: String, double: Bool = false, arrow: Bool = false) async throws {
+            if !window.isKeyWindow || !NSApp.isActive {
+                try await focus(window, before: "group log row " + id)
+            }
             var previous: CGRect?
-            try await wait("stable log target " + id) {
+            try await wait("stable log target \(id) in \(workspace.kind)") {
                 let current = cell(id, in: window.contentView)
                 defer { previous = current }
                 return current != nil && current == previous && window.isKeyWindow

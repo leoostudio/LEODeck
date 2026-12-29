@@ -6,6 +6,25 @@
     objects = {
 
 /* Begin PBXBuildFile section */
+        6F3D6C39AE5C4D29ADE77F5A /* ProjectFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84CC180968D4BA0ABBC11AF; };
+        54D088864D894E25AD73D1B7 /* ProjectLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E044CB49C4747F6836F23E9; };
+        3DF42D12FB6949A6A16F6324 /* ProjectAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2347E3667F92425B86273F8F; };
+        BF3BEC1CDB2F42418836A3A6 /* ProjectSchema.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57C16E72F96C4DF6AD68E6F7; };
+        F182D6B9C0C3463984BE0ABF /* ProjectEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47E645F6040F442792FF5E9B; };
+        4B8CB230E2C14A8D83F15D8C /* ProjectProvenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DB2124465B246D78BC716C7; };
+        F6BB3FE399E74707ABEDC847 /* ProjectInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47EBD23E8B1A492A93CF0DAB; };
+        E07BE9E80FA84FC8AD27E59E /* ProjectNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A1AD4D6A24E4669A107CA08; };
+        2B30E481AD8A43DE88A8D5CA /* ProjectLauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80EE8ABDF4348F892579640; };
+        474092826A8C42DAADB02C78 /* ProjectControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8049739B788C4FFFBBE19A51; };
+        54D955DBC83749CD83066433 /* ProjectJumpBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70D485FB55C489F9EFB4650; };
+        6F1CD5C39F654651BAC458DC /* ProjectFilesSidebar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 579B0147BC1C4F8985406D5D; };
+        332BB5F2F7744B9DA286CC88 /* ProjectForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD2E0A28088B46A3950EFC45; };
+        59729C961A504DB2B9099F15 /* ProjectFormView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEBED8D0E30D4738AD1F8CCA; };
+        47C4520844C34D9E91B20412 /* ProjectRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C4C014F548D4203BF31E10B; };
+        794460D0F34248E1ACA59240 /* ProjectWindows.swift in Sources */ = {isa = PBXBuildFile; fileRef = B17BDECD450E458E9B3B874A; };
+        0370BF33DBBE4FFC98E6E190 /* ProjectWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A5F1873006E456BB1B7F6F8; };
+        25D96EA5045445A69D54EEDC /* ProjectPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8135615274C749ECA9CDD6B4; };
+        8C3321BD809447549921D1BB /* ProjectPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = D11AB2192D3A4BE0B2D480E5; };
         A928AC007AF44E10BC4900F4 /* DesktopGUIRegression.swift in Sources */ = {isa = PBXBuildFile; fileRef = A928AC007AF44E10BC4900F3; };
         000000000000000000000011 /* LEOStudioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000021; };
         000000000000000000000169 /* StudioAboutWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000168; };
@@ -236,6 +255,25 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+        A84CC180968D4BA0ABBC11AF /* ProjectFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectFiles.swift; sourceTree = "<group>"; };
+        3E044CB49C4747F6836F23E9 /* ProjectLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectLanguage.swift; sourceTree = "<group>"; };
+        2347E3667F92425B86273F8F /* ProjectAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectAnalysis.swift; sourceTree = "<group>"; };
+        57C16E72F96C4DF6AD68E6F7 /* ProjectSchema.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSchema.swift; sourceTree = "<group>"; };
+        47E645F6040F442792FF5E9B /* ProjectEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectEditor.swift; sourceTree = "<group>"; };
+        9DB2124465B246D78BC716C7 /* ProjectProvenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectProvenance.swift; sourceTree = "<group>"; };
+        47EBD23E8B1A492A93CF0DAB /* ProjectInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectInspector.swift; sourceTree = "<group>"; };
+        5A1AD4D6A24E4669A107CA08 /* ProjectNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectNavigator.swift; sourceTree = "<group>"; };
+        F80EE8ABDF4348F892579640 /* ProjectLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectLauncher.swift; sourceTree = "<group>"; };
+        8049739B788C4FFFBBE19A51 /* ProjectControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectControls.swift; sourceTree = "<group>"; };
+        F70D485FB55C489F9EFB4650 /* ProjectJumpBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectJumpBar.swift; sourceTree = "<group>"; };
+        579B0147BC1C4F8985406D5D /* ProjectFilesSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectFilesSidebar.swift; sourceTree = "<group>"; };
+        BD2E0A28088B46A3950EFC45 /* ProjectForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectForm.swift; sourceTree = "<group>"; };
+        BEBED8D0E30D4738AD1F8CCA /* ProjectFormView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectFormView.swift; sourceTree = "<group>"; };
+        7C4C014F548D4203BF31E10B /* ProjectRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectRenderer.swift; sourceTree = "<group>"; };
+        B17BDECD450E458E9B3B874A /* ProjectWindows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectWindows.swift; sourceTree = "<group>"; };
+        8A5F1873006E456BB1B7F6F8 /* ProjectWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectWorkspace.swift; sourceTree = "<group>"; };
+        8135615274C749ECA9CDD6B4 /* ProjectPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectPreview.swift; sourceTree = "<group>"; };
+        D11AB2192D3A4BE0B2D480E5 /* ProjectPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectPreferences.swift; sourceTree = "<group>"; };
         000000000000000000000020 /* LEO Deck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "LEO Deck.app"; sourceTree = BUILT_PRODUCTS_DIR; };
         000000000000000000000021 /* LEOStudioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LEOStudioApp.swift; sourceTree = "<group>"; };
         A928AC007AF44E10BC4900F3 /* DesktopGUIRegression.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopGUIRegression.swift; sourceTree = "<group>"; };
@@ -468,6 +506,32 @@
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+        EB76C45F726C4F45840DBDB2 /* Projects */ = {
+            isa = PBXGroup;
+            children = (
+                A84CC180968D4BA0ABBC11AF /* ProjectFiles.swift */,
+                3E044CB49C4747F6836F23E9 /* ProjectLanguage.swift */,
+                2347E3667F92425B86273F8F /* ProjectAnalysis.swift */,
+                57C16E72F96C4DF6AD68E6F7 /* ProjectSchema.swift */,
+                47E645F6040F442792FF5E9B /* ProjectEditor.swift */,
+                9DB2124465B246D78BC716C7 /* ProjectProvenance.swift */,
+                47EBD23E8B1A492A93CF0DAB /* ProjectInspector.swift */,
+                5A1AD4D6A24E4669A107CA08 /* ProjectNavigator.swift */,
+                F80EE8ABDF4348F892579640 /* ProjectLauncher.swift */,
+                8049739B788C4FFFBBE19A51 /* ProjectControls.swift */,
+                F70D485FB55C489F9EFB4650 /* ProjectJumpBar.swift */,
+                579B0147BC1C4F8985406D5D /* ProjectFilesSidebar.swift */,
+                BD2E0A28088B46A3950EFC45 /* ProjectForm.swift */,
+                BEBED8D0E30D4738AD1F8CCA /* ProjectFormView.swift */,
+                7C4C014F548D4203BF31E10B /* ProjectRenderer.swift */,
+                B17BDECD450E458E9B3B874A /* ProjectWindows.swift */,
+                8A5F1873006E456BB1B7F6F8 /* ProjectWorkspace.swift */,
+                8135615274C749ECA9CDD6B4 /* ProjectPreview.swift */,
+                D11AB2192D3A4BE0B2D480E5 /* ProjectPreferences.swift */,
+            );
+            path = Projects;
+            sourceTree = "<group>";
+        };
         000000000000000000000030 = {
             isa = PBXGroup;
             children = (
@@ -512,6 +576,7 @@
             isa = PBXGroup;
             children = (
                 000000000000000000000206 /* Workspace */,
+                EB76C45F726C4F45840DBDB2 /* Projects */,
                 000000000000000000000207 /* ResourceBrowser */,
                 000000000000000000000208 /* Inspector */,
                 000000000000000000000209 /* Operations */,
@@ -986,6 +1051,25 @@
             buildActionMask = 2147483647;
             files = (
                 000000000000000000000011, 000000000000000000000012, 000000000000000000000013,
+                6F3D6C39AE5C4D29ADE77F5A /* ProjectFiles.swift in Sources */,
+                54D088864D894E25AD73D1B7 /* ProjectLanguage.swift in Sources */,
+                3DF42D12FB6949A6A16F6324 /* ProjectAnalysis.swift in Sources */,
+                BF3BEC1CDB2F42418836A3A6 /* ProjectSchema.swift in Sources */,
+                F182D6B9C0C3463984BE0ABF /* ProjectEditor.swift in Sources */,
+                4B8CB230E2C14A8D83F15D8C /* ProjectProvenance.swift in Sources */,
+                F6BB3FE399E74707ABEDC847 /* ProjectInspector.swift in Sources */,
+                E07BE9E80FA84FC8AD27E59E /* ProjectNavigator.swift in Sources */,
+                2B30E481AD8A43DE88A8D5CA /* ProjectLauncher.swift in Sources */,
+                474092826A8C42DAADB02C78 /* ProjectControls.swift in Sources */,
+                54D955DBC83749CD83066433 /* ProjectJumpBar.swift in Sources */,
+                6F1CD5C39F654651BAC458DC /* ProjectFilesSidebar.swift in Sources */,
+                332BB5F2F7744B9DA286CC88 /* ProjectForm.swift in Sources */,
+                59729C961A504DB2B9099F15 /* ProjectFormView.swift in Sources */,
+                47C4520844C34D9E91B20412 /* ProjectRenderer.swift in Sources */,
+                794460D0F34248E1ACA59240 /* ProjectWindows.swift in Sources */,
+                0370BF33DBBE4FFC98E6E190 /* ProjectWorkspace.swift in Sources */,
+                25D96EA5045445A69D54EEDC /* ProjectPreview.swift in Sources */,
+                8C3321BD809447549921D1BB /* ProjectPreferences.swift in Sources */,
                 63EB2403A09B11F495A2F732 /* MonitoringSettingsView.swift in Sources */,
                 5FE2417E6CEB128379EF527C /* MenuBarHealthView.swift in Sources */,
                 491A8B524584B208CE72766D /* HealthTrendChart.swift in Sources */,
@@ -1237,12 +1321,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 30;
+                CURRENT_PROJECT_VERSION = 31;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.28;
+                MARKETING_VERSION = 0.2.29;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;
@@ -1254,12 +1338,12 @@
             buildSettings = {
                 CODE_SIGN_IDENTITY = "-";
                 CODE_SIGN_STYLE = Manual;
-                CURRENT_PROJECT_VERSION = 30;
+                CURRENT_PROJECT_VERSION = 31;
                 GENERATE_INFOPLIST_FILE = YES;
                 INFOPLIST_KEY_CFBundleDisplayName = "$(PRODUCT_NAME)";
                 INFOPLIST_FILE = Sources/Resources/Info.plist;
                 LEODECK_GITHUB_OAUTH_CLIENT_ID = Ov23liC3NptKIjZv6bYX;
-                MARKETING_VERSION = 0.2.28;
+                MARKETING_VERSION = 0.2.29;
                 PRODUCT_BUNDLE_IDENTIFIER = com.github.leoostudio.leodeck;
                 PRODUCT_NAME = "LEO Deck";
                 REGISTER_APP_GROUPS = NO;

@@ -25,6 +25,7 @@ struct AIPodSnapshot: Sendable {
             let restarts: Int
             let termination: String?
             let terminatedAt: String?
+            let currentInstance: CurrentLogTarget?
             let exitCode: Int?
             let image: String
             let resources: [String?]
@@ -44,7 +45,9 @@ struct AIPodSnapshot: Sendable {
                 let compute = row.containerResources[item.name]
                 return Container(name: item.name, state: item.health?.state, reason: item.health?.reason,
                                  ready: item.health?.ready, restarts: item.restarts, termination: item.terminationReason,
-                                 terminatedAt: item.terminatedAt, exitCode: item.terminationExitCode, image: item.image,
+                                 terminatedAt: item.terminatedAt,
+                                 currentInstance: CurrentLogTarget(pod: row.reference, container: item),
+                                 exitCode: item.terminationExitCode, image: item.image,
                                  resources: [compute?.requests.cpu, compute?.requests.memory, compute?.limits.cpu, compute?.limits.memory],
                                  probes: row.containerProbes[item.name] ?? [])
             }
@@ -53,7 +56,11 @@ struct AIPodSnapshot: Sendable {
 
     var supportsInvestigation: Bool { failure != nil }
     private(set) var failure: CrashExit? = nil
+    var previousLogTarget: PreviousExit? { failure?.previous }
+    private(set) var currentLogTarget: CurrentLogTarget? = nil
     private(set) var logNotices: [String] = []
+    private var attachedExit: PreviousExit?
+    private var attachedInstance: CurrentLogTarget?
     // A denied/empty read is distinct from a source the task did not request.
     var collectedEvents = false
     var collectedRelations = false
@@ -63,6 +70,15 @@ struct AIPodSnapshot: Sendable {
     }
 
     var containerNames: [String] { facts?.containers.map(\.name) ?? [] }
+    var isRunningPod: Bool { facts?.phase == "Running" }
+
+    func hasMatchingLog(_ action: AIDecisionAction) -> Bool {
+        switch action {
+        case .previousLog: previousLogTarget.map { $0 == attachedExit } ?? false
+        case .currentLog: currentLogTarget.map { $0 == attachedInstance } ?? false
+        default: false
+        }
+    }
 
     func differs(from row: DesktopResourceRow) -> Bool {
         guard identity == row.reference else { return true }
@@ -215,10 +231,22 @@ struct AIPodSnapshot: Sendable {
                 }
             }
         }
+        let failure = CrashExit(row)
+        let currentLogTarget = failure == nil ? currentTarget(row, pod: pod) : nil
         return .init(capturedAt: capturedAt, evidence: evidence, notices: notices, status: row.presentationStatus,
                      ready: pod.ready, restarts: pod.restartCount, warningCount: warnings?.count, eventTimes: eventTimes,
-                     guide: guide, identity: row.reference, version: row.resourceVersion, facts: facts, failure: CrashExit(row),
-                     logNotices: logNotices, collectedEvents: warnings != nil)
+                     guide: guide, identity: row.reference, version: row.resourceVersion, facts: facts, failure: failure,
+                     currentLogTarget: currentLogTarget, logNotices: logNotices,
+                     attachedExit: log?.exit, attachedInstance: log?.currentInstance, collectedEvents: warnings != nil)
+    }
+
+    private static func currentTarget(_ row: DesktopResourceRow, pod: PodResult) -> CurrentLogTarget? {
+        guard row.podPhase == "Running" else { return nil }
+        let running = pod.containers.filter { $0.isRunning && $0.health?.participatesInReadiness == true }
+        let unready = running.filter { $0.health?.ready == false }
+        let candidates = unready.isEmpty ? running : unready
+        guard candidates.count == 1, let candidate = candidates.first else { return nil }
+        return CurrentLogTarget(pod: row.reference, container: candidate)
     }
 
     private static func status(row: DesktopResourceRow, pod: PodResult, metric: DesktopPodMetric?, at date: Date) -> AIEvidence {
@@ -312,13 +340,21 @@ struct AIPodSnapshot: Sendable {
         return .init(capturedAt: capturedAt, evidence: evidence + check.items, notices: notices + check.notices,
                      status: status, ready: ready, restarts: restarts, warningCount: warnings.count, eventTimes: check.times,
                      guide: guide, identity: identity, version: version, facts: facts, failure: failure,
-                     logNotices: logNotices, collectedEvents: true, collectedRelations: collectedRelations)
+                     currentLogTarget: currentLogTarget, logNotices: logNotices, attachedExit: attachedExit,
+                     attachedInstance: attachedInstance, collectedEvents: true, collectedRelations: collectedRelations)
     }
 
-    func adding(log: AILogEvidence, exit: PreviousExit) -> Self {
+    func adding(log: AILogEvidence) -> Self {
         var result = self
+        // The conversation preview and its source link share a single log slot.
+        result.evidence.removeAll { $0.kind == .log }
         result.evidence.append(log.evidence)
-        result.logNotices.append(studioText("历史日志 · 退出于 \(exit.finished) · 采集时重启 \(exit.restarts) 次。请勿将其视为当前实例输出。"))
+        result.attachedExit = log.exit
+        result.attachedInstance = log.currentInstance
+        result.logNotices = []
+        if let exit = log.exit {
+            result.logNotices.append(studioText("历史日志 · 退出于 \(exit.finished) · 采集时重启 \(exit.restarts) 次。请勿将其视为当前实例输出。"))
+        }
         return result
     }
 

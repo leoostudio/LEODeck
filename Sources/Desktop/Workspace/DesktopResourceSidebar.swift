@@ -16,6 +16,9 @@ struct DesktopResourceSidebar: View {
     @Environment(\.pixelLength) private var pixelLength
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingCatalog = false
+    @Environment(\.projectWindows) private var projects
+    @State private var showingProjects = false
+    @State private var catalogProjects = false
     @State private var catalogSearch = ""
     @State private var managingSidebar = false
     @State private var managedSelection: String?
@@ -89,6 +92,12 @@ struct DesktopResourceSidebar: View {
                                isEnabled: workspace.connection != nil) { workspace.openRBACSubjects() }
             ] + [.serviceaccounts, .roles, .rolebindings, .clusterroles, .clusterrolebindings].map(resourceItem)),
             NavigationSection(id: "工具与扩展", items: [
+                NavigationItem(id: DesktopBetaPreferences.projectID, title: studioText("YAML 项目"),
+                               icon: .system("folder"), aliases: ["YAML", "YML", "Kustomize", "项目", "IDE", "Projects"],
+                               betaFeature: .projects) {
+                    guard let projects else { return }
+                    if projects.hasHistory { showingProjects = true } else { projects.choose() }
+                },
                 NavigationItem(id: "desktopCommandHistory", title: studioText("命令历史"),
                                icon: .system("clock.arrow.circlepath"), aliases: ["Command History", "命令历史", "命令记录", "命令执行记录"],
                                isSelected: workspace.showingCommandHistory, activate: workspace.toggleCommandHistory),
@@ -188,11 +197,12 @@ struct DesktopResourceSidebar: View {
             .accessibilityHidden(true)
     }
 
+    @ViewBuilder
     private func sidebarItem(_ item: NavigationItem, at index: Int, in ids: [String], layout: DesktopSidebarLayout) -> some View {
         let canMoveUp = index > 0 && layout.canMove(item.id, onto: ids[index - 1])
         let canMoveDown = index + 1 < ids.count && layout.canMove(item.id, onto: ids[index + 1])
         let hideTitle = studioText("在侧栏隐藏")
-        return Button(action: item.activate) {
+        let button = Button(action: item.activate) {
             railIcon(item.icon, selected: item.isSelected, title: item.title)
                 .overlay(alignment: .topTrailing) {
                     if item.id == "desktopAIWorkbench" {
@@ -223,6 +233,11 @@ struct DesktopResourceSidebar: View {
             if canMoveDown { Button(studioText("下移")) { moveEntry(item.id, to: index + 1, in: ids, layout: layout) } }
             Button(hideTitle) { setVisibility(of: item.id, to: false) }
         }
+        if item.id == DesktopBetaPreferences.projectID, let projects {
+            button.popover(isPresented: $showingProjects, arrowEdge: .trailing) {
+                ProjectLauncher(projects: projects, current: nil) { showingProjects = false }
+            }
+        } else { button }
     }
 
     private func moveEntry(_ id: String, to index: Int, in displayed: [String], layout: DesktopSidebarLayout) {
@@ -264,6 +279,7 @@ struct DesktopResourceSidebar: View {
                                layout: DesktopSidebarLayout, selected: Bool) -> some View {
         Button {
             catalogSearch = ""
+            catalogProjects = false
             managingSidebar = false
             showingCatalog = true
         } label: {
@@ -275,7 +291,9 @@ struct DesktopResourceSidebar: View {
         .accessibilityIdentifier("desktopSidebarMore")
         .help(studioText("更多资源与功能"))
         .popover(isPresented: $showingCatalog, arrowEdge: .trailing) {
-            if managingSidebar { sidebarManager(items, layout: layout) }
+            if catalogProjects, let projects {
+                ProjectLauncher(projects: projects, current: nil) { showingCatalog = false }
+            } else if managingSidebar { sidebarManager(items, layout: layout) }
             else { navigationCatalog(sections) }
         }
     }
@@ -292,6 +310,7 @@ struct DesktopResourceSidebar: View {
     #if DESKTOP_GUI_REGRESSION
     func catalogTitles(matching search: String) -> [String: String] {
         let items = matchingSections(navigationSections, search: search).flatMap(\.items)
+            .filter { $0.betaFeature.map(workspace.shows) ?? true }
         return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.title) })
     }
     #endif
@@ -500,6 +519,14 @@ struct DesktopResourceSidebar: View {
     }
 
     private func activate(_ item: NavigationItem) {
+        if item.id == DesktopBetaPreferences.projectID, let projects {
+            if projects.hasHistory { catalogProjects = true }
+            else {
+                showingCatalog = false
+                DispatchQueue.main.async { projects.choose() }
+            }
+            return
+        }
         showingCatalog = false
         item.activate()
     }

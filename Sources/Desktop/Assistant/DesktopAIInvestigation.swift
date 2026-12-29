@@ -71,15 +71,17 @@ extension DesktopAIAssistantPane {
             switch action {
             case .podWarnings:
                 Label(studioText("告警事件 · 核对异常和时间"), systemImage: "exclamationmark.triangle")
-            case .previousLog:
-                Label(studioText("读取上次日志（最多 100 行）"), systemImage: "doc.text")
+            case .previousLog, .currentLog:
+                Label(action == .previousLog
+                      ? studioText("读取上次日志（最多 100 行）")
+                      : studioText("读取当前日志（最近 5 分钟，最多 100 行）"), systemImage: "doc.text")
                 if let label = run.logLabel { Text(verbatim: label) }
-                Text(studioText("日志仅在本机读取，发送前将另行确认。"))
+                Text(studioText("目标模式的日志和本机提取结果保留在这台 Mac。"))
             case .relatedSummary:
                 Text(studioText("关联资源"))
             }
             if let purpose = run.purpose {
-                Text(studioText("模型建议检查的原因 · \(purpose)")).foregroundStyle(.secondary)
+                Text(studioText("检查原因 · \(purpose)")).foregroundStyle(.secondary)
             }
             WorkloadFilterLayout {
                 Button(studioText("允许本次读取")) { assistant.approveInvestigation(run.approvalID) }
@@ -146,6 +148,7 @@ private struct AIInvestigationSetup<Destination: View>: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var events = false
+    @State private var approvedLog: AIGoalLogTarget?
     @State private var automatic = false
     @State private var probing: Task<Void, Never>?
     @State private var issue: String?
@@ -163,6 +166,13 @@ private struct AIInvestigationSetup<Destination: View>: View {
     }
 
     private var canReadMore: Bool { !AITaskPlan.existingOnly(assistant.question) && !AIWorkRequest.primaryOnly(assistant.question) }
+
+    private var plannedLog: AIGoalLogTarget? {
+        guard canReadMore, !assistant.excluded.contains(.log),
+              !AITaskPlan.exclusions(in: assistant.question).contains(.log),
+              let snapshot = assistant.snapshot else { return nil }
+        return AIGoalLogTarget(snapshot)
+    }
 
     private var restriction: String? {
         guard destinationAllowed else { return studioText("请先核对目标和 AI 服务，问题已保留。") }
@@ -187,12 +197,12 @@ private struct AIInvestigationSetup<Destination: View>: View {
         let verified = assistant.canInvestigate(provider)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label(studioText("只读调查"), systemImage: "text.magnifyingglass").font(.headline)
+                Label(studioText("目标模式"), systemImage: "scope").font(.headline)
                 Spacer()
                 DesktopLocalGuide(label: studioText("确认材料"), lines: [
                     studioText("本次将核对资源状态，最多调用模型 3 次、补充读取 2 次。"),
                     canReadMore && events ? studioText("允许按需读取一次告警事件") : studioText("新增读取需另行确认。"),
-                    studioText("日志仅在本机读取，发送前将另行确认。")
+                    studioText("按故障类型核对日志，并在结束前列出证据缺口。")
                 ])
             }
             ScrollView {
@@ -223,25 +233,26 @@ private struct AIInvestigationSetup<Destination: View>: View {
                     dismiss()
                 }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(studioText("开始调查")) { start() }
+                Button(studioText("开始排查")) { start() }
                     .buttonStyle(.borderedProminent)
                     .disabled(!verified || probing != nil || restriction != nil)
                     .accessibilityIdentifier("aiInvestigationStart")
             }
         }
         .padding(18)
-        .frame(width: 440, height: 435)
+        .frame(width: 460, height: 480)
         .onDisappear { probing?.cancel() }
         .onChange(of: destinationAllowed) {
             if !destinationAllowed { probing?.cancel(); dismiss() }
         }
         .onChange(of: previewRequired) { automatic = false }
+        .onChange(of: plannedLog) { approvedLog = nil }
     }
 
     private var permissions: some View {
         VStack(alignment: .leading, spacing: 9) {
             Divider()
-            Text(studioText("本次将核对资源状态，最多调用模型 3 次、补充读取 2 次。"))
+            Text(studioText("只读排查 · 最多调用模型 3 次、补充读取 2 次。"))
                 .fontWeight(.medium)
             if canReadMore {
                 let selection = plan.selection
@@ -249,6 +260,7 @@ private struct AIInvestigationSetup<Destination: View>: View {
                     Toggle(studioText("允许按需读取一次告警事件"), isOn: $events)
                         .accessibilityIdentifier("aiInvestigationEvents")
                 }
+                logPermission
                 Text(studioText("沿用已选材料。未勾选的新增读取会单独询问。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -259,10 +271,24 @@ private struct AIInvestigationSetup<Destination: View>: View {
                 Toggle(studioText("本次自动发送问题、状态和已授权的脱敏告警"), isOn: $automatic)
                     .accessibilityIdentifier("aiInvestigationAutomatic")
             }
-            Text(studioText("默认每次预览。含日志、历史、修订或关联材料时仍需逐次确认。"))
+            Text(studioText("目标模式的日志和本机提取结果保留在这台 Mac。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
         .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder private var logPermission: some View {
+        if let target = plannedLog {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(studioText("允许本机核对本次容器日志"), isOn: Binding(
+                    get: { approvedLog == target },
+                    set: { approvedLog = $0 ? target : nil }
+                ))
+                .accessibilityIdentifier("aiInvestigationLocalLog")
+                Text(verbatim: target.label)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var probeControls: some View {
@@ -300,7 +326,8 @@ private struct AIInvestigationSetup<Destination: View>: View {
         guard restriction == nil, probing == nil, assistant.canInvestigate(provider) else { return }
         let selection = plan.selection
         assistant.startInvestigation(provider, events: canReadMore && selection.events && events,
-                                     automatic: !previewRequired && automatic)
+                                     automatic: !previewRequired && automatic, goalMode: true,
+                                     goalLogGrant: plannedLog == approvedLog ? approvedLog : nil)
         if assistant.current.investigation?.active == true { onStart() }
         else { issue = assistant.issue ?? studioText("请先核对目标和 AI 服务，问题已保留。") }
     }

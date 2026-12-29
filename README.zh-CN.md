@@ -1,6 +1,6 @@
 # LEO Deck
 
-[English](README.md) · [下载 v0.2.28 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.28/LEO-Deck-0.2.28-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.28) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
+[English](README.md) · [下载 v0.2.29 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.29/LEO-Deck-0.2.29-arm64.dmg) · [快速开始](#快速开始) · [常用操作](#常用操作) · [发布说明与 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.29) · [反馈问题](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏发现异常，在工作台对照退出记录、上次日志和部署变更。内置排查步骤无需接入 AI。
 
@@ -39,6 +39,7 @@ LEO Deck 是一款开源的 macOS 原生 Kubernetes 客户端。通过菜单栏�
 | [一起查看多个命名空间](docs/setup.zh-CN.md#namespace-分组) | 在「设置 → 环境 → Namespace → 分组」新建分组。在工具栏选中分组，展开查看单个成员后，点「返回全组」恢复整组视图。 |
 | [区分不同命名空间下的同名 Pod](docs/workspace.zh-CN.md#跨命名空间查找) | 在资源列表按 `⌘K`，输入名称，选中目标命名空间的结果。 |
 | [按镜像、节点或标签查找资源](docs/workspace.zh-CN.md#扩展搜索) | 按 `⌘K`，扩大搜索范围，试试 `ns:qa image:nginx`。 |
+| [编辑本地 YAML 项目](docs/workspace.zh-CN.md#项目工作台)（Beta） | 在「设置 → Beta 功能」开启「项目工作台」。从侧栏「YAML 项目」打开包含 base 和 overlay 的目录。用源码或表单编辑，保存后按 `⌘B` 在本机预览 Kustomize 渲染结果。项目窗口不会部署资源。 |
 | [创建或更新资源](docs/workspace.zh-CN.md#创建或应用资源) | 在可写工作台按 `⇧⌘N`，从模板开始或导入 YAML。核对服务端预检结果后，再确认「仅创建」或 Apply。 |
 | [设置操作确认规则](docs/workspace.zh-CN.md#操作保护) | 在「设置 → 环境」选择 Context，展开「操作保护」，配置删除、批量操作和缩容至零的确认要求。 |
 | [查找 Pod 引用的资源](docs/workspace.zh-CN.md#查看依赖树) | 右键选择「展开依赖树」，在 XRay 中点击关联对象。 |
@@ -55,7 +56,9 @@ AI 助手默认关闭。在 **设置 → Beta 功能** 中开启后，打开快�
 
 点击「概览」底部输入框旁的时钟，即可[继续会话或查看待确认项](docs/ai.zh-CN.md#ai-会话与全局对话)。输入问题后按回车会先打开草稿，确认后再发送。
 
-需要模型辅助诊断时，可以选择联网 CLI、模型 API 或离线 CLI。只读调查中，读取上次日志和把日志发送给模型需要分别确认。请先检查接收方和完整请求，自动脱敏可能遗漏业务信息。
+在 Pod 对话中输入问题，点击发送按钮旁的准星图标，进入[目标模式](docs/ai.zh-CN.md#ai-辅助诊断)。经你授权后，助手会核对上次退出实例或当前运行容器的日志。日志和从中提取的发现都留在本机。
+
+要通过联网 CLI、模型 API 或离线 CLI 分析具体日志，请在日志页选中片段，发送前核对接收方和完整请求。自动脱敏可能遗漏业务信息。
 
 [查看证据与隐私](docs/ai.zh-CN.md) · [配置模型服务与排查接入问题](docs/ai-setup.zh-CN.md)
 
