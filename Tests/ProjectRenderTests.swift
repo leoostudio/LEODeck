@@ -115,6 +115,30 @@ enum ProjectRenderTests {
         MaintenanceSmoke.check(unchanged == deployment, "rendering an overlay never modifies its base")
         try await workspaceScenario(root: project, kubectl: kubectl)
 
+        let deep = project.appendingPathComponent("apps/overlays/prod", isDirectory: true)
+        let component = project.appendingPathComponent("components/team", isDirectory: true)
+        for directory in [deep, component] { try fm.createDirectory(at: directory, withIntermediateDirectories: true) }
+        try write("apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nnamePrefix: team-", component)
+        try write("resources: [../../../base/]\ncomponents: [../../../components/team]", deep)
+        let composed = try await ProjectRenderer.render(root: project, entry: deep, kubectl: kubectl)
+        MaintenanceSmoke.check(composed.resources.first?.name == "team-shop", "three-level base and component")
+        try write("resources: [../../../base]", deep)
+        let deepInputs = await ProjectInputs.read(root: ProjectDisk.canonical(project), entry: "apps/overlays/prod",
+            manifests: ["apps/overlays/prod": "apps/overlays/prod/kustomization.yaml", "base": "base/kustomization.yaml"])
+        MaintenanceSmoke.check(deepInputs?.paths.contains("base/deployment.yaml") == true, "three-level dependency graph")
+        try await verifyRootExpansion(project, kubectl: kubectl)
+        for (config, line) in [("resources:\n- ../../../base/deployment.yaml", 2),
+                              ("resources: [../../../base]\npatches:\n- path: ../../../base/deployment.yaml", 3)] {
+            try write(config, deep)
+            do {
+                _ = try await ProjectRenderer.render(root: project, entry: deep, kubectl: kubectl)
+                fatalError("accepted a file outside the current kustomization")
+            } catch let error as ProjectRenderFailure {
+                MaintenanceSmoke.check(error.message == ProjectReference.fileRestriction && error.line == line &&
+                    error.file?.lastPathComponent == "kustomization.yaml", "individual file restriction points to its owner")
+            }
+        }
+
         try write("resources: [../../base]\npatches:\n- path: missing.yaml", entry)
         do {
             _ = try await ProjectRenderer.render(root: project, entry: entry, kubectl: kubectl)
@@ -139,6 +163,86 @@ enum ProjectRenderTests {
             _ = try await ProjectRenderer.render(root: project, entry: sibling, kubectl: kubectl)
             fatalError("accepted outside entry")
         } catch is ProjectRenderFailure {}
+    }
+
+    private static func verifyRootExpansion(_ repository: URL, kubectl: String) async throws {
+        let root = ProjectDisk.canonical(repository)
+        let child = root.appendingPathComponent("apps/overlays", isDirectory: true)
+        let suite = "LEODeck.RootExpansion." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ProjectPreferences(defaults: defaults)
+        let model = WorkbenchModel(files: EnvironmentFiles(directory: root.deletingLastPathComponent().appendingPathComponent("prefs")))
+        let workspace = ProjectWorkspace(root: child, model: model, preferences: preferences)
+        defer { workspace.stop() }
+        let files = workspace.files
+        func settle() async throws {
+            try await MaintenanceSmoke.wait {
+                if !files.scanning { workspace.scanCompleted() }
+                return !files.scanning && !workspace.indexing && !workspace.rendering
+            }
+        }
+        try await settle()
+        guard let plan = workspace.suggestedRoot else { fatalError("Missing parent suggestion") }
+        MaintenanceSmoke.check(plan.proposed.path == root.path && plan.dependency == "base" && plan.prefix == "apps/overlays"
+            && workspace.entry == "prod" && files.selected == "prod/kustomization.yaml", "minimal project scope")
+        MaintenanceSmoke.check(workspace.approveRender(using: kubectl), "approve original scope")
+        workspace.synchronize(force: true)
+        try await settle()
+        MaintenanceSmoke.check(workspace.error == ProjectReference.outsideProject, "initial scope denies base")
+        let scope = DesktopContextKey(kubeconfig: "test", context: "prod", cluster: nil, user: nil,
+                                      definitionSources: nil, preferenceTarget: nil)
+        workspace.associate(scope)
+        let original = files.active!
+        files.update(original.path, text: "resources: [../../../missing]")
+        try await settle()
+        guard let missing = workspace.suggestedRoot else { fatalError("Missing invalid reference suggestion") }
+        for rejected in [plan, missing] {
+            do {
+                try await workspace.expandRoot(rejected) { true }
+                fatalError("Adopted stale or missing dependency")
+            } catch is ProjectRenderFailure {}
+            MaintenanceSmoke.check(workspace.root == child && files.active?.dirty == true && workspace.authorized &&
+                workspace.context == scope && preferences.recent.isEmpty, "failed proposal changed scope or lost draft")
+        }
+        files.update(original.path, text: "resources: [../../../components/team]")
+        try await settle()
+        guard let wrongKind = workspace.suggestedRoot else { fatalError("Missing dependency candidate") }
+        do {
+            try await workspace.expandRoot(wrongKind) { true }
+            fatalError("Accepted a Component in resources")
+        } catch let error as ProjectRenderFailure {
+            MaintenanceSmoke.check(error.message == studioText("请在 components 中引用此组件目录。") &&
+                workspace.root == child && files.active?.session === original.session, "wrong dependency type rollback")
+        }
+        files.update(original.path, text: original.text + "\n# unsaved")
+        try await settle()
+        let cancelled = Task { try await workspace.expandRoot(plan) { true } }
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            fatalError("A cancelled scan changed the root")
+        } catch is CancellationError {}
+        MaintenanceSmoke.check(workspace.root == child && files.active?.session === original.session &&
+            preferences.recent.isEmpty && workspace.authorized, "cancelled scan leaves old window intact")
+        try await workspace.expandRoot(plan) { true }
+        try await settle()
+        let rebased = "apps/overlays/prod/kustomization.yaml"
+        MaintenanceSmoke.check(workspace.root.path == root.path && workspace.context == scope &&
+            workspace.entry == "apps/overlays/prod" && workspace.suggestedRoot == nil &&
+            files.active?.session === original.session && files.previewPath == nil && files.dirtyPaths == [rebased] &&
+            !workspace.authorized && workspace.authorizedTool == nil && workspace.output == nil && workspace.error == nil,
+            "preserve editor state and invalidate rendering permission")
+        MaintenanceSmoke.check(workspace.approveRender(using: kubectl), "approve expanded scope")
+        workspace.synchronize(force: true)
+        try await settle()
+        MaintenanceSmoke.check(workspace.output?.resources.first?.name == "shop" && workspace.stale &&
+            !workspace.exportable, "render saved overlay with retained draft")
+        MaintenanceSmoke.check(files.save(rebased), "save retained draft")
+        try await settle()
+        MaintenanceSmoke.check(workspace.exportable && workspace.error == nil && workspace.issues.isEmpty,
+                               "expanded root renders the shared base")
+        print("PASS project automatic root discovery, stale and missing dependency rollback, reauthorization and real build")
     }
 
     private static func workspaceScenario(root: URL, kubectl: String) async throws {

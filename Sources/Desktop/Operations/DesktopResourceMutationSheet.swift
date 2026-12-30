@@ -1168,3 +1168,85 @@ private struct DesktopCronCadenceForm: View {
         }
     }
 }
+
+/// A fixed, locally constructed edit. Never render arbitrary YAML, server
+/// diagnostics, log lines or values from the rest of the Pod template.
+struct DesktopGoalRepairSheet: View {
+    let panel: AIGoalRepairPanel
+    @ObservedObject var workspace: DesktopWorkspace
+    @ObservedObject var workbench: WorkbenchModel
+    @ObservedObject var assistant: DesktopAIAssistant
+    @Environment(\.dismiss) private var dismiss
+    @State private var acknowledged = false
+    @State private var riskInput = ""
+    @FocusState private var backFocused: Bool
+
+    private var current: Bool { panel.current(workspace, workbench) }
+    private var canSubmit: Bool {
+        current && !panel.submitting && acknowledged && panel.plan?.request.target.resource.name == riskInput
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(panel.signal.kind.title, systemImage: "exclamationmark.shield").font(.headline)
+            if let issue = panel.issue {
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else if !current && !panel.submitting {
+                Text(studioText("目标、证据或操作状态已变化，请重新核对。")).foregroundStyle(.orange)
+            } else if let plan = panel.plan {
+                let comparison = plan.comparison
+                Text(verbatim: plan.request.target.title).font(.body.bold()).textSelection(.enabled)
+                Text(verbatim: "UID \(plan.preview.identity.uid) · resourceVersion \(plan.preview.identity.version)")
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                Text(comparison.summary)
+                Divider()
+                if panel.signal.kind == .reference {
+                    Text(studioText("上次退出日志报告的缺失变量与当前修订移除的必需引用一致。"))
+                } else {
+                    Text(studioText("已核对故障实例和相邻修订。此变更将触发重新发布，期间可用容量可能下降。"))
+                }
+                Text(verbatim: "\(panel.signal.exit.container) · \(plan.change)")
+                    .font(.body.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(panel.signal.kind.risk)
+                Label(studioText("服务端预检通过") + " · " + plan.checkedAt.formatted(), systemImage: "checkmark.shield")
+                    .foregroundStyle(.secondary)
+                Toggle(panel.signal.kind.acknowledgement, isOn: $acknowledged)
+                    .disabled(panel.submitting)
+                DesktopRiskConfirmation(expected: plan.request.target.resource.name, input: $riskInput)
+                    .disabled(panel.submitting)
+            } else {
+                ProgressView(studioText("正在核对资源与权限…")).controlSize(.small)
+            }
+            Text(studioText("如由 GitOps 管理，请优先在配置源修复，再返回验证恢复。"))
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                if panel.submitting { ProgressView().controlSize(.small) }
+                if panel.plan != nil && current {
+                    Button(studioText("拒绝变更")) { panel.reject(in: workspace); dismiss() }
+                        .disabled(panel.submitting)
+                }
+                Spacer()
+                Button(studioText("返回")) { panel.cancel(); dismiss() }
+                    .disabled(panel.submitting).keyboardShortcut(.cancelAction).focused($backFocused)
+                if panel.plan != nil && current {
+                    Button(studioText("确认本次变更"), role: .destructive) {
+                        Task {
+                            guard canSubmit else { return }
+                            await panel.submit(in: workspace, workbench: workbench, acknowledged: acknowledged, name: riskInput)
+                            dismiss()
+                        }
+                    }
+                    .disabled(!canSubmit)
+                    .accessibilityIdentifier("goalRepair.confirm")
+                }
+            }
+        }
+        .padding(20).frame(width: 530)
+        .interactiveDismissDisabled(panel.submitting)
+        .task { backFocused = true; await panel.prepare(in: workspace, workbench: workbench) }
+        .onChange(of: current) {
+            if !current { riskInput = ""; acknowledged = false; panel.cancel() }
+        }
+        .onDisappear { panel.cancel() }
+    }
+}

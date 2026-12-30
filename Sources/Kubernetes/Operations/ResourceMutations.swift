@@ -67,9 +67,41 @@ struct ResourceMutationRequest: Identifiable, Sendable {
     var ingressFocus: IngressEditFocus? = nil
     var customResourceEditMode: CustomResourceEditMode? = nil
     var clusterEditMode: ClusterResourceEditMode? = nil
+    var singleUse: ResourceMutationApproval? = nil
 
     var needsServerPreflight: Bool { action.editsManifest }
     var title: String { clusterEditMode?.title ?? action.title }
+}
+
+/// Kept only by a live confirmation panel. Copies of a request share one
+/// approval, and two windows cannot submit against the same UID concurrently.
+@MainActor
+final class ResourceMutationApproval {
+    private static var submitting = Set<String>()
+    private var approved: (UUID, ResourceMutationIdentity, Data)?
+    private var closed = false
+    private(set) var attempted = false
+
+    func approve(_ review: ResourceYAMLReview) throws {
+        guard !closed, approved == nil, review.serverPreflightPassed else { throw ResourceMutationFailure.changedScope }
+        approved = (review.requestID, review.identity, review.patch)
+    }
+
+    func cancel() {
+        closed = true
+        approved = nil
+    }
+
+    fileprivate func consume(_ review: ResourceYAMLReview) throws {
+        defer { cancel() }
+        guard !closed, let approved, approved == (review.requestID, review.identity, review.patch),
+              Self.submitting.insert(review.identity.uid).inserted else { throw ResourceMutationFailure.conflict }
+        attempted = true
+    }
+
+    fileprivate func finish(_ uid: String) {
+        if attempted { Self.submitting.remove(uid) }
+    }
 }
 
 struct ResourceMutationPreview: Sendable {
@@ -570,6 +602,7 @@ enum ResourceMutations {
                         onVerifiedSchedule: (DesktopResourceRow) -> Void = { _ in },
                         onCreatedJob: (DesktopResourceRow, MaintenanceTarget) -> Void = { _, _ in },
                         validate: () throws -> Void) async throws -> String {
+        defer { request.singleUse?.cancel() }
         guard request.id == preview.requestID, request.target.resource.uid == preview.identity.uid else {
             throw ResourceMutationFailure.targetChanged
         }
@@ -586,9 +619,18 @@ enum ResourceMutations {
             if request.needsServerPreflight, !review.serverPreflightPassed {
                 throw ResourceMutationFailure.targetChanged
             }
+            if let approval = request.singleUse {
+                guard try await readIdentity(target) == review.identity else { throw ResourceMutationFailure.conflict }
+                try Task.checkCancellation()
+                try validate()
+                try approval.consume(review)
+            }
+            defer { request.singleUse?.finish(review.identity.uid) }
             do {
                 _ = try await patch(target, review: review, dryRun: false)
             } catch is WorkloadMaintenance.WriteUnverified {
+                // A later matching read cannot prove who submitted the change.
+                if request.singleUse != nil { throw ResourceMutationFailure.manifestUnverified }
                 // A timeout or disconnect may follow an accepted write. Only read back.
             }
             try await verifyManifestWrite(target, review: review, original: preview.original)

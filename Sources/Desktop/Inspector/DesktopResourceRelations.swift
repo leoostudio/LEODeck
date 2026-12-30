@@ -249,10 +249,27 @@ struct DesktopResourceRelations: Sendable {
     static func readyEndpointPods(for service: DesktopResourceReference, in connection: DesktopConnection)
         async throws -> Set<DesktopResourceReference> {
         let associated = try await slices(for: service, in: connection)
+        return readyPods(in: associated, namespace: service.namespace)
+    }
+
+    /// A verification baseline must not infer readiness from an address or from
+    /// the Service label alone. A slice may predate a Service of the same name.
+    static func verifiedServiceBackends(for service: DesktopResourceReference, in connection: DesktopConnection)
+        async throws -> (count: Int, pods: Set<DesktopResourceReference>) {
+        guard let uid = service.uid, !uid.isEmpty else { throw ResourceMutationFailure.targetChanged }
+        let associated = try await slices(for: service, in: connection)
+        let verified = associated.filter { slice in
+            let owners = slice.metadata.ownerReferences?.filter { $0.kind == "Service" } ?? []
+            return owners.count == 1 && owners.first?.uid == uid
+        }
+        return (associated.reduce(0) { $0 + $1.endpoints.count }, readyPods(in: verified, namespace: service.namespace))
+    }
+
+    private static func readyPods(in associated: [EndpointSlice], namespace: String) -> Set<DesktopResourceReference> {
         return Set(associated.flatMap(\.endpoints).compactMap { endpoint in
             guard endpoint.conditions?.ready == true, endpoint.conditions?.terminating != true,
                   endpoint.addresses?.contains(where: { !$0.isEmpty }) == true,
-                  let pod = endpoint.pod(in: service.namespace), pod.uid?.isEmpty == false else { return nil }
+                  let pod = endpoint.pod(in: namespace), pod.uid?.isEmpty == false else { return nil }
             return pod
         })
     }

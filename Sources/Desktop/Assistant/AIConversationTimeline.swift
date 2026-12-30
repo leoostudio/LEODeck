@@ -8,7 +8,7 @@ struct AIConversationTimeline: Sendable {
     }
 
     enum Outcome: String, Sendable {
-        case success, stopped, blocked, failed
+        case success, local, stopped, blocked, failed
     }
 
     enum ReviewReason: Sendable {

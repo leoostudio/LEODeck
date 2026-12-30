@@ -61,6 +61,48 @@ enum ProjectAnalysisTests {
         let reverse = "resources:\n  - ../"
         check(!paths.suggestions(source: reverse, path: "base/kustomization.yaml", offset: reverse.utf16.count,
                                  manual: true).contains { $0.title == "../overlays/prod" }, "exclude cycles")
+        let deep = "apps/overlays/prod/kustomization.yaml"
+        let component = "components/team/kustomization.yaml"
+        let nested = await index.update(root: root, paths: [], entries: ["apps/base", "apps/overlays/prod"],
+            drafts: [
+                deep: """
+                resources:
+                  - '../../../apps/base/'
+                  - ../../../apps/base/service.yaml
+                  - ../../../../escape
+                components: [../../../components/team]
+                patches:
+                  - path: ../../../apps/base/service.yaml
+                """,
+                "apps/base/kustomization.yaml": "resources: [service.yaml]",
+                "apps/base/service.yaml": "kind: Service",
+                component: "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nresources: [../../apps/base]"
+            ], active: deep, revision: 2)
+        check(nested.issues.map { $0.position.line } == [3, 4, 7] &&
+              nested.issues.map { $0.message } == [ProjectReference.fileRestriction, ProjectReference.outsideProject,
+                                                   ProjectReference.fileRestriction], "three parents, project escape and file load restrictions")
+        func pathsFor(_ text: String) -> [String] {
+            nested.suggestions(source: text, path: deep, offset: text.utf16.count, manual: true).map(\.title)
+        }
+        check(pathsFor("resources:\n- ../../../apps/b") == ["../../../apps/base"] &&
+              pathsFor("resources:\n- ../../b") == ["../../base"], "explicit descent back into shared parent and shortest path")
+        check(pathsFor("components:\n- ../../../") == ["../../../components/team"], "component directories are not build entries")
+        check(pathsFor("patches:\n- path: ../../../apps/base").isEmpty &&
+              pathsFor("resources:\n- ../../../../").isEmpty, "no prohibited external file or escaped suggestions")
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        let narrow = repo.appendingPathComponent("app/overlays", isDirectory: true)
+        let graph = await index.update(root: narrow, paths: [], entries: ["prod", "common", "dev", "local"], drafts: [
+            "prod/kustomization.yaml": "resources: [../common, ../../near]",
+            "common/kustomization.yaml": "components: [../../../shared/team]",
+            "dev/kustomization.yaml": "resources: [../../../../unrelated]",
+            "local/kustomization.yaml": "resources: [../../../file.yaml, https://example.invalid/pkg]\npatches:\n- path: ../../../patch.yaml"
+        ], active: nil)
+        let plan = graph.suggestedRoot(for: narrow, entry: "prod")
+        check(plan?.proposed.path == repo.path && plan?.source == "common/kustomization.yaml" &&
+              plan?.component == true && plan?.rebased(".") == "app/overlays",
+              "find common ancestor of reachable dependencies only")
+        check(graph.suggestedRoot(for: narrow, entry: "local") == nil,
+              "files, patches and remote URLs cannot request a wider root")
         let timer = ContinuousClock()
         var timings = [Duration]()
         for _ in 0..<100 {

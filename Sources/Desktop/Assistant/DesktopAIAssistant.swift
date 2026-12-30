@@ -41,6 +41,7 @@ struct AIEvidence: Codable, Equatable, Identifiable, Sendable {
     let text: String
     var truncated = false
     var source: AIEvidenceSource = .primary
+    var eventUID: String?
 
     // Provenance controls local selection. Citation aliases and wire shape stay stable.
     private enum CodingKeys: String, CodingKey { case id, kind, title, text, truncated }
@@ -125,6 +126,7 @@ final class DesktopAIAssistant: ObservableObject {
     var conversationVisible: (() -> Bool)?
     var cachedStatus: ((AIPodScope) -> AIPodSnapshot?)?
     var metricForScope: ((AIPodScope) -> DesktopPodMetric?)?
+    var visibleFocus: ((AIPodScope) -> AIPageFocus?)?
 
     private struct CacheKey: Equatable {
         let configuration: AIProviderConfiguration
@@ -151,6 +153,7 @@ final class DesktopAIAssistant: ObservableObject {
         let unfinishedLimitReached: Bool
         let related: [UUID]
         let relationVersion: [Date]
+        let pageFocus: AIPageFocus?
     }
 
     // Writes must outlive their windows. A new window or a normal quit waits for the same queue.
@@ -392,6 +395,11 @@ final class DesktopAIAssistant: ObservableObject {
                 defer { pool.release(lease) }
                 try Task.checkCancellation()
                 guard state.generation == generation, !state.expired else { return }
+                guard self?.grantsValid(state) == true else {
+                    state.cancel()
+                    state.releaseSubmission(restore: true)
+                    return
+                }
                 if scope.mode == .cluster {
                     guard let read = self?.readSummary else { throw CancellationError() }
                     let summary = try await read()
@@ -400,7 +408,8 @@ final class DesktopAIAssistant: ObservableObject {
                     return
                 }
                 let (snapshot, attached) = try await AITaskPlan.collect(scope, selection: permitted, log: state.log,
-                    metric: metric, revisionEvidence: state.revisionEvidence, strict: strict)
+                    metric: metric, revisionEvidence: state.revisionEvidence, strict: strict,
+                    preferredUID: state.submission?.pageFocus?.warningUID)
                 guard let self, state.generation == generation, !Task.isCancelled else { return }
                 guard self.customKeys == keysAtStart, self.strictPrivacy(for: scope.connection) == strict else {
                     state.issue = studioText("脱敏设置已变化，请重新附加日志或取消勾选。")
@@ -482,6 +491,28 @@ final class DesktopAIAssistant: ObservableObject {
 
     var historicalMode: Bool { current.mode != .general && (locked || oneShot) }
 
+    func resolvedPageFocus(for text: String) -> AIPageFocus? {
+        guard let scope, scope.mode == .resource, !historicalMode, !compare, reference == nil,
+              let intent = AITaskPlan.Intent.reference(in: text), let focus = visibleFocus?(scope),
+              focus.target == scope.pod else { return nil }
+        // A reference to the whole resource does not implicitly select an open log or event.
+        if intent == .selection && text.range(of: #"(?i)(?:这个|这个页面的|该|此|当前)\s*(?:Pod|资源|对象|工作负载|服务)|\b(?:this|that|the selected) (?:pod|resource|workload|service|deployment)\b"#, options: .regularExpression) != nil {
+            return nil
+        }
+        let omitted = excluded.union(AITaskPlan.exclusions(in: text))
+        switch focus.source {
+        case .warning:
+            guard intent != .log, intent != .container, !omitted.contains(.event) else { return nil }
+        case .log, .attachment:
+            guard intent != .warning, !omitted.contains(.log) else { return nil }
+        case .container, .section:
+            guard !omitted.contains(.status), intent != .log else { return nil }
+        case .unavailable, .choose:
+            if intent == .selection { return nil }
+        }
+        return focus
+    }
+
     func preview(for requested: AIProviderConfiguration, historical: Bool? = nil, work: AIWorkRequest? = nil) -> AIRequestPreview? {
         let question = work?.text ?? self.question
         let questionTooLong = question.utf8.count > 2048
@@ -517,7 +548,8 @@ final class DesktopAIAssistant: ObservableObject {
                            reviewDraft: current.reviewDraft, reviewProviderChange: current.reviewProviderChange,
                            firstIncomplete: current.firstIncomplete,
                            unfinishedLimitReached: current.unfinishedLimitReached, related: related.map(\.id),
-                           relationVersion: related.map { $0.snapshot.capturedAt })
+                           relationVersion: related.map { $0.snapshot.capturedAt },
+                           pageFocus: work == nil ? resolvedPageFocus(for: question) : work?.pageFocus)
         if work == nil, let cached, cached.0 == key { return cached.1 }
         func reviewed(_ draft: AIRequestPreview) -> AIRequestPreview {
             var preview = draft
@@ -570,6 +602,10 @@ final class DesktopAIAssistant: ObservableObject {
             } else { comparison = snapshot.changes(since: priorSnapshot, includingEvents: includeEvents) }
         } else { comparison = [] }
         var items = snapshot.evidence.filter(filter.allows)
+        if key.pageFocus?.warningUID != nil || (key.pageFocus?.isLogSelection == true && key.pageFocus?.matches(log) != true) {
+            items.removeAll { $0.kind == .log }
+        }
+        let sendingLog = items.contains { $0.kind == .log }
         guard scope.mode == .resource || related.isEmpty else { return nil }
         if !excluded.contains(.status), !filter.primaryOnly {
             for (index, link) in related.enumerated() {
@@ -583,10 +619,22 @@ final class DesktopAIAssistant: ObservableObject {
         }
         guard var preview = try? builder.build(configuration: configuration, question: questionTooLong ? "" : question,
             evidence: items, notices: (excluded.contains(.event) ? [] : snapshot.notices)
+                + (excluded.contains(.status) || filter.primaryOnly ? [] : snapshot.relationNotices)
                 + (excluded.contains(.log) ? [] : snapshot.logNotices),
-            logTime: excluded.contains(.log) ? nil : log?.capturedAt, history: turns.filter { included.contains($0.id) },
+            logTime: sendingLog ? log?.capturedAt : nil, history: turns.filter { included.contains($0.id) },
             changes: comparison, language: key.language, plan: memory,
-            comparing: compare && includeHistory && !excluded.contains(.status) && priorSnapshot != nil) else { return nil }
+            comparing: compare && includeHistory && !excluded.contains(.status) && priorSnapshot != nil,
+            pageFocus: key.pageFocus) else { return nil }
+        if key.pageFocus?.source == .choose {
+            preview.issue = key.pageFocus?.label
+        } else if key.pageFocus?.source == .unavailable {
+            preview.issue = studioText("选区已变化，请重新选择。")
+        } else if key.pageFocus?.isLogSelection == true && !sendingLog {
+            preview.issue = studioText("请先附加所选日志片段。")
+        } else if work != nil, let uid = key.pageFocus?.warningUID,
+                  !items.contains(where: { $0.kind == .event && $0.eventUID == uid }) {
+            preview.issue = studioText("当前证据未匹配所选告警，请重新选择。")
+        }
         if let log, !excluded.contains(.log), log.capturedAt < (priorSnapshot?.capturedAt ?? .distantPast) {
             preview.notices.append(studioText("刷新未更新已附加的日志，请核对日志时间。"))
         }
@@ -726,7 +774,7 @@ final class DesktopAIAssistant: ObservableObject {
             @MainActor func block(_ reason: String, cause: AIConversationTimeline.ReviewReason, review: Bool = false) {
                 if review, let work, let self, work.refreshes < 2, sourceLog?.exit == nil {
                     state.timeline.finish(id: generation, outcome: .blocked, reviewReason: cause)
-                    state.finish()
+                    state.finish(preserveGrants: true)
                     state.submission = work
                     state.submission?.retryIdentity = (attempt.turnID, attempt.ordinal)
                     state.submission?.review = true
@@ -746,6 +794,7 @@ final class DesktopAIAssistant: ObservableObject {
             @MainActor func authorized() -> Bool {
                 guard let self else { return false }
                 return state.generation == generation && !state.expired && !Task.isCancelled &&
+                    self.grantsValid(state, work: work) &&
                     AIPrivacyPolicy.load(scope.connection, from: self.defaults) == draft.policy &&
                     self.customKeys == keys && state.excluded == selectedExclusions &&
                     (!automatic || AIAutoInspection.allowsOffline(configuration, defaults: self.defaults)) &&

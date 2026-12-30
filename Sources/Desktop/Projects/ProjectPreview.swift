@@ -15,6 +15,94 @@ extension Color {
     }
 }
 
+private struct ProjectRootReview: View {
+    let plan: ProjectRootSuggestion
+    @ObservedObject var workspace: ProjectWorkspace
+    @ObservedObject var projects: ProjectWindows
+    @Environment(\.dismiss) private var dismiss
+    @State private var scan: Task<Void, Never>?
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Label(studioText("调整项目根目录"), systemImage: "folder.badge.gearshape")
+                .font(.title3.weight(.semibold))
+            Text(verbatim: "\(plan.source):\(plan.line)  →  \(plan.reference)")
+                .font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 9) {
+                row(studioText("当前目录"), plan.original.path)
+                row(studioText("建议根目录"), plan.proposed.path, highlight: true)
+                Divider()
+                row(studioText("渲染目标"), workspace.entry.map(plan.rebased) ?? workspace.entryLabel)
+                row("Context", workspace.context?.context ?? studioText("未关联"))
+            }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary, in: .rect(cornerRadius: 10))
+            if workspace.root == plan.original && workspace.suggestedRoot != plan {
+                Text(studioText("项目或引用已变化，请重新检查根目录。")).foregroundStyle(.orange)
+            } else if projects.openParent(plan) != nil {
+                Text(studioText("建议目录已在另一个窗口打开。切换窗口会保留两边的草稿和设置。"))
+            } else {
+                Text(studioText("确认后将扫描建议目录，保留打开的文件和未保存的修改。下次运行 Kustomize 时需重新授权。"))
+                if let saved = projects.preferences.association(plan.proposed), saved != workspace.context {
+                    Text(studioText("将替换该目录原有关联的 Context") + " · " + saved.context)
+                        .foregroundStyle(.orange).lineLimit(2).truncationMode(.middle)
+                }
+            }
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
+            HStack {
+                if scan != nil {
+                    ProgressView().controlSize(.small)
+                    Text(studioText("正在检查目录…")).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(studioText("取消")) { scan?.cancel(); dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    #if DESKTOP_GUI_REGRESSION
+                    .background { DesktopGUIRegression.probe(.projectRootCancel) }
+                    #endif
+                if let opened = projects.openParent(plan) {
+                    Button(studioText("切换到已有窗口")) { dismiss(); opened.activate() }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button(studioText("调整根目录")) { confirm() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(scan != nil || workspace.indexing || workspace.suggestedRoot != plan)
+                        .accessibilityIdentifier("project.root.confirm")
+                        #if DESKTOP_GUI_REGRESSION
+                        .background { DesktopGUIRegression.probe(.projectRootConfirm) }
+                        #endif
+                }
+            }
+        }
+        .padding(22).frame(width: 500).fixedSize(horizontal: false, vertical: true)
+        .background(Color.projectPanel)
+        .onDisappear { scan?.cancel() }
+    }
+
+    private func row(_ label: String, _ value: String, highlight: Bool = false) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary).fixedSize()
+            Text(verbatim: value).fontWeight(highlight ? .semibold : .regular)
+                .lineLimit(2).truncationMode(.middle).help(value).textSelection(.enabled)
+        }
+    }
+
+    private func confirm() {
+        failure = nil
+        scan = Task { @MainActor in
+            defer { scan = nil }
+            do {
+                try await projects.expandRoot(plan, in: workspace)
+                dismiss()
+            } catch is CancellationError { return }
+            catch { failure = error.localizedDescription }
+        }
+    }
+}
+
 /// Both the SwiftUI split view and the AppKit title bar use the actual visible widths.
 struct ProjectColumns: Equatable {
     let compact, drawer: Bool
@@ -32,6 +120,7 @@ struct ProjectColumns: Equatable {
 }
 
 struct ProjectWorkspaceView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var workspace: ProjectWorkspace
     @ObservedObject var files: ProjectFiles
     @ObservedObject var projects: ProjectWindows
@@ -46,6 +135,10 @@ struct ProjectWorkspaceView: View {
             VStack(spacing: 0) {
                 columns(layout)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let plan = workspace.suggestedRoot, workspace.dismissedRoot != plan.proposed {
+                    Divider()
+                    rootBanner(plan)
+                }
                 if workspace.panel != nil { Divider(); console.frame(height: min(130, geo.size.height * 0.20)) }
                 Divider()
                 status(width: width)
@@ -61,16 +154,48 @@ struct ProjectWorkspaceView: View {
             }
         }
         .modifier(ProjectFilesDialogs(files: files))
+        .sheet(item: $workspace.rootReview) { plan in
+            ProjectRootReview(plan: plan, workspace: workspace, projects: projects)
+        }
         .sheet(isPresented: $workspace.contextPicker) { ProjectContextSheet(workspace: workspace, model: model) }
         .sheet(isPresented: $workspace.showingExport) { ProjectExportSheet(workspace: workspace, files: files) }
         .onChange(of: files.scanning, initial: true) { workspace.scanCompleted() }
         .onChange(of: files.revision) { workspace.synchronize() }
-        .onChange(of: files.selected) {
+        .onChange(of: files.selected.map { files.root.appendingPathComponent($0).path }) {
             workspace.showEditor()
             workspace.showForm = false
             workspace.synchronize()
         }
         .onChange(of: model.tools.kubectl) { workspace.toolChanged() }
+    }
+
+    private func rootBanner(_ plan: ProjectRootSuggestion) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "folder.badge.questionmark").foregroundStyle(.orange)
+            Text(studioText("依赖位于项目目录之外")).fontWeight(.medium)
+            Button {
+                workspace.reveal(plan.source, position: .init(line: plan.line, column: 1))
+            } label: {
+                Text(verbatim: plan.reference).font(.system(.callout, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle)
+            }.buttonStyle(.link).help(plan.source + ":" + String(plan.line))
+            Spacer(minLength: 0)
+            Button { workspace.rootReview = plan } label: {
+                Text(studioText("检查根目录…")).fontWeight(.medium)
+                    .foregroundStyle(scheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.85))
+                    .padding(.horizontal, 12).frame(height: 26).contentShape(Capsule())
+            }
+                .buttonStyle(.plain).modifier(ProjectGlass(interactive: true))
+                .accessibilityIdentifier("project.root.review")
+                #if DESKTOP_GUI_REGRESSION
+                .background { DesktopGUIRegression.probe(.projectRootReview) }
+                #endif
+            Button { workspace.dismissedRoot = plan.proposed } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).foregroundStyle(.secondary).help(studioText("关闭"))
+                .accessibilityLabel(studioText("关闭"))
+        }
+        .font(.callout).padding(.horizontal, 12).frame(height: 38)
+        .background(Color.projectPanel)
     }
 
     private var inspector: some View { ProjectInspector(workspace: workspace, files: files, projects: projects) }

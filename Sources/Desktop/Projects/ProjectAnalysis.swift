@@ -15,8 +15,30 @@ struct ProjectAnalysis: Sendable {
 
     fileprivate(set) var objects = [Object]()
     private var entries = [String]()
+    private var components = [String]()
     private var files = [String]()
     private var parents = [String: Set<String>]()
+    private var dependencies = [String: Set<String>]()
+    private var external = [String: [ProjectReference]]()
+
+    /// Restrict the suggestion to the selected build graph, including nested bases.
+    /// No filesystem lookup outside the current project occurs until confirmation.
+    func suggestedRoot(for root: URL, entry: String) -> ProjectRootSuggestion? {
+        guard !external.isEmpty else { return nil }
+        var seen = Set<String>(), pending = [entry]
+        var best: ProjectRootSuggestion?
+        while let directory = pending.popLast() {
+            guard seen.insert(directory).inserted else { continue }
+            for ref in external[directory] ?? [] {
+                if let suggestion = ProjectRootSuggestion(root: root, reference: ref),
+                   suggestion.proposed.pathComponents.count < (best?.proposed.pathComponents.count ?? Int.max) {
+                    best = suggestion
+                }
+            }
+            pending += (dependencies[directory] ?? []).sorted()
+        }
+        return best
+    }
 
     private func ancestors(of entry: String) -> Set<String> {
         var blocked = Set<String>()
@@ -27,14 +49,19 @@ struct ProjectAnalysis: Sendable {
         return blocked
     }
 
-    fileprivate mutating func link(paths: [String], roots: [String], references: [ProjectReference]) {
-        entries = roots.sorted()
+    fileprivate mutating func link(paths: [String], roots: [String], componentRoots: Set<String>, references: [ProjectReference]) {
+        components = componentRoots.sorted()
+        entries = roots.filter { !componentRoots.contains($0) }.sorted()
         files = paths.filter { !ProjectDisk.filenames.contains(($0 as NSString).lastPathComponent) }.sorted()
         let known = Set(paths)
         let directories = Set(entries)
-        for ref in references where ref.role == .resource {
-            if let target = ref.target, directories.contains(target) {
+        func validDirectory(_ target: String, _ role: ProjectReference.Role) -> Bool {
+            (role == .component && componentRoots.contains(target)) || (role == .resource && directories.contains(target))
+        }
+        for ref in references {
+            if let target = ref.target, validDirectory(target, ref.role) {
                 parents[target, default: []].insert(ref.directory)
+                dependencies[ref.directory, default: []].insert(target)
             }
         }
         var blocked = [String: Set<String>]()
@@ -43,13 +70,24 @@ struct ProjectAnalysis: Sendable {
             if ref.remote {
                 message = studioText("仅检查本地路径，未读取远程引用。")
             } else if let target = ref.target {
-                if ref.role == .resource && directories.contains(target) {
+                if validDirectory(target, ref.role) {
                     if blocked[ref.directory] == nil { blocked[ref.directory] = ancestors(of: ref.directory) }
                     if blocked[ref.directory]?.contains(target) == true { message = studioText("Kustomize 目录之间存在循环引用。") }
+                } else if ref.role == .component && (directories.contains(target) || known.contains(target)) {
+                    message = studioText("components 需要引用包含 kind: Component 的目录。")
+                } else if ref.role == .resource && componentRoots.contains(target) {
+                    message = studioText("请在 components 中引用此组件目录。")
                 } else if target == ref.path || ProjectDisk.filenames.contains((target as NSString).lastPathComponent) {
                     message = studioText("请引用其他 Kustomize 目录或资源文件。")
                 } else if !known.contains(target) {
                     message = studioText("在项目中找不到此路径。")
+                } else if !ProjectReference.allowsFile(target, in: ref.directory) {
+                    message = ProjectReference.fileRestriction
+                }
+            } else if ProjectReference.escapesProject(ref.value, in: ref.directory) {
+                message = ProjectReference.outsideProject
+                if ref.role != .patch && ProjectDisk.filenames.contains((ref.path as NSString).lastPathComponent) {
+                    external[ref.directory, default: []].append(ref)
                 }
             } else { message = studioText("路径超出项目目录或格式无效。") }
             if let message {
@@ -64,14 +102,25 @@ struct ProjectAnalysis: Sendable {
                             prefix: String) -> [String] {
         let directory = ProjectDisk.parent(path)
         let existing = Set(used.compactMap { ProjectReference.resolve($0, in: directory) })
-        let excluded = role == .resource ? existing.union(ancestors(of: directory)) : existing
+        let excluded = role == .patch ? existing : existing.union(ancestors(of: directory))
         let base = directory == "." ? [] : directory.split(separator: "/")
+        let targets: [String]
+        switch role {
+        case .resource: targets = entries
+        case .component: targets = components
+        case .patch: targets = []
+        }
+        // Keep an explicit ascent even when the shortest route shares a parent
+        // with the target (e.g. ../../../apps/base from apps/overlays/prod).
+        let ascent = prefix.split(separator: "/").prefix { $0 == ".." }.count
+        guard ascent <= base.count else { return [] }
         var results = [String]()
-        for choices in [role == .resource ? entries : [], files] {
+        for (isFile, choices) in [(false, targets), (true, role == .component ? [] : files)] {
             for candidate in choices where candidate != path && !excluded.contains(candidate) {
+                if isFile && !ProjectReference.allowsFile(candidate, in: directory) { continue }
                 let parts = candidate == "." ? [] : candidate.split(separator: "/")
                 var common = 0
-                while common < min(parts.count, base.count), parts[common] == base[common] { common += 1 }
+                while common < min(parts.count, base.count - ascent), parts[common] == base[common] { common += 1 }
                 let relative = (Array(repeating: "..", count: base.count - common) + parts.dropFirst(common)).joined(separator: "/")
                 guard !relative.isEmpty, relative.lowercased().hasPrefix(prefix) else { continue }
                 results.append(relative)
@@ -84,10 +133,11 @@ struct ProjectAnalysis: Sendable {
 
 struct ProjectReference: Sendable {
     enum Role: Sendable {
-        case resource, patch
+        case resource, component, patch
         init?(_ path: String) {
             switch path {
-            case "resources", "bases", "components": self = .resource
+            case "resources", "bases": self = .resource
+            case "components": self = .component
             case "patches.path", "patchesStrategicMerge", "patchesJson6902.path": self = .patch
             default: return nil
             }
@@ -102,6 +152,33 @@ struct ProjectReference: Sendable {
     var directory: String { ProjectDisk.parent(path) }
     var remote: Bool { value.contains("://") || value.hasPrefix("git@") || value.hasPrefix("github.com/") }
     var target: String? { Self.resolve(value, in: directory) }
+
+    static var fileRestriction: String {
+        studioText("Kustomize 只能直接读取当前入口目录及其子目录中的文件。共享资源请引用含 kustomization.yaml 的目录，补丁请放在当前入口目录内。")
+    }
+    static var outsideProject: String {
+        studioText("相对路径超出已打开的项目。请打开同时包含入口和依赖的上级目录。")
+    }
+    static func allowsFile(_ path: String, in directory: String) -> Bool {
+        directory == "." || path.hasPrefix(directory + "/")
+    }
+
+    // Only diagnose a project escape when a parent step actually crosses the root.
+    // Invalid names and ignored directories need a different remedy.
+    static func escapesProject(_ value: String, in directory: String) -> Bool {
+        requiredParents(value, in: directory) > 0
+    }
+
+    static func requiredParents(_ value: String, in directory: String) -> Int {
+        guard !value.hasPrefix("/") else { return 0 }
+        var depth = directory == "." ? 0 : directory.split(separator: "/").count
+        var required = 0
+        for part in value.split(separator: "/") where part != "." {
+            depth += part == ".." ? -1 : 1
+            required = max(required, -depth)
+        }
+        return required
+    }
 
     /// Normalize component by component, rejecting any escape even if later
     /// components happen to lead back to the project. Never resolve a URL.
@@ -119,6 +196,45 @@ struct ProjectReference: Sendable {
         }
         return parts.isEmpty ? "." : parts.joined(separator: "/")
     }
+}
+
+struct ProjectRootSuggestion: Equatable, Identifiable, Sendable {
+    let original: URL
+    let proposed: URL
+    let prefix: String
+    let source: String
+    let line: Int
+    let reference: String
+    let dependency: String
+    let component: Bool
+    var id: String { original.path + "/" + source + "\n" + reference }
+
+    init?(root: URL, reference ref: ProjectReference) {
+        let count = ProjectReference.requiredParents(ref.value, in: ref.directory)
+        guard count > 0, count < root.pathComponents.count - 1, !ref.remote, ref.role != .patch else { return nil }
+        var parent = root
+        for _ in 0..<count { parent.deleteLastPathComponent() }
+        // Never offer a whole home folder, one of its ancestors, or a volume root.
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        guard parent.pathComponents.count > 2, parent.path != home, !home.hasPrefix(parent.path + "/"),
+              !(parent.path.hasPrefix("/Volumes/") && parent.pathComponents.count == 3) else { return nil }
+        let parts = root.pathComponents.suffix(count)
+        guard parts.allSatisfy(ProjectDisk.validName) else { return nil }
+        let prefix = parts.joined(separator: "/")
+        let owner = ref.directory == "." ? prefix : prefix + "/" + ref.directory
+        guard let target = ProjectReference.resolve(ref.value, in: owner),
+              !ProjectDisk.editable(target), target != prefix, !target.hasPrefix(prefix + "/") else { return nil }
+        original = root
+        proposed = parent
+        self.prefix = prefix
+        source = ref.path
+        line = ref.position.line
+        reference = ref.value
+        dependency = target
+        component = ref.role == .component
+    }
+
+    func rebased(_ path: String) -> String { path == "." ? prefix : prefix + "/" + path }
 }
 
 /// Cached parses live only as long as this project's window. A newer update
@@ -193,8 +309,15 @@ actor ProjectIndex {
         }
         var references = [ProjectReference]()
         var sensitive = Set<String>()
+        var componentRoots = Set<String>()
+        let manifests = Dictionary(grouping: names.filter {
+            ProjectDisk.filenames.contains(($0 as NSString).lastPathComponent)
+        }, by: ProjectDisk.parent)
         for name in names {
             guard let result = next[name]?.result else { continue }
+            if result.isComponent, manifests[ProjectDisk.parent(name)]?.count == 1 {
+                componentRoots.insert(ProjectDisk.parent(name))
+            }
             snapshot.coverage[name] = result.coverage
             snapshot.symbols[name] = result.symbols
             snapshot.issues += result.issues
@@ -202,7 +325,7 @@ actor ProjectIndex {
             references += result.references
             sensitive.formUnion(result.redacted)
         }
-        snapshot.link(paths: names, roots: entries, references: references)
+        snapshot.link(paths: names, roots: entries, componentRoots: componentRoots, references: references)
         guard !Task.isCancelled else { return .init() }
         files = next
         redacted = sensitive
@@ -367,6 +490,7 @@ private struct ProjectDocumentAnalysis {
     var references = [ProjectReference]()
     var objects = [ProjectAnalysis.Object]()
     var redacted = Set<String>()
+    var isComponent = false
 
     init(path: String, text: String, parse: ProjectParse) {
         let source = text as NSString
@@ -395,6 +519,7 @@ private struct ProjectDocumentAnalysis {
             let name = fields[["metadata", "name"]]?.text ?? ""
             let namespace = fields[["metadata", "namespace"]]?.text ?? ""
             let schema = ProjectSchema.matching(kind: kind, api: api, path: path)
+            isComponent = schema == .component && parse.documents.count == 1
             let type = schema?.rawValue ?? (kind.isEmpty ? "YAML" : kind)
             let identity = [type, namespace, name].filter { !$0.isEmpty }.joined(separator: "/")
             symbols.append(ProjectSymbol(title: "\(index + 1) · " + identity, position: document.start, depth: 0))
@@ -411,7 +536,7 @@ private struct ProjectDocumentAnalysis {
                 let key = item.name
                 let normalized = item.normalized
                 if let symbol = Self.symbol(for: item, in: schema) { symbols.append(symbol) }
-                if schema == .kustomization {
+                if schema.isKustomize {
                     if let role = ProjectReference.Role(normalized), let value = item.text, !value.isEmpty, item.style > 0 {
                         references.append(.init(path: path, role: role, value: value, position: item.value,
                                                 range: range(item.value, item.width)))
@@ -476,7 +601,7 @@ private struct ProjectDocumentAnalysis {
         let key = field.name
         var title = key
         var depth = 1
-        if schema == .kustomization {
+        if schema.isKustomize {
             if let _ = ProjectReference.Role(field.normalized), let value = field.text {
                 title = value
                 depth = 2

@@ -339,7 +339,10 @@ struct DesktopLogView<SessionTabs: View>: View {
         let outputID = session.outputID
         let focus = DesktopAIFocus.Log(id: session.id, output: outputID, container: session.container,
                                        previous: session.previous, selection: selectedLog?.range,
-                                       state: session.state, empty: session.output.isEmpty, truncated: session.truncated)
+                                       state: session.state, empty: session.output.isEmpty, truncated: session.truncated,
+                                       selectedSource: selectedLog.map {
+                                           .init(range: $0.range, fingerprint: $0.text.hashValue, offset: source.offset)
+                                       })
         let citationID = session.citation?.id
         let active = presentation.index(for: session.matchAnchor)
         let display = shown.isEmpty && filtering ? studioText("没有匹配的日志") : shown
@@ -443,13 +446,14 @@ struct DesktopLogView<SessionTabs: View>: View {
                 aiFocus.log = current.id
             }
         }
-        .onReceive(aiFocus.explainLog) { request in
+        .onReceive(aiFocus.explainLog.map { ($0, LogAction.explain) }
+            .merge(with: aiFocus.attachSelection.map { ($0, LogAction.attach) })) { request, action in
             guard let logAction, request == focus, let selectedLog, session.outputID == focus.output else { return }
             prepare(.init(source: source, portion: .selection, shown: shown,
                           matchingLines: filtering ? presentation.matchingLines : nil,
                           selection: (selectedLog.text, selectedLog.range), strict: strictPrivacy)) { log in
                 guard aiFocus.log == request.id, aiFocus.visibleLog == request else { return }
-                logAction(log, .explain)
+                logAction(log, action)
             }
         }
     }

@@ -19,6 +19,7 @@ struct AIQueuedMessage: Identifiable {
     let client: (any AIModelClient)?
     let history: Bool
     let remember: Bool
+    var pageFocus: AIPageFocus?
 }
 
 struct AIWorkRequest {
@@ -35,9 +36,13 @@ struct AIWorkRequest {
     var historical: Bool
     var knowledge = false
     var standaloneSnapshot: AIPodSnapshot?
-    // Cached evidence can be reused, but reading a source again requires a grant in this task.
+    var pageFocus: AIPageFocus?
+    // A cached observation is never a grant. Recheck borrowed permissions after queueing.
     var grant: AITaskPlan.Selection?
+    var reusedReads = Set<AIDecisionAction>()
+    var reusedSend = false
     var review = false
+    var forceReview = false
     var planned = false
     var refreshes = 0
     // A preflight refresh is another attempt at the same question.
@@ -61,6 +66,7 @@ extension AIConversationSession {
     }
 
     func releaseSubmission(restore: Bool) {
+        if restore { clearGoalGrants() }
         if restore, let work = submission {
             if question.isEmpty {
                 question = work.restoredText
@@ -70,7 +76,8 @@ extension AIConversationSession {
                 remember = work.remember
             } else {
                 queue.insert(.init(text: work.restoredText, mode: .next, configuration: work.configuration,
-                                   client: work.client, history: work.history, remember: work.remember), at: 0)
+                                   client: work.client, history: work.history, remember: work.remember,
+                                   pageFocus: work.pageFocus), at: 0)
             }
         }
         submission = nil
@@ -89,13 +96,12 @@ extension DesktopAIAssistant {
         guard isEnabled, scope != nil, !expired, failedTarget == nil, !question.trimmed.isEmpty, !questionTooLong else { return }
         let text = question.trimmed
         let revoked = AITaskPlan.exclusions(in: text)
-        if !revoked.isEmpty && mode != .next {
-            state.excluded.formUnion(revoked)
-        }
+        let narrower = !revoked.isEmpty || AIWorkRequest.primaryOnly(text) || AITaskPlan.existingOnly(text)
         state.messageMode = .supplement
         state.issue = nil
-        if mode == .supplement, state.investigation?.active == true,
-           !revoked.isEmpty || AIWorkRequest.primaryOnly(text) || AITaskPlan.existingOnly(text) {
+        if mode == .supplement, let run = state.investigation, run.active, narrower,
+           !(run.localLogOnly && revoked == [.log] && AITaskPlan.readExclusions(in: text).isEmpty &&
+             !AIWorkRequest.primaryOnly(text) && !AITaskPlan.existingOnly(text)) {
             state.cancel()
             state.issue = studioText("读取范围已更改，调查已停止。")
             return
@@ -139,12 +145,18 @@ extension DesktopAIAssistant {
             // diagnosis may require different sources than an initial status check.
             work.planned = false
             work.review = true
+            work.forceReview = true
+            work.reusedSend = false
+            if narrower {
+                work.grant = nil
+                work.reusedReads = []
+            }
             state.question = ""
             state.approval = nil
             state.taskPlan = nil
             state.submission = work
             if state.phase == .collecting {
-                if revoked.isEmpty { return }
+                if !narrower { return }
                 state.cancel()
             }
             advanceSubmission()
@@ -155,9 +167,10 @@ extension DesktopAIAssistant {
                 return
             }
             state.queue.append(.init(text: text, mode: mode, configuration: configuration, client: client,
-                                     history: state.includeHistory, remember: state.remember))
+                                     history: state.includeHistory, remember: state.remember,
+                                     pageFocus: resolvedPageFocus(for: text)))
             state.question = ""
-            if !revoked.isEmpty && mode == .supplement && phase == .sending { replan() }
+            if narrower && mode == .supplement && phase == .sending { replan() }
             else if state.phase == .idle && !state.hasTask { processQueue() }
             return
         }
@@ -170,13 +183,14 @@ extension DesktopAIAssistant {
                                  materialPlan: AITaskPlan? = nil, queued: AIQueuedMessage? = nil) {
         let state = current
         state.investigation = nil
-        state.excluded.formUnion(AITaskPlan.exclusions(in: text))
+        state.clearGoalGrants()
         let item = state.itemID
         let restored = state.restoredQuestion
         var work = AIWorkRequest(text: text, configuration: configuration, client: client,
             policy: policy, keys: customKeys, reference: state.reference, itemID: item,
             history: queued?.history ?? state.includeHistory, remember: queued?.remember ?? state.remember,
-            historical: historicalMode, review: review)
+            historical: historicalMode, review: review, forceReview: review)
+        work.pageFocus = queued == nil ? resolvedPageFocus(for: text) : queued?.pageFocus
         if materialPlan == nil {
             state.supplementCount = 0
             state.declinedMaterials = false
@@ -188,10 +202,11 @@ extension DesktopAIAssistant {
             state.restoredQuestion = restored
         }
         state.submission = work
-        state.taskPlan = materialPlan
+        state.taskPlan = nil
         state.page = .conversation
         state.issue = nil
-        advanceSubmission()
+        if let materialPlan { requestMaterials(materialPlan) }
+        else { advanceSubmission() }
     }
 
     func withdraw(_ id: UUID) {
@@ -223,7 +238,7 @@ extension DesktopAIAssistant {
         var text = next.text
         if next.mode == .supplement {
             while let more = state.queue.first, more.mode == .supplement,
-                  more.configuration == next.configuration, next.history == more.history,
+                  more.configuration == next.configuration, next.history == more.history, more.pageFocus == next.pageFocus,
                   next.remember == more.remember, text.utf8.count + more.text.utf8.count < 2048 {
                 text += "\n" + state.queue.removeFirst().text
             }
@@ -251,12 +266,51 @@ extension DesktopAIAssistant {
                         consumeDraft: false, materialPlan: plan)
     }
 
-    func approveMaterials(_ selection: AITaskPlan.Selection) {
-        guard let plan = current.taskPlan, phase == .idle, !expired, current.hasTask,
-              !selection.events || (plan.selection.events && !excluded.contains(.event)),
-              !selection.relations || (plan.selection.relations && !excluded.contains(.status)),
-              !selection.previousLog || (plan.selection.exit != nil && selection.exit == plan.selection.exit && !excluded.contains(.log))
+    private func requestMaterials(_ plan: AITaskPlan) {
+        let state = current
+        guard let work = state.submission else { return }
+        let events = plan.selection.events && allowsRead(state, action: .podWarnings, goal: work.id)
+        let relations = plan.selection.relations && allowsRead(state, action: .relatedSummary, goal: work.id)
+        var reused = Set<AIDecisionAction>()
+        if events { reused.insert(.podWarnings) }
+        if relations { reused.insert(.relatedSummary) }
+        state.submission?.reusedReads = reused
+        if (plan.offerEvents && !events) || (plan.offerRelations && !relations) || plan.selection.exit != nil {
+            state.taskPlan = plan
+            return
+        }
+        // A fresh optional source is not authority to read it again alongside another source.
+        let selection = AITaskPlan.Selection(events: events, relations: relations)
+        state.submission?.review = true
+        state.submission?.grant = selection
+        collect(selection)
+    }
+
+    func grantsValid(_ state: AIConversationSession, work: AIWorkRequest? = nil) -> Bool {
+        guard let request = work ?? state.submission else { return true }
+        guard request.reusedReads.allSatisfy({ allowsRead(state, action: $0, goal: request.id) }) else { return false }
+        guard request.reusedSend else { return true }
+        guard let draft = state.pending?.preview else { return false }
+        return allowsSend(state, draft: draft, goal: request.id)
+    }
+
+    func approveMaterials(_ selection: AITaskPlan.Selection, duration: AIGrantDuration = .once) {
+        guard let plan = current.taskPlan, phase == .idle, !expired, let work = current.submission else { return }
+        let blocked = excluded.union(AITaskPlan.exclusions(in: work.text))
+        guard !selection.events || (plan.selection.events && !blocked.contains(.event)),
+              !selection.relations || (plan.selection.relations && !blocked.contains(.status)),
+              !selection.previousLog || (plan.selection.exit != nil && selection.exit == plan.selection.exit && !blocked.contains(.log))
         else { return }
+        guard grantsValid(current) else { requestMaterials(plan); return }
+        rememberStatus(current, duration: duration, goal: work.id)
+        if selection.events && !work.reusedReads.contains(.podWarnings) {
+            rememberRead(current, action: .podWarnings, duration: duration, goal: work.id)
+        }
+        if selection.relations && !work.reusedReads.contains(.relatedSummary) {
+            rememberRead(current, action: .relatedSummary, duration: duration, goal: work.id)
+        }
+        if !selection.events { current.submission?.reusedReads.remove(.podWarnings) }
+        if !selection.relations { current.submission?.reusedReads.remove(.relatedSummary) }
         current.taskPlan = nil
         current.submission?.review = true
         current.submission?.grant = selection
@@ -267,6 +321,8 @@ extension DesktopAIAssistant {
         guard current.taskPlan != nil, current.hasTask else { return }
         current.declinedMaterials = true
         current.submission?.review = true
+        current.submission?.forceReview = true
+        current.submission?.reusedReads = []
         current.taskPlan = nil
         if current.supplementCount > 0 {
             current.releaseSubmission(restore: false)
@@ -308,12 +364,13 @@ extension DesktopAIAssistant {
     }
 
     func confirmApproval(_ draft: AIRequestPreview) {
-        guard current.approval?.id == draft.id, current.hasTask, draft.canSend else { return }
+        guard current.approval?.id == draft.id, current.submission != nil, draft.canSend else { return }
+        let duration = current.approvalDuration
         current.approval = nil
-        advanceSubmission(approved: draft)
+        advanceSubmission(approved: draft, duration: duration)
     }
 
-    func advanceSubmission(approved: AIRequestPreview? = nil) {
+    func advanceSubmission(approved: AIRequestPreview? = nil, duration: AIGrantDuration = .once) {
         let state = current
         guard isEnabled, let scope, phase == .idle, !expired, failedTarget == nil,
               state.taskPlan == nil, state.approval == nil, var work = state.submission else { return }
@@ -323,8 +380,9 @@ extension DesktopAIAssistant {
             state.issue = studioText("发送内容已变化，请重新预览。")
             return
         }
-        let plan = AITaskPlan(question: work.text, scope: scope, snapshot: snapshot, excluded: excluded,
-                              refreshRequired: isStale || needsReview)
+        let blocked = excluded.union(AITaskPlan.exclusions(in: work.text))
+        let plan = AITaskPlan(question: work.text, scope: scope, snapshot: snapshot, excluded: blocked,
+                              refreshRequired: isStale || needsReview, pageFocus: work.pageFocus)
         if !work.planned {
             work.planned = true
             work.knowledge = scope.mode != .general && plan.intent == .knowledge && work.reference == nil && !compare
@@ -338,7 +396,7 @@ extension DesktopAIAssistant {
             }
             state.submission = work
             if plan.needsApproval && !work.historical && work.grant == nil && !state.declinedMaterials {
-                state.taskPlan = plan
+                requestMaterials(plan)
                 return
             }
         }
@@ -351,8 +409,10 @@ extension DesktopAIAssistant {
                 state.issue = studioText("资源持续变化，暂时无法确认当前状态。请稍后重试或查看历史快照。")
                 return
             }
-            collect(.init(events: !localStatus && work.grant?.events == true && !excluded.contains(.event),
-                          relations: !localStatus && !work.primaryOnly && work.grant?.relations == true && !excluded.contains(.status)))
+            work.reusedSend = false
+            state.submission = work
+            collect(.init(events: !localStatus && work.grant?.events == true && !blocked.contains(.event),
+                          relations: !localStatus && !work.primaryOnly && work.grant?.relations == true && !blocked.contains(.status)))
             return
         }
         if localStatus, let snapshot {
@@ -384,12 +444,16 @@ extension DesktopAIAssistant {
             previous.plan.related != draft.plan.related || previous.plan.relationVersion != draft.plan.relationVersion ||
             !previous.messages.elementsEqual(draft.messages, by: { $0.role == $1.role && $0.content == $1.content })
         } ?? false
-        if !draft.canSend || changed || (approved == nil && (draft.requiresConfirmation || work.review ||
-            state.refreshSummary?.isEmpty == false || (configuration.mode != .cli && draft.input.logCapturedAt != nil))) {
+        let reviewMaterials = work.review || state.refreshSummary?.isEmpty == false ||
+            (configuration.mode != .cli && draft.input.logCapturedAt != nil)
+        work.reusedSend = approved == nil && reviewMaterials && !work.forceReview &&
+            allowsSend(state, draft: draft, goal: work.id)
+        if !draft.canSend || changed || (approved == nil && (draft.requiresConfirmation || (reviewMaterials && !work.reusedSend))) {
             state.approval = draft
             return
         }
         state.issue = nil
+        if approved != nil { rememberSend(state, draft: draft, duration: duration, goal: work.id) }
         start(configuration, historical: work.historical, client: work.client, approved: approved ?? draft, work: work)
         if state.phase == .idle && state.hasTask { state.releaseSubmission(restore: true) }
     }

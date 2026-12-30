@@ -60,6 +60,7 @@ extension AIConversationTimeline.Attempt {
         switch outcome {
         case nil: phase.label
         case .success: studioText("已核验")
+        case .local: studioText("仅本机检查")
         case .blocked: studioText("发送前拦截")
         case .stopped: studioText("已停止")
         case .failed:
@@ -73,6 +74,7 @@ extension AIConversationTimeline.Attempt {
         switch outcome {
         case nil: "waveform"
         case .success: "checkmark.circle.fill"
+        case .local: "desktopcomputer"
         case .blocked: "shield.lefthalf.filled"
         case .stopped: "stop.circle"
         case .failed: "exclamationmark.circle.fill"
@@ -83,6 +85,7 @@ extension AIConversationTimeline.Attempt {
         switch outcome {
         case nil: palette.reference
         case .success: palette.positive
+        case .local: palette.reference
         case .blocked: palette.warning
         case .stopped: palette.muted
         case .failed: palette.critical
@@ -93,6 +96,7 @@ extension AIConversationTimeline.Attempt {
         switch outcome {
         case nil: return studioText("回复通过校验后才会写入会话。")
         case .success: return studioText("本次回答已通过本地校验，仍需结合证据判断。")
+        case .local: return studioText("本机检查未调用模型。")
         case .blocked: return studioText("请求未发出。请核对资源身份、证据时效和发送权限。")
         case .stopped:
             return wasCalled ? studioText("本机已停止等待。服务可能仍计费。") : studioText("在调用模型前已停止。")

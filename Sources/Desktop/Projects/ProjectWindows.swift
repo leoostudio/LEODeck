@@ -141,6 +141,20 @@ final class ProjectWindows: ObservableObject {
     }
 
     func clearRecent() { preferences.clearRecent(); recent = [] }
+    func openParent(_ plan: ProjectRootSuggestion) -> ProjectWindowController? {
+        windows.first { $0.workspace.root.path == plan.proposed.path }
+    }
+
+    func expandRoot(_ plan: ProjectRootSuggestion, in workspace: ProjectWorkspace) async throws {
+        guard let controller = windows.first(where: { $0.workspace === workspace }) else { throw CancellationError() }
+        try await workspace.expandRoot(plan) {
+            self.beta.enabled.contains(.projects) && self.openParent(plan) == nil &&
+            self.windows.contains(where: { $0 === controller })
+        }
+        controller.window?.title = workspace.root.lastPathComponent + " — " + DeckBrand.name
+        recent = preferences.recent
+    }
+
     func forget(_ root: URL) { preferences.forget(root); recent = preferences.recent }
     func remove(_ closed: ProjectWindowController) { windows.removeAll { $0 === closed } }
     func confirmClose() -> Bool {
@@ -331,7 +345,8 @@ private final class ProjectTitlebar: NSView {
     private let destination = NSGlassEffectView()
     private let issues = NSGlassEffectView()
     private let title = NSGlassEffectView()
-    private let preferredTitleWidth: CGFloat
+    private var preferredTitleWidth: CGFloat = 144
+    private var titleName = ""
     private var windowWidth: CGFloat = 0
 
     init(workspace: ProjectWorkspace, projects: ProjectWindows, sidebar: DesktopToolbarButton,
@@ -345,10 +360,6 @@ private final class ProjectTitlebar: NSView {
             content.sizingOptions = []
             return content
         }
-        // Keep the switcher stable when the status line changes during a build.
-        let name = workspace.root.lastPathComponent as NSString
-        let nameWidth = name.size(withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]).width
-        preferredTitleWidth = min(216, max(144, ceil(nameWidth) + 68))
         super.init(frame: .zero)
         func configure(_ button: DesktopToolbarButton, _ label: String, _ id: String, _ action: Selector) {
             button.target = self
@@ -391,6 +402,12 @@ private final class ProjectTitlebar: NSView {
 
     func refresh() {
         let files = workspace.files
+        if titleName != workspace.root.lastPathComponent {
+            titleName = workspace.root.lastPathComponent
+            let nameWidth = (titleName as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)]).width
+            preferredTitleWidth = min(216, max(144, ceil(nameWidth) + 68))
+            needsLayout = true
+        }
         play.isEnabled = !workspace.needsTarget && !workspace.rendering &&
             (workspace.entry == nil ? files.active != nil : workspace.model.tools.kubectl != nil)
         back.isEnabled = files.canGoBack

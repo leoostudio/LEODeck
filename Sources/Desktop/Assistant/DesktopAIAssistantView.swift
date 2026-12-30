@@ -705,7 +705,7 @@ struct DesktopAIAssistantPane: View {
         workspace.openAIResource(target)
     }
 
-    private func locate(_ scope: AIPodScope) {
+    func locate(_ scope: AIPodScope) {
         guard workspace.canRevealAIScope(scope) else { return }
         if workspace.hasResourceBrowser, !workspace.batchMode, workspace.foundInspection == nil,
            workspace.relationInspection == nil, let row = workspace.visibleRows.first(where: { $0.reference == scope.pod }) {
@@ -795,11 +795,12 @@ struct DesktopAIAssistantPane: View {
 
     private func moreActions(_ scope: AIPodScope) -> some View {
         Menu {
-            if scope.mode == .resource && scope.isPod && assistant.page == .conversation && !assistant.expired {
+            if scope.supportsGoalMode && assistant.page == .conversation && !assistant.expired {
                 Button { showingInvestigation = true } label: {
                     Label(studioText("目标模式…"), systemImage: "scope")
                 }
-                .disabled(assistant.phase != .idle || assistant.current.hasTask || assistant.failedTarget != nil)
+                .disabled(assistant.phase != .idle || assistant.current.hasTask || assistant.failedTarget != nil
+                          || assistant.current.investigation?.recovery?.busy == true)
             }
             if scope.mode != .general {
                 Button { assistant.page = .overview } label: {
@@ -816,7 +817,7 @@ struct DesktopAIAssistantPane: View {
             if assistant.page == .conversation, let previous = assistant.turns.dropLast().last {
                 Button(studioText("返回上一轮诊断")) { assistant.current.anchor = previous.id }
             }
-            if !assistant.expired && scope.mode == .resource {
+            if !assistant.expired && scope.mode == .resource && assistant.current.investigation?.recovery == nil {
                 Button(assistant.current.recoveryConfirmed ? studioText("重新打开排障") : studioText("手动确认已恢复")) {
                     assistant.current.toggleRecovery()
                 }.disabled(assistant.phase != .idle || assistant.snapshot == nil || assistant.needsReview || assistant.isStale)
@@ -1052,7 +1053,7 @@ struct DesktopAIAssistantPane: View {
                             .buttonStyle(.link)
                     }
                 }
-                if snapshot.collectedEvents && snapshot.warningCount == nil {
+                if snapshot.eventOutcome != nil && !snapshot.collectedEvents {
                     ForEach(snapshot.notices, id: \.self) { notice in
                         Label(notice, systemImage: "info.circle").foregroundStyle(palette.warning).font(.caption)
                     }
@@ -1319,6 +1320,7 @@ struct DesktopAIAssistantPane: View {
                         : studioText("本轮未选择附带历史问答。")
                 ])
             }
+            grantPanel
             attachmentOptions(onEvidencePage: true)
             Divider()
         }

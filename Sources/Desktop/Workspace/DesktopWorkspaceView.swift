@@ -233,6 +233,9 @@ struct DesktopWorkspaceView: View {
         .sheet(item: $dialogs.resourceMutation) { request in
             DesktopResourceMutationSheet(request: request, workspace: workspace, workbench: workbench)
         }
+        .sheet(item: $dialogs.goalRepair) { panel in
+            DesktopGoalRepairSheet(panel: panel, workspace: workspace, workbench: workbench, assistant: workspace.aiAssistant)
+        }
         .sheet(item: $dialogs.resourceCreation) { request in
             DesktopResourceCreationSheet(request: request, workspace: workspace, workbench: workbench)
         }

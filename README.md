@@ -1,6 +1,6 @@
 # LEO Deck
 
-[简体中文](README.zh-CN.md) · [Download v0.2.29 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.29/LEO-Deck-0.2.29-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.29) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
+[简体中文](README.zh-CN.md) · [Download v0.2.30 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.30/LEO-Deck-0.2.30-arm64.dmg) · [Quick start](#quick-start) · [Common tasks](#common-tasks) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.30) · [Report an issue](https://github.com/leoostudio/LEODeck/issues)
 
 LEO Deck is an open-source, native Kubernetes client for macOS. Spot issues in the menu bar, then compare container exits, logs and rollout changes in the workspace. The built-in troubleshooting steps work without AI.
 
@@ -40,6 +40,7 @@ The last hour of observations shows gaps where no samples were collected. To add
 | [Tell apart Pods with the same name](docs/workspace.md#find-resources-across-namespaces) | Press `⌘K` in the resource list, type a name and select the result in the right namespace. |
 | [Find resources by image, node or label](docs/workspace.md#extended-search) | In `⌘K`, expand the search scope and try `ns:qa image:nginx`. |
 | [Edit a local YAML project](docs/workspace.md#project-workspace) (Beta) | Enable **Project Workspace** in **Settings → Beta Features**. Open **YAML Projects** in the sidebar and choose a folder containing your bases and overlays. Edit in Source or Form, save, then press `⌘B` to preview the result locally. Project windows never deploy resources. |
+| [Resolve a Kustomize path outside the project](docs/workspace.md#project-workspace) | If you opened only an overlay, choose **Review Root…** and check the suggested parent folder before scanning it. Your tabs and drafts stay open. Approve the wider scope on the next build. |
 | [Create or update resources](docs/workspace.md#create-or-apply-resources) | Press `⇧⌘N` in a writable workspace. Start from a template or import YAML. Review the server dry run before confirming **Create Only** or **Apply**. |
 | [Set confirmation rules](docs/workspace.md#operation-protection) | In **Settings → Environment**, choose a context and open **Operation protection** to review deletion, batch and scaling safeguards. |
 | [Inspect a Pod’s dependencies](docs/workspace.md#inspect-the-dependency-tree) | Right-click the Pod and choose **Open Dependency Tree**. Select a related resource in XRay. |
@@ -56,7 +57,11 @@ AI Assistant is off by default. Enable it in **Settings → Beta Features** and 
 
 In **Overview**, use the clock beside the question field to [resume a conversation or review pending approvals](docs/ai.md#ai-conversations-across-the-workspace). Press Return in the field to preview your question before sending.
 
-In a Pod conversation, enter a question and click the target beside Send to start [Goal mode](docs/ai.md#ai-assisted-diagnosis). With your permission, it checks logs from the previous exit or the running container. Logs and findings extracted from them stay on your Mac.
+In a Pod, workload, Service or Ingress conversation, click the target beside Send to enter [Goal mode](docs/ai.md#ai-assisted-diagnosis). Choose **Diagnose only** or **Guided repair**. For example, ask why a Service has no ready endpoints. With your approval, the assistant compares EndpointSlices with matching Pods locally and leaves traffic routing unchanged.
+
+For a failing Pod, **Check revisions and preview** can show a targeted change to its Deployment when the evidence supports it. Review the server dry run and diff, acknowledge the risk and enter the Deployment name to submit once. You can separately authorize read-only recovery checks, then test the application after five stable minutes.
+
+Goal mode keeps logs and findings extracted from them on your Mac. Choose **Run local checks without calling a model** to skip model requests.
 
 To share an excerpt with a connected CLI, model API or offline CLI, select it in the log view and review the destination and full request before sending. Automatic redaction may miss sensitive information.
 

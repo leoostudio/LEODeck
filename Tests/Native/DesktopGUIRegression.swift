@@ -18,7 +18,7 @@ final class DesktopGUIRegressionApplication: NSApplication {
 @MainActor
 enum DesktopGUIRegression {
     enum Element: Hashable {
-        case projectOpenRow(String)
+        case projectOpenRow(String), projectRootReview, projectRootConfirm, projectRootCancel
         case projectSourceMode, projectFormMode, projectResourcesMode, projectYAMLMode, projectQuickOpen, projectFindInFile
         case projectExport, projectReplicas, projectFilterBar, projectFilter, projectClearFilter
         case namespaceNew, namespaceName, namespaceQuery, namespaceManage, namespaceUse, namespaceMember(String), namespaceMemberSearch, namespaceMatches
@@ -782,7 +782,93 @@ enum DesktopGUIRegression {
                     model.activeContext == previous, "Unlinking a project changed another association or the active context.")
         try require(projects.closeAll(), "Project windows still have unexpected drafts.")
         try await wait("closed project windows") { projects.windows.isEmpty }
+        try await verifyRootExpansion(projects, scope: storeScope, other: billingScope)
+        try require(model.activeContext == previous && menuLayout() == before, "Root change touched global scope or menu")
         print("PASS native project Beta, menu layout, isolated windows and contexts, form/source round trip, Command-S, render failure and recovery")
+    }
+
+    private static func verifyRootExpansion(_ projects: ProjectWindows, scope: DesktopContextKey,
+                                            other: DesktopContextKey) async throws {
+        let repo = projects.model.files.directory.appendingPathComponent("store-platform", isDirectory: true)
+        let prod = repo.appendingPathComponent("apps/overlays/prod", isDirectory: true)
+        let base = repo.appendingPathComponent("base", isDirectory: true)
+        for folder in [prod, base] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let config = "kustomization.yaml"
+        let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings}\n"
+        try "resources: [service.yaml]".write(to: base.appendingPathComponent(config), atomically: true, encoding: .utf8)
+        try yaml.write(to: base.appendingPathComponent("service.yaml"), atomically: true, encoding: .utf8)
+        try "resources:\n- ../../../base\n- local.yaml\n".write(to: prod.appendingPathComponent(config), atomically: true, encoding: .utf8)
+        try yaml.write(to: prod.appendingPathComponent("local.yaml"), atomically: true, encoding: .utf8)
+        projects.open(prod)
+        guard let controller = projects.windows.last, let window = controller.window else {
+            throw DesktopReadError("Missing child project")
+        }
+        let workspace = controller.workspace, files = workspace.files
+        workspace.associate(scope)
+        try await wait("three-level automatic root suggestion") { workspace.entry == "." && workspace.suggestedRoot != nil }
+        guard let plan = workspace.suggestedRoot else { throw DesktopReadError("Missing root suggestion") }
+        try require(plan.proposed.path == ProjectDisk.canonical(repo).path, "Wrong common parent")
+        files.pin(config)
+        files.open("local.yaml")
+        let draft = yaml + "# unsaved\n"
+        files.update("local.yaml", text: draft)
+        let session = files.active?.session
+        projects.open(repo)
+        guard let parent = projects.windows.last, parent !== controller else { throw DesktopReadError("Missing parent") }
+        parent.workspace.associate(other)
+        try await wait("indices before root collision") { !workspace.indexing && !parent.workspace.files.scanning }
+        do {
+            try await projects.expandRoot(plan, in: workspace)
+            throw DesktopReadError("Adopted a root already open in another window")
+        } catch is ProjectRenderFailure {}
+        try require(workspace.context == scope && parent.workspace.context == other && files.active?.text == draft,
+                    "Existing parent window was modified")
+        parent.close()
+        try await wait("release parent window") { projects.windows.count == 1 }
+        try await focus(window, before: "root review")
+        window.setContentSize(.init(width: 690, height: 550))
+        func review() async throws -> NSWindow {
+            try await waitForStableFrame(.projectRootReview, in: window)
+            try clickButton(.projectRootReview, in: window)
+            try await wait("root review sheet") { window.attachedSheet?.isKeyWindow == true }
+            guard let sheet = window.attachedSheet else { throw DesktopReadError("Missing root sheet") }
+            try await waitForStableFrame(.projectRootConfirm, in: sheet)
+            try require(sheet.frame.width < window.frame.width && sheet.frame.height < window.frame.height,
+                        "Clipped root review")
+            return sheet
+        }
+        try await waitForStableFrame(.projectRootReview, in: window)
+        try captureFixture(window, "root-banner", toolbar: true, topHeight: window.frame.height)
+        let first = try await review()
+        if ProcessInfo.processInfo.environment["LEODECK_REVIEW_FIXTURES"] != nil {
+            try await Task.sleep(for: .milliseconds(350))
+            try captureFixture(first, "root-confirm", toolbar: true, topHeight: first.frame.height)
+        }
+        try clickButton(.projectRootCancel, in: first)
+        try await wait("cancel root review") { window.attachedSheet == nil }
+        try require(workspace.root == plan.original && workspace.context == scope && files.active?.session === session &&
+                    files.active?.text == draft && projects.preferences.association(repo) == other, "Cancel modified the project")
+        let second = try await review()
+        try clickButton(.projectRootConfirm, in: second)
+        try await wait("adopt root and refresh paths") {
+            workspace.root.path == plan.proposed.path && window.attachedSheet == nil && !files.scanning && !workspace.indexing
+        }
+        let path = "apps/overlays/prod/local.yaml"
+        try require(workspace.entry == "apps/overlays/prod" && files.selected == path && files.dirtyPaths == [path] &&
+                    files.active?.session === session && files.active?.text == draft && workspace.context == scope &&
+                    !workspace.authorized && workspace.suggestedRoot == nil && workspace.issues.isEmpty &&
+                    projects.preferences.association(repo) == scope && projects.preferences.entry(repo) == workspace.entry &&
+                    projects.recent.first?.path == workspace.root.path && window.title.hasPrefix("store-platform"),
+                    "Root transition lost editor, target or association")
+        files.navigate(-1)
+        try require(files.selected == "apps/overlays/prod/" + config, "Lost previous document")
+        files.navigate(1)
+        try require(files.selected == path && files.save(path), "Unable to save the rebased document")
+        let saved = try ProjectDisk.read(ProjectDisk.canonical(prod), "local.yaml")
+        try require(saved == draft && projects.closeAll(), "Rebased save missed the original file")
+        print("PASS native root suggestion, cancel, collision, draft, history, context, target and save")
     }
 
     private static func verifyMenuHealth(_ model: WorkbenchModel) async throws {
@@ -1355,6 +1441,70 @@ enum DesktopGUIRegression {
         print("PASS incident timeline, AI conflict, citation popover and stale evidence")
     }
 
+    private static func verifyGuidedGoal(window: NSWindow, workspace: DesktopWorkspace, row: DesktopResourceRow,
+                                         connection: DesktopConnection, model: WorkbenchModel,
+                                         kind: AIGoalRepairKind, expected: String) async throws {
+        let assistant = workspace.aiAssistant
+        defer {
+            workspace.dialogs.goalRepair = nil
+            assistant.close()
+        }
+        guard let scope = workspace.aiScope(for: row.reference, connection: connection),
+              assistant.open(scope).opened, let provider = assistant.provider(for: assistant.current) else {
+            throw DesktopReadError("Unavailable guided goal fixture")
+        }
+        await assistant.current.task?.value
+        assistant.question = "Why does this Pod keep crashing?"
+        guard let snapshot = assistant.snapshot else {
+            throw DesktopReadError("Missing guided goal exit")
+        }
+        let log = AIGoalLogTarget(snapshot, question: assistant.question)
+        assistant.startInvestigation(provider, events: true, automatic: false, goalMode: true, goalLogGrant: log,
+                                     localOnly: true, guidedRepair: true)
+        try await wait("guided goal analysis") { assistant.current.investigation?.active == false }
+        guard let run = assistant.current.investigation, run.repairSignal?.kind == kind, run.calls == 0 else {
+            let run = assistant.current.investigation
+            let detail = [run?.stage, run?.repairGuidance, run?.steps.last?.detail, assistant.issue]
+                .compactMap { $0 }.joined(separator: " · ")
+            throw DesktopReadError("Missing repair suggestion after local evidence checks for \(kind) · \(detail)")
+        }
+        if let restriction = workspace.goalRepairRestriction(run, workbench: model) {
+            throw DesktopReadError("Unexpected goal restriction \(restriction)")
+        }
+        let before = try auditCount("goal-dry-run", in: model.files.directory)
+        workspace.previewGoalRepair(run, workbench: model)
+        guard let panel = workspace.dialogs.goalRepair else { throw DesktopReadError("No native repair preview") }
+        try await wait("native single-use repair preflight") {
+            window.attachedSheet != nil && (panel.plan != nil || panel.issue != nil)
+        }
+        guard let plan = panel.plan, plan.review.serverPreflightPassed, panel.signal.kind == kind,
+              plan.change.contains(expected) else {
+            throw DesktopReadError(panel.issue ?? "Wrong guided plan")
+        }
+        try require(try auditCount("goal-dry-run", in: model.files.directory) == before + 1, "Expected one dry-run")
+        await panel.submit(in: workspace, workbench: model, acknowledged: false, name: plan.request.target.resource.name)
+        await panel.submit(in: workspace, workbench: model, acknowledged: true, name: "wrong-name")
+        try require(assistant.current.investigation?.repairReceipt == nil, "Incomplete approval submitted a change")
+        let replaced = kind == .image || kind == .probe
+        if replaced {
+            // Same container, timestamp and message, but a different event instance.
+            let flag = model.files.directory.appendingPathComponent("goal-event-replaced")
+            try Data().write(to: flag)
+            defer { try? FileManager.default.removeItem(at: flag) }
+            await panel.submit(in: workspace, workbench: model, acknowledged: true, name: plan.request.target.resource.name)
+        } else {
+            panel.reject(in: workspace)
+        }
+        workspace.dialogs.goalRepair = nil
+        try await wait("dismiss guided repair") { window.attachedSheet == nil }
+        let result = assistant.current.investigation
+        try require(result?.repairReceipt?.status == (replaced ? .conflict : .rejected) && result?.repairReceipt?.attempted == false &&
+                    result?.repairSignal == nil && result?.recovery?.target == plan.request.target.resource,
+                    "Rejected or stale evidence must leave only the external verification path")
+        try require(try auditCount("goal-write-blocked", in: model.files.directory) == 0, "Unexpected write attempt")
+        print("PASS native guided \(kind) goal, fixed preview, risk checks and \(replaced ? "stale event" : "rejection")")
+    }
+
     private static func verifyCrashLoop(window: NSWindow, workspace: DesktopWorkspace, connection: DesktopConnection,
                                         model: WorkbenchModel) async throws {
         let flag = model.files.directory.appendingPathComponent("crash-loop")
@@ -1371,6 +1521,14 @@ enum DesktopGUIRegression {
         try require(CrashExit(row) != nil && workspace.inspectFoundResource(row, in: connection, workspaceNamespace: workspace.namespace),
                     "Cannot inspect the crash fixture")
         try await wait("CrashLoopBackOff entry") { observations[.crashEntry] != nil }
+        for (scenario, kind, expected) in [
+            ("goal-oom", AIGoalRepairKind.memory, "512Mi"), ("goal-image", .image, "sha256:"),
+            ("goal-probe", .probe, "timeoutSeconds"), ("crash", .reference, "REDIS_URL")
+        ] {
+            try Data(scenario.utf8).write(to: flag, options: .atomic)
+            try await verifyGuidedGoal(window: window, workspace: workspace, row: row, connection: connection, model: model,
+                                       kind: kind, expected: expected)
+        }
         try invokeInspectorAction(.crashEntry, in: window)
         try await wait("CrashLoopBackOff panel") {
             observations[.crashPane] != nil && observations[.crashRead] != nil && workspace.crashLoop?.busy == false

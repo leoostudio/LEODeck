@@ -452,6 +452,7 @@ final class DesktopWorkspace: ObservableObject {
             return try await self.aiClusterSummary()
         }
         aiAssistant.validSummary = { [weak self] in self?.validAISummary($0) == true }
+        aiAssistant.visibleFocus = { [weak self] in self?.aiPageFocus(for: $0) }
         aiAssistant.conversationVisible = { [weak self] in
             guard let self, isAssistantVisible, !windowMinimized else { return false }
             return currentAIHandoff?.previewsPage != true

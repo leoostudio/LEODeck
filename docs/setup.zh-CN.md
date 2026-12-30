@@ -6,14 +6,14 @@
 
 ## 安装
 
-LEO Deck 0.2.29 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。
+LEO Deck 0.2.30 是公开测试版，适用于搭载 Apple 芯片（M 系列）且运行 macOS 26 或更新版本的 Mac。
 
-[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.29/LEO-Deck-0.2.29-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.29) · [从源码构建](../README.zh-CN.md#构建和运行)
+[下载 DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.30/LEO-Deck-0.2.30-arm64.dmg) · [发布说明和 SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.30) · [从源码构建](../README.zh-CN.md#构建和运行)
 
 下载后，在终端进入 DMG 所在目录，运行以下命令。
 
 ```sh
-shasum -a 256 LEO-Deck-0.2.29-arm64.dmg
+shasum -a 256 LEO-Deck-0.2.30-arm64.dmg
 ```
 
 将输出的校验值与上方发布页中的 **DMG SHA-256** 逐位核对。如果不一致，请停止安装并重新下载。确认一致后，打开 DMG，将 **LEO Deck.app** 拖到「应用程序」。复制完成后从「应用程序」打开应用。

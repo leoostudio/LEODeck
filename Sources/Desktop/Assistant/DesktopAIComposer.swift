@@ -100,6 +100,18 @@ extension DesktopAIAssistantPane {
         let spacious = tallPane && columns > 1
         let inputShape = RoundedRectangle(cornerRadius: spacious ? 15 : 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 4) {
+            if let run = assistant.current.investigation, let recovery = run.recovery, recovery.busy {
+                HStack(spacing: 6) {
+                    Label(recovery.stage + " · " + recovery.targetLabel + " · \(recovery.seconds)/300 s",
+                          systemImage: "heart.text.square")
+                        .lineLimit(2).truncationMode(.middle).monospacedDigit()
+                    Spacer(minLength: 0)
+                    Button(studioText("停止观察")) { assistant.stopGoalVerification(run.id) }
+                        .buttonStyle(.link).fixedSize()
+                }
+                .font(Typography.detail)
+                .accessibilityIdentifier("aiGoalObservationStatus")
+            }
             if let handoff = workspace.currentAIHandoff, !handoff.previewsPage, let scope = assistant.scope {
                 let target = scope.pod.aiDisplayTarget
                 Label(studioText("本轮提问对象 · \(target)"), systemImage: "scope")
@@ -109,6 +121,16 @@ extension DesktopAIAssistantPane {
                     #if DESKTOP_GUI_REGRESSION
                     .background(DesktopGUIRegression.probe(.aiComposerTarget, message: target))
                     #endif
+            }
+            if let focus = assistant.resolvedPageFocus(for: assistant.question) {
+                HStack(spacing: 6) {
+                    Label(focus.label, systemImage: "scope")
+                        .lineLimit(2).accessibilityIdentifier("aiPageFocus")
+                    if focus.isLogSelection && !focus.matches(assistant.log) {
+                        Button(studioText("附加所选日志")) { workspace.attachAISelection(focus) }
+                            .buttonStyle(.link).disabled(isWorking)
+                    }
+                }.font(.caption).foregroundStyle(palette.reference)
             }
             if unreadBelow {
                 Button(assistant.failures.isEmpty && !isWorking && assistant.current.queue.isEmpty
@@ -296,13 +318,19 @@ extension DesktopAIAssistantPane {
     private func composerActions(_ draft: AIRequestPreview?) -> some View {
         HStack(spacing: 6) {
             contextControls(draft).frame(height: 28)
-            if assistant.current.mode == .resource && assistant.scope?.isPod == true && !isWorking {
+            if assistant.scope?.supportsGoalMode == true && !isWorking && !assistant.expired {
                 Button { showingInvestigation = true } label: {
-                    Image(systemName: "scope").frame(width: 24, height: 28)
-                        .contentShape(Rectangle())
+                    if tallPane && columns > 1 {
+                        Label(studioText("目标模式"), systemImage: "scope")
+                            .frame(height: 28).contentShape(Rectangle())
+                    } else {
+                        Image(systemName: "scope").frame(width: 24, height: 28)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(palette.reference)
+                .disabled(assistant.current.investigation?.recovery?.busy == true)
                 .accessibilityIdentifier("aiInvestigation")
                 .accessibilityLabel(studioText("目标模式…"))
                 .help(studioText("目标模式…"))
@@ -427,7 +455,8 @@ extension DesktopAIAssistantPane {
     }
 
     private var canSubmit: Bool {
-        !assistant.question.trimmed.isEmpty && !assistant.questionTooLong && !assistant.expired && assistant.failedTarget == nil
+        assistant.current.investigation?.recovery?.busy != true &&
+            !assistant.question.trimmed.isEmpty && !assistant.questionTooLong && !assistant.expired && assistant.failedTarget == nil
     }
 
     private func submitMessage() {
@@ -570,6 +599,7 @@ extension DesktopAIAssistantPane {
                 requestMessages(draft).padding(.top, 6)
             }
             .accessibilityIdentifier("aiInlineRequestPreview")
+            grantSendPicker(draft)
             WorkloadFilterLayout {
                 if draft.canSend {
                     Button(studioText(draft.configuration.mode == .cli ? "运行本地诊断" : "确认发送")) {

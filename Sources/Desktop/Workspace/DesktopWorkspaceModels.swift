@@ -197,6 +197,9 @@ struct DesktopSessionIssue: Identifiable, Equatable {
 
 @MainActor @Observable
 final class DesktopDialogs {
+    var goalRepair: AIGoalRepairPanel? {
+        didSet { if goalRepair !== oldValue { oldValue?.cancel() } }
+    }
     var groupLogs: DesktopGroupLogRequest?
     var batchRequest: BatchResourceRequest?
     var nodeMaintenance: NodeMaintenanceRequest?

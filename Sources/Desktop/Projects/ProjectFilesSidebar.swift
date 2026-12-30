@@ -22,6 +22,10 @@ struct ProjectFilesSidebar: View {
                 if workspace.entry == "." { Image(systemName: "square.3.layers.3d").foregroundStyle(.purple) }
                 Spacer()
                 Menu {
+                    if let plan = workspace.suggestedRoot {
+                        Button(studioText("检查根目录…")) { workspace.rootReview = plan }
+                        Divider()
+                    }
                     folderActions(".")
                     Divider()
                     Button(studioText("刷新"), action: files.scan)
@@ -79,6 +83,7 @@ struct ProjectFilesSidebar: View {
         .padding(.horizontal, 6)
         .contextMenu { folderActions(".") }
         .accessibilityIdentifier("project.files")
+        .onChange(of: files.root) { collapsed = false; filter = "" }
     }
 
     private var filterBar: some View {

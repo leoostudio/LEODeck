@@ -166,7 +166,11 @@ extension DesktopAIAssistantPane {
                 }
             }
             if let run = assistant.current.investigation, !run.active {
-                investigationTrace(run)
+                if run.localLogOnly {
+                    goalResultCard(run)
+                } else {
+                    investigationTrace(run)
+                }
             }
             if let plan = assistant.current.taskPlan { taskAccess(plan) }
             pendingSubmissions

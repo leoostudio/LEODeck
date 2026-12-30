@@ -206,3 +206,282 @@ struct AIVerificationLedger: Sendable {
             .joined(separator: "\n\n") + "\n"
     }
 }
+
+/// Verification is a separate operator-initiated read lease. No model, log,
+/// or mutation permission is transferred to the replacement replicas.
+struct AIGoalRecovery {
+    enum Action { case observe, confirm, endpoints }
+    let target: DesktopResourceReference
+    var container: String?
+    var expected: Data?
+    var stage = studioText("等待只读验证")
+    var token: UUID?
+    var busy: Bool { token != nil }
+    var observation = CrashObservation()
+    var service: AIGoalService?
+    var seconds: Int { observation.seconds }
+    var stable = false
+    var businessConfirmed = false
+    var businessFailed = false
+    var externalRepair = false
+    var endpoints: [String] = []
+    var reset: String?
+    var targetLabel: String { target.aiDisplayTarget }
+    var summary: String {
+        var rows = [String]()
+        if let service {
+            rows.append(service.summary + " · \(seconds)/300 s")
+            if !service.healthy { rows.append(service.guidance) }
+        } else if let sample = observation.last {
+            rows.append(studioText("就绪 \(sample.readyCount)/\(sample.desired)") + " · \(seconds)/300 s")
+        }
+        if externalRepair { rows.append(studioText("用户已在外部处理")) }
+        if let reset, !stable { rows.append(reset) }
+        if businessConfirmed { rows.append(studioText("用户已确认业务恢复")) }
+        else if businessFailed { rows.append(studioText("业务仍异常")) }
+        else { rows.append(studioText("业务未验证")) }
+        return (rows + endpoints).joined(separator: "\n")
+    }
+
+    mutating func stop() {
+        token = nil
+        stable = false
+        businessConfirmed = false
+        businessFailed = false
+        endpoints = []
+        reset = nil
+        observation = .init()
+        service = nil
+        stage = studioText("已停止观察")
+    }
+
+    mutating func sample(_ current: CrashSample, at now: ContinuousClock.Instant, elapsed: Duration) {
+        guard elapsed < .seconds(900) else {
+            stop()
+            stage = studioText("15 分钟内未确认持续恢复。请核对最新异常和发布状态。")
+            return
+        }
+        let prior = observation.last
+        stable = observation.record(current, at: now)
+        if let prior, prior.healthy, observation.didReset {
+            if prior.members.map(\.pod) != current.members.map(\.pod) {
+                reset = studioText("副本已替换，重新计时。")
+            } else if prior.members.map(\.restarts) != current.members.map(\.restarts) {
+                reset = studioText("重启计数发生变化，重新计时。")
+            } else { reset = studioText("就绪状态或采样中断，重新计时。") }
+            reset = Date.now.formatted(date: .omitted, time: .standard) + " · " + (reset ?? "")
+        }
+        if stable {
+            token = nil
+            stage = studioText("已连续稳定 5 分钟")
+        }
+    }
+
+    mutating func recheck(_ current: CrashSample) -> Bool {
+        guard stable, observation.last == current, current.healthy else {
+            stop()
+            stage = studioText("复核时目标状态已变化，请重新验证恢复。")
+            return false
+        }
+        return true
+    }
+
+    /// Only retain the template digest and a container identifier, never the manifest.
+    private static func baseline(_ target: MaintenanceTarget, container: String?) async throws -> (String, Data) {
+        let object = try await WorkloadMaintenance.readObject(target)
+        guard let template = (object["spec"] as? CrashTemplate.Object)?["template"] as? CrashTemplate.Object,
+              let spec = template["spec"] as? CrashTemplate.Object,
+              let containers = spec["containers"] as? [CrashTemplate.Object],
+              let name = container ?? containers.first?["name"] as? String,
+              KubernetesResourceKind.validName(name) else { throw ResourceMutationFailure.targetChanged }
+        return (name, try CrashTemplate(template, container: name).digest)
+    }
+
+    /// Reuse the continuous health window, but invalidate even identical ready
+    /// counts when routing, membership or restart evidence changes.
+    mutating func serviceSample(_ latest: AIGoalService) throws -> CrashSample {
+        if let service, service != latest {
+            guard !stable else { throw ResourceMutationFailure.conflict }
+            observation = .init()
+            reset = Date.now.formatted(date: .omitted, time: .standard) + " · " +
+                studioText("路由、就绪端点或后端状态变化，重新计时。")
+        }
+        service = latest
+        let members = latest.readyPods.sorted { $0.name < $1.name }.map {
+            CrashSample.Member(pod: $0, restarts: [:], ready: true)
+        }
+        return .init(generation: nil, revision: nil, desired: members.count, members: members, rolloutReady: latest.healthy)
+    }
+
+    mutating func read(_ scope: AIPodScope) async throws -> CrashSample {
+        guard target.uid?.isEmpty == false, scope.workspaceNamespace.contains(target.namespace),
+              target.namespace == scope.pod.namespace else { throw ResourceMutationFailure.changedScope }
+        if target.kind == .services {
+            guard scope.pod == target else { throw ResourceMutationFailure.targetChanged }
+            let latest = try await AIGoalService.recheck(scope)
+            return try serviceSample(latest)
+        }
+        var workload: MaintenanceTarget?
+        if target.kind == .deployments {
+            let deployment = MaintenanceTarget(connection: scope.connection, resource: target)
+            if expected == nil || container == nil {
+                let (name, digest) = try await Self.baseline(deployment, container: container)
+                if let expected, digest != expected { throw ResourceMutationFailure.conflict }
+                container = name
+                expected = digest
+            }
+            workload = deployment
+        } else if !scope.isPod || target != scope.pod {
+            throw ResourceMutationFailure.targetChanged
+        }
+        try Task.checkCancellation()
+        guard let container else { throw ResourceMutationFailure.targetChanged }
+        let sample = try await CrashSample.read(scope: scope, container: container, target: workload, expected: expected)
+        try Task.checkCancellation()
+        if let workload {
+            // A rollout can start between the Deployment read and the last list.
+            let check = try await CrashReader.read(workload, container: container)
+            guard check.template.digest == expected, check.generation == sample.generation,
+                  check.revision == sample.revision, !sample.healthy || check.healthy else {
+                throw ResourceMutationFailure.conflict
+            }
+        }
+        return sample
+    }
+
+    static func endpointCoverage(_ sample: CrashSample, scope: AIPodScope) async throws -> [String] {
+        guard sample.healthy, let pod = sample.members.first?.pod, pod.namespace == scope.pod.namespace else {
+            throw ResourceMutationFailure.conflict
+        }
+        let row = try await DesktopResourceReader.row(pod, in: scope.connection)
+        let services = try await DesktopResourceReader.list(.services, in: scope.connection, namespace: .named(pod.namespace))
+        let matches = DesktopResourceRelations.matchingServices(for: row, among: services)
+        let members = Set(sample.members.map(\.pod))
+        var lines = [String]()
+        for service in matches.prefix(5) {
+            try Task.checkCancellation()
+            guard service.namespace == pod.namespace, service.uid?.isEmpty == false else {
+                throw ResourceMutationFailure.targetChanged
+            }
+            let ready = try await DesktopResourceRelations.readyEndpointPods(for: service, in: scope.connection)
+                .intersection(members)
+            lines.append(studioText("就绪端点覆盖 \(ready.count)/\(members.count) 个目标 Pod"))
+        }
+        if matches.count > 5 { lines.append(studioText("仅检查前 5 个匹配的 Service。")) }
+        if lines.isEmpty { lines.append(studioText("未找到可核对的 Service。")) }
+        lines.append(studioText("端点就绪不能确认业务恢复，请核对网关、依赖和错误率。"))
+        return lines
+    }
+}
+
+extension DesktopAIAssistant {
+    func registerGoalReceipt(_ state: AIConversationSession, runID: UUID) {
+        guard let run = state.investigation, run.id == runID, run.guidedRepair,
+              let scope = state.scope, let receipt = run.repairReceipt,
+              receipt.target.connection == scope.connection, receipt.target.resource.namespace == scope.pod.namespace,
+              receipt.target.resource.kind == .deployments else { return }
+        state.verificationTask?.cancel()
+        state.verificationTask = nil
+        state.investigation?.repairSignal = nil
+        let expected: Data?
+        switch receipt.status {
+        case .submitted, .unknown:
+            guard let digest = receipt.expected else { state.investigation?.recovery = nil; return }
+            expected = digest
+        default: expected = nil
+        }
+        state.investigation?.recovery = .init(target: receipt.target.resource, container: run.recovery?.container, expected: expected)
+    }
+
+    func startGoalVerification(_ id: UUID) { verifyGoal(id, action: .observe) }
+    func checkGoalEndpoints(_ id: UUID) { verifyGoal(id, action: .endpoints) }
+
+    func stopGoalVerification(_ id: UUID) {
+        guard current.investigation?.id == id, current.verificationTask != nil else { return }
+        current.verificationTask?.cancel()
+        current.verificationTask = nil
+        current.investigation?.recovery?.stop()
+    }
+
+    func confirmGoalRecovery(_ id: UUID, recovered: Bool) {
+        guard current.investigation?.id == id, let recovery = current.investigation?.recovery,
+              recovery.stable, !recovery.busy, !recovery.businessConfirmed, !expired else { return }
+        if recovered { verifyGoal(id, action: .confirm) }
+        else { current.investigation?.recovery?.businessFailed = true }
+    }
+
+    private func verifyGoal(_ id: UUID, action: AIGoalRecovery.Action) {
+        let state = current
+        guard isEnabled, !expired, state.phase == .idle, !state.hasTask, state.verificationTask == nil,
+              let scope = state.scope, let run = state.investigation, run.id == id, !run.active,
+              var recovery = run.recovery, !recovery.busy else { return }
+        switch action {
+        case .observe:
+            recovery.stop()
+            if run.repairReceipt == nil || run.repairReceipt?.status == .rejected || run.repairReceipt?.status == .failed {
+                recovery.externalRepair = true
+            }
+            recovery.stage = studioText("正在观察恢复")
+        case .confirm: guard recovery.stable, !recovery.businessConfirmed else { return }
+        case .endpoints: guard recovery.stable, recovery.businessFailed, recovery.target.kind != .services else { return }
+        }
+        let token = UUID()
+        recovery.token = token
+        state.investigation?.recovery = recovery
+        let pool = coordinator.tools
+        state.verificationTask = Task { [weak self, weak state] in
+            let start = ContinuousClock.now
+            @MainActor func valid() -> Bool {
+                !Task.isCancelled && self?.isEnabled == true && state?.expired == false && state?.scope == scope &&
+                    state?.investigation?.id == id && state?.investigation?.recovery?.token == token
+            }
+            while valid() {
+                do {
+                    let lease = try await pool.acquire()
+                    defer { pool.release(lease) }
+                    guard valid() else { return }
+                    if action == .observe && ContinuousClock.now - start >= .seconds(900) {
+                        recovery.stop()
+                        recovery.stage = studioText("15 分钟内未确认持续恢复。请核对最新异常和发布状态。")
+                        state?.investigation?.recovery = recovery
+                        state?.verificationTask = nil
+                        return
+                    }
+                    let sample = try await recovery.read(scope)
+                    guard valid() else { return }
+                    switch action {
+                    case .observe:
+                        let now = ContinuousClock.now
+                        recovery.sample(sample, at: now, elapsed: now - start)
+                    case .confirm:
+                        if recovery.recheck(sample) {
+                            recovery.businessFailed = false
+                            recovery.businessConfirmed = true
+                            recovery.stage = studioText("用户已确认业务恢复")
+                        }
+                        recovery.token = nil
+                    case .endpoints:
+                        if recovery.recheck(sample) {
+                            let lines = try await AIGoalRecovery.endpointCoverage(sample, scope: scope)
+                            guard valid() else { return }
+                            let latest = try await recovery.read(scope)
+                            if recovery.recheck(latest) { recovery.endpoints = lines }
+                        }
+                        recovery.token = nil
+                    }
+                } catch {
+                    recovery.stop()
+                    recovery.stage = studioText("无法核实目标、模板或健康状态，请重新检查。")
+                }
+                guard valid(), let session = state else { return }
+                session.investigation?.recovery = recovery
+                if !recovery.busy {
+                    session.verificationTask = nil
+                    session.unread = self?.current !== session
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            }
+        }
+    }
+}

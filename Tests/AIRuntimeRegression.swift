@@ -15,7 +15,7 @@ enum AIRuntimeRegression {
     }
 
     private actor Model: AIModelClient {
-        enum Mode { case diagnose, direct, unknownAction, wrongCitation }
+        enum Mode { case diagnose, direct, missingEvents, unknownAction, wrongCitation }
         let mode: Mode
         private(set) var requests = [[AIModelMessage]]()
         private(set) var inputs = [Input]()
@@ -39,6 +39,10 @@ enum AIRuntimeRegression {
             }
             switch mode {
             case .direct: return Self.final("S1")
+            case .missingEvents:
+                if input.ids.contains("E1") { return Self.final("E1") }
+                return Self.final("S1").replacingOccurrences(of: #""missingInformation":null"#,
+                    with: #""missingInformation":"Need Pod warnings""#)
             case .wrongCitation: return Self.final("E404")
             case .unknownAction:
                 return #"{"version":1,"kind":"read","actionID":"not-issued","purpose":"Unregistered operation","diagnosis":null}"#
@@ -93,7 +97,9 @@ enum AIRuntimeRegression {
 
         func start(_ model: any AIModelClient, _ scenario: String = "empty",
                    automatic: Bool = true, question: String = "Why does this workload keep failing?",
-                   goalMode: Bool = false, preauthorizeLog: Bool = false) async throws -> AIConversationSession {
+                   goalMode: Bool = false, preauthorizeLog: Bool = false, events: Bool = true,
+                   localOnly: Bool = false, duration: AIGrantDuration = .once,
+                   related: Bool = false, guided: Bool = false) async throws -> AIConversationSession {
             app.close()
             let scope = try AIToolRegression.scope(in: directory, mode: scenario)
             guard app.open(scope).opened else { throw DesktopReadError("Missing fixture session") }
@@ -101,16 +107,19 @@ enum AIRuntimeRegression {
             await state.task?.value
             guard state.snapshot != nil else { throw DesktopReadError("No initial investigation snapshot") }
             app.question = question
-            let grant = preauthorizeLog ? state.snapshot.flatMap(AIGoalLogTarget.init) : nil
-            app.startInvestigation(provider, events: true, automatic: automatic, goalMode: goalMode,
-                                   goalLogGrant: grant, client: model)
+            let grant = preauthorizeLog ? state.snapshot.flatMap { AIGoalLogTarget($0, question: question) } : nil
+            app.startInvestigation(provider, events: events, automatic: automatic, goalMode: goalMode,
+                                   goalLogGrant: grant, readDuration: duration, sendDuration: duration,
+                                   localOnly: localOnly, related: related, guidedRepair: guided, client: model)
             guard state.investigation != nil else { throw DesktopReadError("Run did not start: " + (app.issue ?? "")) }
             return state
         }
 
         let target = try AIToolRegression.scope(in: directory)
+        try recoveryTiming(target.pod)
         try await scheduler(app, target, provider)
         try limits(target)
+        try await pageAndPermissions(app, directory, provider)
         app.close()
         app.open(target)
         await app.current.task?.value
@@ -167,14 +176,15 @@ enum AIRuntimeRegression {
         for scenario in ["warning", "running"] {
             let model = Model(.direct)
             let goal = try await start(model, scenario, goalMode: true, preauthorizeLog: true)
-            try await completeGoal(goal)
+            try await completed(goal)
             let requests = await model.inputs
             let payload = await model.requests.flatMap { $0 }.map(\.content).joined(separator: "\n")
             try check(goal.investigation?.phase == .completed && goal.investigation?.reads == 2 &&
                       goal.investigation?.calls == 1 && requests.count == 1 && requests[0].finalOnly &&
                       !requests[0].ids.contains("L1") && goal.turns.first?.log == nil &&
                       goal.localAnswers.count == 1 && !payload.contains("DATABASE_HOST") &&
-                      !payload.contains("Readiness handler deadline exceeded"),
+                      !payload.contains("Readiness handler deadline exceeded") &&
+                      !payload.contains("previousLog:") && !payload.contains("currentLog:"),
                       "goal mode reads the relevant log before the model can finish and keeps it local")
         }
 
@@ -189,10 +199,186 @@ enum AIRuntimeRegression {
                       "an empty or forbidden log read can only produce a partial result")
         }
 
+        let previousGoal = try await start(Model(.direct), "running-restarted", question: "上次重启前为什么退出？",
+                                           goalMode: true, preauthorizeLog: true)
+        try await completed(previousGoal)
+        try check(previousGoal.investigation?.phase == .completed &&
+                  previousGoal.localAnswers.last?.summary.contains("2025-10-09T09:00:00Z") == true &&
+                  previousGoal.investigation?.reads == 2, "explicit pre-restart questions use the earlier exit, not today's window")
+
         let imageGoal = try await start(Model(.direct), "image-pull", goalMode: true)
         try await completeGoal(imageGoal)
         try check(imageGoal.investigation?.reads == 1 && imageGoal.investigation?.phase == .completed,
                   "a pre-start failure checks events and skips application logs")
+
+        for mode in [Model.Mode.diagnose, .missingEvents] {
+            let model = Model(mode)
+            let goal = try await start(model, "warning", question: "为什么启动失败？不要读取日志", goalMode: true)
+            try await completed(goal)
+            let inputs = await model.inputs
+            try check(inputs.count == 2 && inputs[0].actions.map(\.kind) == [.podWarnings] &&
+                      inputs[1].finalOnly && inputs[1].ids == ["S1", "E1"] &&
+                      goal.investigation?.reads == 1 && goal.turns.count == 1 &&
+                      goal.turns.first?.diagnosis.evidenceIDs == ["E1"] && !goal.excluded.contains(.log),
+                      "a read proposal or an explicit final gap can obtain one missing warning, never an excluded log")
+        }
+
+        let privateModel = Model(.direct)
+        let local = try await start(privateModel, "warning", goalMode: true, preauthorizeLog: true, localOnly: true)
+        try await completed(local)
+        let localRequests = await privateModel.requests
+        try check(localRequests.isEmpty && local.turns.isEmpty && local.localAnswers.count == 1 &&
+                  local.investigation?.reads == 2 && local.timeline.attempts.last?.outcome == .local &&
+                  local.investigation?.calls == 0, "local-only goals never invoke a model")
+        guard let localID = local.investigation?.id else { throw DesktopReadError("Missing local goal") }
+        app.startGoalVerification(localID)
+        try await MaintenanceSmoke.wait { local.investigation?.recovery?.observation.last != nil || local.verificationTask == nil }
+        try check(local.investigation?.recovery?.observation.last?.healthy == false &&
+                  local.investigation?.recovery?.busy == true, "a failing Pod cannot verify recovery")
+        app.stopGoalVerification(localID)
+        app.confirmGoalRecovery(localID, recovered: true)
+        let verificationCalls = await privateModel.requests.count
+        try check(verificationCalls == 0 && local.verificationTask == nil &&
+                  local.investigation?.recovery?.businessConfirmed == false, "stop cancels sampling and invalidates recovery")
+
+        for guided in [false, true] {
+            let repair = try await start(Model(.direct), "repair", goalMode: true, preauthorizeLog: true,
+                                         localOnly: true, guided: guided)
+            try await completed(repair)
+            guard let run = repair.investigation, let scope = repair.scope else { throw DesktopReadError("Missing goal") }
+            let recorded = try String(contentsOfFile: scope.connection.executable + ".calls", encoding: .utf8)
+            try check(run.phase == .completed && (run.repairSignal != nil) == guided && run.repairReceipt == nil &&
+                      run.calls == 0 && run.id == repair.generation && run.recovery?.target == scope.pod &&
+                      !recorded.contains("patch ") && !recorded.contains("deployments.apps"),
+                      "only guided repair may offer a revision check, never execute it automatically")
+            guard guided else { continue }
+            let target = MaintenanceTarget(connection: scope.connection, resource:
+                .init(kind: .deployments, name: "demo", namespace: "qa", uid: "deploy-id"))
+            let digest = Data([1, 2, 3])
+            repair.investigation?.repairReceipt = .init(id: UUID(), status: .unknown, target: target, expected: digest)
+            app.registerGoalReceipt(repair, runID: run.id)
+            try check(repair.investigation?.repairSignal == nil && repair.investigation?.recovery?.target == target.resource &&
+                      repair.investigation?.recovery?.expected == digest && repair.verificationTask == nil,
+                      "an unknown receipt only allows separately authorized verification against the exact template")
+            guard var report = repair.investigation else { throw DesktopReadError("Missing repair handoff") }
+            report.question = "private question"
+            report.relationSummary = "private relation"
+            report.record("private note")
+            let text = report.goalHandoff
+            try check(text.contains(AIGoalRepairReceipt.Status.unknown.title) &&
+                      !["private", "demo", "deploy-id", "DATABASE_HOST"].contains(where: text.contains),
+                      "handoff keeps an unknown receipt distinct and excludes identifiers, logs and raw text")
+        }
+
+        for (scenario, expected) in [
+            ("goal-oom", AIGoalRepairKind.memory), ("goal-manifest", .image), ("goal-probe", .probe)
+        ] {
+            let state = try await start(Model(.direct), scenario, goalMode: true, preauthorizeLog: true,
+                                        localOnly: true, guided: true)
+            try await completed(state)
+            guard let run = state.investigation, let scope = state.scope else { throw DesktopReadError("Missing guided run") }
+            let operations = try String(contentsOfFile: scope.connection.executable + ".calls", encoding: .utf8)
+            try check(run.phase == .completed && run.repairSignal?.kind == expected && run.repairGuidance != nil &&
+                      run.calls == 0 && run.repairReceipt == nil && !operations.contains("patch ") &&
+                      operations.contains("logs demo") == (expected == .probe),
+                      "guided local plan for \(scenario) must match evidence and cannot write: \(run.stage)")
+        }
+        for scenario in ["goal-137", "goal-auth", "goal-network", "goal-readiness"] {
+            let state = try await start(Model(.direct), scenario, goalMode: true, preauthorizeLog: true,
+                                        localOnly: true, guided: true)
+            try await completed(state)
+            try check(state.investigation?.repairSignal == nil &&
+                      (scenario == "goal-137" || state.investigation?.repairGuidance != nil),
+                      "guidance cannot authorize a revision change for \(scenario)")
+        }
+        let skipped = try await start(Model(.direct), "goal-manifest", goalMode: true, events: false,
+                                      localOnly: true, guided: true)
+        let request = try await checkpoint(skipped)
+        app.skipInvestigation(request.approvalID)
+        try await completed(skipped)
+        try check(skipped.investigation?.phase == .partial && skipped.investigation?.repairSignal == nil,
+                  "a skipped pull event cannot unlock an image change")
+        try await serviceGoals(app, directory, provider)
+
+        let ownerModel = Model(.direct)
+        let owner = try await start(ownerModel, "relation-owner", question: "为什么失败？核对所属副本，不要读取日志",
+                                    goalMode: true, events: false, related: true, guided: true)
+        try await completeGoal(owner)
+        let sent = await ownerModel.inputs
+        try check(sent.count == 1 && sent.first?.ids == ["S1"] && owner.snapshot?.relationOutcome == nil &&
+                  owner.investigation?.reads == 1 && owner.investigation?.relationSummary != nil &&
+                  owner.investigation?.recovery?.target.uid == "deploy-id" && owner.investigation?.repairSignal == nil,
+                  "local owner evidence binds verification without sending or persisting a relation")
+
+        let endpointQuestion = "为什么 Service 端点异常？不要读取日志"
+        let declined = try await start(Model(.direct), "relation-services", question: endpointQuestion,
+                                       goalMode: true, events: false, localOnly: true)
+        let prompt = try await checkpoint(declined)
+        try check(prompt.requested == .relatedSummary && prompt.reads == 0, "question alone never grants endpoint reads")
+        app.skipInvestigation(prompt.approvalID)
+        try await completed(declined)
+        try check(declined.investigation?.reads == 0 && declined.investigation?.relationSummary == nil &&
+                  declined.investigation?.phase == .partial, "a declined local relation is not retried")
+        let endpoints = try await start(Model(.direct), "relation-services", question: endpointQuestion,
+                                        goalMode: true, events: false, localOnly: true, related: true)
+        try await completed(endpoints)
+        try check(endpoints.investigation?.calls == 0 && endpoints.investigation?.reads == 1 &&
+                  endpoints.investigation?.relationSummary?.contains("1/4") == true &&
+                  endpoints.investigation?.phase == .partial, "limited endpoint coverage remains preliminary")
+
+        let privateLog = Model(.direct)
+        let branches = try await start(privateLog, "warning", question: "为什么反复退出？不要发送日志",
+                                       goalMode: true, preauthorizeLog: true, events: false)
+        let eventRequest = try await checkpoint(branches)
+        try check(eventRequest.calls == 0 && eventRequest.reads == 1 && eventRequest.requested == .podWarnings &&
+                  eventRequest.purpose?.contains("本机日志线索") == true,
+                  "local evidence triggers only a missing warning grant before any model call")
+        app.approveInvestigation(eventRequest.approvalID)
+        let previewRequest = try await checkpoint(branches, after: eventRequest.approvalID)
+        try check(previewRequest.approval?.input.evidence.map(\.id) == ["S1", "E1"],
+                  "the read approval does not authorize sending the new field")
+        app.approveInvestigation(previewRequest.approvalID)
+        try await completed(branches)
+        let outgoing = await privateLog.requests.flatMap { $0 }.map(\.content).joined()
+        try check(branches.investigation?.phase == .completed && branches.localAnswers.count == 1 &&
+                  !outgoing.contains("DATABASE_HOST") && !outgoing.contains("previousLog:"),
+                  "no log sharing still permits local diagnosis and keeps local evidence private")
+
+        for scenario in ["forbidden", "timeout"] {
+            let goal = try await start(Model(.direct), scenario, goalMode: true, preauthorizeLog: true)
+            try await completeGoal(goal)
+            try check(goal.investigation?.phase == .partial && goal.investigation?.reads == 2 &&
+                      goal.snapshot?.collectedEvents == false && goal.snapshot?.warningCount == nil &&
+                      goal.turns.first?.diagnosis.missingInformation?.contains(
+                        scenario == "forbidden" ? "无读取权限" : "连接超时") == true,
+                      "unavailable event checks cannot be counted as zero warnings or a complete investigation")
+        }
+
+        let remembered = Model(.direct)
+        let same = try await start(remembered, "image-pull", goalMode: true, duration: .session)
+        try await completed(same)
+        guard let binding = same.scope else { throw DesktopReadError("Lost goal binding") }
+        for _ in 0..<2 {
+            let row = try await DesktopResourceReader.row(binding.pod, in: binding.connection)
+            same.snapshot = try AIPodSnapshot.pod(row: row, warnings: nil, capturedAt: Date().addingTimeInterval(-31))
+            app.question = "为什么还没有启动？"
+            app.startInvestigation(provider, events: false, automatic: false, goalMode: true, client: remembered)
+            try await completed(same)
+        }
+        let rememberedInputs = await remembered.inputs
+        try check(same.turns.count == 3 && rememberedInputs.count == 3 &&
+                  rememberedInputs.allSatisfy { $0.ids == ["S1", "E0"] } && same.snapshot?.collectedEvents == true,
+                  "three questions across expired snapshots reuse explicit status, event and send grants")
+
+        app.question = "为什么还没有启动？"
+        app.startInvestigation(provider, events: false, automatic: false, goalMode: true, reuseSend: false, client: remembered)
+        let freshPermission = try await checkpoint(same)
+        try check(freshPermission.approval != nil, "disabling permission reuse forces a new preview")
+        app.revokeGrants(app.activeGrants(same))
+        app.approveInvestigation(freshPermission.approvalID)
+        let afterRevocation = await remembered.requests.count
+        try check(same.phase == .idle && afterRevocation == 3 && app.activeGrants(same).isEmpty,
+                  "revocation invalidates a waiting confirmation")
 
         let goalDenied = try await start(Model(.direct), "warning", goalMode: true)
         let goalLogApproval = try await checkpoint(goalDenied)
@@ -302,8 +488,8 @@ enum AIRuntimeRegression {
         app.submit(provider, mode: .supplement, client: revoked)
         app.approveInvestigation(originalApproval.approvalID)
         let revokedRequests = await revoked.requests
-        try check(waiting.phase == .idle && revokedRequests.isEmpty && waiting.excluded.contains(.log),
-                  "revocation during review invalidates the outstanding approval")
+        try check(waiting.phase == .idle && revokedRequests.isEmpty && !waiting.excluded.contains(.log),
+                  "revocation during review invalidates the outstanding approval without mutating the next turn")
 
         app.close()
         let workload = try AIToolRegression.scope(in: directory, mode: "empty", kind: .deployments)
@@ -311,7 +497,17 @@ enum AIRuntimeRegression {
         await app.current.task?.value
         app.question = "Why did this Deployment fail?"
         app.startInvestigation(provider, events: true, automatic: true, client: Model())
-        try check(app.current.investigation == nil, "only a single Pod is eligible for a live investigation")
+        try check(app.current.investigation == nil, "legacy investigation stays Pod-only")
+        let deploymentModel = Model(.direct)
+        app.startInvestigation(provider, events: false, automatic: true, goalMode: true, related: true, client: deploymentModel)
+        let summaryReview = try await checkpoint(app.current)
+        try check(summaryReview.approval?.input.evidence.contains { $0.source == .related } == true &&
+                  summaryReview.calls == 0, "Deployment relation reads do not grant permission to send")
+        app.approveInvestigation(summaryReview.approvalID)
+        try await completed(app.current)
+        let deploymentInputs = await deploymentModel.inputs
+        try check(deploymentInputs.count == 1 && deploymentInputs.first?.ids.contains("S2") == true &&
+                  app.current.investigation?.recovery?.target == workload.pod, "approved status goes to the provider once")
 
         for mode in [Model.Mode.wrongCitation, .unknownAction] {
             let invalid = Model(mode)
@@ -344,6 +540,86 @@ enum AIRuntimeRegression {
                   original.localAnswers.isEmpty && original.question == "new draft",
                   "a late answer cannot commit or overwrite a draft after cancellation")
         print("PASS AI investigation adaptive branching, bounded calls, log approval, scope restrictions, refusal, invalid responses and cancellation")
+    }
+
+    private static func pageAndPermissions(_ app: DesktopAIAssistant, _ directory: URL,
+                                           _ provider: AIProviderConfiguration) async throws {
+        try check(AITaskPlan.Intent.classify("这条告警是什么意思？") == .diagnose &&
+                  AITaskPlan.Intent.classify("这些错误是什么意思？") == .diagnose &&
+                  AITaskPlan.Intent.classify("什么是 CrashLoopBackOff？") == .knowledge,
+                  "page references and concept definitions take distinct routes")
+        let target = try AIToolRegression.scope(in: directory, mode: "warning")
+        app.close()
+        app.open(target)
+        await app.current.task?.value
+        let state = app.current
+        let focus = AIPageFocus(target: target.pod, source: .warning(uid: "fixture-warning-uid", reason: "Unhealthy"))
+        app.visibleFocus = { _ in focus }
+        defer { app.visibleFocus = nil }
+        app.question = "这条告警是什么意思？"
+        let model = AIAssistantRegression.ModelFixture()
+        app.submit(provider, mode: .next, client: model)
+        guard let plan = state.taskPlan else { throw DesktopReadError("Expected focused warning approval") }
+        try check(plan.offerEvents && plan.selection.exit == nil, "warning focus does not propose unrelated logs")
+        app.visibleFocus = nil
+        app.approveMaterials(plan.selection, duration: .session)
+        await state.task?.value
+        guard let draft = state.approval else { throw DesktopReadError("No focused warning preview") }
+        let data = draft.messages.map(\.content).joined()
+        try check(draft.pageFocus == focus && draft.input.evidence.map(\.id) == ["S1", "E1"] &&
+                  data.contains("Liveness probe failed") && !data.contains("fixture-warning-uid"),
+                  "queued context freezes the approved target and exposes a citation instead of a UID")
+        app.cancelApproval()
+        let id = UUID()
+        try check(app.allowsRead(state, action: .podWarnings, goal: id) &&
+                  !app.allowsSend(state, draft: draft, goal: id), "reading a warning does not grant delivery")
+        app.rememberSend(state, draft: draft, duration: .goal, goal: id)
+        try check(app.allowsSend(state, draft: draft, goal: id) &&
+                  !app.allowsSend(state, draft: draft, goal: UUID()), "a goal grant is bound to the exact run")
+        let row = AIGrant(id: UUID(), resource: "digest", recipient: nil, field: .status,
+                          goal: nil, expires: Date().addingTimeInterval(60))
+        let isolated = "test.permissions." + UUID().uuidString
+        guard let store = UserDefaults(suiteName: isolated) else { throw DesktopReadError("Missing preference fixture") }
+        defer { store.removePersistentDomain(forName: isolated) }
+        AIGrant.save([row], in: store)
+        try check(AIGrant.persisted(store).count == 1 &&
+                  AIGrant.persisted(store, now: Date().addingTimeInterval(61)).isEmpty,
+                  "persisted permissions expire without sliding")
+        let other = AIPodScope(connection: target.connection, workspaceNamespace: target.workspaceNamespace,
+                              pod: .init(kind: .pods, name: "demo", namespace: "qa", uid: "different"))
+        try check(AIGrant.resource(other) != AIGrant.resource(target), "recreated Pods never share authorization")
+
+        var verified = target.connection
+        verified.preferenceScope = .init(kubeconfig: "fixture", context: "fixture", cluster: "demo", user: "test",
+                                          definitionSources: nil, preferenceTarget: "fixture-server")
+        let stable = AIPodScope(connection: verified, workspaceNamespace: target.workspaceNamespace, pod: target.pod)
+        let probe = DesktopAIAssistant(isEnabled: true, defaults: store)
+        defer { probe.close() }
+        probe.providerForScope = { _ in provider }
+        probe.create(stable)
+        let persistent = probe.current
+        persistent.snapshot = state.snapshot
+        probe.question = "Why did the Pod fail?"
+        guard let first = probe.preview(for: provider) else { throw DesktopReadError("Missing persistent grant preview") }
+        probe.rememberRead(persistent, action: .podWarnings, duration: .sevenDays, goal: id)
+        probe.rememberSend(persistent, draft: first, duration: .sevenDays, goal: id)
+        probe.close()
+        probe.create(stable)
+        let reopened = probe.current
+        reopened.snapshot = state.snapshot
+        probe.question = "Check the same Pod again"
+        guard let next = probe.preview(for: provider) else { throw DesktopReadError("Missing renewed grant preview") }
+        try check(probe.allowsRead(reopened, action: .podWarnings, goal: UUID()) &&
+                  probe.allowsSend(reopened, draft: next, goal: UUID()) &&
+                  !probe.allowsSend(reopened, draft: first, goal: UUID()), "reuse permission, never an old session's preview")
+        let replacement = AIProviderConfiguration.api(try .init(address: "https://other.invalid/v1",
+            model: "other", credentialID: UUID()))
+        probe.providerForScope = { _ in replacement }
+        try check(!probe.allowsSend(reopened, draft: next, goal: UUID()) &&
+                  probe.allowsRead(reopened, action: .podWarnings, goal: UUID()), "provider changes isolate delivery grants")
+        let saved = String(decoding: store.data(forKey: AIGrant.storageKey) ?? Data(), as: UTF8.self)
+        try check(!saved.contains("fixture-server") && !saved.contains("Liveness probe") &&
+                  !saved.contains("pod-id") && !saved.contains("runtime.example"), "remembered scopes store no raw evidence")
     }
 
     private static func limits(_ target: AIPodScope) throws {
@@ -390,6 +666,81 @@ enum AIRuntimeRegression {
         try check(app.current === first && queued.timeline.attempts.last?.wasCalled == true && queued.turns.count == 1 && b.waiting,
                   "freeing a lease wakes background requests without changing focus")
         b.release()
+    }
+
+    private static func serviceGoals(_ app: DesktopAIAssistant, _ directory: URL,
+                                     _ provider: AIProviderConfiguration) async throws {
+        app.close()
+        let scope = try AIToolRegression.scope(in: directory, mode: "service-empty", kind: .services)
+        app.open(scope)
+        let state = app.current
+        await state.task?.value
+        app.rememberRead(state, action: .relatedSummary, duration: .session, goal: UUID())
+        try check(app.allowsRead(state, action: .relatedSummary, goal: UUID()), "fixture did not seed a shallow grant")
+        app.question = "Why is this Service failing?"
+        let model = Model(.direct)
+        app.startInvestigation(provider, events: false, automatic: true, goalMode: true, guidedRepair: true, client: model)
+        let permission = try await checkpoint(state)
+        try check(permission.requested == .relatedSummary && permission.reads == 0, "shallow grant cannot read backend Pods")
+        app.approveInvestigation(permission.approvalID)
+        try await MaintenanceSmoke.wait { state.investigation?.active == false || state.investigation?.approval != nil }
+        if let run = state.investigation, run.approval != nil { app.approveInvestigation(run.approvalID) }
+        try await completed(state)
+        let requests = await model.inputs
+        guard let result = state.investigation else { throw DesktopReadError("Missing Service result") }
+        try check(requests.count == 1 && requests.first?.ids == ["S1"] && state.snapshot?.goalService == nil &&
+                  result.repairSignal == nil && result.repairGuidance != nil && result.recovery?.target == scope.pod,
+                  "endpoint diagnosis and guidance stay local and never propose a traffic change")
+        app.startGoalVerification(result.id)
+        try await MaintenanceSmoke.wait { state.investigation?.recovery?.service != nil || state.verificationTask == nil }
+        try check(state.investigation?.recovery?.service?.healthy == false &&
+                  state.investigation?.recovery?.stable == false, "empty endpoints are not recovered")
+        app.stopGoalVerification(result.id)
+        let ready = try AIToolRegression.scope(in: directory, mode: "service-ready", kind: .services)
+        let changed = try AIToolRegression.scope(in: directory, mode: "service-port-change", kind: .services)
+        let first = try await AIGoalService.recheck(ready)
+        let next = try await AIGoalService.recheck(changed)
+        var recovery = AIGoalRecovery(target: ready.pod)
+        let start = ContinuousClock.now
+        for time in stride(from: 0, through: 300, by: 30) {
+            let sample = try recovery.serviceSample(first)
+            recovery.sample(sample, at: start.advanced(by: .seconds(time)), elapsed: .seconds(time))
+        }
+        try check(recovery.stable && !recovery.businessConfirmed, "endpoint coverage requires separate business confirmation")
+        do {
+            _ = try recovery.serviceSample(next)
+            throw DesktopReadError("Service routing changed after observation")
+        } catch ResourceMutationFailure.conflict {}
+        print("PASS guided OOM, image, probes and Service runtime, isolated grants, no automatic writes and recovery checks")
+    }
+
+    private static func recoveryTiming(_ pod: DesktopResourceReference) throws {
+        let start = ContinuousClock.now
+        var observation = AIGoalRecovery(target: pod, container: "web", token: UUID())
+        func sample(_ count: Int) -> CrashSample {
+            .init(generation: 1, revision: 1, desired: 1,
+                  members: [.init(pod: pod, restarts: ["web": count], ready: true)], rolloutReady: true)
+        }
+        func tick(_ seconds: Int, restarts: Int = 0) {
+            observation.sample(sample(restarts), at: start.advanced(by: .seconds(seconds)), elapsed: .seconds(seconds))
+        }
+        for second in stride(from: 0, through: 270, by: 30) { tick(second) }
+        tick(299)
+        try check(!observation.stable && observation.busy, "299 seconds is insufficient")
+        tick(300)
+        try check(observation.stable && !observation.businessConfirmed && !observation.busy &&
+                  observation.recheck(sample(0)), "stable infrastructure awaits business verification")
+        try check(!observation.recheck(sample(1)) && !observation.stable, "a restart invalidates an old confirmation")
+        observation.token = UUID()
+        tick(315)
+        tick(345)
+        tick(381)
+        try check(observation.seconds == 0 && observation.reset != nil, "sampling gaps restart the observation window")
+        tick(396)
+        tick(411, restarts: 1)
+        try check(observation.seconds == 0 && observation.busy, "restarts reset the observation window")
+        tick(900)
+        try check(!observation.stable && !observation.busy, "verification times out without claiming recovery")
     }
 
     private static func checkpoint(_ state: AIConversationSession, after previous: UUID? = nil) async throws -> AIInvestigation {

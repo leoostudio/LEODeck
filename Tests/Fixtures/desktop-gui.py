@@ -389,6 +389,22 @@ def investigation(root):
         return None
 
 
+def guided_container(mode, revision):
+    item = {"name": "app", "image": "fixture.invalid/api"}
+    if mode == "goal-oom":
+        item["resources"] = {"limits": {"memory": "256Mi" if revision == 2 else "512Mi"}}
+    elif mode == "goal-probe":
+        item["livenessProbe"] = {"httpGet": {"path": "/live", "port": 8080},
+                                 "failureThreshold": 3, "timeoutSeconds": 1 if revision == 2 else 3}
+    elif mode == "goal-image":
+        item["image"] += ":missing" if revision == 2 else "@sha256:" + "a" * 64
+    return item
+
+
+def guided_time(root):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((root / "crash-loop").stat().st_mtime))
+
+
 def rows(resource, namespace):
     root = Path(__file__).resolve().parent
     grouped = (root / "group-logs").exists()
@@ -427,13 +443,15 @@ def rows(resource, namespace):
             for item in items:
                 if item["metadata"]["name"] == "api-01":
                     item["metadata"]["ownerReferences"] = [owner("ReplicaSet", "api-2")]
-                    if failure == "image":
+                    if failure.startswith("goal-"):
+                        item["spec"]["containers"] = [guided_container(failure, 2)]
+                    if failure in ("image", "goal-image"):
                         item["status"] = {"phase": "Pending", "containerStatuses": [{
                             "name": "app", "ready": False, "restartCount": 0,
                             "state": {"waiting": {"reason": "ImagePullBackOff"}},
                         }]}
                         continue
-                    oom = failure == "memory"
+                    oom = failure in ("memory", "goal-oom")
                     if oom:
                         item["spec"]["containers"][0]["resources"] = {"limits": {"memory": "256Mi"}}
                     item["status"]["containerStatuses"] = [{
@@ -442,6 +460,9 @@ def rows(resource, namespace):
                         "lastState": {"terminated": {"exitCode": 137 if oom else 1, "reason": "OOMKilled" if oom else "Error",
                                                      "finishedAt": "2026-12-01T00:01:00Z" if oom else "2026-12-01T00:00:00Z"}},
                     }]
+                    if failure.startswith("goal-"):
+                        last = item["status"]["containerStatuses"][0]["lastState"]["terminated"]
+                        last["finishedAt"] = guided_time(root)
         if grouped:
             for item in items:
                 meta = item["metadata"]
@@ -464,7 +485,9 @@ def rows(resource, namespace):
             container = {"name": "app", "image": "fixture.invalid/api"}
             if failure == "memory" and number == 2:
                 container["resources"] = {"limits": {"memory": "256Mi"}}
-            if number == 1:
+            if failure.startswith("goal-"):
+                container = guided_container(failure, number)
+            elif number == 1:
                 container["env"] = [{"name": "REDIS_URL", "valueFrom": {"secretKeyRef": {"name": "redis", "key": "url"}}}]
             template = {"metadata": {"labels": {"app": "api"}}, "spec": {"containers": [container]}}
             return {"apiVersion": "apps/v1", "kind": kind, "metadata": meta,
@@ -650,6 +673,19 @@ def kubectl(args):
         if resource == "events" and flag("--field-selector").startswith(f"involvedObject.uid=desktop-{namespace}-Pod-"):
             uid = flag("--field-selector").split("=", 1)[1]
             record(root, "pod-events", namespace, resource=uid)
+            if investigation(root) in ("goal-image", "goal-probe") and uid == "desktop-qa-Pod-api-01":
+                probe = investigation(root) == "goal-probe"
+                event = "replaced-check" if (root / "goal-event-replaced").exists() else "check"
+                emit(inventory([{
+                    "apiVersion": "v1", "kind": "Event", "metadata": metadata("Event", event, namespace),
+                    "involvedObject": {"kind": "Pod", "uid": uid, "namespace": namespace, "name": "api-01",
+                                       "fieldPath": "spec.containers{app}"},
+                    "type": "Warning", "reason": "Unhealthy" if probe else "Failed",
+                    "message": ("Liveness probe failed: timeout" if probe else
+                                'Failed to pull image "fixture.invalid/api:missing": manifest unknown'),
+                    "source": {"component": "kubelet"}, "lastTimestamp": guided_time(root), "count": 2,
+                }]))
+                return
             if investigation(root) == "image" and uid == "desktop-qa-Pod-api-01":
                 emit(inventory([{
                     "apiVersion": "v1", "kind": "Event", "metadata": metadata("Event", "pull-failed", namespace),
@@ -719,6 +755,9 @@ def kubectl(args):
             fail("Forbidden: fixture log access denied")
         if "--previous=true" in args:
             record(root, "previous-log", namespace, resource=f"{namespace}/{operand}/{flag('--container')}")
+            if investigation(root) == "goal-probe":
+                print(guided_time(root), "Stopping")
+                return
             if investigation(root) == "crash" and operand in ("api-01", "pod/api-01"):
                 print("2026-12-01T00:00:00Z token=private-fixture")
                 print("2026-12-01T00:00:00Z Missing required environment variable REDIS_URL", flush=True)
@@ -730,6 +769,15 @@ def kubectl(args):
         print("fixture-node 50m 200Mi")
     elif op == "describe":
         print("Name: " + operand.split("/")[-1] + "\nNamespace: " + namespace + "\nStatus: Running")
+    elif (op == "patch" and operand == "deployments.v1.apps/api" and namespace == "qa"
+          and context == CONTEXT and investigation(root) in ("crash", "goal-oom", "goal-probe", "goal-image")):
+        if "--dry-run=server" not in args or "--type=json" not in args or flag("-o") != "json":
+            record(root, "goal-write-blocked", namespace)
+            fail("fixture only allows a server dry-run")
+        item = rows("deployments", namespace)[0]
+        apply_patch(item, json.load(sys.stdin))
+        record(root, "goal-dry-run", namespace)
+        emit(item)
     elif op == "patch" and cluster_fixture_patch(root, context, args, namespace, operand):
         return
     elif op == "patch" and custom:

@@ -91,8 +91,40 @@ struct AIInvestigation: Identifiable {
     var approval: AIRequestPreview?
     var requested: AIDecisionAction?
     var approvalID = UUID()
+    var approvalDuration = AIGrantDuration.once
+    var localLogOnly = false
+    var guidedRepair = false
+    var relationPath: AIPodRelationPath?
+    var relationSummary: String?
+    var repairGuidance: String?
+    var repairSignal: AIGoalRepairSignal?
+    var repairReceipt: AIGoalRepairReceipt?
+    var recovery: AIGoalRecovery?
     var logLabel: String?
     var purpose: String?
+
+    /// Build the local handoff from typed outcomes only. Questions, raw evidence,
+    /// object names, model output and operator input must never enter this report.
+    var goalHandoff: String {
+        var lines = [guidedRepair ? studioText("引导修复") : studioText("仅定位原因"), stage,
+                     studioText("补充读取 \(reads) 次，模型调用 \(calls) 次")]
+        if phase == .partial { lines.append(studioText("证据不完整")) }
+        if let receipt = repairReceipt {
+            lines.append(receipt.kind.title + " · " + receipt.date.formatted())
+            if let revision = receipt.revision { lines.append(studioText("Deployment 修订 \(revision)")) }
+            lines.append(receipt.status == .submitted ? studioText("已提交") : receipt.status.title)
+        }
+        lines.append(studioText("提交尝试 \(repairReceipt?.attempted == true ? 1 : 0) 次"))
+        if let recovery {
+            lines.append((recovery.target.kind.aiResourceTitle ?? "") + " · " + recovery.stage)
+            if let revision = recovery.observation.last?.revision {
+                lines.append(studioText("Deployment 修订 \(revision)"))
+            }
+            lines.append(recovery.summary)
+            if recovery.stable, let reset = recovery.reset { lines.append(reset) }
+        }
+        return lines.joined(separator: "\n")
+    }
 
     var trace: AIInvestigationTrace {
         .init(id: id, stage: stage, calls: calls, reads: reads, steps: steps)

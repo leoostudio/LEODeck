@@ -6,7 +6,10 @@ import SwiftUI
 final class ProjectWorkspace: ObservableObject {
     enum Panel { case issues, output }
     enum Navigator: CaseIterable { case files, outline, search, issues, changes }
-    let root: URL
+    @Published private(set) var root: URL
+    @Published private(set) var suggestedRoot: ProjectRootSuggestion?
+    @Published var rootReview: ProjectRootSuggestion?
+    @Published var dismissedRoot: URL?
     let files: ProjectFiles
     let preferences: ProjectPreferences
     let model: WorkbenchModel
@@ -58,7 +61,7 @@ final class ProjectWorkspace: ObservableObject {
     @Published private(set) var references: [String] = []
 
     init(root: URL, model: WorkbenchModel, preferences: ProjectPreferences) {
-        self.root = root
+        self.root = ProjectDisk.canonical(root)
         self.model = model
         self.preferences = preferences
         treeWidth = preferences.width(root, field: "sidebar", fallback: 288)
@@ -109,9 +112,51 @@ final class ProjectWorkspace: ObservableObject {
             self.analyzedRevision = revision
             self.analyzedDraft = draft
             self.analysis = result
+            self.updateRootSuggestion()
             self.indexing = false
             self.analysisID &+= 1
         }
+    }
+
+    private func updateRootSuggestion() {
+        let active = files.selected.flatMap { path in
+            ProjectDisk.filenames.contains((path as NSString).lastPathComponent) ? ProjectDisk.parent(path) : nil
+        }
+        let next = (entry ?? active).flatMap { analysis.suggestedRoot(for: root, entry: $0) }
+        if next != suggestedRoot { suggestedRoot = next }
+    }
+
+    func expandRoot(_ plan: ProjectRootSuggestion, canAdopt: () -> Bool) async throws {
+        let previousEntry = entry
+        let previousContext = context
+        func valid() -> Bool {
+            !stopped && root == plan.original && suggestedRoot == plan && entry == previousEntry &&
+            context == previousContext && files.revision == analyzedRevision &&
+            files.draftRevision == analyzedDraft && canAdopt()
+        }
+        guard valid() else { throw ProjectRenderFailure(studioText("项目或引用已变化，请重新检查根目录。")) }
+        try await files.expand(to: plan, entry: previousEntry, validate: valid)
+
+        // This is still the same editor window, but permission to run a tool
+        // against the old directory must never follow it into a broader scope.
+        cancelRender()
+        authorizedTool = nil
+        selections.removeAll()
+        lastTarget = nil
+        lastRevision = -1
+        root = files.root
+        entry = previousEntry.map(plan.rebased)
+        preferences.setEntry(needsTarget ? nil : entry ?? "", for: root)
+        preferences.associate(context, with: root)
+        preferences.remember(root)
+        suggestedRoot = nil
+        dismissedRoot = nil
+        analysis = ProjectAnalysis()
+        analyzedRevision = -1
+        analyzedDraft = -1
+        if panel == .issues { panel = nil }
+        scheduleAnalysis(immediate: true)
+        synchronize(force: true)
     }
 
     func navigate(to page: Navigator) {
@@ -162,6 +207,7 @@ final class ProjectWorkspace: ObservableObject {
         guard next != entry || needsTarget, next.map(files.entries.contains) ?? true else { return }
         needsTarget = false
         entry = next
+        updateRootSuggestion()
         preferences.setEntry(next ?? "", for: root)
         if usesDrawer { compactTree = false; compactPreview = true } else { showPreview = true }
         synchronize()

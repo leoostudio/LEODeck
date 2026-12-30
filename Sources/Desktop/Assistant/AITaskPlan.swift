@@ -5,6 +5,19 @@ struct AITaskPlan: Sendable, Identifiable {
     enum Intent: Equatable, Sendable {
         case knowledge, history, live, compare, diagnose
 
+        enum Reference { case warning, log, error, container, selection }
+
+        static func reference(in question: String) -> Reference? {
+            let q = question.trimmed.lowercased()
+            func matches(_ pattern: String) -> Bool { q.range(of: pattern, options: .regularExpression) != nil }
+            guard matches(#"这|那|此|该|这些|所选|选中|上面|下面|这里|刚才|\b(?:this|that|those|these|here|above|selected|highlighted)\b"#) else { return nil }
+            if matches(#"告警|警告|事件|\b(?:warnings?|alerts?|events?)\b"#) { return .warning }
+            if matches(#"日志|\blogs?\b"#) { return .log }
+            if matches(#"报错|错误|\berrors?\b"#) { return .error }
+            if matches(#"容器|\bcontainers?\b"#) { return .container }
+            return .selection
+        }
+
         static func classify(_ question: String) -> Self {
             let q = question.trimmed.lowercased()
             func matches(_ pattern: String) -> Bool {
@@ -24,7 +37,8 @@ struct AITaskPlan: Sendable, Identifiable {
                 return .history
             }
             // Only clear definition requests can leave the resource context.
-            if !matches(#"这个|当前|此处|日志|这次|为什么|为何|状态|原因|上面|刚才|[\r\n，,。；;]|\b(?:this|our|my|here|why|now|logs?|wrong|status|causing|issue|happening|failure|latest|those|these|above)\b"#),
+            if reference(in: q) == nil,
+               !matches(#"当前|日志|为什么|为何|状态|原因|[\r\n，,。；;]|\b(?:our|my|why|now|logs?|wrong|status|causing|issue|happening|failure|latest)\b"#),
                matches(#"^(?:请问|请)?(?:什么是|解释一下|介绍一下).{1,48}[?？]?$|^.{1,48}(?:是什么(?:意思|含义)?|的概念)[?？]?$|^(?:what (?:is|are) (?:an? )?.{1,48}|what does .{1,40} mean|define .{1,48})\??$"#) {
                 return .knowledge
             }
@@ -53,6 +67,14 @@ struct AITaskPlan: Sendable, Identifiable {
                    options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// Remove only delivery clauses. A second instruction such as “don't read logs”
+    /// must still block local use of both the log and findings derived from it.
+    private static let localLog = #"(?:不要|别|无需|不用|禁止|不再|不)(?:再)?(?:发送|发给|发出|传给|上传|外发|分享|附带|发)(?:给模型|给\s*AI)?(?:上次|当前|容器|原始|的|\s)*日志|(?:不要|别|禁止|不)(?:将|把)?(?:上次|当前|容器|原始|的|\s)*日志(?:发给|发送|上传|外发)|日志(?:不要|别|禁止|不)(?:发|上传|外发)|(?:只|仅)(?:在)?本机(?:分析|核对|查看|读取)?日志|日志(?:只|仅)(?:在)?本机|\b(?:do not|don't|never) (?:send|upload|share) (?:the )?(?:previous |current |raw )?logs?\b"#
+
+    static func readExclusions(in question: String) -> Set<AIEvidence.Kind> {
+        exclusions(in: question.replacingOccurrences(of: localLog, with: "", options: [.regularExpression, .caseInsensitive]))
+    }
+
     /// Restrictions can narrow a grant, never enlarge it. The UI remains the authority for adding sources.
     static func exclusions(in question: String) -> Set<AIEvidence.Kind> {
         let q = question.lowercased()
@@ -61,7 +83,7 @@ struct AITaskPlan: Sendable, Identifiable {
         if matches(#"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|\b(?:status only|only (?:read|check) status)\b"#) {
             return [.event, .log]
         }
-        if matches(#"(?:不要|别|无需|不用|禁止|不再|不(?:读|查|看|发|附|采|使用)|跳过|排除|去掉|移除)[^，,。；;？?\n]{0,8}日志|\b(?:no|without|skip|exclude|remove|do not (?:read|send)|don't (?:read|send)) (?:the )?(?:previous )?logs?\b"#) {
+        if matches(localLog.lowercased()) || matches(#"(?:不要|别|无需|不用|禁止|不再|不(?:读|查|看|发|附|采|使用)|跳过|排除|去掉|移除)[^，,。；;？?\n]{0,8}日志|日志(?:不要|别|禁止|不)(?:读|看|查)|\b(?:no|without|skip|exclude|remove|(?:do not|don't|never) (?:read|send)) (?:the )?(?:previous |current |raw )?logs?\b"#) {
             result.insert(.log)
         }
         if matches(#"(?:不要|别|无需|不用|禁止|不再|不(?:读|查|看|发|附|采|使用)|跳过|排除|去掉|移除)[^，,。；;？?\n]{0,8}(?:告警|事件)|\b(?:no|without|skip|exclude|remove|do not (?:read|send)|don't (?:read|send)) (?:the )?(?:events|warnings)\b"#) {
@@ -71,7 +93,7 @@ struct AITaskPlan: Sendable, Identifiable {
     }
 
     init(question: String, scope: AIPodScope, snapshot: AIPodSnapshot?, excluded: Set<AIEvidence.Kind>,
-         latest: AIDiagnosisTurn? = nil, refreshRequired: Bool = false) {
+         latest: AIDiagnosisTurn? = nil, refreshRequired: Bool = false, pageFocus: AIPageFocus? = nil) {
         let intent = Intent.classify(question)
         self.intent = intent
         let q = question.lowercased()
@@ -79,16 +101,22 @@ struct AITaskPlan: Sendable, Identifiable {
         let diagnose = (intent == .diagnose || intent == .compare) && scope.mode == .resource
         let excluded = excluded.union(Self.exclusions(in: question))
         let focused = Self.existingOnly(question) || matches(#"(?:只|仅)(?:看|查|核对|使用)(?:当前|已有)?状态|\b(?:status only|only (?:read|check) status)\b"#)
-        let events = diagnose && !focused && !excluded.contains(.event) &&
+        let selectedWarning = pageFocus?.warningUID
+        let selectedLog = pageFocus?.isLogSelection == true
+        let events = diagnose && !focused && !selectedLog && !excluded.contains(.event) &&
             (intent != .compare || matches(#"告警|事件|\b(?:warnings?|events?)\b"#))
-        let relations = diagnose && !focused && !scope.isPod && !excluded.contains(.status) &&
+        let relations = diagnose && !focused && selectedWarning == nil && !scope.isPod && !excluded.contains(.status) &&
             !matches(#"(?:别|不要|无需|不用|不).{0,6}关联|\b(?:no|without|skip) related\b"#)
         let exit = snapshot?.failure
-        let logCandidate = diagnose && !focused && scope.isPod && !excluded.contains(.log) &&
+        let logCandidate = diagnose && !focused && !selectedLog && selectedWarning == nil && scope.isPod && !excluded.contains(.log) &&
+            (pageFocus?.container == nil || pageFocus?.container == exit?.container) &&
             exit?.previous != nil && exit?.pod == scope.pod &&
             snapshot?.hasMatchingLog(.previousLog) != true &&
             ((exit?.kind == .crash && intent == .diagnose) || matches(#"日志|\blogs?\b"#))
-        var offerEvents = events && (refreshRequired || snapshot?.collectedEvents != true)
+        let missingSelection = selectedWarning.map { uid in
+            snapshot?.evidence.contains(where: { $0.eventUID == uid }) != true
+        } ?? false
+        var offerEvents = events && (refreshRequired || snapshot?.collectedEvents != true || missingSelection)
         var offerRelations = relations && (refreshRequired || snapshot?.collectedRelations != true)
         var offerLog = logCandidate
         if let latest {
@@ -133,7 +161,8 @@ struct AITaskPlan: Sendable, Identifiable {
 
     /// Reuse existing bounded readers. In particular a grant for one exit must never follow another restart.
     static func collect(_ scope: AIPodScope, selection: Selection, log: AILogEvidence?, metric: DesktopPodMetric?,
-                        revisionEvidence: AIEvidence?, strict: Bool) async throws -> (snapshot: AIPodSnapshot, log: AILogEvidence?) {
+                        revisionEvidence: AIEvidence?, strict: Bool, preferredUID: String? = nil) async throws
+        -> (snapshot: AIPodSnapshot, log: AILogEvidence?) {
         try Task.checkCancellation()
         guard scope.mode == .resource, scope.pod.uid?.isEmpty == false,
               scope.pod.kind.clusterScoped || scope.workspaceNamespace.contains(scope.pod.namespace) else {
@@ -141,28 +170,34 @@ struct AITaskPlan: Sendable, Identifiable {
         }
         if !scope.isPod {
             guard !selection.previousLog else { throw ResourceMutationFailure.targetChanged }
-            let snapshot = try await AIResourceDiagnosis.read(scope, includeEvents: selection.events, includeRelations: selection.relations)
+            let snapshot = try await AIResourceDiagnosis.read(scope, includeEvents: selection.events,
+                                                              includeRelations: selection.relations, preferredUID: preferredUID)
             return (snapshot, nil)
         }
         var attached = log
-        var missingLog = false
+        var missingLog: AIToolObservation?
         if selection.previousLog {
             guard let exit = selection.exit, exit.pod == scope.pod, exit.previous != nil else {
                 throw ResourceMutationFailure.targetChanged
             }
             do {
                 attached = try await CrashReader.previousLog(scope, exit: exit, strict: strict)
+            } catch let error as ResourceMutationFailure {
+                throw error
             } catch {
                 try Task.checkCancellation()
                 attached = nil
-                missingLog = true
+                missingLog = .init(outcome: .failure(error), capturedAt: .now)
             }
         }
         try Task.checkCancellation()
         var snapshot = try await AIPodSnapshot.read(scope, log: attached, metric: metric,
-                                                    revisionEvidence: revisionEvidence, includeEvents: selection.events)
+                                                    revisionEvidence: revisionEvidence, includeEvents: selection.events,
+                                                    preferredUID: preferredUID)
         if selection.previousLog && snapshot.failure != selection.exit { throw ResourceMutationFailure.conflict }
-        if missingLog { snapshot.noteUnavailableLog() }
+        if let missingLog {
+            snapshot.recordUnavailable(.previousLog, outcome: missingLog.outcome, at: missingLog.capturedAt)
+        }
         return (snapshot, attached)
     }
 }

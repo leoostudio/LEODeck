@@ -24,6 +24,23 @@ struct PreviousExit: Equatable, Sendable {
         code = item.terminationExitCode
         containerID = item.terminatedContainerID
     }
+
+    static func runningTarget(_ row: DesktopResourceRow) -> Self? {
+        guard row.podPhase == "Running", let pod = row.pod else { return nil }
+        let restarted = pod.containers.filter {
+            $0.isRunning && $0.health?.participatesInReadiness == true && $0.observedRestarts && $0.restarts > 0
+        }
+        guard restarted.count == 1, let item = restarted.first,
+              KubernetesResourceKind.validName(item.name) else { return nil }
+        return Self(row, container: item.name)
+    }
+
+    func matches(_ row: DesktopResourceRow, failure: CrashExit?) -> Bool {
+        if let failure {
+            return failure.previous == self && CrashExit(row, container: container) == failure
+        }
+        return CrashExit(row) == nil && Self.runningTarget(row) == self
+    }
 }
 
 struct CurrentLogTarget: Equatable, Sendable {
@@ -31,7 +48,7 @@ struct CurrentLogTarget: Equatable, Sendable {
     let container: String
     private let containerID: String
     private let restarts: Int
-    private let startedAt: String?
+    let startedAt: String?
 
     init?(pod: DesktopResourceReference, container: PodResult.Container) {
         guard pod.kind == .pods, pod.uid?.isEmpty == false, container.isRunning,
@@ -228,6 +245,7 @@ struct CrashTemplate: Sendable {
     let container: String
     let image: String
     let memoryLimit: String?
+    let goalProbes: AIGoalProbe.Settings
     let references: [String: Reference]
     let variables: Set<String>
     let hasImports: Bool
@@ -256,6 +274,7 @@ struct CrashTemplate: Sendable {
         }
         guard matches.count == 1 else { throw ResourceMutationFailure.targetChanged }
         let (section, item) = matches[0]
+        goalProbes = .init(container: item)
         self.section = section
         self.container = container
         digest = try Self.digest(template)
@@ -314,6 +333,9 @@ struct CrashComparison: Sendable {
     let onCurrent: Bool
     let capturedAt: Date
     var replicaSetCreatedAt: Date? = nil
+    var observedImage: String? = nil
+    var observedMemoryLimit: String? = nil
+    var previousImageVerified = false
 
     var removed: [CrashTemplate.Reference] {
         guard let previous, previous.section == current.section else { return [] }
@@ -345,6 +367,93 @@ struct CrashComparison: Sendable {
         }
         lines.append(onCurrent ? studioText("故障 Pod 属于当前修订。") : studioText("故障 Pod 不属于当前修订。"))
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Construct a single, bounded field restoration using only the preceding
+/// ReplicaSet. The caller separately checks failure events and requests approval.
+enum AIGoalRevisionRepair: Equatable, Sendable {
+    case memory, image
+
+    func proposal(_ comparison: CrashComparison, original: Data) throws -> (edited: Data, change: String)? {
+        typealias Object = CrashTemplate.Object
+        let current = comparison.current
+        let resource = comparison.target.resource
+        let exit = comparison.exit
+        guard resource.kind == .deployments, resource.uid?.isEmpty == false,
+              resource.namespace == exit.pod.namespace, comparison.pod == exit.pod, comparison.onCurrent,
+              comparison.currentReady < comparison.currentCount, comparison.previousReady == comparison.previousCount,
+              comparison.revision > 1, comparison.previousRevision == comparison.revision - 1,
+              let prior = comparison.previous, prior.section == current.section, prior.container == current.container,
+              current.container == exit.container, current.image == comparison.observedImage
+        else { return nil }
+        guard var root = try JSONSerialization.jsonObject(with: original) as? Object,
+              root["kind"] as? String == "Deployment", root["apiVersion"] as? String == "apps/v1",
+              let metadata = root["metadata"] as? Object, metadata["name"] as? String == resource.name,
+              metadata["namespace"] as? String == resource.namespace,
+              let annotations = metadata["annotations"] as? [String: String],
+              annotations["deployment.kubernetes.io/revision"] == String(comparison.revision),
+              var spec = root["spec"] as? Object, var template = spec["template"] as? Object,
+              try CrashTemplate.digest(template) == current.digest, var pod = template["spec"] as? Object,
+              var items = pod[current.section] as? [Object],
+              let index = items.firstIndex(where: { $0["name"] as? String == exit.container })
+        else { throw ResourceMutationFailure.conflict }
+        let change: String
+        switch self {
+        case .memory:
+            guard exit.kind == .memory, exit.reason == "OOMKilled", exit.code != 0,
+                  let finished = exit.finished, DesktopCronJobTiming.timestamp(finished) != nil,
+                  let from = current.memoryLimit, from == comparison.observedMemoryLimit, let to = prior.memoryLimit,
+                  let smaller = Self.memoryBytes(from), let larger = Self.memoryBytes(to),
+                  larger > smaller, larger <= 2 * smaller,
+                  var resources = items[index]["resources"] as? Object, var limits = resources["limits"] as? Object
+            else { return nil }
+            limits["memory"] = to
+            resources["limits"] = limits
+            items[index]["resources"] = resources
+            change = "resources.limits.memory · \(from) → \(to)"
+        case .image:
+            guard exit.kind == .image, exit.status == "ImagePullBackOff" || exit.status == "ErrImagePull",
+                  let from = Self.versionedImage(current.image), let to = Self.versionedImage(prior.image),
+                  from.repository == to.repository, from != to,
+                  from.digest == nil || (to.digest != nil && from.digest != to.digest),
+                  to.digest != nil || (comparison.previousReady > 0 && comparison.previousImageVerified)
+            else { return nil }
+            items[index]["image"] = prior.image
+            change = "image · \(from.fullName) → \(to.fullName)"
+        }
+        pod[current.section] = items
+        template["spec"] = pod
+        // Do not roll an unrelated field back, or mix a historical image with a
+        // different command, environment or mount layout.
+        guard try CrashTemplate.digest(template) == prior.digest else { return nil }
+        spec["template"] = template
+        root["spec"] = spec
+        return (try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]), change)
+    }
+
+    private static func memoryBytes(_ value: String) -> Double? {
+        guard value.range(of: #"\A[1-9][0-9]{0,18}(?:[KMGT]i|[kMGT])?\z"#, options: .regularExpression) != nil,
+              let bytes = DesktopCompute.quantity(value), bytes < Double(Int64.max) else { return nil }
+        return bytes
+    }
+
+    private static func versionedImage(_ value: String) -> PodImageReference? {
+        guard value.utf8.count <= 512, let ref = PodImageReference(value), ref.fullName == value,
+              ref.repository.utf8.count <= 255, ref.repository.range(
+                of: #"\A(?:[a-z0-9][a-z0-9.-]*:[0-9]{1,5}/)?[a-z0-9]+(?:[._/-][a-z0-9]+)*\z"#,
+                options: .regularExpression) != nil,
+              ref.tag != nil || ref.digest != nil,
+              ref.repository + (ref.tag.map { ":" + $0 } ?? "") + (ref.digest.map { "@" + $0 } ?? "") == value
+        else { return nil }
+        if let tag = ref.tag {
+            guard tag.lowercased() != "latest", tag.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z"#,
+                options: .regularExpression) != nil else { return nil }
+        }
+        if let digest = ref.digest, digest.range(of: #"\Asha256:[0-9a-f]{64}\z"#, options: .regularExpression) == nil {
+            return nil
+        }
+        return ref
     }
 }
 
@@ -415,20 +524,35 @@ enum CrashReader {
         let prior = previous.flatMap { try? CrashTemplate(CrashTemplate.template($0.template), container: exit.container) }
         let old = previous.map(members) ?? []
         let new = members(current)
+        // An admission webhook can rewrite a Pod's image. A ready sibling
+        // running a different image cannot establish that this tag worked.
+        let previousImageVerified = prior.map { prior in
+            !old.isEmpty && old.allSatisfy { row in
+                row.pod?.containers.first(where: { $0.name == exit.container })?.image == prior.image
+            }
+        } ?? false
         return .init(target: target, pod: pod.reference, exit: exit, revision: current.id, current: deployment.template,
                      previousRevision: previous?.id, previous: prior,
                      previousReady: old.count { DesktopPodState($0) == .ready }, previousCount: old.count,
                      currentReady: new.count { DesktopPodState($0) == .ready }, currentCount: new.count,
                      onCurrent: new.contains { $0.reference == pod.reference }, capturedAt: captured,
-                     replicaSetCreatedAt: current.createdAt)
+                     replicaSetCreatedAt: current.createdAt,
+                     observedImage: original.pod?.containers.first(where: { $0.name == exit.container })?.image,
+                     observedMemoryLimit: original.containerResources[exit.container]?.limits.memory,
+                     previousImageVerified: previousImageVerified)
     }
 
     static func comparisonLog(for pod: DesktopResourceReference, in connection: DesktopConnection,
-                              container: String, strict: Bool, expected: CrashExit? = nil) async throws -> AILogEvidence {
+                              container: String, strict: Bool, expected: CrashExit? = nil,
+                              expectedExit: PreviousExit? = nil) async throws -> AILogEvidence {
         guard pod.kind == .pods, pod.uid?.isEmpty == false, !container.isEmpty else { throw ResourceMutationFailure.targetChanged }
         let row = try await DesktopResourceReader.row(pod, in: connection)
-        guard let exit = PreviousExit(row, container: container),
-              expected.map({ $0.previous == exit && CrashExit(row, container: container) == $0 }) ?? true else {
+        func matches(_ row: DesktopResourceRow, exit: PreviousExit) -> Bool {
+            guard PreviousExit(row, container: container) == exit else { return false }
+            if let expectedExit { return expectedExit == exit && exit.matches(row, failure: expected) }
+            return expected.map { exit.matches(row, failure: $0) } ?? true
+        }
+        guard let exit = PreviousExit(row, container: container), matches(row, exit: exit) else {
             throw ResourceMutationFailure.conflict
         }
         try Task.checkCancellation()
@@ -436,8 +560,7 @@ enum CrashReader {
                                          namespace: DesktopNamespace.named(pod.namespace).listArguments)
         let data = try await DesktopResourceReader.read(command, outputLimit: 512 * 1024)
         let confirmed = try await DesktopResourceReader.row(pod, in: connection)
-        guard PreviousExit(confirmed, container: container) == exit,
-              expected.map({ CrashExit(confirmed, container: container) == $0 }) ?? true else {
+        guard matches(confirmed, exit: exit) else {
             throw ResourceMutationFailure.conflict
         }
         try Task.checkCancellation()

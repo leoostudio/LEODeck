@@ -57,7 +57,7 @@ final class DesktopAIFocus {
         let access: DesktopInventoryAccess.Stamp
         let current: DesktopResourceReference
     }
-    struct Log: Equatable {
+    struct Log: Equatable, Sendable {
         let id: UUID
         let output: UUID
         let container: String
@@ -66,6 +66,7 @@ final class DesktopAIFocus {
         let state: PodLogConnectionState
         let empty: Bool
         let truncated: Bool
+        var selectedSource: AILogEvidence.Selection?
     }
     var section: (source: DesktopResourceReference, value: Section)?
     var jump: Jump?
@@ -89,6 +90,7 @@ final class DesktopAIFocus {
     var route: (source: DesktopResourceReference, rule: IngressConfiguration.Rule)?
     var raw: (source: DesktopResourceReference, format: DesktopInspectorTab)?
     let explainLog = PassthroughSubject<Log, Never>()
+    let attachSelection = PassthroughSubject<Log, Never>()
     var dismissed: DesktopAIGuidance.Payload?
 
     func focus(_ value: Section, in source: DesktopResourceReference, expanded: Bool = true) {
@@ -248,6 +250,71 @@ extension DesktopWorkspace {
         return inspectedResource
     }
 
+    private func selectedWarning(_ row: DesktopResourceRow) -> DesktopPageDetail.Warning? {
+        guard aiFocus.section?.source == row.reference, case .warning(let id) = aiFocus.section?.value,
+              !id.isEmpty, !id.contains("/"), let detail = aiFocus.detail, detail.source == row.reference,
+              detail.version == row.resourceVersion, detail.revision == revision,
+              detail.eventsAccess?.isVisible(in: inventoryAccess) == true,
+              let selected = detail.selectedWarning, selected.id == id else { return nil }
+        return selected
+    }
+
+    /// Resolve through the same visibility and access checks as the page guide.
+    /// A hidden inspector or a background log can never select material for another session.
+    func aiPageFocus(for scope: AIPodScope) -> AIPageFocus? {
+        guard !showsAIWorkbench, !showingCommandHistory, !isShowingBatchArchive, activeGroupPage == nil,
+              scope.mode == .resource, matchesAIEnvironment(scope),
+              aiScope(for: scope.pod, connection: scope.connection) == scope else { return nil }
+        func focus(_ source: AIPageFocus.Source, version: String? = nil) -> AIPageFocus {
+            .init(target: scope.pod, source: source, generation: connectionGeneration, version: version)
+        }
+        if panes.sessionsVisible, sessionTab == .logs, let id = aiFocus.log {
+            guard let session = logs.first(where: { $0.id == id }), session.target == scope.pod else { return nil }
+            guard let log = focusedLog, log.container.isEmpty || session.containers.contains(log.container),
+                  log.selectedSource.map({ $0.offset == session.aiSource.offset }) != false else { return focus(.unavailable) }
+            return focus(.log(log))
+        }
+        guard isInspectorVisible, !batchMode else { return nil }
+        if showingCrashLoop, let crashLoop, crashLoop.scope == scope { return focus(.container(crashLoop.exit.container)) }
+        guard let row = inspectedRow, aiFocus.raw?.source != row.reference else { return nil }
+        if let inspection = relationInspection ?? foundInspection {
+            guard inspection.connection == scope.connection, inspection.loadedRevision == revision,
+                  inspection.issue == nil else { return nil }
+        } else if xrayRequest == nil {
+            guard listError == nil, hasVisibleInventory, !showingListSnapshot, !resourceListAccessDenied else { return nil }
+        }
+        if row.reference.kind == .events {
+            guard row.warning, row.eventDetail?.target == scope.pod,
+                  pageSuggestion?.item.action == .diagnose(scope.pod) else { return nil }
+            guard let uid = row.reference.uid, !uid.isEmpty else { return focus(.unavailable) }
+            return focus(.warning(uid: uid, reason: row.eventDetail?.reason), version: row.resourceVersion)
+        }
+        guard row.reference == scope.pod else { return nil }
+        let section = aiFocus.section?.source == scope.pod ? aiFocus.section?.value : nil
+        if case .warning = section {
+            guard let warning = selectedWarning(row) else { return focus(.unavailable) }
+            return focus(.warning(uid: warning.id, reason: warning.reason), version: row.resourceVersion)
+        }
+        let title: String? = switch section {
+        case .conditions: studioText("Pod 条件")
+        case .resources: studioText("资源用量")
+        case .events: studioText("事件")
+        case .revisions: studioText("发布修订")
+        case .endpoints: studioText("后端端点")
+        case .ports: studioText("端口映射")
+        default: [.events, .relations, .rollout].contains(inspectorTab) ? inspectorTab.title() : nil
+        }
+        return title.map { focus(.section($0), version: row.resourceVersion) }
+    }
+
+    func attachAISelection(_ focus: AIPageFocus) {
+        guard case .log(let log) = focus.source, log.selection != nil,
+              let scope = aiAssistant.scope, aiPageFocus(for: scope) == focus,
+              !aiAssistant.excluded.contains(.log), !AITaskPlan.exclusions(in: aiAssistant.question).contains(.log),
+              aiAssistant.phase == .idle, !aiAssistant.current.hasTask else { return }
+        aiFocus.attachSelection.send(log)
+    }
+
     private func listSuggestion() -> DesktopAIGuidance.Payload? {
         guard kind.supportsPageSummary else { return nil }
         let title = kind.title + " · " + namespace.title
@@ -334,12 +401,10 @@ extension DesktopWorkspace {
                          action: target.map { .related($0) }, button: target.map { "Service/" + $0.name },
                          details: [key] + (services ?? []))
         }
-        if case .warning(let id) = section, let detail = aiFocus.detail,
-           detail.source == ref, detail.version == row.resourceVersion, detail.revision == revision,
-           detail.eventsAccess?.isVisible(in: inventoryAccess) == true, detail.selectedWarning?.id == id,
-           let info = detail.selectedWarning {
+        if let info = selectedWarning(row) {
             return .init(source: ref, title: title + " · Warning",
                          message: studioText("先核对对象标识与事件来源，再比较最后发生时间和当前状态。历史事件可能已经恢复。"),
+                         question: studioText("这条告警是什么意思？"),
                          details: [info.reason, info.time, ref.uid].compactMap { $0 })
         }
         if let targeted = extendedDetail(row, title: title, section: section) { return targeted }

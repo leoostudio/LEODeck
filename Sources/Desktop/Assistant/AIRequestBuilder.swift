@@ -36,6 +36,7 @@ struct AIRequestPreview: Sendable {
     var notices: [String]
     var issue: String?
     var plan = AIMemoryPlan()
+    var pageFocus: AIPageFocus?
 
     var reviewDraft = false
     var fits: Bool { byteCount <= AIModelLimits.request }
@@ -73,7 +74,30 @@ struct AIRequestBuilder {
     func build(configuration: AIProviderConfiguration, question: String, evidence: [AIEvidence],
                notices: [String], logTime: Date?, history: [AIDiagnosisTurn], changes: [String],
                language: StudioLanguage, plan initialPlan: AIMemoryPlan? = nil, comparing: Bool = false,
-               decision: AIDecisionContext? = nil) throws -> AIRequestPreview {
+               decision: AIDecisionContext? = nil, pageFocus: AIPageFocus? = nil) throws -> AIRequestPreview {
+        var evidence = evidence
+        var notices = notices
+        if let pageFocus {
+            guard scope.mode == .resource, scope.pod == pageFocus.target, snapshot.identity == scope.pod else {
+                throw ResourceMutationFailure.targetChanged
+            }
+            if let uid = pageFocus.warningUID {
+                // Aliases can change between reads. Only match the local UID, then
+                // discard it before serialization and retain the actual citation ID.
+                evidence.removeAll { $0.kind == .event && $0.eventUID != uid }
+                if let event = evidence.first(where: { $0.kind == .event }) {
+                    notices.append(studioText("请优先解释所选告警并引用 \(event.id)。"))
+                } else {
+                    notices.append(studioText("未附加所选告警，不能用其他事件代替。"))
+                }
+            } else if pageFocus.isLogSelection {
+                if let log = evidence.first(where: { $0.kind == .log }) {
+                    notices.append(studioText("所选错误仅指日志片段 \(log.id)。"))
+                }
+            } else if pageFocus.source != .unavailable {
+                notices.append(studioText("当前查看 · \(pageFocus.label)"))
+            }
+        }
         var items = sanitized(evidence)
         var selection = initialPlan ?? AIMemoryPlan()
         var context = initialPlan == nil ? history : history.filter { selection.full.contains($0.id) }
@@ -175,7 +199,7 @@ struct AIRequestBuilder {
             } else { issue = nil }
             return .init(configuration: configuration, policy: policy, input: input, messages: messages, byteCount: count, historyCount: context.count,
                          reduced: dropped > 0 || compacted || items.count < evidence.count || !selection.related.isEmpty,
-                         notices: notes, issue: issue, plan: selection)
+                         notices: notes, issue: issue, plan: selection, pageFocus: pageFocus)
         }
     }
 }

@@ -145,6 +145,17 @@ enum AIEvidenceText {
 }
 
 struct AILogEvidence: Sendable {
+    /// Process-local identity only. A new filter or a rolled buffer can put different text at the same range.
+    struct Selection: Sendable, Equatable {
+        let range: NSRange
+        let fingerprint: Int
+        let offset: Int
+    }
+    var selection: Selection?
+    // Eligibility is local. Selecting only the suffix of "example: connection refused"
+    // or clipping away a negation must not turn the fragment into a diagnostic.
+    fileprivate(set) var incompleteLines: Set<Int> = []
+    fileprivate(set) var sourceTimes: [Int: Date] = [:]
     var exit: PreviousExit?
     var currentInstance: CurrentLogTarget?
     let evidence: AIEvidence
@@ -187,6 +198,14 @@ struct AILogEvidence: Sendable {
             excerpt = AIEvidenceText.clip(limited, bytes: logLimit)
         }
         let count = excerpt.split(separator: "\n", omittingEmptySubsequences: false).count - (excerpt.last == "\n" ? 1 : 0)
+        if limited != excerpt {
+            if selected {
+                let nonempty = excerpt.split(separator: "\n").count { !$0.allSatisfy(\.isWhitespace) }
+                if excerpt.last != "\n" { incompleteLines.insert(nonempty - 1) }
+            } else if !excerpt.contains("\n") && (limited.split(separator: "\n").last?.utf8.count ?? 0) > logLimit {
+                incompleteLines.insert(0)
+            }
+        }
         let title = [
             portion.title, studioText("\(count) 行"), previous ? studioText("上次日志") : studioText("当前日志"),
             container.isEmpty ? studioText("所有容器") : AIEvidenceText.clip(AIEvidenceText.redact(container), bytes: 128)
@@ -245,6 +264,7 @@ struct AILogRequest: Sendable {
         let protected = masked.split(separator: "\n", omittingEmptySubsequences: false)
         guard protected.count == raw.count else { return nil }
         var indices: [Int]?
+        var partial = Set<Int>()
         let redacted: String
         if portion == .original {
             guard matchingLines == nil, selection == nil else { return nil }
@@ -282,6 +302,9 @@ struct AILogRequest: Sendable {
                 if portion == .selection {
                     guard fragment.isEmpty || sourceLine.contains(fragment)
                             || source.displayMode.display(sourceLine).contains(fragment) else { return nil }
+                    if fragment != sourceLine && fragment != source.displayMode.display(sourceLine) {
+                        partial.insert(index)
+                    }
                 } else {
                     guard sourceLine == fragment || source.displayMode.display(sourceLine) == fragment else { return nil }
                 }
@@ -302,15 +325,22 @@ struct AILogRequest: Sendable {
             indices = sourceLines
             redacted = excerpts.joined(separator: "\n")
         }
+        var sourceTimes = [Int: Date]()
+        var incomplete = Set<Int>()
         var result = AILogEvidence(redacted: redacted, container: source.container, previous: source.previous,
                              sessionID: source.sessionID, capturedAt: capturedAt, strict: strict, customKeys: customKeys,
                              portion: portion, bufferTruncated: source.truncated) { included in
             let bytes = source.output.utf8
-            let positions = included.compactMap { index -> DesktopLogAnchor.Line? in
+            let positions = included.enumerated().compactMap { ordinal, index -> DesktopLogAnchor.Line? in
                 if let indices, !indices.indices.contains(index) { return nil }
                 let position = indices?[index] ?? index
                 guard raw.indices.contains(position), !raw[position].isEmpty else { return nil }
                 let line = raw[position]
+                if partial.contains(position) { incomplete.insert(ordinal) }
+                if let first = line.split(maxSplits: 1, whereSeparator: \.isWhitespace).first, first.count <= 40,
+                   first.contains("T"), let time = DesktopCronJobTiming.timestamp(String(first)) {
+                    sourceTimes[ordinal] = time
+                }
                 let start = source.offset + bytes.distance(from: bytes.startIndex, to: line.startIndex)
                 return .init(bytes: start..<(start + line.utf8.count), fingerprint: String(line).hashValue)
             }
@@ -318,6 +348,11 @@ struct AILogRequest: Sendable {
         }
         result?.exit = source.exit
         result?.currentInstance = source.currentInstance
+        result?.incompleteLines.formUnion(incomplete)
+        result?.sourceTimes = sourceTimes
+        if portion == .selection, let selection {
+            result?.selection = .init(range: selection.range, fingerprint: selection.text.hashValue, offset: source.offset)
+        }
         return result
     }
 }

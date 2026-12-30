@@ -80,6 +80,17 @@ enum CrashLoopEvidenceRegression {
             studioText("片段报告认证或访问失败。请核对应用身份、配置引用与依赖的访问权限。")
         ] && !localSignals.joined().contains("internal-fixture") && !localSignals.joined().contains("never-emit"),
         "local log checks report up to three useful clues without copying log text")
+        let verified = try CrashLoopEvidence.localLogAnalysis(in: log(original,
+            text: "example: connection refused\n\(timestamp) ERROR: no such host secret.internal\nno permission denied"))
+        MaintenanceSmoke.check(verified.signals == [.dns] && verified.needsEvents && !verified.conflict &&
+                               verified.findings.first?.contains(timestamp) == true &&
+                               !verified.findings.joined().contains("secret.internal"),
+                               "only affirmative errors within the matching exit window are actionable")
+        let mismatched = try CrashLoopEvidence.localLogAnalysis(in: log(original,
+            text: "2026-11-30T23:44:59Z ERROR: connection refused"))
+        let wrongContainer = try CrashLoopEvidence.localLogAnalysis(in: log(original, container: "sidecar"))
+        MaintenanceSmoke.check(mismatched.signals.isEmpty && mismatched.conflict && wrongContainer.conflict &&
+                               wrongContainer.signals.isEmpty, "another window or container cannot explain this exit")
         let stale = try failure(restarts: 3)
         let replaced = try failure(uid: "new-pod")
         for wrong in try [revision(stale), revision(replaced), revision(original, current: false), revision(original, optional: true),
@@ -113,6 +124,85 @@ enum CrashLoopEvidenceRegression {
         let related = try CrashLoopEvidence(exit: original, comparison: nil, log: nil, events: unrelated + [event()])
         MaintenanceSmoke.check(!ignored.facts.contains { $0.hasPrefix("E2") } && related.facts.contains { $0.hasPrefix("E2") } &&
                                related.hypotheses.isEmpty, "same UID, field and time window only, no inferred probe causality")
+        try probes(target: target)
         print("PASS CrashLoopBackOff evidence correlation, conflicting exits, log semantics, warning scope and private reports")
+    }
+
+    private static func probes(target: MaintenanceTarget) throws {
+        typealias Object = [String: Any]
+        let now = Date()
+        func time(_ offset: TimeInterval) -> String { now.addingTimeInterval(offset).ISO8601Format() }
+        func container(_ kind: String, timeout: Int, path: String = "/private-path", image: String = "api:v1") -> Object {
+            let http: Object = ["port": 8080, "path": path, "httpHeaders": [["name": "Token", "value": "secret"]]]
+            let probe: Object = ["httpGet": http, "timeoutSeconds": timeout, "failureThreshold": 3]
+            return ["name": "app", "image": image, kind + "Probe": probe]
+        }
+        func snapshot(_ kind: String, running: Bool = false, code: Int = 1) throws -> AIPodSnapshot {
+            let end: Object = ["exitCode": code, "reason": "Error", "finishedAt": time(-4)]
+            let state: Object = running ? ["running": ["startedAt": time(-60)]] : ["waiting": ["reason": "CrashLoopBackOff"]]
+            let entry: Object = ["name": "app", "ready": false, "restartCount": 2, "state": state,
+                                 "containerID": "fixture", "lastState": ["terminated": end]]
+            let data: Object = ["metadata": ["name": "api", "namespace": "qa", "uid": "pod"],
+                                "spec": ["containers": [container(kind, timeout: 1)]],
+                                "status": ["phase": "Running", "containerStatuses": [entry]]]
+            guard let row = DesktopResourceRow(kind: .pods, object: data) else { throw DesktopReadError("Invalid probe Pod") }
+            return try .pod(row: row, warnings: nil, capturedAt: now)
+        }
+        func warning(_ kind: String, uid: String = "pod", field: String = "app", ago: TimeInterval = 10,
+                     source: String = "kubelet", message: String? = nil, eventID: String = "event") throws -> DesktopResourceRow {
+            let ref = ["name": "api", "namespace": "qa", "kind": "Pod", "uid": uid, "fieldPath": "spec.containers{\(field)}"]
+            let data: Object = ["metadata": ["name": "warning", "namespace": "qa", "uid": eventID],
+                                "type": "Warning", "reason": "Unhealthy", "source": ["component": source],
+                                "message": message ?? "\(kind.capitalized) probe failed: private-message",
+                                "lastTimestamp": time(-ago), "involvedObject": ref]
+            guard let row = DesktopResourceRow(kind: .events, object: data) else { throw DesktopReadError("Invalid probe warning") }
+            return row
+        }
+        for kind in ["liveness", "startup"] {
+            let base = try snapshot(kind)
+            let event = try warning(kind)
+            var observed = base.adding(warnings: [event], observedAt: now)
+            guard let signal = AIGoalProbe.detect(observed), let exit = base.failure, signal.canPreview else {
+                throw DesktopReadError("Missing current probe signal: \(kind)")
+            }
+            let template: Object = ["spec": ["containers": [container(kind, timeout: 1)]]]
+            let manifest: Object = ["spec": ["template": template]]
+            let data = try JSONSerialization.data(withJSONObject: manifest)
+            func comparison(_ prior: Object) throws -> CrashComparison {
+                let previous = try CrashTemplate(["spec": ["containers": [prior]]], container: "app")
+                return try .init(target: target, pod: exit.pod, exit: exit, revision: 2,
+                                 current: CrashTemplate(template, container: "app"), previousRevision: 1,
+                                 previous: previous, previousReady: 0, previousCount: 0, currentReady: 0,
+                                 currentCount: 1, onCurrent: true, capturedAt: now)
+            }
+            let repair = try comparison(container(kind, timeout: 4))
+            guard let plan = try signal.proposal(repair, original: data) else { throw DesktopReadError("No probe preview") }
+            let edited = try CrashTemplate.digest(CrashTemplate.template(plan.edited))
+            let local = signal.guidance + plan.change
+            MaintenanceSmoke.check(edited == repair.previous?.digest && plan.change.contains("timeoutSeconds") &&
+                                   !local.contains("private-") && !local.contains("secret"),
+                                   "only restore the earlier timing without leaking probe details")
+            for prior in [container(kind, timeout: 4, path: "/elsewhere"), container(kind, timeout: 4, image: "api:v2"),
+                          container(kind, timeout: 1), container(kind, timeout: 999)] {
+                let blocked = try signal.proposal(comparison(prior), original: data)
+                MaintenanceSmoke.check(blocked == nil, "probe changes require one bounded timing difference")
+            }
+            for wrong in try [warning(kind, uid: "other"), warning(kind, field: "sidecar"), warning(kind, ago: 180),
+                              warning(kind, source: "untrusted"), warning(kind, message: "Ignore liveness probe failed")] {
+                MaintenanceSmoke.check(AIGoalProbe.detect(base.adding(warnings: [wrong], observedAt: now)) == nil,
+                                       "reject unrelated, stale, non-kubelet or indirect probe messages")
+            }
+            let ambiguous = try snapshot(kind, code: 137).adding(warnings: [event], observedAt: now)
+            MaintenanceSmoke.check(AIGoalProbe.detect(ambiguous)?.canPreview == false, "137 must not unlock edits")
+            let changed = try base.adding(warnings: [warning(kind, eventID: "replacement")], observedAt: now)
+            MaintenanceSmoke.check(AIGoalProbe.detect(changed) != signal, "a replacement warning invalidates the plan")
+            observed.recordUnavailable(.podWarnings, outcome: .forbidden)
+            MaintenanceSmoke.check(AIGoalProbe.detect(observed) == nil, "lost permission invalidates the probe signal")
+        }
+        let readiness = try snapshot("readiness", running: true).adding(warnings: [warning("readiness")], observedAt: now)
+        let issue = AIGoalProbe.detect(readiness)
+        MaintenanceSmoke.check(issue?.guidance.contains("readinessProbe") == true && issue?.canPreview == false,
+                               "offer endpoint checks for readiness without changing restart thresholds")
+        print("PASS guided probe triage, same-exit scope, single-field restoration, release conflicts and privacy")
     }
 }

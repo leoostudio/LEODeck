@@ -22,10 +22,14 @@ enum CrashLoopRegression {
           *"get endpointslices.discovery.k8s.io "*) cat slices ;;
           *"get pods/new "*) cat replacement ;;
           *"auth can-i patch "*) echo yes ;;
-          *"get deployments.apps/web -o jsonpath"*) printf 'apps/v1\nDeployment\nweb\nqa\nweb\n17\n' ;;
+          *"get deployments.apps/web -o jsonpath"*)
+            printf 'apps/v1\nDeployment\nweb\nqa\nweb\n'
+            if test -f changed; then echo 18; else echo 17; fi ;;
           *"get deployments.apps/web -o json"*) cat deployment ;;
           *"patch deployments.v1.apps/web "*"--dry-run=server"*) cat > dry-run; cat proposed ;;
-          *"patch deployments.v1.apps/web "*) cat > commit; cp accepted deployment ;;
+          *"patch deployments.v1.apps/web "*)
+            echo patch >> submissions; cat > commit; cp accepted deployment
+            if test -f disconnect; then echo 'unexpected EOF' >&2; exit 1; fi ;;
           *"patch deployments/web "*) cat > rollback; echo "error: connection reset" >&2; exit 1 ;;
           *"get events "*) echo '{"items":[]}' ;;
           *"logs api -c web --previous=true --tail=100 --timestamps=true"*|*"logs pod/api "*"--previous=true"*)
@@ -165,6 +169,12 @@ enum CrashLoopRegression {
                                && !localComparison.evidence.text.contains("private-fixture"),
                                "local comparison verifies identity and masks the previous log")
         MaintenanceSmoke.check(session.supportedReferences == [removed], "only the missing reference corroborated by this exit is offered")
+        guard let signal = AIGoalRepairSignal(exit: exit, log: log), signal.reference(in: comparison) == removed,
+              AIGoalRepairSignal(exit: exit, log: nil) == nil else {
+            throw DesktopReadError("Goal repair must be based on a matching instance and reference")
+        }
+        try await verifyGoalApproval(dir, request: mutation, preview: preview, review: review, checked: checked)
+        try save(deployment, "deployment")
         guard let cause = session.evidence.hypotheses.first else { throw DesktopReadError("Missing candidate") }
         session.confirmCause(cause)
         MaintenanceSmoke.check(session.confirmedHypothesis == cause && session.report.contains(cause.report) &&
@@ -304,6 +314,53 @@ enum CrashLoopRegression {
         print("PASS CrashLoopBackOff, OOM and image investigations, ownership, historical log races, YAML dry-run, recovery and report")
     }
 
+    private static func verifyGoalApproval(_ dir: URL, request: ResourceMutationRequest, preview: ResourceMutationPreview,
+                                           review: ResourceYAMLReview, checked: ResourceYAMLReview) async throws {
+        func writes() throws -> Int {
+            try String(contentsOf: dir.appendingPathComponent("submissions"), encoding: .utf8).split(separator: "\n").count
+        }
+        let baseline = try writes()
+        let changed = dir.appendingPathComponent("changed")
+        for mode in ["rejected", "read-only", "revoked", "conflict", "disconnect", "success"] {
+            var copy = request
+            let approval = ResourceMutationApproval()
+            copy.singleUse = approval
+            let single = copy
+            do {
+                try approval.approve(review)
+                throw DesktopReadError("Local YAML review bypassed server preflight")
+            } catch ResourceMutationFailure.changedScope {}
+            if mode == "rejected" { approval.cancel() }
+            else { try approval.approve(checked) }
+            if mode == "conflict" { try Data().write(to: changed) }
+            if mode == "disconnect" { try Data().write(to: dir.appendingPathComponent("disconnect")) }
+            let before = try writes()
+            var checks = 0
+            do {
+                _ = try await ResourceMutations.execute(single, preview: preview, review: checked) {
+                    checks += 1
+                    if mode == "read-only" { throw ConfigurationFailure.readOnly }
+                    if mode == "revoked", checks == 2 { throw ResourceMutationFailure.changedScope }
+                }
+                MaintenanceSmoke.check(mode == "success", "blocked and uncertain writes cannot report success")
+            } catch {
+                let status = AIGoalRepairPanel.failure(error)
+                MaintenanceSmoke.check(mode == "disconnect" ? status == .unknown :
+                    mode == "conflict" ? status == .conflict : mode != "success", "separate conflict and lost reply")
+            }
+            if mode == "conflict" { try FileManager.default.removeItem(at: changed) }
+            if mode == "disconnect" { try FileManager.default.removeItem(at: dir.appendingPathComponent("disconnect")) }
+            let replay = try? await ResourceMutations.execute(single, preview: preview, review: checked, validate: {})
+            let after = try writes()
+            let count = ["disconnect", "success"].contains(mode) ? 1 : 0
+            MaintenanceSmoke.check(replay == nil && after - before == count && approval.attempted == (count == 1),
+                                   "a rejected, consumed or stale approval cannot be replayed")
+        }
+        let total = try writes()
+        MaintenanceSmoke.check(total == baseline + 2, "one submission per confirmation, no retry after disconnect")
+        print("PASS goal repair preflight, rejection, policy revocation, version conflict, replay and unknown receipts")
+    }
+
     private static func verifyFaults(_ base: [String: Any], scope: AIPodScope) throws {
         typealias Object = [String: Any]
         func sample(_ waiting: String, last: String? = nil, code: Int = 137, ready: Bool = false,
@@ -328,6 +385,7 @@ enum CrashLoopRegression {
         let killed = try sample("", last: "OOMKilled", terminated: true)
         let ambiguous = try sample("CrashLoopBackOff", last: "Error")
         let image = try sample("ImagePullBackOff")
+        try verifyRevisionRepairs(scope: scope, oom: oom, ambiguous: ambiguous, image: image)
         guard let memoryFailure = CrashExit(oom), let imageFailure = CrashExit(image) else { throw DesktopReadError("Missing Pod failure") }
         let resources = PodFindings(row: oom, exit: memoryFailure, warnings: [], metric: nil).resources
         MaintenanceSmoke.check(memoryFailure.kind == .memory && memoryFailure.previous != nil && resources.contains("128Mi") &&
@@ -380,5 +438,75 @@ enum CrashLoopRegression {
         for index in 1...21 { _ = pull.observe(healthy, at: time + .seconds(index * 15)) }
         MaintenanceSmoke.check(pull.step == .recovered && pull.business == .unknown && pull.report.contains("OOMKilled") &&
                                pull.report.contains("ImagePullBackOff"), "the recovery report keeps both rounds and leaves business status open")
+    }
+
+    private static func verifyRevisionRepairs(scope: AIPodScope, oom: DesktopResourceRow,
+                                              ambiguous: DesktopResourceRow, image: DesktopResourceRow) throws {
+        typealias Object = CrashTemplate.Object
+        let target = MaintenanceTarget(connection: scope.connection,
+            resource: .init(kind: .deployments, name: "web", namespace: "qa", uid: "web-id"))
+        func template(_ image: String, _ memory: String, extra: Bool = false) -> Object {
+            let limits = ["cpu": "1", "memory": memory]
+            let resources = ["limits": limits, "requests": ["memory": "128Mi"]]
+            var app: Object = ["name": "web", "image": image, "resources": resources]
+            if extra { app["command"] = ["private-previous-command"] }
+            let sidecar: Object = ["name": "metrics", "image": "private-sidecar:v1"]
+            return ["spec": ["containers": [sidecar, app]]]
+        }
+        func deployment(_ template: Object) throws -> Data {
+            let meta: Object = ["namespace": "qa", "name": "web", "annotations": ["deployment.kubernetes.io/revision": "2"]]
+            let root: Object = ["apiVersion": "apps/v1", "kind": "Deployment", "metadata": meta, "spec": ["template": template]]
+            return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        }
+        let current = template("demo:v2", "256Mi")
+        let original = try deployment(current)
+        func propose(_ action: AIGoalRevisionRepair, _ row: DesktopResourceRow, previous: Object, oldReplicas: Int = 1,
+                     ready: Int = 1, onCurrent: Bool = true, stale: Bool = false,
+                     changedBudget: Bool = false, observedPrevious: Bool = true) throws -> (edited: Data, change: String)? {
+            guard let exit = CrashExit(row) else { throw DesktopReadError("No repair fixture exit") }
+            let comparison = try CrashComparison(target: target, pod: row.reference, exit: exit, revision: 2,
+                current: CrashTemplate(current, container: exit.container), previousRevision: 1,
+                previous: CrashTemplate(previous, container: exit.container), previousReady: ready, previousCount: oldReplicas,
+                currentReady: 0, currentCount: 1, onCurrent: onCurrent, capturedAt: Date(),
+                observedImage: row.pod?.containers.first?.image,
+                observedMemoryLimit: changedBudget ? "192Mi" : row.containerResources[exit.container]?.limits.memory,
+                previousImageVerified: observedPrevious)
+            return try action.proposal(comparison, original: stale ? deployment(previous) : original)
+        }
+        let higher = template("demo:v2", "512Mi")
+        let earlier = template("demo:v1", "256Mi")
+        let pinned = template("demo@sha256:" + String(repeating: "a", count: 64), "256Mi")
+        guard let memoryPatch = try propose(.memory, oom, previous: higher),
+              let imagePatch = try propose(.image, image, previous: earlier),
+              let digestPatch = try propose(.image, image, previous: pinned, oldReplicas: 0, ready: 0),
+              memoryPatch.edited == (try deployment(higher)), imagePatch.edited == (try deployment(earlier)),
+              digestPatch.edited == (try deployment(pinned)),
+              memoryPatch.change.contains("256Mi → 512Mi"), imagePatch.change.contains("demo:v2 → demo:v1"),
+              !(memoryPatch.change + imagePatch.change).contains("private-")
+        else { throw DesktopReadError("Revision repair must change only the named container field") }
+        let blocked = try [
+            propose(.memory, ambiguous, previous: higher),
+            propose(.memory, oom, previous: higher, changedBudget: true),
+            propose(.memory, oom, previous: template("demo:v2", "128Mi")),
+            propose(.memory, oom, previous: template("demo:v2", "262144Ki")),
+            propose(.memory, oom, previous: template("demo:v2", "8Gi")),
+            propose(.memory, oom, previous: template("demo:v2", "512m")),
+            propose(.memory, oom, previous: template("demo:v1", "512Mi")),
+            propose(.image, image, previous: earlier, oldReplicas: 0, ready: 0),
+            propose(.image, image, previous: earlier, ready: 0),
+            propose(.image, image, previous: earlier, observedPrevious: false),
+            propose(.image, image, previous: earlier, onCurrent: false),
+            propose(.image, image, previous: template("demo:v1", "256Mi", extra: true)),
+            propose(.image, image, previous: template("other.example/demo:v1", "256Mi")),
+            propose(.image, image, previous: template("demo:latest", "256Mi")),
+            propose(.image, image, previous: template("demo:v1@bad", "256Mi")),
+            propose(.image, image, previous: template("demo:v1\nprivate-text", "256Mi"))
+        ]
+        MaintenanceSmoke.check(blocked.allSatisfy { $0 == nil }, "do not guess resource limits or image identity")
+        do {
+            _ = try propose(.image, image, previous: earlier, stale: true)
+            throw DesktopReadError("Accepted a changed Deployment template")
+        } catch ResourceMutationFailure.conflict {}
+        print("PASS guided OOM and image revision restores, field isolation, stale template and eligibility checks")
     }
 }

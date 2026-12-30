@@ -173,6 +173,7 @@ private struct ProjectFileIndex: Sendable {
     var stamps: [String: ProjectDisk.Identity] = [:]
     var children: [String: [ProjectFileNode]] = [:]
     var manifests: [String: String] = [:]
+    var components: Set<String> = []
     var warnings: [String] = []
     var paths: [String] = []
 
@@ -235,6 +236,8 @@ private struct ProjectFileIndex: Sendable {
             }
             if text.range(of: #"(?m)^kind[ \t]*:[ \t]*["']?Component["']?(?:\s|#|$)"#, options: .regularExpression) == nil {
                 index.manifests[parent] = matches[0]
+            } else {
+                index.components.insert(parent)
             }
         }
         return index
@@ -299,7 +302,7 @@ enum ProjectFileDialog: Identifiable {
 
 @MainActor
 final class ProjectFiles: ObservableObject {
-    let root: URL
+    @Published private(set) var root: URL
     @Published private(set) var tabs = [ProjectFileTab]()
     @Published private(set) var selected: String?
     @Published private(set) var paths = [String]()
@@ -326,6 +329,10 @@ final class ProjectFiles: ObservableObject {
 
     init(root: URL) {
         self.root = ProjectDisk.canonical(root)
+        startWatching()
+    }
+
+    private func startWatching() {
         watch = ProjectFileWatch(root: self.root) { [weak self] in
             guard let self, self.watch != nil else { return }
             self.scan()
@@ -340,6 +347,66 @@ final class ProjectFiles: ObservableObject {
             }
         }
         scan()
+    }
+
+    /// Stage the wider index before touching any open tab. A failed or cancelled
+    /// scan leaves the existing watch, history and editor sessions in place.
+    func expand(to plan: ProjectRootSuggestion, entry: String?, validate: () -> Bool) async throws {
+        let task = Task.detached(priority: .userInitiated) { () throws -> ProjectFileIndex in
+            let parent = plan.proposed
+            guard ProjectDisk.canonical(parent).path == parent.path,
+                  ProjectDisk.canonical(plan.original).path == plan.original.path,
+                  FileManager.default.isReadableFile(atPath: parent.path) else {
+                throw ProjectRenderFailure(studioText("无法读取项目目录，请检查路径和访问权限。"))
+            }
+            // ProjectDisk rejects symlinks at every level. Verify the dependency
+            // before starting a potentially large recursive scan.
+            guard ProjectDisk.filenames.contains(where: { name in
+                (try? ProjectDisk.read(parent, ProjectDisk.child(name, in: plan.dependency))) != nil
+            }) else { throw ProjectRenderFailure(studioText("未找到可读取的 Kustomize 依赖目录，请检查引用路径。")) }
+            try Task.checkCancellation()
+            let prepared = ProjectFileIndex.scan(parent)
+            try Task.checkCancellation()
+            guard plan.component ? prepared.components.contains(plan.dependency) : prepared.manifests[plan.dependency] != nil else {
+                if prepared.components.contains(plan.dependency) {
+                    throw ProjectRenderFailure(studioText("请在 components 中引用此组件目录。"))
+                }
+                if prepared.manifests[plan.dependency] != nil {
+                    throw ProjectRenderFailure(studioText("components 需要引用包含 kind: Component 的目录。"))
+                }
+                throw ProjectRenderFailure(studioText("未找到可读取的 Kustomize 依赖目录，请检查引用路径。"))
+            }
+            return prepared
+        }
+        let prepared = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: { task.cancel() }
+        try Task.checkCancellation()
+        guard root == plan.original, validate(),
+              let stamp = prepared.stamps[plan.rebased(plan.source)], stamp == index.stamps[plan.source],
+              entry.map({ prepared.manifests[plan.rebased($0)] != nil }) ?? true,
+              tabs.allSatisfy({ $0.conflicted || prepared.stamps[plan.rebased($0.path)] != nil }) else {
+            throw ProjectRenderFailure(studioText("项目或引用已变化，请重新检查根目录。"))
+        }
+        stop()
+        rescan = false
+        root = plan.proposed
+        history = history.map(plan.rebased)
+        edits = Dictionary(uniqueKeysWithValues: edits.map { (plan.rebased($0.key), $0.value) })
+        expanded = Set(expanded.map(plan.rebased))
+        var parent = plan.prefix
+        while parent != "." { expanded.insert(parent); parent = ProjectDisk.parent(parent) }
+        tabs = tabs.map { tab in
+            var next = tab
+            next.path = plan.rebased(tab.path)
+            return next
+        }
+        previewPath = previewPath.map(plan.rebased)
+        selected = selected.map(plan.rebased)
+        index = ProjectFileIndex()
+        accept(prepared)
+        // Reconcile any events between enumeration and installing the new watch.
+        startWatching()
     }
 
     var active: ProjectFileTab? { tabs.first { $0.path == selected } }

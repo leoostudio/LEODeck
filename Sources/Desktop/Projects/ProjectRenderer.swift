@@ -163,19 +163,29 @@ enum ProjectRenderer {
            let source = local(base.appendingPathComponent(relative)) {
             return .init(invalidYAML, file: source, line: line)
         }
+        let ref = last(#"patch file from path\(([^)\n]+)\)"#) ?? last(#"accumulating resources from '([^'\n]+)'"#)
+        func referenceLine() -> Int? {
+            guard let ref, !ref.isEmpty, let config,
+                  let source = try? ProjectDisk.read(project, String(config.path.dropFirst(project.path.count + 1))) else { return nil }
+            let matches = source.components(separatedBy: "\n").enumerated().filter { $0.element.contains(ref) }
+            return matches.count == 1 ? matches[0].offset + 1 : nil
+        }
+        if let ref, ref.split(separator: "/").contains(".."), !ref.hasPrefix("/"), !ref.contains(":") {
+            let owner = base.path == project.path ? "." : String(base.path.dropFirst(project.path.count + 1))
+            if let target = ProjectReference.resolve(ref, in: owner) {
+                if text.contains("security; file"), !ProjectReference.allowsFile(target, in: owner) {
+                    return .init(ProjectReference.fileRestriction, file: config, line: referenceLine())
+                }
+            } else if ProjectReference.escapesProject(ref, in: owner) {
+                return .init(ProjectReference.outsideProject, file: config, line: referenceLine())
+            }
+        }
         if ["operation not permitted", "permission denied", "security;", "outside", "enable-helm", "plugins",
             "http://", "https://", "git::", "git@"].contains(where: text.lowercased().contains) {
             return .init(studioText("本地渲染仅允许项目内的文件，不能使用远程依赖、外部插件或 Helm。"), file: config)
         }
         if text.contains("no such file or directory") {
-            var referenceLine: Int?
-            if let ref = last(#"patch file from path\(([^)\n]+)\)"#) ?? last(#"accumulating resources from '([^'\n]+)'"#),
-               !ref.isEmpty, let config,
-               let source = try? ProjectDisk.read(project, String(config.path.dropFirst(project.path.count + 1))) {
-                let matches = source.components(separatedBy: "\n").enumerated().filter { $0.element.contains(ref) }
-                if matches.count == 1, let match = matches.first { referenceLine = match.offset + 1 }
-            }
-            return .init(studioText("找不到引用的文件，请检查相对路径。"), file: config, line: referenceLine)
+            return .init(studioText("找不到引用的文件，请检查相对路径。"), file: config, line: referenceLine())
         }
         if text.contains("invalid Kustomization: yaml:") {
             return .init(invalidYAML, file: config, line: line)

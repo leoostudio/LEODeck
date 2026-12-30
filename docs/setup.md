@@ -6,14 +6,14 @@
 
 ## Install
 
-LEO Deck 0.2.29 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later.
+LEO Deck 0.2.30 is a public preview for Apple Silicon (M-series Macs) running macOS 26 or later.
 
-[Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.29/LEO-Deck-0.2.29-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.29) · [Build from source](../README.md#build-and-launch)
+[Download the DMG](https://github.com/leoostudio/LEODeck/releases/download/v0.2.30/LEO-Deck-0.2.30-arm64.dmg) · [Release notes and SHA-256](https://github.com/leoostudio/LEODeck/releases/tag/v0.2.30) · [Build from source](../README.md#build-and-launch)
 
 In Terminal, go to the folder containing the downloaded DMG and run the following command.
 
 ```sh
-shasum -a 256 LEO-Deck-0.2.29-arm64.dmg
+shasum -a 256 LEO-Deck-0.2.30-arm64.dmg
 ```
 
 Compare the entire digest with **DMG SHA-256** on the release page above. If they differ, stop and download the file again. Once they match, open the DMG and drag **LEO Deck.app** to **Applications**. Wait for the copy to finish, then open the app from **Applications**.

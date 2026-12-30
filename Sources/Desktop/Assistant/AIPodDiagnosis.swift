@@ -3,12 +3,17 @@ import Foundation
 struct AIPodSnapshot: Sendable {
     let capturedAt: Date
     private(set) var evidence: [AIEvidence]
-    let notices: [String]
+    private let baseNotices: [String]
+    private var eventNotices: [String] = []
+    var notices: [String] { baseNotices + eventNotices }
     let status: StudioStatus
     let ready: String
     let restarts: Int
-    let warningCount: Int?
-    let eventTimes: [AIEvidence.ID: Date]
+    private(set) var warningCount: Int?
+    private(set) var eventTimes: [AIEvidence.ID: Date]
+    // Local projections only. Raw event fields are not retained by guided repair.
+    private(set) var goalProbe: AIGoalProbe?
+    private(set) var goalImage: AIGoalImageIssue?
     let guide: DesktopPodTroubleshooting?
     let identity: DesktopResourceReference
     private let version: String?
@@ -34,12 +39,16 @@ struct AIPodSnapshot: Sendable {
 
         let phase: String?
         let nodeAssigned: Bool
+        let controller: DesktopResourceReference?
+        let unresolvedController: Bool
         let conditions: [[String?]]
         let containers: [Container]
 
         init(_ row: DesktopResourceRow, _ pod: PodResult) {
             phase = row.podPhase
             nodeAssigned = row.node?.isEmpty == false
+            controller = row.controllerOwner
+            unresolvedController = row.hasUnresolvedController
             conditions = pod.conditions.sorted { $0.type < $1.type }.map { [$0.type, $0.status, $0.reason] }
             containers = pod.containers.map { item in
                 let compute = row.containerResources[item.name]
@@ -56,21 +65,76 @@ struct AIPodSnapshot: Sendable {
 
     var supportsInvestigation: Bool { failure != nil }
     private(set) var failure: CrashExit? = nil
-    var previousLogTarget: PreviousExit? { failure?.previous }
+    private(set) var previousLogTarget: PreviousExit? = nil
     private(set) var currentLogTarget: CurrentLogTarget? = nil
     private(set) var logNotices: [String] = []
     private var attachedExit: PreviousExit?
     private var attachedInstance: CurrentLogTarget?
-    // A denied/empty read is distinct from a source the task did not request.
-    var collectedEvents = false
-    var collectedRelations = false
+    // Optional reads keep their own clock. Never advance the status timestamp by adding a source.
+    private(set) var observations: [AIDecisionAction: AIToolObservation] = [:]
+    var eventOutcome: AIToolOutcome? { observations[.podWarnings]?.outcome }
+    var eventCapturedAt: Date? { observations[.podWarnings]?.capturedAt }
+    var relationOutcome: AIToolOutcome? { observations[.relatedSummary]?.outcome }
+    // The verified owner is local routing state. Only the aggregate S2 can enter a request.
+    private(set) var ownerDeployment: DesktopResourceReference?
+    private(set) var goalService: AIGoalService?
+    private(set) var podRelation: AIPodRelationPath?
+    var collectedEvents: Bool { eventOutcome?.succeeded == true }
+    var collectedRelations: Bool { relationOutcome?.succeeded == true }
+    var relationNotices: [String] {
+        guard let relationOutcome, !relationOutcome.succeeded else { return [] }
+        switch relationOutcome {
+        case .forbidden: return [studioText("没有读取关联资源的权限。")]
+        case .timeout: return [studioText("读取关联资源超时。")]
+        default: return [studioText("无法读取关联资源，不能确认其状态。")]
+        }
+    }
 
-    mutating func noteUnavailableLog() {
-        logNotices.append(studioText("未能读取上次日志，本次分析不包含日志。"))
+    mutating func recordUnavailable(_ action: AIDecisionAction, outcome: AIToolOutcome, at date: Date = .now) {
+        let log = action == .previousLog || action == .currentLog
+        guard !outcome.succeeded || (log && outcome == .successEmpty) else { return }
+        observations[action] = .init(outcome: outcome, capturedAt: date)
+        if action == .podWarnings {
+            warningCount = nil
+            eventTimes = [:]
+            goalProbe = nil
+            goalImage = nil
+            evidence.removeAll { $0.kind == .event }
+            eventNotices = switch outcome {
+            case .forbidden: [studioText("没有读取 Warning 事件的权限。")]
+            case .timeout: [studioText("读取 Warning 事件超时。")]
+            default: [studioText("无法读取 Warning 事件。")]
+            }
+        } else if action == .relatedSummary {
+            evidence.removeAll { $0.source == .related }
+            ownerDeployment = nil
+            goalService = nil
+            podRelation = nil
+        } else if !evidence.contains(where: { $0.kind == .log }) {
+            logNotices = [studioText(action == .previousLog ? "未能读取上次日志，本次分析不包含日志。" : "容器日志不可用")]
+        }
     }
 
     var containerNames: [String] { facts?.containers.map(\.name) ?? [] }
     var isRunningPod: Bool { facts?.phase == "Running" }
+    var failingImage: String? { facts?.containers.first { $0.name == failure?.container }?.image }
+    var hasUnreadyProbedContainer: Bool { facts?.containers.contains { $0.ready == false && !$0.probes.isEmpty } == true }
+
+    func unreadyProbe(field: String, kind: String) -> (name: String, timing: String, started: String?)? {
+        guard let item = facts?.containers.first(where: { "spec.containers{\($0.name)}" == field }),
+              item.ready == false, let summary = item.probes.first(where: { $0.hasPrefix(kind + " ") })
+        else { return nil }
+        return (item.name, summary, item.currentInstance?.startedAt)
+    }
+
+    /// Narrow the candidate list to a specific container on the already verified
+    /// Pod. This copy is only used for a local log read, never as a new snapshot.
+    func focusingCurrentLog(on name: String?) -> Self {
+        guard let name, failure == nil, isRunningPod else { return self }
+        var copy = self
+        copy.currentLogTarget = facts?.containers.first { $0.name == name }?.currentInstance
+        return copy
+    }
 
     func hasMatchingLog(_ action: AIDecisionAction) -> Bool {
         switch action {
@@ -81,8 +145,10 @@ struct AIPodSnapshot: Sendable {
     }
 
     func differs(from row: DesktopResourceRow) -> Bool {
-        guard identity == row.reference else { return true }
+        guard identity == row.reference, goalService?.matches(row) != false else { return true }
         guard let facts else { return version != row.resourceVersion || status != row.presentationStatus }
+        // A label-only edit can change Service membership. Do not retain the labels themselves.
+        if podRelation == .services, version != row.resourceVersion { return true }
         guard let pod = row.pod else { return true }
         return status != row.presentationStatus || ready != pod.ready || restarts != pod.restartCount || facts != PodFacts(row, pod)
     }
@@ -111,7 +177,7 @@ struct AIPodSnapshot: Sendable {
         } else if version != old.version {
             lines.append(studioText("资源版本已变化"))
         }
-        if includingEvents && collectedEvents && old.collectedEvents {
+        if includingEvents && eventOutcome != nil && old.eventOutcome != nil {
             if let oldCount = old.warningCount, let warningCount {
                 if !differencesOnly || oldCount != warningCount {
                     lines.append(studioText("Warning 事件条目 \(oldCount) → \(warningCount)"))
@@ -163,81 +229,62 @@ struct AIPodSnapshot: Sendable {
     }
 
     static func chat(_ scope: AIPodScope, summary: AIClusterSummary?) -> Self {
-        .init(capturedAt: summary?.capturedAt ?? .now, evidence: summary?.evidence ?? [], notices: summary?.notices ?? [],
+        .init(capturedAt: summary?.capturedAt ?? .now, evidence: summary?.evidence ?? [], baseNotices: summary?.notices ?? [],
               status: .init(title: scope.mode.title, severity: .neutral), ready: "—", restarts: 0, warningCount: nil,
               eventTimes: [:], guide: nil, identity: scope.pod, version: nil, facts: nil)
     }
 
-    static func resource(row: DesktopResourceRow, evidence: [AIEvidence], notices: [String], capturedAt: Date,
-                         warningCount: Int?, eventTimes: [String: Date],
-                         collectedEvents: Bool = true, collectedRelations: Bool = false) -> Self {
-        .init(capturedAt: capturedAt, evidence: evidence, notices: notices, status: row.presentationStatus,
-              ready: "—", restarts: 0, warningCount: warningCount, eventTimes: eventTimes, guide: nil,
-              identity: row.reference, version: row.resourceVersion, facts: nil,
-              collectedEvents: collectedEvents, collectedRelations: collectedRelations)
+    static func resource(row: DesktopResourceRow, status: AIEvidence, capturedAt: Date) -> Self {
+        .init(capturedAt: capturedAt, evidence: [status], baseNotices: [], status: row.presentationStatus,
+              ready: "—", restarts: 0, warningCount: nil, eventTimes: [:], guide: nil,
+              identity: row.reference, version: row.resourceVersion, facts: nil)
     }
 
     static func read(_ scope: AIPodScope, log: AILogEvidence?, metric: DesktopPodMetric? = nil,
-                     revisionEvidence: AIEvidence? = nil, includeEvents: Bool = true) async throws -> Self {
+                     revisionEvidence: AIEvidence? = nil, includeEvents: Bool = true,
+                     preferredUID: String? = nil) async throws -> Self {
         guard scope.pod.kind == .pods, scope.pod.uid?.isEmpty == false, scope.workspaceNamespace.contains(scope.pod.namespace)
         else { throw ResourceMutationFailure.targetChanged }
         let row = try await DesktopResourceReader.row(scope.pod, in: scope.connection)
         let capturedAt = Date()
         var warnings: [DesktopResourceRow]?
-        var notices: [String] = []
+        var eventFailure: AIToolOutcome?
         if includeEvents {
             do {
                 try Task.checkCancellation()
-                warnings = try await DesktopResourceReader.events(for: scope.pod, in: scope.connection).filter {
-                    $0.warning && $0.eventDetail?.target == scope.pod
-                }
+                warnings = try await AIToolRegistry.warnings(for: scope)
             } catch {
                 try Task.checkCancellation()
-                let readError = error as? DesktopReadError
-                if readError?.accessDenial == .forbidden {
-                    notices.append(studioText("没有读取 Warning 事件的权限。"))
-                } else if readError?.errorDescription?.components(separatedBy: "\n").first == studioText("连接超时") {
-                    notices.append(studioText("读取 Warning 事件超时。"))
-                } else {
-                    notices.append(studioText("无法读取 Warning 事件。"))
-                }
+                eventFailure = .failure(error)
             }
         }
         try Task.checkCancellation()
-        var snapshot = try pod(row: row, warnings: warnings, log: log, metric: metric, capturedAt: capturedAt, notices: notices)
-        snapshot.collectedEvents = includeEvents
+        var snapshot = try pod(row: row, warnings: warnings, log: log, metric: metric, capturedAt: capturedAt,
+                               eventCapturedAt: .now, preferredUID: preferredUID)
+        if let eventFailure { snapshot.recordUnavailable(.podWarnings, outcome: eventFailure) }
         if let revisionEvidence { snapshot.evidence.insert(revisionEvidence, at: 1) }
         return snapshot
     }
 
     static func pod(row: DesktopResourceRow, warnings: [DesktopResourceRow]?, log: AILogEvidence? = nil,
-                    metric: DesktopPodMetric? = nil, capturedAt: Date = Date(), notices: [String] = []) throws -> Self {
+                    metric: DesktopPodMetric? = nil, capturedAt: Date = Date(), notices: [String] = [],
+                    eventCapturedAt: Date? = nil, preferredUID: String? = nil) throws -> Self {
         guard let pod = row.pod else { throw ResourceMutationFailure.targetChanged }
         let facts = PodFacts(row, pod)
         let guide = DesktopPodTroubleshooting(pod: pod, nodeAssigned: facts.nodeAssigned, recentWarning: warnings?.first)
-        var evidence = [status(row: row, pod: pod, metric: metric, at: capturedAt)]
-        let check = warnings.map { warningEvidence($0, observedAt: capturedAt) }
-        evidence += check?.items ?? []
-        let notices = notices + (check?.notices ?? [])
-        let eventTimes = check?.times ?? [:]
-        var logNotices: [String] = []
-        if let log {
-            evidence.append(log.evidence)
-            if log.previous {
-                if let exit = log.exit {
-                    logNotices.append(studioText("历史日志 · 退出于 \(exit.finished) · 采集时重启 \(exit.restarts) 次。请勿将其视为当前实例输出。"))
-                } else {
-                    logNotices.append(studioText("历史日志的退出实例未核实，仅供参考。"))
-                }
-            }
-        }
         let failure = CrashExit(row)
+        let previous = failure == nil ? PreviousExit.runningTarget(row) : failure?.previous
         let currentLogTarget = failure == nil ? currentTarget(row, pod: pod) : nil
-        return .init(capturedAt: capturedAt, evidence: evidence, notices: notices, status: row.presentationStatus,
-                     ready: pod.ready, restarts: pod.restartCount, warningCount: warnings?.count, eventTimes: eventTimes,
-                     guide: guide, identity: row.reference, version: row.resourceVersion, facts: facts, failure: failure,
-                     currentLogTarget: currentLogTarget, logNotices: logNotices,
-                     attachedExit: log?.exit, attachedInstance: log?.currentInstance, collectedEvents: warnings != nil)
+        var snapshot = Self(capturedAt: capturedAt, evidence: [status(row: row, pod: pod, metric: metric, at: capturedAt)],
+                            baseNotices: notices, status: row.presentationStatus, ready: pod.ready, restarts: pod.restartCount,
+                            warningCount: nil, eventTimes: [:], guide: guide, identity: row.reference,
+                            version: row.resourceVersion, facts: facts, failure: failure,
+                            previousLogTarget: previous, currentLogTarget: currentLogTarget)
+        if let warnings {
+            snapshot = snapshot.adding(warnings: warnings, observedAt: eventCapturedAt ?? capturedAt, preferredUID: preferredUID)
+        }
+        if let log { snapshot = snapshot.adding(log: log) }
+        return snapshot
     }
 
     private static func currentTarget(_ row: DesktopResourceRow, pod: PodResult) -> CurrentLogTarget? {
@@ -316,7 +363,7 @@ struct AIPodSnapshot: Sendable {
 
     /// An empty successful check is a citable fact about this target at a specific time.
     /// A denied read must never come through this path.
-    static func warningEvidence(_ warnings: [DesktopResourceRow], observedAt: Date = .now)
+    static func warningEvidence(_ warnings: [DesktopResourceRow], observedAt: Date = .now, preferredUID: String? = nil)
         -> (items: [AIEvidence], times: [String: Date], notices: [String]) {
         if warnings.isEmpty {
             let none = studioText("没有 Warning 事件。")
@@ -326,22 +373,37 @@ struct AIPodSnapshot: Sendable {
         }
         var items = [AIEvidence]()
         var times = [String: Date]()
-        for (index, warning) in warnings.prefix(15).enumerated() {
+        var included = Array(warnings.prefix(15))
+        var notices = warnings.count > 15 ? [studioText("仅包含最近 15 条 Warning 事件。")] : []
+        // The reader already verified the target UID. Reserve one slot from this
+        // same authorized result, without issuing another read or matching by title.
+        if let preferredUID, !preferredUID.isEmpty,
+           let selected = warnings.dropFirst(15).first(where: { $0.reference.uid == preferredUID }) {
+            included[14] = selected
+            notices = [studioText("已保留所选告警和最近 14 条其他告警。")]
+        }
+        for (index, warning) in included.enumerated() {
             let item = event(warning, index: index + 1)
             items.append(item)
             times[item.id] = warning.eventDetail?.lastObserved
         }
-        return (items, times, warnings.count > 15 ? [studioText("仅包含最近 15 条 Warning 事件。")] : [])
+        return (items, times, notices)
     }
 
     /// Append exactly one newly authorized observation without refreshing the age of any existing fact.
-    func adding(warnings: [DesktopResourceRow]) -> Self {
-        let check = Self.warningEvidence(warnings)
-        return .init(capturedAt: capturedAt, evidence: evidence + check.items, notices: notices + check.notices,
-                     status: status, ready: ready, restarts: restarts, warningCount: warnings.count, eventTimes: check.times,
-                     guide: guide, identity: identity, version: version, facts: facts, failure: failure,
-                     currentLogTarget: currentLogTarget, logNotices: logNotices, attachedExit: attachedExit,
-                     attachedInstance: attachedInstance, collectedEvents: true, collectedRelations: collectedRelations)
+    func adding(warnings: [DesktopResourceRow], observedAt: Date = .now, preferredUID: String? = nil) -> Self {
+        let check = Self.warningEvidence(warnings, observedAt: observedAt, preferredUID: preferredUID)
+        var result = self
+        result.evidence.removeAll { $0.kind == .event }
+        result.evidence += check.items
+        result.warningCount = warnings.count
+        result.eventTimes = check.times
+        result.eventNotices = check.notices
+        result.observations[.podWarnings] = .init(outcome: warnings.isEmpty ? .successEmpty : .successWithData,
+                                                 capturedAt: observedAt)
+        result.goalProbe = AIGoalProbe.observe(warnings: warnings, snapshot: self, observedAt: observedAt)
+        result.goalImage = AIGoalImageIssue.detect(warnings: warnings, snapshot: self)
+        return result
     }
 
     func adding(log: AILogEvidence) -> Self {
@@ -349,19 +411,40 @@ struct AIPodSnapshot: Sendable {
         // The conversation preview and its source link share a single log slot.
         result.evidence.removeAll { $0.kind == .log }
         result.evidence.append(log.evidence)
-        result.attachedExit = log.exit
-        result.attachedInstance = log.currentInstance
+        result.attachedExit = log.previous && log.container == log.exit?.container && log.currentInstance == nil ? log.exit : nil
+        result.attachedInstance = !log.previous && log.container == log.currentInstance?.container && log.exit == nil
+            ? log.currentInstance : nil
+        result.observations[log.previous ? .currentLog : .previousLog] = nil
+        result.observations[log.previous ? .previousLog : .currentLog] =
+            .init(outcome: .successWithData, capturedAt: log.capturedAt)
         result.logNotices = []
-        if let exit = log.exit {
+        if let exit = result.attachedExit {
             result.logNotices.append(studioText("历史日志 · 退出于 \(exit.finished) · 采集时重启 \(exit.restarts) 次。请勿将其视为当前实例输出。"))
+        } else if log.previous {
+            result.logNotices.append(studioText("历史日志的退出实例未核实，仅供参考。"))
         }
         return result
     }
 
-    func adding(relation: AIEvidence) -> Self {
+    func withoutServiceRelation() -> Self {
+        guard identity.kind == .services else { return self }
         var result = self
-        result.evidence.insert(relation, at: min(1, evidence.count))
-        result.collectedRelations = true
+        result.goalService = nil
+        result.evidence.removeAll { $0.source == .related }
+        result.observations[.relatedSummary] = nil
+        return result
+    }
+
+    func adding(relation: AIEvidence, empty: Bool, observedAt: Date = .now,
+                podRelation: AIPodRelationPath? = nil, ownerDeployment: DesktopResourceReference? = nil,
+                goalService: AIGoalService? = nil) -> Self {
+        var result = self
+        result.goalService = goalService
+        result.podRelation = podRelation
+        result.ownerDeployment = podRelation == .owner && !empty ? ownerDeployment : nil
+        result.evidence.removeAll { $0.source == .related }
+        result.evidence.insert(relation, at: min(1, result.evidence.count))
+        result.observations[.relatedSummary] = .init(outcome: empty ? .successEmpty : .successWithData, capturedAt: observedAt)
         return result
     }
 
@@ -372,7 +455,8 @@ struct AIPodSnapshot: Sendable {
         let redacted = AIEvidenceText.redact(text)
         let excerpt = AIEvidenceText.clip(redacted, bytes: 512)
         let title = AIEvidenceText.clip(AIEvidenceText.redact(row.name), bytes: 160)
-        return .init(id: "E\(index)", kind: .event, title: title, text: excerpt, truncated: redacted != excerpt)
+        return .init(id: "E\(index)", kind: .event, title: title, text: excerpt, truncated: redacted != excerpt,
+                     eventUID: row.reference.uid)
     }
 }
 

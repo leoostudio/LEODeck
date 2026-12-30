@@ -4,10 +4,13 @@ import Foundation
 /// revision of our rule set, not a claim that an API server accepted the file.
 enum ProjectSchema: String, CaseIterable, Sendable {
     case deployment = "Deployment", pod = "Pod", service = "Service", configMap = "ConfigMap"
-    case secret = "Secret", kustomization = "Kustomization"
+    case secret = "Secret", kustomization = "Kustomization", component = "Component"
+
+    var isKustomize: Bool { self == .kustomization || self == .component }
 
     static func matching(kind: String, api: String, path: String) -> Self? {
         let inferred = kind.isEmpty && ProjectDisk.filenames.contains((path as NSString).lastPathComponent)
+        if kind == "Component", api.isEmpty, !ProjectDisk.filenames.contains((path as NSString).lastPathComponent) { return nil }
         guard let schema = inferred ? .kustomization : Self(rawValue: kind),
               api.isEmpty || api == schema.version else { return nil }
         return schema
@@ -17,12 +20,14 @@ enum ProjectSchema: String, CaseIterable, Sendable {
         switch self {
         case .deployment: return "apps/v1"
         case .kustomization: return "kustomize.config.k8s.io/v1beta1"
+        case .component: return "kustomize.config.k8s.io/v1alpha1"
         default: return "v1"
         }
     }
 
     var label: String {
-        (self == .kustomization ? "Kustomize v1beta1" : "Kubernetes " + version) + " · " + studioText("本地规则 v1")
+        let title = isKustomize ? "Kustomize " + (version as NSString).lastPathComponent : "Kubernetes " + version
+        return title + " · " + studioText("本地规则 v1")
     }
 
     private var podSpec: String? {
@@ -46,7 +51,7 @@ enum ProjectSchema: String, CaseIterable, Sendable {
     /// same paths. Sequence indices have been removed before lookup.
     func keys(at path: String) -> [String] {
         let root = ["apiVersion", "kind"]
-        if self == .kustomization {
+        if isKustomize {
             switch path {
             case "": return root + ["resources", "namespace", "namePrefix", "nameSuffix", "labels", "commonAnnotations",
                                     "images", "patches", "configMapGenerator", "secretGenerator", "generatorOptions",
@@ -293,7 +298,9 @@ private struct ProjectCursor {
                 scope = parent
             } else {
                 if let key { existing[parent, default: []].insert(key) }
-                if !value.isEmpty, stack.first?.name == "resources" && dash || stack.first?.name == "patches" && key == "path" {
+                let owner = stack.first?.name ?? ""
+                if !value.isEmpty, (dash && ProjectReference.Role(owner) != nil) ||
+                    (key == "path" && ["patches", "patchesJson6902"].contains(owner)) {
                     used.insert(value)
                 }
             }
@@ -366,7 +373,7 @@ extension ProjectAnalysis {
                 suggestions.append(cursor.suggestion(object.name, kind.rawValue, detail))
                 if suggestions.count == 64 { break }
             }
-        } else if schema == .kustomization, let role = ProjectReference.Role(cursor.path) {
+        } else if schema?.isKustomize == true, let role = ProjectReference.Role(cursor.path) {
             for relative in pathsForCompletion(from: path, role: role, excluding: cursor.used, prefix: prefix) {
                 var text = relative
                 if cursor.quote == "'" { text = "'" + relative.replacingOccurrences(of: "'", with: "''") + "'" }
