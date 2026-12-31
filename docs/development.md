@@ -4,7 +4,7 @@
 
 LEO Deck uses SwiftUI and AppKit and has no third-party Swift package dependencies. Use full Xcode with the macOS 26 SDK or later. Run the shared `LEODeck` scheme in `LEODeck.xcodeproj`, or [build and launch from the command line](../README.md#build-and-launch).
 
-[Smoke tests](#smoke-tests) · [Desktop tests](#native-desktop-tests) · [Kubernetes tests](#kubernetes-end-to-end-tests) · [Package a DMG](#apple-silicon-dmg) · [Project layout](#project-layout)
+[Smoke tests](#smoke-tests) · [Desktop tests](#native-desktop-tests) · [Kubernetes tests](#kubernetes-end-to-end-tests) · [Package a DMG](#apple-silicon-dmg) · [Publish a preview](#publish-a-preview) · [Project layout](#project-layout)
 
 ## Update checks and GitHub OAuth
 
@@ -69,6 +69,12 @@ python3 -m venv .build/dmg-tools
 ```
 
 The script builds the `arm64` Release app, verifies its architecture and ad hoc signature, and writes the DMG and a `-preview.png` installer window preview to `.build/Distribution`. Set `LEODECK_DMG_OUTPUT_DIR` to use another output directory. An installer for public distribution should go through Developer ID signing and Apple notarization.
+
+### Publish a preview
+
+1. Push the new Xcode `MARKETING_VERSION` and `.github/release-notes-v<version>.md` to `main`. Check the download links and checksum instructions in both setup guides.
+2. Once [main CI](https://github.com/leoostudio/LEODeck/actions/workflows/ci.yml) passes, open [Publish LEO Deck preview](https://github.com/leoostudio/LEODeck/actions/workflows/release.yml). Choose **Run workflow** on `main` and enter the version without `v`, for example `0.2.31`. Leave **commit** blank to use the commit at dispatch time, or enter the full 40-character SHA of a commit that passed push CI on `main`.
+3. The workflow runs smoke tests, builds the arm64 DMG and checks the uploaded size and SHA-256 before publishing the prerelease. Verify the tag and download on the [Releases page](https://github.com/leoostudio/LEODeck/releases). A retry can resume a matching prerelease draft. Published versions cannot be overwritten.
 
 ## Project layout
 

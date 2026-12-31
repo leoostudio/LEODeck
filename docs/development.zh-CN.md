@@ -4,7 +4,7 @@
 
 LEO Deck 使用 SwiftUI 和 AppKit，无第三方 Swift 包依赖。请使用包含 macOS 26 或更新 SDK 的完整 Xcode，打开 `LEODeck.xcodeproj` 运行共享 scheme `LEODeck`，或[从命令行构建和运行](../README.zh-CN.md#构建和运行)。
 
-[冒烟测试](#冒烟测试) · [桌面测试](#原生桌面测试) · [Kubernetes 测试](#kubernetes-端到端测试) · [打包 DMG](#apple-芯片-dmg) · [项目结构](#项目结构)
+[冒烟测试](#冒烟测试) · [桌面测试](#原生桌面测试) · [Kubernetes 测试](#kubernetes-端到端测试) · [打包 DMG](#apple-芯片-dmg) · [发布公开测试版](#发布公开测试版) · [项目结构](#项目结构)
 
 ## 更新检查与 GitHub OAuth
 
@@ -69,6 +69,12 @@ python3 -m venv .build/dmg-tools
 ```
 
 脚本会构建 `arm64` Release 应用、校验架构和临时签名，并在 `.build/Distribution` 生成 DMG 和 `-preview.png` 安装窗口预览。可用 `LEODECK_DMG_OUTPUT_DIR` 指定输出目录。面向公众分发的安装包应进行 Developer ID 签名和 Apple 公证。
+
+### 发布公开测试版
+
+1. 更新 Xcode 的 `MARKETING_VERSION`，准备 `.github/release-notes-v<版本号>.md`，将两者一起推送到 `main`。核对中英文安装指南中的下载链接和校验说明。
+2. [主分支 CI](https://github.com/leoostudio/LEODeck/actions/workflows/ci.yml) 通过后，打开 [Publish LEO Deck preview](https://github.com/leoostudio/LEODeck/actions/workflows/release.yml)，选择 **Run workflow** 和 `main`。输入不带 `v` 的版本号，例如 `0.2.31`。**commit** 留空会使用触发时的主分支提交，也可以填写已通过主分支推送 CI 的完整 40 位提交 SHA。
+3. 工作流运行冒烟测试，构建 arm64 DMG，核对上传后的文件大小和 SHA-256，再发布预发布版本。完成后在 [Releases 页面](https://github.com/leoostudio/LEODeck/releases) 核对标签和下载链接。重试可以继续处理同一提交的预发布草稿，已发布的版本不会被覆盖。
 
 ## 项目结构
 
